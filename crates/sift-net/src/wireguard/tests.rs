@@ -130,6 +130,8 @@ fn it_is_ready_when_the_handshake_was_answered() {
         assert!(pair.until(State::Ready).await < seconds(1));
         assert_eq!(pair.sift.send(peer(1), b"marble"), Ok(()));
         assert_eq!(pair.recv().await.unwrap(), b"marble");
+        // Nothing that was opened stays behind
+        assert!(pair.sift.shared.core().plain.iter().all(|b| *b == 0));
     });
 }
 
@@ -360,7 +362,10 @@ fn whoever_waits_hears_of_the_loss() {
         // Asked shortly before the loss, or its own time would run out first
         let resolving = tokio::spawn(async move {
             sleep(seconds(19)).await;
-            sift.resolve(&name).await.map(drop)
+            let start = Instant::now();
+            let lost = sift.resolve(&name).await.map(drop);
+            assert!(start.elapsed() < DNS_TIMEOUT, "it hears of it at once");
+            lost
         });
         for lost in [
             reading.await.unwrap().map(drop),
@@ -713,7 +718,8 @@ fn connections_wait_for_room() {
             pair.sift.send(peer(1), b"x").unwrap();
         }
         stream.write_all(b"marble").await.unwrap();
-        sleep(seconds(3)).await;
+        // Not at a turn the driver takes anyway
+        sleep(Duration::from_millis(3100)).await;
         // It took no place of theirs
         for _ in 200..link::QUEUE {
             pair.sift.send(peer(1), b"x").unwrap();

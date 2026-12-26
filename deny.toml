@@ -38,3 +38,9 @@ unknown-git = "deny"
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
+ignore = [
+  # curve25519-dalek 4.1.3, below boringtun: wrong results of its AVX-512 code. That code is built by a nightly compiler
+  # only, and Sift's is pinned to a stable one. The advisory also says that X25519, all that boringtun uses, is not
+  # affected. The repair is in 5.1.0, which boringtun 0.7.1 cannot take. Ends with a boringtun that can (SPEC 19).
+  { id = "RUSTSEC-2026-0620", reason = "nightly compilers only, and X25519 is not affected" },
+]

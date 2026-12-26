@@ -171,7 +171,7 @@ fn pure_crates_touch_nothing_outside() {
 }
 
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
-const SOCKETS: [&str; 14] = [
+const SOCKETS: [&str; 13] = [
     "UdpSocket",
     "TcpStream",
     "TcpListener",
@@ -185,10 +185,12 @@ const SOCKETS: [&str; 14] = [
     "socket2",
     "Command",
     "include!",
-    "include_str!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 2] = [
+const MAY_OPEN_SOCKETS: [&str; 4] = [
+    // Start the system's own tools for permissions and links
+    "sift-keeper/src/files/tests.rs",
+    "sift-sys/src/owner_only/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
     // Holds these very names

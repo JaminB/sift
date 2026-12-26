@@ -985,11 +985,25 @@ a plate add up to the count it was given; every plate has its table and its "dra
 
 ## 11. Configuration, data on disk, logs
 
-Config: `sift.toml` in the per-user config directory; flags override it. Sections: `egress` (`mode`,
-`wireguard` (the path of the imported config, which holds the tunnel's private key and must be owner-only),
-`interface`, `proxy`, `dns`, `forbid`, `i_understand`), `budget`, `rules` (`auto`),
-`api` (`port`, `origins`), `store` (`dir`, `max_gb`), `bootstrap`. Unknown keys are an error. There is no key for either
-filter.
+Config: `sift.toml` in the per-user config directory (`%APPDATA%\sift`, `~/Library/Application Support/sift`,
+`$XDG_CONFIG_HOME/sift`); flags override it. No file means the defaults.
+
+| Section | Keys, with bounds and defaults |
+| --- | --- |
+| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is not noticed); `forbid` (up to 32 addresses or prefixes); `i_understand` |
+| `budget` | `queries` 1 to 400 (200); `connections` 1 to 512 (128); `metadata_mb` 1 to 256 (64); `lookups` 0 to 16 (8); `info_dict_mb` 1 to 16 (4), never over `metadata_mb`. Memory (8.4) is a target and has no key |
+| `rules` | `auto` (true) |
+| `api` | `port` 1024 to 65535 (6785); `origins` (up to 32, written as a browser sends them) |
+| `store` | `dir` (the data directory); `max_gb` 1 to 100,000 (20) |
+| `bootstrap` | `nodes` (up to 32 `address:port` or `name:port`; the well-known public ones) |
+
+There is no key for either filter. An unknown key, a value of the wrong type and one out of bounds are errors: nothing is
+rounded or passed over. Keys of a mode that is not chosen are checked and not used; so is `dns` in
+`wireguard` and `socks5` mode, where names go the way of 6.5. In `interface` and `direct` mode `dns`
+is needed when `rules.auto` is on or `nodes` holds a name (6.5). A path written as a share (`\\host\share`) is refused, here
+and for the config and data directories, since opening one sends packets outside the egress. A mapped drive, a link or a
+mount that leads to another machine is not noticed. An error names the line, and the key if it is one of Sift's; it never repeats
+what the file holds. The file is the owner's: Sift never writes it or sets it aside. It is read up to 64 KiB.
 
 Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$XDG_DATA_HOME/sift`.
 
@@ -1006,8 +1020,16 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `sift.log`, `sift.log.1` | 1 MiB each, owner-only | see below |
 | `sift.lock` | one instance per data directory | no |
 
-Each JSON or binary file of Sift's own is written through a temporary name and renamed; one that cannot be
-read is set aside as `<name>.unusable-<time>`, except rule sets and `install.key`, where 4.9 applies.
+Each JSON or binary file of Sift's own is written through a temporary name and renamed. One whose content is not what
+Sift writes there is damaged and is set aside as `<name>.unusable-<time>`, except rule sets, `install.key`, `deny.bin` and
+`files.bin`, where 4.9 applies. One that cannot be opened or read is not damaged: Sift tries again for a third of a
+second, then says so and leaves it. A link that leads nowhere counts as that, not as a missing file, so a disk that is
+not mounted is no first start.
+
+`install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
+written only after they were read, or found missing, in the same run. A secret file is made owner-only in the call that
+creates it. One that another account can open is refused and left where it is; the system's administrators do not count, as
+they can read everything. Deleting a refused `endpoint.json` is safe and makes a new token; deleting `install.key` is not.
 
 Logs hold state changes, counters and errors by kind. Never: a torrent name, a path, an info-hash, a peer or
 node address, a query, the token. Every line passes a redactor (hex runs of 32 or more, IPv4 addresses) as a

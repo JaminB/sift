@@ -19,7 +19,7 @@
 //! Comparisons take no constant time. A stranger can neither choose a mark nor time a look-up, and whoever can change the
 //! file can also delete it.
 
-use sift_core::mark::{InstallKey, Mark};
+use sift_core::mark::{InstallKey, Mark, Sealing};
 use std::{
     fmt,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -40,11 +40,14 @@ const CLOCK_IS_SET: u64 = 1_767_225_600;
 /// Bits looked at per entry. With 16 bits of room for each, a full slab is wrong for 0.05% of other hashes.
 const PROBES: u64 = 11;
 const FIRST_SLAB: usize = 2 << 20;
-/// Slabs of one generation, each twice as large as the one before: 133 million entries. Four such generations still fit
-/// into the 1 GiB that the keeper reads.
-const SLABS: usize = 7;
+/// Slabs of one generation, each twice as large as the one before. That is room for 7.3 million entries in 14 MiB, so four
+/// generations take 56 MiB, twice: once in each process (SPEC 8.4).
+const SLABS: usize = 3;
+/// The longest a set can be, as a file or on the way to the crawler.
+pub const MAX_BYTES: usize = 64 << 20;
 
 const SLOT: usize = 24;
+static EMPTY: [u8; SLOTS * SLOT] = [0; SLOTS * SLOT];
 /// Marks added before the file is written anew.
 pub const SLOTS: usize = 16_384;
 /// Marks written at once, and so the most of one `append` that a crash can leave in doubt.
@@ -120,9 +123,13 @@ impl Generation {
         self.slabs.iter().rev().any(|s| s.holds(e))
     }
 
+    fn full(&self) -> bool {
+        self.slabs.len() == SLABS && self.slabs.last().is_some_and(Slab::full)
+    }
+
     fn insert(&mut self, e: Entry) {
         let n = self.slabs.len();
-        // Past the last slab more go in than it was made for. That bars more good torrents and forgets no mark.
+        // When it is full more go in than it was made for. That bars more good torrents and forgets no mark.
         if n < SLABS && self.slabs.last().is_none_or(Slab::full) {
             self.slabs.push(Slab {
                 entries: 0,
@@ -188,6 +195,12 @@ impl Set {
         true
     }
 
+    /// Whether the newest generation has all it was made for. Every further mark makes it wrong more often, so past this
+    /// only marks go in that must not be lost.
+    pub fn full(&self) -> bool {
+        self.generations.last().is_some_and(Generation::full)
+    }
+
     /// Begins a new generation when it is time, and says so.
     ///
     /// Only ever one, however far the clock went: a clock set wrong must not empty the set. So a Sift that was off for
@@ -208,8 +221,8 @@ impl Set {
         true
     }
 
-    /// Writes all of it, with empty slots.
-    pub fn write(&self, key: &InstallKey, out: &mut impl Write) -> io::Result<Slots> {
+    /// All of it in pieces of at most 8 MiB, none of them a copy, so that it can be sent without a second one in memory.
+    pub fn pieces(&self, key: &InstallKey) -> Pieces<'_> {
         let mut head = MAGIC.to_vec();
         head.extend(which(key));
         head.push(self.generations.len() as u8);
@@ -218,71 +231,110 @@ impl Set {
             head.push(g.slabs.len() as u8);
             head.extend(g.slabs.iter().flat_map(|s| s.entries.to_le_bytes()));
         }
-        let slabs = self.generations.iter().flat_map(|g| &g.slabs);
-        let mut parts = vec![&head[..]];
-        parts.extend(slabs.map(|s| &s.bits[..]));
-        let seal = key.seal(WHOLE, &parts);
-        for part in &parts {
-            out.write_all(part)?;
+        let slabs: Vec<_> = self
+            .generations
+            .iter()
+            .flat_map(|g| &g.slabs)
+            .map(|s| &s.bits[..])
+            .collect();
+        let mut sealing = key.sealing(WHOLE);
+        sealing.add(&head);
+        slabs.iter().for_each(|s| sealing.add(s));
+        Pieces {
+            head,
+            slabs,
+            seal: sealing.done(),
         }
-        out.write_all(&seal)?;
-        out.write_all(&vec![0; SLOTS * SLOT])?;
+    }
+
+    /// Writes all of it, with empty slots.
+    pub fn write(&self, key: &InstallKey, out: &mut impl Write) -> io::Result<Slots> {
+        let pieces = self.pieces(key);
+        for piece in pieces.iter() {
+            out.write_all(piece)?;
+        }
         Ok(Slots {
-            at: parts.iter().map(|p| p.len() as u64).sum::<u64>() + 32,
-            seal,
+            at: (pieces.bytes() - EMPTY.len()) as u64,
+            seal: pieces.seal,
             used: 0,
         })
     }
 
-    /// Reads what `write` wrote, and the slots filled since.
-    pub fn read(bytes: &[u8], key: &InstallKey) -> Result<Found, Bad> {
-        let mut rest = Bytes(bytes);
+    /// Reads what `write` wrote and the slots filled since, up to the end. A reader that fails counts as one that ends too
+    /// soon. Never more than a set and its slots are held, however much comes.
+    pub fn read(bytes: impl Read, key: &InstallKey) -> Result<Found, Bad> {
+        let mut rest = Sealed {
+            bytes,
+            sealing: key.sealing(WHOLE),
+            at: 0,
+        };
         if rest.array()? != *MAGIC {
             return Err(Bad::Damaged);
         }
         if rest.array()? != which(key) {
             return Err(Bad::OtherKey);
         }
-        let mut heads = Vec::new();
-        for _ in 0..rest.number(1, GENERATIONS)? {
-            let began = u64::from_le_bytes(rest.array()?);
-            let entries: Result<Vec<_>, Bad> = (0..rest.number(0, SLABS)?)
-                .map(|_| Ok(u64::from_le_bytes(rest.array()?)))
-                .collect();
-            heads.push((began, entries?));
-        }
-        // All of it is checked before the filters are copied
-        let mut body = Bytes(rest.0);
-        for (nth, _) in heads.iter().flat_map(|(_, e)| e.iter().enumerate()) {
-            body.take(Slab::bytes(nth))?;
-        }
-        let at = bytes.len() - body.0.len();
-        let seal = body.array()?;
-        if body.0.len() != SLOTS * SLOT || seal != key.seal(WHOLE, &[&bytes[..at]]) {
-            return Err(Bad::Damaged);
-        }
         let mut generations = Vec::new();
-        for (began, entries) in heads {
-            let mut slabs = Vec::new();
-            for (nth, entries) in entries.into_iter().enumerate() {
-                slabs.push(Slab {
-                    entries,
-                    bits: rest.take(Slab::bytes(nth))?.to_vec(),
+        for _ in 0..rest.number(1, GENERATIONS)? {
+            let mut g = Generation::new(u64::from_le_bytes(rest.array()?));
+            for _ in 0..rest.number(0, SLABS)? {
+                g.slabs.push(Slab {
+                    entries: u64::from_le_bytes(rest.array()?),
+                    bits: Vec::new(),
                 });
             }
-            generations.push(Generation { began, slabs });
+            generations.push(g);
+        }
+        for g in &mut generations {
+            for (nth, slab) in g.slabs.iter_mut().enumerate() {
+                slab.bits = rest.take(Slab::bytes(nth))?;
+            }
+        }
+        let Sealed { bytes, sealing, at } = rest;
+        let mut end = Vec::new();
+        let most = 32 + EMPTY.len();
+        let read = bytes.take(most as u64 + 1).read_to_end(&mut end);
+        let (seal, filled) = end.split_first_chunk::<32>().ok_or(Bad::Damaged)?;
+        if read.is_err() || end.len() != most || *seal != sealing.done() {
+            return Err(Bad::Damaged);
         }
         let mut slots = Slots {
-            at: at as u64 + 32,
-            seal,
+            at: at + 32,
+            seal: *seal,
             used: 0,
         };
-        let (found, torn) = slots.read(key, body.0)?;
+        let (found, torn) = slots.read(key, filled)?;
         let mut set = Self { generations };
         for e in found {
             set.insert(e);
         }
         Ok(Found { set, slots, torn })
+    }
+}
+
+/// A set on its way out.
+pub struct Pieces<'a> {
+    head: Vec<u8>,
+    slabs: Vec<&'a [u8]>,
+    seal: [u8; 32],
+}
+
+impl Pieces<'_> {
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let slabs = self.slabs.iter().copied();
+        let end = [&self.seal[..], &EMPTY[..]];
+        [&self.head[..]].into_iter().chain(slabs).chain(end)
+    }
+
+    /// All of them together.
+    pub fn bytes(&self) -> usize {
+        self.iter().map(<[u8]>::len).sum()
+    }
+}
+
+impl fmt::Debug for Pieces<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Pieces")
     }
 }
 
@@ -292,18 +344,30 @@ fn which(key: &InstallKey) -> [u8; 16] {
     short
 }
 
-struct Bytes<'a>(&'a [u8]);
+/// Bytes that are sealed as they are read.
+struct Sealed<R> {
+    bytes: R,
+    sealing: Sealing,
+    at: u64,
+}
 
-impl<'a> Bytes<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Bad> {
-        let (taken, rest) = self.0.split_at_checked(n).ok_or(Bad::Damaged)?;
-        self.0 = rest;
-        Ok(taken)
+impl<R: Read> Sealed<R> {
+    fn fill(&mut self, out: &mut [u8]) -> Result<(), Bad> {
+        self.bytes.read_exact(out).map_err(|_| Bad::Damaged)?;
+        self.sealing.add(out);
+        self.at += out.len() as u64;
+        Ok(())
+    }
+
+    fn take(&mut self, n: usize) -> Result<Vec<u8>, Bad> {
+        let mut out = vec![0; n];
+        self.fill(&mut out)?;
+        Ok(out)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Bad> {
         let mut out = [0; N];
-        out.copy_from_slice(self.take(N)?);
+        self.fill(&mut out)?;
         Ok(out)
     }
 
@@ -404,26 +468,82 @@ impl Slots {
     }
 }
 
+/// SPEC 8.5: the most packets and the most connects a resolved torrent should cost, and the 2 s a connect may take.
+const PACKETS_EACH: u64 = 40;
+const CONNECT_SECONDS_EACH: u64 = 10 * 2;
+
+/// The most new marks the keeper takes from the crawler in an hour: as many as there would be torrents if the budget were
+/// used up at the targets of SPEC 8.5, with every single one refused.
+///
+/// A crawler that was taken over could otherwise fill the set until it bars most good torrents.
+pub fn marks_an_hour(queries_a_second: u32, connections: u32) -> u32 {
+    let by_packets = u64::from(queries_a_second) * 3600 / PACKETS_EACH;
+    let by_connects = u64::from(connections) * 3600 / CONNECT_SECONDS_EACH;
+    by_packets.min(by_connects).try_into().unwrap_or(u32::MAX)
+}
+
+/// Counts the marks of one hour.
+#[derive(Debug)]
+pub struct Hourly {
+    most: u32,
+    began: u64,
+    taken: u32,
+}
+
+impl Hourly {
+    pub fn new(most: u32) -> Self {
+        Self {
+            most,
+            began: 0,
+            taken: 0,
+        }
+    }
+
+    /// Whether another hour has begun. A clock that was set back begins one too.
+    pub fn turn(&mut self, now: u64) -> bool {
+        let new = now < self.began || now - self.began >= 3600;
+        if new {
+            (self.began, self.taken) = (now, 0);
+        }
+        new
+    }
+
+    /// Takes one more, if there is one left.
+    pub fn take(&mut self) -> bool {
+        let left = self.taken < self.most;
+        self.taken += u32::from(left);
+        left
+    }
+}
+
 /// The crawler's copy. It has no way to a file or back to bytes.
 ///
-/// It is built from bytes, which may have come from the file or through the pipe. New marks reach it through
-/// [`learn`](View::learn), from two sides: the crawler's own refusals as it sends them to the keeper, and those that only
-/// the keeper knows of (a report, an operator's list, a new rule set). For these the keeper has to send the mark, a message
-/// that is still to be added. The crawler never looks at the file again. It does not hear of a generation that ended, so
-/// until its next start it only bars more than it has to.
+/// It is built from bytes, which may come from the file or piece by piece through the pipe. After that new marks reach it
+/// from two sides: the crawler's own refusals ([`refused`](View::refused)), and those that only the keeper knows of, a
+/// report, an operator's list or a new rule set ([`learn`](View::learn)). For these the keeper has to send the mark, a
+/// message that is still to be added. The crawler never looks at the file again. It does not hear of a generation that
+/// ended, so until its next start it only bars more than it has to.
 #[derive(Debug)]
 pub struct View(Set);
 
 impl View {
-    pub fn read(bytes: &[u8], key: &InstallKey) -> Result<Self, Bad> {
+    pub fn read(bytes: impl Read, key: &InstallKey) -> Result<Self, Bad> {
         Ok(Self(Set::read(bytes, key)?.set))
     }
 
-    /// Whether this torrent must not be fetched. Wrong for about one good torrent in a thousand.
+    /// Whether this torrent must not be fetched. Wrong for at most about one good torrent in 200.
     pub fn holds(&self, mark: &Mark) -> bool {
         self.0.holds(mark.into())
     }
 
+    /// Adds a torrent the filter just refused. Not when the set is full: it is then fetched, and refused, once more.
+    pub fn refused(&mut self, mark: &Mark) {
+        if !self.0.full() {
+            self.0.insert(mark.into());
+        }
+    }
+
+    /// Adds a mark the keeper sent, full or not. The filter may not know why that torrent has to stay out.
     pub fn learn(&mut self, mark: &Mark) {
         self.0.insert(mark.into());
     }

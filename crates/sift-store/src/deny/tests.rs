@@ -102,21 +102,110 @@ fn no_mark_is_forgotten_and_few_others_are_barred() {
     assert!(barred < MANY / 500, "{barred}");
 }
 
+/// SPEC 8.4: both processes hold one.
 #[test]
 fn growth_stops_at_a_size_that_is_still_read() {
-    let all: usize = (0..SLABS).map(Slab::bytes).sum();
-    let head = 16 + 16 + 1 + GENERATIONS * (9 + 8 * SLABS) + 32;
-    assert!(head + GENERATIONS * all + SLOTS * SLOT <= 1 << 30);
-    // Past it, marks still go in
-    let mut g = Generation::new(NOW);
-    for _ in 0..SLABS {
-        g.slabs.push(Slab {
-            entries: u64::MAX,
-            bits: vec![0; FIRST_SLAB],
-        });
+    let mut set = Set::new(NOW);
+    for n in 0..GENERATIONS as u64 {
+        set.age(NOW + n * PERIOD);
+        set.generations[n as usize].slabs = (0..SLABS)
+            .map(|nth| Slab {
+                entries: Slab::bytes(nth) as u64 / 2,
+                bits: vec![0; Slab::bytes(nth)],
+            })
+            .collect();
     }
-    g.insert(entry(1));
-    assert!(g.slabs.len() == SLABS && g.holds(entry(1)));
+    assert!(set.full());
+    let bytes = set.pieces(&key()).bytes();
+    assert!(bytes > 56 << 20 && bytes <= MAX_BYTES, "{bytes}");
+    let entries: u64 = set.generations[0].slabs.iter().map(|s| s.entries).sum();
+    assert_eq!(entries, 7 << 20);
+    // What must not be lost still goes in
+    assert!(set.insert(entry(1)) && set.holds(entry(1)));
+    assert_eq!(set.generations[3].slabs.len(), SLABS);
+    assert!(set.age(NOW + 4 * PERIOD) && !set.full());
+    // A full slab that is not the last one is no end
+    set.insert(entry(1));
+    set.generations[3].slabs[0].entries = 1 << 20;
+    assert!(!set.full());
+}
+
+#[test]
+fn a_full_view_takes_what_the_keeper_sends_only() {
+    let mut view = View(Set::new(NOW));
+    view.refused(&mark(1));
+    assert!(view.holds(&mark(1)) && !view.0.full());
+    let slabs = |n| Slab {
+        entries: u64::MAX,
+        bits: vec![0; Slab::bytes(n)],
+    };
+    view.0.generations[0].slabs = (0..SLABS).map(slabs).collect();
+    view.refused(&mark(2));
+    view.learn(&mark(3));
+    assert!(!view.holds(&mark(2)) && view.holds(&mark(3)));
+}
+
+/// The pipe sends them one by one and holds no second set.
+#[test]
+fn the_pieces_are_the_file_and_no_copies() {
+    let mut set = Set::new(NOW);
+    set.insert(entry(1));
+    let pieces = set.pieces(&key());
+    let whole: Vec<u8> = pieces.iter().flatten().copied().collect();
+    assert_eq!(whole.len(), pieces.bytes());
+    assert!(whole == written(&set).0);
+    let slab = &set.generations[0].slabs[0].bits;
+    assert!(pieces.iter().any(|p| std::ptr::eq(p, &slab[..])));
+    assert!(pieces.iter().all(|p| p.len() <= 8 << 20));
+    assert_eq!(format!("{pieces:?}"), "Pieces");
+    // And read as they come, in whatever sizes
+    struct Few<'a>(&'a [u8]);
+    impl Read for Few<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let n = out.len().min(1000);
+            self.0.read(&mut out[..n])
+        }
+    }
+    assert!(Set::read(Few(&whole), &key()).unwrap().set.holds(entry(1)));
+}
+
+#[test]
+fn a_reader_that_fails_or_never_ends_is_damaged() {
+    struct Fails;
+    impl Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let (bytes, _) = file(&[]);
+    for n in [0, 20, 1000, bytes.len() - 1, bytes.len()] {
+        let cut = bytes[..n].chain(Fails);
+        assert_eq!(Set::read(cut, &key()).unwrap_err(), Bad::Damaged);
+    }
+    let more = bytes.chain(io::repeat(0));
+    assert_eq!(Set::read(more, &key()).unwrap_err(), Bad::Damaged);
+}
+
+#[test]
+fn marks_an_hour_follow_the_smaller_budget() {
+    // The defaults of SPEC 8.4: 5 torrents a second
+    assert_eq!(marks_an_hour(200, 128), 18_000);
+    assert_eq!(marks_an_hour(400, 128), 23_040);
+    assert_eq!(marks_an_hour(1, 512), 90);
+    assert_eq!(marks_an_hour(400, 1), 180);
+    assert_eq!(marks_an_hour(0, 0), 0);
+    assert_eq!(marks_an_hour(u32::MAX, u32::MAX), u32::MAX);
+}
+
+#[test]
+fn an_hour_takes_so_many_and_no_more() {
+    let mut h = Hourly::new(2);
+    assert!(h.turn(NOW) && !h.turn(NOW + 3599));
+    assert!(h.take() && h.take() && !h.take() && !h.take());
+    assert!(h.turn(NOW + 3600) && h.take());
+    // Set back by a year, the clock must not end it for a year
+    assert!(h.turn(NOW - 365 * DAY) && h.take() && h.take() && !h.take());
+    assert!(!Hourly::new(0).take());
 }
 
 /// Added on the first day of a generation, in the middle and on the last.
@@ -289,8 +378,8 @@ fn a_changed_byte_is_noticed() {
 fn another_key_is_no_damage() {
     let (bytes, _) = file(&[]);
     let other = InstallKey::new([8; 32]);
-    assert_eq!(Set::read(&bytes, &other).unwrap_err(), Bad::OtherKey);
-    assert_eq!(View::read(&bytes, &other).unwrap_err(), Bad::OtherKey);
+    assert_eq!(Set::read(&bytes[..], &other).unwrap_err(), Bad::OtherKey);
+    assert_eq!(View::read(&bytes[..], &other).unwrap_err(), Bad::OtherKey);
 }
 
 /// A slot that is good in one file is not in another, or in another place.
@@ -366,18 +455,19 @@ fn the_view_holds_what_it_was_given_and_what_it_learns() {
     let mut set = Set::new(NOW);
     set.insert((&mark(1)).into());
     let (bytes, _) = written(&set);
-    let mut view = View::read(&bytes, &key()).unwrap();
+    let mut view = View::read(&bytes[..], &key()).unwrap();
     assert!(view.holds(&mark(1)) && !view.holds(&mark(2)));
     view.learn(&mark(2));
-    assert!(view.holds(&mark(2)) && !view.holds(&mark(3)));
-    assert_eq!(View::read(b"", &key()).unwrap_err(), Bad::Damaged);
+    view.refused(&mark(3));
+    assert!((1..4).all(|n| view.holds(&mark(n))) && !view.holds(&mark(4)));
+    assert_eq!(View::read(&b""[..], &key()).unwrap_err(), Bad::Damaged);
 }
 
 #[test]
 fn nothing_is_shown() {
     let (bytes, slots) = file(&[]);
     let found = read(&bytes).unwrap();
-    let view = View::read(&bytes, &key()).unwrap();
+    let view = View::read(&bytes[..], &key()).unwrap();
     assert_eq!(
         format!("{found:?} {slots:?} {view:?} {:?}", entry(1)),
         "Found { set: Set, slots: Slots, torn: false } Slots View(Set) Entry"

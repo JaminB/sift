@@ -2,9 +2,12 @@
 //!
 //! Every error of [`install_key`] and [`Deny::open`] means that the crawler does not start. The files are left as they are.
 
-use crate::files::{Data, Error, Kept, Loaded};
+use crate::{
+    files::{Data, Error, Kept, Loaded},
+    log::Event,
+};
 use sift_core::mark::{InstallKey, Mark};
-use sift_store::deny::{Bad, Entry, SLOTS, Set, Slots};
+use sift_store::deny::{Bad, Entry, Hourly, Pieces, SLOTS, Set, Slots};
 use std::{
     fs::File,
     io::{self, Write},
@@ -37,11 +40,20 @@ pub struct Deny {
     slots: Option<Slots>,
     /// In `set` and not yet in the file. Empty while there are no `slots`.
     pending: Vec<Entry>,
+    hourly: Hourly,
+    /// The log was told in this hour that marks are not taken.
+    told: bool,
 }
 
 impl Deny {
     /// Reads the list, or begins one when there is none. A list that is there and cannot be read is never an empty one.
-    pub fn open(data: Arc<Data>, key: InstallKey, now: SystemTime) -> Result<Deny, Error> {
+    /// `an_hour` limits what [`refused`](Deny::refused) takes; `sift_store::deny::marks_an_hour` says how many.
+    pub fn open(
+        data: Arc<Data>,
+        key: InstallKey,
+        an_hour: u32,
+        now: SystemTime,
+    ) -> Result<Deny, Error> {
         let mut bad = None;
         let loaded = data.load(Kept::Deny, now, |bytes| {
             Set::read(bytes, &key).map_err(|why| bad = Some(why)).ok()
@@ -60,13 +72,36 @@ impl Deny {
             set,
             slots,
             pending: Vec::new(),
+            hourly: Hourly::new(an_hour),
+            told: false,
         };
         // Whether the file can be written is better known before the first refusal
         deny.commit(now)?;
         Ok(deny)
     }
 
-    /// Adds a mark: held from now on, durable after the next [`commit`](Deny::commit).
+    /// Adds a mark the crawler sent, unless it sent more than its budget can bring or the set is full. The crawler may be in
+    /// other hands, and a set with too many marks bars good torrents. A mark not taken costs little: that torrent is
+    /// fetched once more, and the filter refuses it once more.
+    ///
+    /// Gives what to write into the log, once an hour. It says nothing about how many.
+    #[must_use]
+    pub fn refused(&mut self, mark: &Mark, now: SystemTime) -> Option<Event> {
+        if self.hourly.turn(secs(now)) {
+            self.told = false;
+        }
+        if self.holds(mark) {
+            return None;
+        }
+        let Some(event) = not_taken(self.set.full(), &mut self.hourly) else {
+            self.add(mark);
+            return None;
+        };
+        (!std::mem::replace(&mut self.told, true)).then_some(event)
+    }
+
+    /// Adds a mark of the keeper's own, from a report, an operator's list or a new rule set. Always: the crawler's filter
+    /// might let that torrent pass. Held from now on, durable after the next [`commit`](Deny::commit).
     pub fn add(&mut self, mark: &Mark) {
         let entry = mark.into();
         if self.set.insert(entry) && self.slots.is_some() {
@@ -101,9 +136,9 @@ impl Deny {
         Ok(())
     }
 
-    /// The bytes the crawler's `View` is built from. A copy, since the crawler opens no file (SPEC 3).
-    pub fn copy_to(&self, out: &mut impl Write) -> io::Result<()> {
-        self.set.write(&self.key, out).map(drop)
+    /// The bytes the crawler's `View` is built from, since the crawler opens no file (SPEC 3).
+    pub fn pieces(&self) -> Pieces<'_> {
+        self.set.pieces(&self.key)
     }
 
     fn write_anew(&mut self) {
@@ -131,6 +166,17 @@ impl Deny {
             .map_err(failed)?;
         self.pending.clear();
         Ok(true)
+    }
+}
+
+/// Why the crawler's next mark is not taken, if it is not.
+fn not_taken(full: bool, hourly: &mut Hourly) -> Option<Event> {
+    if full {
+        Some(Event::DenyFull)
+    } else if !hourly.take() {
+        Some(Event::DenyTooFast)
+    } else {
+        None
     }
 }
 

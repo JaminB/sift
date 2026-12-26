@@ -289,8 +289,10 @@ fn no_answer_about_permissions_is_not_a_yes() {
 #[test]
 fn the_caps_leave_room_for_what_the_spec_allows() {
     let mb = |k: Kept| k.max() / 1_000_000;
-    // Four generations of 175 MB
-    assert!(mb(Kept::Deny) >= 700 && mb(Kept::Files) >= 700);
+    // Four generations of 14 MiB, twice, within the 256 MiB of SPEC 8.4
+    for marks in [Kept::Deny, Kept::Files] {
+        assert!((56..=64).contains(&(marks.max() >> 20)));
+    }
     // A million entries of three numbers of 8 bytes, and 2,000 addresses
     assert!(mb(Kept::Nodes) >= 25);
     assert_eq!(Kept::Rules.max(), 4 << 20);

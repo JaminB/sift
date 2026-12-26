@@ -1,6 +1,7 @@
 //! The files of the data directory (SPEC 4.9, 11): one instance, whole writes, and what happens to a file that cannot be
 //! read.
 
+use sift_store::deny;
 use sift_sys::owner_only;
 use std::{
     fmt, fs,
@@ -64,13 +65,13 @@ impl Kept {
         1 << self as u8
     }
 
-    /// The most that is read into memory. Room over the sizes in SPEC 4.4, 6.5 and 13.
+    /// The most that is read into memory: SPEC 4.4 and 13, and room over the sizes in 6.5.
     fn max(self) -> u64 {
         match self {
             Kept::InstallKey | Kept::Endpoint => 4 << 10,
             Kept::Rules => 4 << 20,
             Kept::Nodes => 64 << 20,
-            Kept::Deny | Kept::Files => 1 << 30,
+            Kept::Deny | Kept::Files => deny::MAX_BYTES as u64,
         }
     }
 }

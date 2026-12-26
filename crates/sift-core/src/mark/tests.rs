@@ -14,6 +14,12 @@ fn key(short: &[u8]) -> [u8; 32] {
     key
 }
 
+fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> Vec<u8> {
+    let mut sealing = Sealing::new(key);
+    parts.iter().for_each(|p| sealing.add(p));
+    sealing.done().to_vec()
+}
+
 #[test]
 fn hmac_gives_the_published_answers() {
     // RFC 4231, cases 1 to 3
@@ -35,8 +41,8 @@ fn hmac_gives_the_published_answers() {
         ),
     ] {
         let (a, b) = data.split_at(5);
-        assert_eq!(hmac(&k, [&data[..]].iter()).to_vec(), hex(want));
-        assert_eq!(hmac(&k, [a, b].iter()).to_vec(), hex(want));
+        assert_eq!(hmac(&k, &[&data]), hex(want));
+        assert_eq!(hmac(&k, &[a, b]), hex(want));
     }
 }
 

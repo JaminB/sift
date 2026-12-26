@@ -41,6 +41,8 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::Unreadable(Kept::Deny),
         Event::Loose(Kept::InstallKey),
         Event::NotSaved(Kept::Nodes, io::ErrorKind::StorageFull),
+        Event::DenyTooFast,
+        Event::DenyFull,
         Event::Lost(u64::MAX),
     ] {
         let said = event.to_string();

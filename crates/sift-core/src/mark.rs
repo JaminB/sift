@@ -35,8 +35,17 @@ impl InstallKey {
     /// The same function over the parts of a file, to tell damage and another key. `label` keeps it apart from a mark, so
     /// it has to be longer than the 20 bytes of a hash.
     pub fn seal(&self, label: &'static str, parts: &[&[u8]]) -> [u8; 32] {
+        let mut sealing = self.sealing(label);
+        parts.iter().for_each(|part| sealing.add(part));
+        sealing.done()
+    }
+
+    /// The same for parts that come one after the other.
+    pub fn sealing(&self, label: &'static str) -> Sealing {
         assert!(label.len() > 20);
-        hmac(&self.0, [label.as_bytes()].iter().chain(parts))
+        let mut sealing = Sealing::new(&self.0);
+        sealing.add(label.as_bytes());
+        sealing
     }
 }
 
@@ -52,7 +61,9 @@ pub struct Mark([u8; 32]);
 
 impl Mark {
     pub fn of(key: &InstallKey, hash: &InfoHash) -> Self {
-        Self(hmac(&key.0, [&hash.0[..]].iter()))
+        let mut hmac = Sealing::new(&key.0);
+        hmac.add(&hash.0);
+        Self(hmac.done())
     }
 
     /// For the do-not-fetch set.
@@ -68,16 +79,36 @@ impl fmt::Debug for Mark {
     }
 }
 
-/// HMAC-SHA256 (RFC 2104). The key is shorter than a block, so it is never hashed itself.
-fn hmac<'a>(key: &[u8; 32], data: impl Iterator<Item = &'a &'a [u8]>) -> [u8; 32] {
-    let pad = |with: u8| {
-        let mut block = [with; 64];
-        block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
-        Sha256::new_with_prefix(block)
-    };
-    let mut inner = pad(0x36);
-    data.for_each(|part| inner.update(part));
-    pad(0x5c).chain_update(inner.finalize()).finalize().into()
+/// HMAC-SHA256 (RFC 2104) under way.
+pub struct Sealing {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Sealing {
+    /// The key is shorter than a block, so it is never hashed itself.
+    fn new(key: &[u8; 32]) -> Self {
+        let pad = |with: u8| {
+            let mut block = [with; 64];
+            block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+            Sha256::new_with_prefix(block)
+        };
+        Self {
+            inner: pad(0x36),
+            outer: pad(0x5c),
+        }
+    }
+
+    pub fn add(&mut self, part: &[u8]) {
+        self.inner.update(part);
+    }
+
+    pub fn done(self) -> [u8; 32] {
+        self.outer
+            .chain_update(self.inner.finalize())
+            .finalize()
+            .into()
+    }
 }
 
 #[cfg(test)]

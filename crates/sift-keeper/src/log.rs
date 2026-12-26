@@ -31,6 +31,10 @@ pub enum Event {
     /// The file holds a secret and others can open it.
     Loose(Kept),
     NotSaved(Kept, io::ErrorKind),
+    /// More new marks came from the crawler than its budget can bring.
+    DenyTooFast,
+    /// The do-not-fetch set takes no more marks from the crawler for now.
+    DenyFull,
     /// This many events did not get into the log.
     Lost(u64),
 }
@@ -51,6 +55,12 @@ impl fmt::Display for Event {
             }
             Event::Loose(k) => write!(f, "{} can be opened by other accounts", k.name()),
             Event::NotSaved(k, kind) => write!(f, "{} could not be saved: {kind}", k.name()),
+            Event::DenyTooFast => f.write_str(
+                "the crawler declined more torrents than it can have fetched: not all are remembered",
+            ),
+            Event::DenyFull => {
+                f.write_str("deny.bin is full: torrents declined from now on may be fetched again")
+            }
             Event::Lost(n) => write!(f, "{n} lines were not written"),
         }
     }

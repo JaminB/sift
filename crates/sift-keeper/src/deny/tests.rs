@@ -27,7 +27,7 @@ fn data(dir: &Dir) -> Arc<Data> {
 /// As at a start.
 fn start(data: &Arc<Data>) -> Result<Deny, Error> {
     let key = install_key(data, day(0), FRESH)?;
-    Deny::open(data.clone(), key, day(0))
+    Deny::open(data.clone(), key, 100, day(0))
 }
 
 fn list(dir: &Dir) -> PathBuf {
@@ -272,14 +272,84 @@ fn the_crawler_gets_a_copy_with_everything_in_it() {
     (0..5).for_each(|n| deny.add(&mark(n)));
     let mut bytes = Vec::new();
     // Before any commit too
-    deny.copy_to(&mut bytes).unwrap();
-    let mut view = View::read(&bytes, &InstallKey::new(FRESH)).unwrap();
+    deny.pieces().iter().for_each(|p| bytes.extend(p));
+    let mut view = View::read(&bytes[..], &InstallKey::new(FRESH)).unwrap();
     assert!((0..5).all(|n| view.holds(&mark(n))));
     view.learn(&mark(5));
     assert!(view.holds(&mark(5)) && !deny.holds(&mark(5)));
     // The file's bytes do as well
     let file = fs::read(list(&dir)).unwrap();
-    assert!(View::read(&file, &InstallKey::new(FRESH)).is_ok());
+    assert!(View::read(&file[..], &InstallKey::new(FRESH)).is_ok());
+}
+
+/// A list whose newest generation says it is full. Built byte by byte, so this holds the format too.
+fn full_list() -> Vec<u8> {
+    let key = InstallKey::new(FRESH);
+    let mut bytes = b"sift deny.bin 1\n".to_vec();
+    bytes.extend(&key.seal("sift deny.bin: the key it was made with", &[])[..16]);
+    bytes.push(1);
+    bytes.extend(secs(day(0)).to_le_bytes());
+    bytes.push(3);
+    for entries in [1u64 << 20, 2 << 20, 4 << 20] {
+        bytes.extend(entries.to_le_bytes());
+    }
+    bytes.resize(bytes.len() + (14 << 20), 0);
+    let seal = key.seal("sift deny.bin: all of it but the slots", &[&bytes]);
+    bytes.extend(seal);
+    bytes.resize(bytes.len() + SLOTS * 24, 0);
+    bytes
+}
+
+#[test]
+fn a_full_list_takes_only_marks_of_the_keepers_own() {
+    let dir = Dir::new("deny-full-list");
+    let data = data(&dir);
+    install_key(&data, day(0), FRESH).unwrap();
+    fs::write(list(&dir), full_list()).unwrap();
+    let mut deny = start(&data).unwrap();
+    assert_eq!(deny.refused(&mark(1), day(0)), Some(Event::DenyFull));
+    deny.add(&mark(2));
+    assert!(!deny.holds(&mark(1)) && deny.holds(&mark(2)));
+    // Until the next generation
+    deny.commit(day(90)).unwrap();
+    assert_eq!(deny.refused(&mark(1), day(90)), None);
+    assert!(all_there(&deny, 1..3));
+}
+
+#[test]
+fn why_a_mark_is_not_taken() {
+    let mut hourly = Hourly::new(1);
+    assert_eq!(not_taken(true, &mut hourly), Some(Event::DenyFull));
+    assert_eq!(not_taken(false, &mut hourly), None);
+    assert_eq!(not_taken(false, &mut hourly), Some(Event::DenyTooFast));
+}
+
+/// A crawler that was taken over sends marks as fast as it can.
+#[test]
+fn the_crawler_adds_so_many_marks_an_hour() {
+    let dir = Dir::new("deny-hourly");
+    let data = data(&dir);
+    let mut deny = start(&data).unwrap();
+    let later = |s| day(0) + Duration::from_secs(s);
+    assert!((0..100).all(|n| deny.refused(&mark(n), later(n.into())).is_none()));
+    // One that is held already does not count
+    assert_eq!(deny.refused(&mark(5), later(200)), None);
+    assert_eq!(
+        deny.refused(&mark(100), later(200)),
+        Some(Event::DenyTooFast)
+    );
+    // Said once
+    assert_eq!(deny.refused(&mark(101), later(200)), None);
+    assert!(all_there(&deny, 0..100));
+    assert!(!deny.holds(&mark(100)) && !deny.holds(&mark(101)));
+    // The keeper's own are not held back
+    deny.add(&mark(102));
+    assert!(deny.holds(&mark(102)));
+    assert_eq!(deny.refused(&mark(100), later(3600)), None);
+    assert!(deny.holds(&mark(100)));
+    assert!((200..299).all(|n| deny.refused(&mark(n), later(3600)).is_none()));
+    let again = deny.refused(&mark(300), later(3600));
+    assert_eq!(again, Some(Event::DenyTooFast));
 }
 
 #[test]
@@ -292,7 +362,8 @@ fn nothing_is_shown() {
     assert!(shown.contains("key: InstallKey, set: Set, slots: Some(Slots), pending: [Entry]"));
 }
 
-/// The numbers in issue #33: `cargo test --release -p sift-keeper -- --ignored --nocapture ten_million`
+/// The numbers in issue #33: `cargo test --release -p sift-keeper -- --ignored --nocapture ten_million`.
+/// In two generations, as one takes 7.3 million.
 #[test]
 #[ignore = "a measurement"]
 fn ten_million() {
@@ -306,14 +377,16 @@ fn ten_million() {
     };
     let mut deny = start(&data).unwrap();
     timed("10 million marks computed and added", &mut || {
-        (0..N).for_each(|n| deny.add(&mark(n)));
+        (0..N / 2).for_each(|n| deny.add(&mark(n)));
+        assert!(deny.set.age(secs(day(90))));
+        (N / 2..N).for_each(|n| deny.add(&mark(n)));
     });
-    timed("written anew", &mut || deny.commit(day(0)).unwrap());
+    timed("written anew", &mut || deny.commit(day(90)).unwrap());
     timed("100 commits of 5 marks", &mut || {
         for n in 0..500 {
             deny.add(&mark(N + n));
             if n % 5 == 4 {
-                deny.commit(day(0)).unwrap();
+                deny.commit(day(90)).unwrap();
             }
         }
     });
@@ -324,13 +397,14 @@ fn ten_million() {
         deny = Some(start(&data).unwrap())
     });
     let deny = deny.unwrap();
+    let pieces = deny.pieces();
     let mut bytes = Vec::new();
     timed("copied for the crawler", &mut || {
-        deny.copy_to(&mut bytes).unwrap()
+        pieces.iter().for_each(|p| bytes.extend(p));
     });
     let mut view = None;
     timed("read by the crawler", &mut || {
-        view = View::read(&bytes, &InstallKey::new(FRESH)).ok();
+        view = View::read(&bytes[..], &InstallKey::new(FRESH)).ok();
     });
     let view = view.unwrap();
     let marks: Vec<_> = (0..4_000_000).map(|n| mark(N - 2_000_000 + n)).collect();

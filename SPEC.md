@@ -214,10 +214,15 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
   latest marks, up to 16,384, their order. So whoever has both files can test a whole list of hashes against them.
   Without the key a list of hashes is no help. The key and the set lie in one folder; the key guards a copy of the set
   alone.
-* Sized at 16 bits per entry, in filters that double: 1 million entries, then 2, 4 and so on, up to 133 million in a
-  generation. A full filter is wrong for 0.05% of other hashes; a generation of 10 million was measured at 0.14%, so
-  four of them come to about 0.6% [EST]: that share of acceptable torrents is skipped until the generation drops out.
-  A generation of 10 million takes 30 MiB.
+* Sized at 16 bits per entry, in filters that double: 1 million entries, then 2, then 4. That is 7.3 million in a
+  generation and 14 MiB, about a fifth of what 5 torrents a second come to in 90 days. A full filter is wrong for
+  0.05% of other hashes, so a full generation for about 0.14% and four of them for about 0.5% [EST]: that share of
+  acceptable torrents is skipped until the generation drops out. The whole set is at most 56 MiB, in each process.
+* **What the crawler may add.** The keeper takes at most as many new marks an hour as the budget brings torrents at the
+  targets of 8.5, all of them refused (18,000 at the defaults), and none once the generation is full. A crawler that was
+  taken over could otherwise bar most good torrents. The log says so, once an hour. An honest crawler loses little: a
+  refused torrent whose mark was not taken is fetched, and refused, once more. Marks of the keeper's own (report,
+  refuse-list, new rules) are always taken.
 * Generations: a new filter every 90 days, the oldest of four dropped, so a rule that was too broad stops
   costing anything within a year. A refused torrent met again after that is fetched, and refused, once more. This is
   so for every reason: marks that stayed longer for one reason would give that reason away. A clock that is wrong ends
@@ -226,7 +231,7 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
   keyed check. A mark goes into the next free place and is synced within the keeper's group commit; when the room is
   full the file is written anew (11). Its length never changes in between, so a shorter file is damaged. A crash loses at
   most the marks of the last commit. Damage in the last 256 marks looks like such a crash, and those marks are dropped.
-* **The crawler's view** is a copy in memory, built from bytes that come through the pipe. The crawler adds its own
+* **The crawler's view** is a copy in memory, built from the pieces that come through the pipe. The crawler adds its own
   refusals to it at once; a mark only the keeper knows of (report, refuse-list, new rules) is sent to it. The file is not
   mapped into memory: that needs `unsafe`, and a file cut short by another program would end the process.
 * **Unreachable hashes are not in this set.** Most fetches fail because no peer answers (8.1), so they would
@@ -774,8 +779,8 @@ for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
 = 12 MB; stored-hash filter 12.5 MB per 10 M; in-flight metadata 64 MiB; index writer 64 MiB; the
-do-not-fetch set 30 MiB per 10 M in each process (measured), and as much again for a moment at the start; retry filter
-16 MiB.
+do-not-fetch set up to 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the keeper as much again
+for a moment at the start; retry filter 16 MiB.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.

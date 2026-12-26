@@ -476,6 +476,16 @@ Facts and unknowns:
   at 5 torrents a second of about 50 KB each, 250 KB/s. [HYP] until M1: smoltcp holds 512 short connections
   at once; a capture on the machine's own interface shows only packets to the endpoint; the tunnel's MTU
   (1,420) never needs fragmenting.
+* **What `sift setup <file>` takes.** One `[Interface]` with `PrivateKey`, `Address`, `DNS` and `MTU`, and one `[Peer]` with
+  `PublicKey`, `PresharedKey`, `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. Refused: `PreUp`, `PostUp`, `PreDown` and
+  `PostDown` (Sift runs nothing), a second peer, an `Endpoint` that is a name or IPv6, `AllowedIPs` that together leave
+  out any IPv4 address, a file without an IPv4 `Address`, a key that is not 32 bytes of base64 or is all zeros, a value given
+  twice, and any unknown key: other keys can mean another protocol, whose tunnel would never come up. Passed over, and said:
+  IPv6 entries, names under `DNS`, a second IPv4 `Address`, an `MTU` over 1,420 (1,420 is used), no `DNS`, and
+  `ListenPort`, `FwMark`, `Table` and `SaveConfig`. An error names the line and never what is in it.
+* Setup copies the file as it is to `tunnel.conf` in the data directory, owner-only, and shows the lines `sift.toml` needs. It
+  asks before it replaces a tunnel that is there, does nothing while Sift runs, and leaves the original, saying that it
+  still holds the key. It sends nothing, so it cannot say whether the tunnel works.
 * Costs of a TCP stack of Sift's own: smoltcp has no selective acknowledgements or timestamps (little matter
   for 4 MiB at most); hostile segments reach a younger stack than the OS's, so it is fuzzed (15) and lives in
   the crawler; its SYN looks like no common OS, which adds to 6.1's "recognised as a crawler". Its
@@ -1014,6 +1024,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `deny.bin`, `files.bin` | the do-not-fetch set (4.4); marked file identities, if 4.11 is built | not listable |
 | `install.key` | key for `deny.bin`; owner-only | yes |
 | `endpoint.json` | port and token; owner-only | yes |
+| `tunnel.conf` | the WireGuard config that `sift setup` imported (6.4); owner-only | yes: the tunnel's private key |
 | `nodes.bin` | DHT node addresses; the interval table (keyed hashes and times) | public infrastructure addresses |
 | `rules/` | the signed compiled rule set | obfuscated (4.3) |
 | `hashes/` | imported hash sets | no |

@@ -471,7 +471,7 @@ fn the_tunnel_config_is_owner_only_too() {
     let missing = Err(Error::Io(TUNNEL, io::ErrorKind::NotFound));
     assert_eq!(load_tunnel(&path), missing);
     save_tunnel(&path, b"plum").unwrap();
-    assert_eq!(load_tunnel(&path), Ok(b"plum".to_vec()));
+    assert_eq!(load_tunnel(&path).as_deref(), Ok(&b"plum"[..]));
     save_tunnel(&path, &[0; TUNNEL_MAX as usize + 1]).unwrap();
     let large = Err(Error::Unreadable(TUNNEL));
     assert_eq!(load_tunnel(&path), large);

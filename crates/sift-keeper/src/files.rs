@@ -2,6 +2,7 @@
 //! read.
 
 use sift_sys::owner_only;
+use sift_wire::wiped::Wiped;
 use std::{
     fmt, fs,
     fs::{File, OpenOptions, TryLockError},
@@ -248,15 +249,28 @@ impl Data {
     }
 }
 
+/// The imported tunnel config in the data directory.
+pub const TUNNEL_NAME: &str = "tunnel.conf";
 const TUNNEL: &str = "the tunnel config";
 const TUNNEL_MAX: u64 = 64 << 10;
 
 /// Reads the imported tunnel config, which holds a private key, wherever `egress.wireguard` says it is.
-pub fn load_tunnel(path: &Path) -> Result<Vec<u8>, Error> {
+pub fn load_tunnel(path: &Path) -> Result<Wiped, Error> {
     match read(path, TUNNEL, TUNNEL_MAX, true)? {
         Found::Bytes(bytes) => Ok(bytes),
         Found::Missing => Err(Error::Io(TUNNEL, io::ErrorKind::NotFound)),
         Found::Damaged => Err(Error::Unreadable(TUNNEL)),
+    }
+}
+
+/// Reads the file the owner wants to import, wherever it is and whoever else can open it. `None` when it is no file or
+/// over 64 KiB.
+pub(crate) fn load_import(path: &Path) -> Result<Option<Wiped>, Error> {
+    const NAME: &str = "the file";
+    match read(path, NAME, TUNNEL_MAX, false)? {
+        Found::Bytes(bytes) => Ok(Some(bytes)),
+        Found::Missing => Err(Error::Io(NAME, io::ErrorKind::NotFound)),
+        Found::Damaged => Ok(None),
     }
 }
 
@@ -293,13 +307,14 @@ pub(crate) fn owners_alone(answer: io::Result<bool>, name: &'static str) -> Resu
 }
 
 /// Whether the name is taken, by a link to nothing too. When that cannot be told, it is.
-fn there(path: &Path) -> bool {
+pub(crate) fn there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 #[derive(Debug)]
 enum Found {
-    Bytes(Vec<u8>),
+    /// Some hold keys, so all are wiped after use.
+    Bytes(Wiped),
     Missing,
     /// Too large, or no file.
     Damaged,
@@ -324,10 +339,12 @@ fn read(path: &Path, name: &'static str, max: u64, owner_only: bool) -> Result<F
         if owner_only {
             owners_alone(owner_only::is(&file), name)?;
         }
-        let mut bytes = Vec::new();
-        file.take(max + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io(name))?;
+        // A small file gets all its room at once: growing would leave pieces of a key behind. The few bytes over keep
+        // std from reading the end into memory of its own.
+        let mut bytes = Vec::with_capacity((max as usize).min(TUNNEL_MAX as usize) + 64);
+        let read = file.take(max + 1).read_to_end(&mut bytes);
+        let bytes = Wiped::from(bytes);
+        read.map_err(io(name))?;
         Ok(if bytes.len() as u64 > max {
             Found::Damaged
         } else {

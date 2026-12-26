@@ -64,7 +64,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Crate | Holds | May not |
 | --- | --- | --- |
-| `sift-wire` | bencode, KRPC, peer messages: bytes in, values out | touch sockets, files or the clock |
+| `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
 | `sift-core` | records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
@@ -80,7 +80,9 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
+* No Sift has ever sent a packet. `sift` itself only prints its version and imports a WireGuard config (`sift setup`); the
+  crates hold parts that nothing runs yet.
+* `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
 * A data directory that was there before and that other accounts can write to is used without a word: they could swap a file.

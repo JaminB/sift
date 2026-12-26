@@ -427,7 +427,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and the node cache is empty, or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, and walking past nodes without BEP 51 | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
-| 4 | KRPC `get_peers`, `ro=1`, `scrape=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers; the bloom filters come in the same answer (BEP 33) | as 2, plus interest in that info-hash |
+| 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
 | 5 | TCP connection set-up and close | a peer | BEP 9 runs over a peer connection | egress address |
 | 6 | BitTorrent handshake | that peer | required first message | the info-hash (it already serves it); a random 20-byte peer id made for this connection; only the extension bit set |
 | 7 | BEP 10 extended handshake holding only `m: {ut_metadata}`, then `ut_metadata` requests | that peer | BEP 9 | that Sift wants metadata; nothing else: no `v`, `p`, `yourip`, `reqq`, `metadata_size` |
@@ -579,7 +579,7 @@ them must treat them as text.
 | risk score, signals, "can run code" | derived (5) | yes | |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
 | first seen, last seen, times sampled, distinct sampling nodes | observed | yes | |
-| seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC] |
+| seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC]. They need a `get_peers` of their own with `scrape=1`, which Sift does not send: #22 measures whether they are worth a second packet, and until then there are none |
 | peers returned by `get_peers` | observed | a count only | |
 | peer and node addresses | observed | **never** stored with a torrent; peers never on disk at all | |
 
@@ -662,7 +662,7 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 | # | Hypothesis | Experiment (simulator first, then one live run) |
 | --- | --- | --- |
 | H1 | Asking the node that sampled hash H for its peers first finds peers in 1 RPC instead of a lookup, and tells fewer nodes | UDP packets per torrent with peers found, H1 on and off |
-| H2 | Ranking by bloom estimates, peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order |
+| H2 | Ranking by peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order |
 | H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without |
 | H4 | Additive-increase, multiplicative-decrease on the answered ratio finds the path's limit without a hand-set rate | answered ratio over a 1 h run; no collapse like the conntrack exhaustion one author reports at 500 q/s [SELF] |
 | H5 | A second peer is worth starting only if the first has not connected within the usual connect time, and the loser is closed at once (one author measured 4 at once as 6.2% worse than 2 [SELF]) | torrents per connect: one, two at once, two staggered |

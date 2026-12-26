@@ -200,11 +200,32 @@ fn contact_makers(source: &str) -> Vec<String> {
     out
 }
 
-/// Sift asks and never answers: only the encoder of its three queries writes a message to a node.
+/// The two places that write messages, each a list of all it can say: three queries to a node; both handshakes and the
+/// request for a piece to a peer.
+const ENCODERS: [(&str, &str); 2] = [
+    (
+        "krpc.rs",
+        "pub fn encode(&self, own: &NodeId, tx: Tx) -> Vec<u8> {",
+    ),
+    ("peer.rs", "fn encode(&self) -> Vec<u8> {"),
+];
+
+/// Sift asks and never answers: nothing but its two encoders writes a message.
 #[test]
-fn only_a_query_is_ever_written() {
-    let krpc = read(&crates()["sift-wire"].join("src/krpc.rs"));
-    assert_eq!(outside_encode(&krpc), 0);
+fn only_a_question_is_ever_written() {
+    let src = crates()["sift-wire"].join("src");
+    for (file, encoder) in ENCODERS {
+        assert_eq!(outside_encode(&read(&src.join(file)), encoder), 0, "{file}");
+    }
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.retain(|f| !f.ends_with("tests.rs") && !f.ends_with("encode.rs"));
+    let writers: BTreeSet<_> = files
+        .iter()
+        .filter(|f| names_the_writer(&read(f)))
+        .map(|f| f.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(writers, BTreeSet::from(ENCODERS.map(|(file, _)| file)));
     for (name, dir) in crates() {
         assert!(
             !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
@@ -213,13 +234,25 @@ fn only_a_query_is_ever_written() {
     }
 }
 
-/// How often something is written outside `Query::encode`.
-fn outside_encode(source: &str) -> usize {
-    let (before, rest) = source
-        .split_once("pub fn encode(&self, own: &NodeId, tx: Tx)")
-        .expect("the encoder");
+/// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.
+fn outside_encode(source: &str, encoder: &str) -> usize {
+    let (before, rest) = source.split_once(encoder).expect("the encoder");
     let (_, after) = rest.split_once("\n    }\n}\n").expect("its end");
-    (before.to_owned() + after).matches("Out::").count()
+    [
+        "Out::",
+        ".extend(",
+        ".extend_from_slice(",
+        ".concat()",
+        "to_be_bytes",
+    ]
+    .iter()
+    .map(|w| before.matches(w).count() + after.matches(w).count())
+    .sum()
+}
+
+/// Whether a file uses the private module that writes bencode. `lib.rs` only declares it.
+fn names_the_writer(source: &str) -> bool {
+    source.contains("encode::Out") || source.contains("crate::encode") || source.contains("Out::")
 }
 
 /// The feature that lets the simulator answer may be asked for by tests, or passed on by another such feature.
@@ -290,12 +323,16 @@ fn the_scans_see_what_they_look_for() {
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
 
-    let encoder = "pub fn encode(&self, own: &NodeId, tx: Tx) {\nOut::Int(1)\n    }\n}\n";
-    assert_eq!(outside_encode(encoder), 0);
-    assert_eq!(
-        outside_encode(&format!("{encoder}fn pong() {{ Out::Int(1) }}")),
-        1
-    );
+    let first = "fn encode() {";
+    let encoder = format!("{first}\nOut::Int(1)\n    }}\n}}\n");
+    assert_eq!(outside_encode(&encoder, first), 0);
+    for more in ["Out::Int(1)", "v.extend_from_slice(b)", "[a, b].concat()"] {
+        let source = format!("{encoder}fn pong() {{ {more} }}");
+        assert_eq!(outside_encode(&source, first), 1, "{more}");
+    }
+    assert!(names_the_writer("use crate::{\n    encode::Out,\n};"));
+    assert!(names_the_writer("use crate::encode;"));
+    assert!(!names_the_writer("mod encode;\npub mod krpc;"));
     let on = "sift-wire = { path = \"x\", features = [\"testkit\"] }";
     assert!(testkit_in_the_program(&format!("[dependencies]\n{on}")));
     assert!(!testkit_in_the_program(&format!(

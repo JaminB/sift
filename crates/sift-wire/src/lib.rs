@@ -10,3 +10,5 @@ mod encode;
 pub mod encode;
 pub mod id;
 pub mod krpc;
+pub mod peer;
+pub mod wiped;

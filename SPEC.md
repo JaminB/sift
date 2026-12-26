@@ -1020,6 +1020,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   because the hash is taken over the raw bytes as received.
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
+* **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
+  holds follows the bytes that arrived. The budget for metadata in flight (8.4) counts bytes held, not sizes claimed.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.
@@ -1032,8 +1034,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
-| TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s / 3 s / 15 s | closed |
-| Info dict size | 4 MiB (configurable to 16 MiB) | refused before fetching |
+| TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s, both handshakes together / 3 s without a whole new piece / 15 s | closed |
+| Info dict size | 4 MiB (configurable to 16 MiB) | connection closed before anything is asked; the size is the peer's claim, so the hash is not put in the do-not-fetch set for it |
+| One peer: its extended handshake / bytes nobody asked for (other messages, repeated pieces) | 16 KiB / 1 MiB in all | closed |
 | Bencode depth, info dict / DHT packet | 64 / 8 | refused |
 | Bencode values in an info dict, keys included | one for every 3 bytes of the size limit | refused |
 | Name | 1,024 bytes | refused |

@@ -1,19 +1,17 @@
 use super::*;
-use sift_core::pipe::{Settings, stop};
-use sift_wire::id::InfoHash;
+use sift_core::{
+    pipe::{Settings, stop},
+    testkit,
+};
 use std::{
     io::{PipeReader, PipeWriter, pipe},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 const SHORT: Duration = Duration::from_millis(300);
 
-fn record(size: u64) -> Record {
-    Record {
-        hash: InfoHash([1; 20]),
-        name: "x".repeat(1000),
-        size,
-    }
+fn record(size: u32) -> Record {
+    testkit::record(&"x".repeat(1000), size)
 }
 
 /// A crawler in a thread of its own, and the keeper's ends of its two pipes.
@@ -110,8 +108,8 @@ fn a_keeper_that_goes_or_repeats_itself_stops_the_crawl() {
 /// Issue #14: the crawler waits when the pipe is full, and drops no accepted record.
 #[test]
 fn a_full_pipe_makes_the_crawl_wait_and_loses_nothing() {
-    const ALL: u64 = 3 * QUEUE as u64;
-    static SENT: AtomicU64 = AtomicU64::new(0);
+    const ALL: u32 = 3 * QUEUE as u32;
+    static SENT: AtomicU32 = AtomicU32::new(0);
     let (mut to, mut from, end) = crawler(async |_, out: Outbox, _| {
         for n in 0..ALL {
             out.record(record(n)).await.unwrap();
@@ -120,12 +118,12 @@ fn a_full_pipe_makes_the_crawl_wait_and_loses_nothing() {
     });
     send_start(&mut to);
     // Until it stands still
-    let mut before = u64::MAX;
+    let mut before = u32::MAX;
     while before != SENT.load(Ordering::SeqCst) || before == 0 {
         before = SENT.load(Ordering::SeqCst);
         thread::sleep(SHORT);
     }
-    assert!((QUEUE as u64..ALL).contains(&before), "{before}");
+    assert!((QUEUE as u32..ALL).contains(&before), "{before}");
 
     let mut want: Vec<_> = (0..ALL).map(|n| ToKeeper::Record(record(n))).collect();
     want.insert(0, ToKeeper::Ready);
@@ -161,7 +159,7 @@ async fn queue_bounded_in_bytes() {
         let mut d = Decoder::default();
         d.feed(frame.bytes());
         if let Ok(Some(ToKeeper::Record(r))) = d.next() {
-            sizes.push(r.size);
+            sizes.push(r.derived.total);
         }
     }
     assert_eq!(sizes, [2, 4]);
@@ -196,6 +194,13 @@ fn a_record_that_is_too_long_is_given_back_as_such() {
         let mut r = record(1);
         r.name = "x".repeat(5000);
         assert_eq!(out.record(r).await, Err(NotSent::TooLong));
+        // One within every limit but that of the pipe. Nothing of it was queued
+        let mut r = record(1);
+        let path = "x".repeat(1024);
+        r.files[0].path = [path.as_str(); 32].join("/");
+        r.files = vec![r.files[0].clone(); 512];
+        assert_eq!(out.record(r).await, Err(NotSent::TooLong));
+        assert_eq!(out.room.available_permits(), 10_000);
     });
 }
 

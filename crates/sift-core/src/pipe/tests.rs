@@ -1,4 +1,5 @@
 use super::{frame::Decoder, *};
+use crate::testkit;
 use sift_wire::id::InfoHash;
 
 const KEY: [u8; 32] = [0x5a; 32];
@@ -8,11 +9,7 @@ fn mark() -> Mark {
 }
 
 fn record() -> Record {
-    Record {
-        hash: InfoHash([1; 20]),
-        name: "Glass Harbour".to_owned(),
-        size: 7,
-    }
+    testkit::record("Glass Harbour", 7)
 }
 
 /// What a stranger could put into a message. **A new case stops this from compiling: say here what it can carry, and
@@ -20,11 +17,8 @@ fn record() -> Record {
 fn holds(m: &ToKeeper) -> &'static str {
     match m {
         ToKeeper::Ready | ToKeeper::Done => "nothing",
-        ToKeeper::Record(Record {
-            hash: _,
-            name: _,
-            size: _,
-        }) => "a torrent the filter let through",
+        // `Record::write` names its fields one by one and stops compiling there
+        ToKeeper::Record(_) => "a torrent the filter let through",
         ToKeeper::Refused(mark) => {
             let _: &[u8; 32] = mark.bytes();
             "32 keyed bytes"

@@ -7,11 +7,12 @@
 //! on the wrong line would end up in a terminal or a bug report. The parser's own messages quote the line, so they are
 //! not passed on.
 
+use crate::places;
 use std::{
     fmt, fs,
     io::{self, Read},
     net::{Ipv4Addr, SocketAddrV4},
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
 };
 use toml::de::{DeTable, DeValue};
 
@@ -534,12 +535,9 @@ fn target(a: &SocketAddrV4) -> bool {
     usable(*a.ip()) && a.port() != 0
 }
 
-/// Not a share: opening one makes Windows send packets that no egress covers.
 fn local_path(s: &str) -> Option<PathBuf> {
     let path = PathBuf::from(s);
-    let share = matches!(path.components().next(), Some(Component::Prefix(p))
-        if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-    (path.is_absolute() && !share && !s.contains(char::is_control)).then_some(path)
+    (places::local(&path) && !s.contains(char::is_control)).then_some(path)
 }
 
 /// A host name in small letters, whose last part is not a number: `192.0.2.256` is a mistake, not a name.

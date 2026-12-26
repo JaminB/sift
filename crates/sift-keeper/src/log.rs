@@ -1,13 +1,13 @@
 //! `sift.log` and `sift.log.1`: state changes, counters and errors by kind (SPEC 11).
 //!
-//! What can be written is an [`Event`], and no event has room for text, an address or a hash. Every line also passes
-//! [`redact`], in case a later event gets one that does.
+//! What can be written is an [`Event`], and no event has room for text, an address or a hash: that is the protection.
+//! Every line also passes [`redact`], which knows only some of what must not be there.
 
-use crate::files::{Data, Error, Kept};
+use crate::files::{self, Data, Error, Kept};
 use sift_sys::owner_only;
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
@@ -96,9 +96,7 @@ impl Log {
             }
             other => other?,
         };
-        if !owner_only::is(&file)? {
-            return Err(Error::Loose(NAME));
-        }
+        files::owners_alone(owner_only::is(&file), NAME)?;
         self.len = file.metadata()?.len();
         self.torn = self.len > 0 && {
             let mut last = [0];
@@ -113,6 +111,35 @@ impl Log {
     /// Writes one line. A log that cannot be written stops nothing: what was lost is counted, and said once it works
     /// again.
     pub fn write(&mut self, event: Event, now: SystemTime) {
+        if self.put(event, now).is_err() {
+            // Opened afresh for the next line, which also looks at how this one ended
+            self.file = None;
+            self.lost += 1;
+        }
+    }
+
+    fn put(&mut self, event: Event, now: SystemTime) -> Result<(), Error> {
+        // Before the text is made: only the file says how its last line ended
+        if self.file.is_none() {
+            self.start()?;
+        }
+        let mut text = self.text(event, now);
+        if self.len + text.len() as u64 > MAX_BYTES {
+            self.rotate()?;
+            text = self.text(event, now);
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or(Error::Io(NAME, io::ErrorKind::NotFound))?;
+        file.write_all(text.as_bytes())?;
+        self.len += text.len() as u64;
+        self.torn = false;
+        self.lost = 0;
+        Ok(())
+    }
+
+    fn text(&self, event: Event, now: SystemTime) -> String {
         let mut text = String::new();
         if self.torn {
             text.push('\n');
@@ -120,39 +147,12 @@ impl Log {
         if self.lost > 0 {
             text += &line(Event::Lost(self.lost), now);
         }
-        text += &line(event, now);
-        match self.put(text.as_bytes()) {
-            Ok(()) => {
-                self.torn = false;
-                self.lost = 0;
-            }
-            Err(_) => {
-                // Opened afresh for the next line, which also looks at how this one ended
-                self.file = None;
-                self.lost += 1;
-            }
-        }
-    }
-
-    fn put(&mut self, text: &[u8]) -> Result<(), Error> {
-        if self.file.is_none() {
-            self.start()?;
-        }
-        if self.len + text.len() as u64 > MAX_BYTES {
-            self.rotate()?;
-        }
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(Error::Io(NAME, io::ErrorKind::NotFound))?;
-        file.write_all(text)?;
-        self.len += text.len() as u64;
-        Ok(())
+        text + &line(event, now)
     }
 
     fn rotate(&mut self) -> Result<(), Error> {
         self.file = None;
-        if fs::rename(&self.path, &self.older).is_err() {
+        if files::rename(&self.path, &self.older, NAME).is_err() {
             // Another program holds one of the two, which Windows allows. Better to lose the old lines than to grow
             // without end or to fall silent.
             OpenOptions::new()
@@ -165,8 +165,13 @@ impl Log {
 }
 
 fn line(event: Event, now: SystemTime) -> String {
+    stamped(&event.to_string(), now)
+}
+
+/// The only way to a line, so nothing gets around the second guard.
+fn stamped(text: &str, now: SystemTime) -> String {
     let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    format!("{} {}\n", utc(secs), redact(&event.to_string()))
+    format!("{} {}\n", utc(secs), redact(text))
 }
 
 /// Such as `2026-12-26T08:30:00Z`.
@@ -186,8 +191,9 @@ fn utc(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z")
 }
 
-/// The second guard (SPEC 11): takes out IPv4 addresses, then runs of 32 or more hex digits, which every hash, key and
-/// token of Sift's is. It would rather take out too much: a number with five parts goes as well.
+/// The second guard (SPEC 11): takes out IPv4 addresses, then runs of 32 or more hex digits. Not caught: a
+/// WireGuard key, which is base64, and an info-hash written in base32. It would rather take out too much: a number with
+/// five parts goes as well.
 pub fn redact(text: &str) -> String {
     let rest = replace_runs(
         text,

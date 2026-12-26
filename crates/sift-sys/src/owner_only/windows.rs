@@ -97,6 +97,11 @@ impl User {
     }
 }
 
+#[cfg(test)]
+pub(super) fn current_user() -> io::Result<String> {
+    User::current()?.text()
+}
+
 fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
@@ -154,6 +159,13 @@ pub(super) fn create_with(path: &Path, rule: &str) -> io::Result<File> {
 
 pub fn is(file: &File) -> io::Result<bool> {
     let me = User::current()?;
+    // SAFETY: a valid SID for as long as `me` lives.
+    unsafe { is_of(file, me.sid()) }
+}
+
+/// # Safety
+/// `me` points to a valid SID.
+pub(super) unsafe fn is_of(file: &File, me: PSID) -> io::Result<bool> {
     let (mut owner, mut list): (PSID, *mut ACL) = (ptr::null_mut(), ptr::null_mut());
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     // SAFETY: the handle is open for as long as `file` is borrowed; every place is valid, and null is allowed for
@@ -179,8 +191,8 @@ pub fn is(file: &File) -> io::Result<bool> {
     if owner.is_null() || list.is_null() {
         return Ok(false);
     }
-    // SAFETY: `owner` is a valid SID in the descriptor.
-    if !unsafe { trusted(owner, &me) } {
+    // SAFETY: `owner` is a valid SID in the descriptor, `me` one by the contract.
+    if !unsafe { trusted(owner, me) } {
         return Ok(false);
     }
     // SAFETY: `list` is a valid ACL in the descriptor.
@@ -198,7 +210,7 @@ pub fn is(file: &File) -> io::Result<bool> {
             // SAFETY: an entry of this kind is an ACCESS_ALLOWED_ACE, whose SID starts at SidStart.
             ALLOWED => unsafe {
                 let sid = &raw mut (*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart;
-                trusted(sid.cast(), &me)
+                trusted(sid.cast(), me)
             },
             // Conditional and object entries: not made for a plain file, so not taken apart
             _ => false,
@@ -213,11 +225,11 @@ pub fn is(file: &File) -> io::Result<bool> {
 /// This account, the system itself, or the administrators.
 ///
 /// # Safety
-/// `sid` points to a valid SID.
-unsafe fn trusted(sid: PSID, me: &User) -> bool {
-    // SAFETY: valid by the contract above, and `me` holds a valid one.
+/// Both point to a valid SID.
+unsafe fn trusted(sid: PSID, me: PSID) -> bool {
+    // SAFETY: valid by the contract above.
     unsafe {
-        EqualSid(sid, me.sid()) != 0
+        EqualSid(sid, me) != 0
             || IsWellKnownSid(sid, WinLocalSystemSid) != 0
             || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
     }

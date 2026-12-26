@@ -1,6 +1,6 @@
 use super::*;
 use crate::files::tests::{Dir, loosen};
-use std::time::Duration;
+use std::{fs, time::Duration};
 
 const NOW: SystemTime = UNIX_EPOCH;
 
@@ -228,4 +228,31 @@ fn what_only_looks_like_one_stays() {
     ] {
         assert_eq!(redact(text), text);
     }
+}
+
+#[test]
+fn every_line_passes_the_second_guard() {
+    assert_eq!(
+        stamped("to 192.0.2.1", NOW),
+        "1970-01-01T00:00:00Z to [address]\n"
+    );
+}
+
+#[test]
+fn a_write_that_failed_half_way_does_not_swallow_the_next_line() {
+    let dir = Dir::new("half");
+    let data = Data::open(&dir.0).unwrap();
+    let mut log = Log::open(&data).unwrap();
+    // A handle that cannot write stands in for a full disk
+    log.file = Some(File::open(dir.0.join(NAME)).unwrap());
+    log.write(Event::Started, NOW);
+    assert!(log.file.is_none(), "a handle that failed is not used again");
+    assert_eq!((log.lost, log.torn), (1, false));
+    // What got onto the disk before it was full
+    fs::write(dir.0.join(NAME), "1970-01-01T00").unwrap();
+    log.write(Event::Stopped, NOW);
+    let want = [Event::Lost(1), Event::Stopped]
+        .map(|e| line(e, NOW))
+        .concat();
+    assert_eq!(text(&dir, NAME), format!("1970-01-01T00\n{want}"));
 }

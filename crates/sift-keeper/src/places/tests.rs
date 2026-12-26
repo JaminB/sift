@@ -58,3 +58,23 @@ fn a_path_that_is_not_absolute_is_passed_over() {
     assert_eq!(at(System::Mac, &[]), None);
     assert_eq!(at(System::Windows, &[("APPDATA", "~r")]), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_profile_on_another_machine_is_refused() {
+    let share = r"\\host\share\roam";
+    assert_eq!(
+        at(
+            System::Windows,
+            &[("APPDATA", share), ("LOCALAPPDATA", "~l")]
+        ),
+        None
+    );
+    assert_eq!(
+        at(
+            System::Windows,
+            &[("APPDATA", "~r"), ("LOCALAPPDATA", share)]
+        ),
+        None
+    );
+}

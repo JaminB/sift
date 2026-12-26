@@ -6,7 +6,16 @@ pub(crate) struct Dir(pub PathBuf);
 
 impl Dir {
     pub fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("sift-keeper-{}-{name}", std::process::id()));
+        // All in one place, where the next run removes what a run that was cut short left behind
+        let all = std::env::temp_dir().join("sift-tests");
+        fs::create_dir_all(&all).unwrap();
+        for old in fs::read_dir(&all).unwrap().flatten() {
+            let age = old.metadata().and_then(|m| m.modified());
+            if age.is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 3600)) {
+                let _ = fs::remove_dir_all(old.path());
+            }
+        }
+        let dir = all.join(format!("keeper-{}-{name}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Dir(dir)
     }
@@ -35,10 +44,63 @@ pub(crate) fn loosen(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     }
     #[cfg(windows)]
+    grant(path, "*S-1-1-0:R");
+}
+
+#[cfg(windows)]
+pub(crate) fn grant(path: &Path, what: &str) {
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/grant", what])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+/// Makes a good file impossible to open until this is dropped, as another program can.
+struct Held {
+    #[cfg(windows)]
+    _file: File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl Held {
+    #[cfg(windows)]
+    fn new(path: &Path) -> Held {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).share_mode(0).open(path);
+        Held {
+            _file: file.unwrap(),
+        }
+    }
+
+    /// Does nothing for root, which these tests are not run as.
+    #[cfg(unix)]
+    fn new(path: &Path) -> Held {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        Held { path: path.into() }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// A link to a folder. On Windows a junction, which needs no special right.
+fn link(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, from).unwrap();
+    #[cfg(windows)]
     {
-        let out = std::process::Command::new("icacls")
-            .arg(path)
-            .args(["/grant", "*S-1-1-0:R"])
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from, to])
             .output()
             .unwrap();
         assert!(out.status.success());
@@ -82,6 +144,177 @@ fn every_file_comes_back_as_written() {
             assert_eq!(get(&data, file), Ok(Loaded::Fine("plum 2".into())));
         }
     }
+}
+
+#[test]
+fn a_good_file_that_is_held_is_an_error_and_stays() {
+    let dir = Dir::new("held");
+    let data = Data::open(&dir.0).unwrap();
+    for file in [Kept::InstallKey, Kept::Deny, Kept::Endpoint, Kept::Nodes] {
+        let path = dir.0.join(file.name());
+        owner_only::create(&path)
+            .unwrap()
+            .write_all(b"plum")
+            .unwrap();
+        let held = Held::new(&path);
+        let got = get(&data, file);
+        assert!(
+            matches!(got, Err(Error::Io(name, _)) if name == file.name()),
+            "{got:?}"
+        );
+        drop(held);
+        assert_eq!(get(&data, file), Ok(Loaded::Fine("plum".into())));
+    }
+    assert!(!dir.names().iter().any(|n| n.contains("unusable")));
+}
+
+#[test]
+fn a_file_held_for_a_moment_is_waited_for() {
+    let dir = Dir::new("moment");
+    let data = Data::open(&dir.0).unwrap();
+    put(&data, Kept::Nodes, "plum 1").unwrap();
+    let path = dir.0.join("nodes.bin");
+    let soon = |held: Held| {
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(held);
+        })
+    };
+    let end = soon(Held::new(&path));
+    assert_eq!(get(&data, Kept::Nodes), Ok(Loaded::Fine("plum 1".into())));
+    end.join().unwrap();
+    let end = soon(Held::new(&path));
+    put(&data, Kept::Nodes, "plum 2").unwrap();
+    end.join().unwrap();
+    assert_eq!(get(&data, Kept::Nodes), Ok(Loaded::Fine("plum 2".into())));
+}
+
+#[test]
+fn trying_again_has_an_end() {
+    let mut tries = 0;
+    let busy = Error::Io("plum", io::ErrorKind::ResourceBusy);
+    let got: Result<(), _> = patient(|| {
+        tries += 1;
+        Err(Error::Io("plum", io::ErrorKind::ResourceBusy))
+    });
+    assert_eq!((got, tries), (Err(busy), 4));
+    // Waiting would change nothing about these
+    for e in [
+        Error::Loose("plum"),
+        Error::Io("plum", io::ErrorKind::NotFound),
+    ] {
+        let (mut tries, mut e) = (0, Some(e));
+        let got: Result<(), _> = patient(|| {
+            tries += 1;
+            Err(e.take().unwrap())
+        });
+        assert!(got.is_err() && tries == 1);
+    }
+}
+
+/// A disk that is not mounted must not look like a first start (SPEC 4.9).
+#[test]
+fn a_link_to_nothing_is_not_a_missing_file() {
+    let dir = Dir::new("link");
+    let data = Data::open(&dir.0).unwrap();
+    let nowhere = dir.0.join("nowhere");
+    fs::create_dir(&nowhere).unwrap();
+    for name in ["deny.bin", "files.bin", "nodes.bin", "rules"] {
+        link(&dir.0.join(name), &nowhere);
+    }
+    fs::remove_dir(&nowhere).unwrap();
+    for file in [Kept::Deny, Kept::Files, Kept::Nodes, Kept::Rules] {
+        let gone = Err(Error::Io(file.name(), io::ErrorKind::NotFound));
+        assert_eq!(get(&data, file), gone);
+    }
+    for file in [Kept::Deny, Kept::Files] {
+        assert_eq!(put(&data, file, "plum"), Err(Error::NotRead(file.name())));
+    }
+    assert_eq!(
+        put(&data, Kept::InstallKey, "plum"),
+        Err(Error::KeyGone("deny.bin"))
+    );
+    assert!(fs::symlink_metadata(dir.0.join("deny.bin")).is_ok());
+}
+
+#[test]
+fn marks_are_replaced_only_after_they_were_read() {
+    let dir = Dir::new("marks");
+    let data = Data::open(&dir.0).unwrap();
+    for file in [Kept::Deny, Kept::Files] {
+        let not_read = Err(Error::NotRead(file.name()));
+        assert_eq!(put(&data, file, "plum"), not_read);
+        assert_eq!(get(&data, file), Ok(Loaded::Missing));
+        put(&data, file, "plum").unwrap();
+        // Damaged behind our back: once that is known, nothing goes over it
+        fs::write(dir.0.join(file.name()), "pear").unwrap();
+        assert_eq!(get(&data, file), Err(Error::Unreadable(file.name())));
+        assert_eq!(put(&data, file, "plum"), not_read);
+        assert_eq!(fs::read(dir.0.join(file.name())).unwrap(), b"pear");
+    }
+    // A damaged rule set is what a new one is for
+    put(&data, Kept::Rules, "pear").unwrap();
+    assert!(get(&data, Kept::Rules).is_err());
+    put(&data, Kept::Rules, "plum").unwrap();
+}
+
+#[test]
+fn no_new_key_is_made_beside_old_marks() {
+    for marks in [Kept::Deny, Kept::Files] {
+        let dir = Dir::new(marks.name());
+        let data = Data::open(&dir.0).unwrap();
+        fs::write(dir.0.join(marks.name()), "").unwrap();
+        let gone = Err(Error::KeyGone(marks.name()));
+        assert_eq!(put(&data, Kept::InstallKey, "plum"), gone);
+        assert_eq!(get(&data, Kept::InstallKey), Ok(Loaded::Missing));
+    }
+}
+
+#[test]
+fn no_answer_about_permissions_is_not_a_yes() {
+    assert_eq!(owners_alone(Ok(true), "plum"), Ok(()));
+    assert_eq!(owners_alone(Ok(false), "plum"), Err(Error::Loose("plum")));
+    let failed = Err(io::ErrorKind::PermissionDenied.into());
+    let error = Error::Io("plum", io::ErrorKind::PermissionDenied);
+    assert_eq!(owners_alone(failed, "plum"), Err(error));
+}
+
+/// The sizes the spec gives (4.4, 6.5, 13) have to fit.
+#[test]
+fn the_caps_leave_room_for_what_the_spec_allows() {
+    let mb = |k: Kept| k.max() / 1_000_000;
+    // Four generations of 175 MB
+    assert!(mb(Kept::Deny) >= 700 && mb(Kept::Files) >= 700);
+    // A million entries of three numbers of 8 bytes, and 2,000 addresses
+    assert!(mb(Kept::Nodes) >= 25);
+    assert_eq!(Kept::Rules.max(), 4 << 20);
+}
+
+/// Whether the disk has the bytes cannot be seen from here, so the calls are looked for.
+#[test]
+fn a_file_is_durable_before_it_gets_its_name() {
+    let source = include_str!("../files.rs");
+    let body = source.split_once("\nfn replace(").unwrap().1;
+    let at = |what: &str| body.find(what).expect(what);
+    assert!(at("fill(&mut file)") < at("file.sync_all()"));
+    assert!(at("file.sync_all()") < at("rename(&temporary, path, name)"));
+    assert!(at("rename(&temporary, path, name)") < at("sync_folder"));
+}
+
+/// The folder hands an entry for everybody down to what is made in it.
+#[cfg(windows)]
+#[test]
+fn a_secret_inherits_nothing_from_its_folder() {
+    let dir = Dir::new("inherit");
+    grant(&dir.0, "*S-1-1-0:(OI)(CI)R");
+    let data = Data::open(&dir.0).unwrap();
+    put(&data, Kept::Endpoint, "plum").unwrap();
+    assert_eq!(get(&data, Kept::Endpoint), Ok(Loaded::Fine("plum".into())));
+    drop(crate::log::Log::open(&data).unwrap());
+    // The folder does do that
+    put(&data, Kept::Nodes, "plum").unwrap();
+    let open = File::open(dir.0.join("nodes.bin")).unwrap();
+    assert!(!owner_only::is(&open).unwrap());
 }
 
 #[test]
@@ -240,11 +473,11 @@ fn the_tunnel_config_is_owner_only_too() {
     save_tunnel(&path, b"plum").unwrap();
     assert_eq!(load_tunnel(&path), Ok(b"plum".to_vec()));
     save_tunnel(&path, &[0; TUNNEL_MAX as usize + 1]).unwrap();
-    let large = Err(Error::Io(TUNNEL, io::ErrorKind::FileTooLarge));
+    let large = Err(Error::Unreadable(TUNNEL));
     assert_eq!(load_tunnel(&path), large);
     loosen(&path);
     assert_eq!(load_tunnel(&path), Err(Error::Loose(TUNNEL)));
-    assert!(matches!(load_tunnel(&dir.0), Err(Error::Io(TUNNEL, _))));
+    assert_eq!(load_tunnel(&dir.0), Err(Error::Unreadable(TUNNEL)));
 }
 
 #[test]
@@ -306,6 +539,15 @@ fn errors_are_plain_words() {
     ] {
         assert_eq!(e.to_string(), said);
     }
-    let loose = Error::Loose("install.key").to_string();
-    assert!(loose.starts_with("other accounts on this machine can open install.key"));
+    let loose = |name| Error::Loose(name).to_string();
+    assert!(loose("endpoint.json").ends_with("Delete it: Sift then makes a new token"));
+    assert!(loose("install.key").contains("do not delete it"));
+    assert!(loose(TUNNEL).ends_with("may be known. Make it yours alone"));
+    assert!(
+        Error::KeyGone("deny.bin")
+            .to_string()
+            .contains("Put the key back")
+    );
+    let not_read = Error::NotRead("deny.bin").to_string();
+    assert_eq!(not_read, "deny.bin was not read, so it is not replaced");
 }

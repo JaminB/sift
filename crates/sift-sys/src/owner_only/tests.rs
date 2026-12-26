@@ -9,8 +9,17 @@ use std::{
 struct Dir(PathBuf);
 
 impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("sift-sys-{}-{name}", std::process::id()));
+    pub fn new(name: &str) -> Dir {
+        // All in one place, where the next run removes what a run that was cut short left behind
+        let all = std::env::temp_dir().join("sift-tests");
+        fs::create_dir_all(&all).unwrap();
+        for old in fs::read_dir(&all).unwrap().flatten() {
+            let age = old.metadata().and_then(|m| m.modified());
+            if age.is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 3600)) {
+                let _ = fs::remove_dir_all(old.path());
+            }
+        }
+        let dir = all.join(format!("sys-{}-{name}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         Dir(dir)
     }
@@ -128,4 +137,50 @@ fn unusual_access_lists_count_as_open_to_others() {
         assert_eq!(is(&f).unwrap(), tight, "{rule}");
     }
     assert!(system::create_with(&dir.0.join("bad"), "plum").is_err());
+}
+
+/// The owner of a file can always change who may open it.
+#[cfg(windows)]
+#[test]
+fn a_file_of_another_owner_is_not_ours_alone() {
+    let dir = Dir::new("owner");
+    let rule = format!("O:{}D:P(A;;FA;;;SY)", system::current_user().unwrap());
+    let f = system::create_with(&dir.0.join("key"), &rule).unwrap();
+    assert!(is(&f).unwrap());
+    // S-1-5-19, an account of the system that is neither this user nor an administrator
+    let mut other: [u32; 3] = [0x0000_0101, 0x0500_0000, 19];
+    // SAFETY: laid out as a SID: revision 1, one part, authority 5, then the part. Aligned for its u32.
+    let seen = unsafe { system::is_of(&f, other.as_mut_ptr().cast()) };
+    assert!(!seen.unwrap());
+}
+
+/// The log is renamed while it is open.
+#[test]
+fn a_new_file_can_be_renamed_and_opened_while_it_is_open() {
+    let dir = Dir::new("share");
+    let (from, to) = (dir.0.join("a"), dir.0.join("b"));
+    let mut f = create(&from).unwrap();
+    File::open(&from).unwrap();
+    fs::rename(&from, &to).unwrap();
+    f.write_all(b"plum").unwrap();
+    assert_eq!(fs::read(&to).unwrap(), b"plum");
+}
+
+/// Windows gives such a file nothing from its folder either way, unless a program asks it to; the mark says no to that too.
+#[cfg(windows)]
+#[test]
+fn a_new_file_is_marked_to_inherit_nothing() {
+    let dir = Dir::new("mark");
+    drop(create(&dir.0.join("key")).unwrap());
+    let saved = std::process::Command::new("icacls")
+        .current_dir(&dir.0)
+        .args(["key", "/save", "list"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    // UTF-16, of which only the letters matter here
+    let mut list = fs::read(dir.0.join("list")).unwrap();
+    list.retain(|b| *b != 0);
+    let list = String::from_utf8_lossy(&list);
+    assert!(list.contains("D:P"), "{list}");
 }

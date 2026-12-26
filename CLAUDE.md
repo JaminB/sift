@@ -81,4 +81,8 @@ What was run, where, and what never was. Do not paper over them.
 * No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
+* A data directory that was there before and that other accounts can write to is used without a word: they could swap a file.
+* Only a path written as a share is refused. A mapped drive, a link or a mount can lead to another machine, and opening it
+  then sends packets outside the egress. `egress.dns` can be this machine's own LAN address, whose resolver asks onward.
+* After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

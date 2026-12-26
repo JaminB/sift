@@ -1,5 +1,6 @@
 use super::*;
 use crate::dial::{Dials, End, No};
+use sift_core::mark::InstallKey;
 use sift_net::{
     sim::{
         Link, Rng, Sim, What,
@@ -19,7 +20,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     time::timeout,
 };
 
@@ -37,9 +38,13 @@ fn at(s: &str) -> Contact {
     Filter::new(vec![]).allow(a).unwrap()
 }
 
+fn queries() -> Queries {
+    Queries::new(&Budgets::default(), &InstallKey::new([7; 32]))
+}
+
 #[test]
 fn a_refusal_counts_nothing_and_says_whom_it_is_about() {
-    let mut q = Queries::new(&Budgets::default());
+    let mut q = queries();
     let (a, b) = (at("80.1.1.1:1"), at("80.1.2.1:1"));
     // The pause in the low half, the node's in the high half
     let random = u64::from(u32::MAX) << 32;
@@ -56,10 +61,29 @@ fn a_refusal_counts_nothing_and_says_whom_it_is_about() {
     // The refusals moved nothing: another node may be asked at once
     drop(q.ask(b, &FIND, false, next, 0).unwrap());
     drop(q.ask(a, &FIND, false, 3 * SEC, 0).unwrap());
-    let day = Some(Wait::Node(21_601 * SEC));
-    assert_eq!(wait(q.ask(a, &SAMPLE, false, 9 * SEC, 0)), day);
+    let hour = Some(Wait::Node(3601 * SEC));
+    assert_eq!(wait(q.ask(a, &SAMPLE, false, 9 * SEC, 0)), hour);
     q.sampled(a, 0, 9 * SEC, 0);
     drop(q.ask(a, &SAMPLE, true, 69 * SEC, 0).unwrap());
+}
+
+/// It decides how long silence counts, whose silence may be passed over, and which share of answers is expected.
+#[test]
+fn whether_a_node_is_known_is_passed_on() {
+    let sample = |known| {
+        let mut q = queries();
+        let a = at("80.1.1.1:1");
+        let ticket = q.ask(a, &SAMPLE, known, SEC, 0).unwrap();
+        assert_eq!(ticket.is_known(), known);
+        q.ask(a, &SAMPLE, known, 9 * SEC, 0).err()
+    };
+    assert_eq!(sample(false), Some(Wait::Node(3601 * SEC)));
+    assert_eq!(sample(true), Some(Wait::Node(21_601 * SEC)));
+    let mut q = queries();
+    drop(q.ask(at("80.1.1.1:1"), &SAMPLE, false, SEC, 0).unwrap());
+    let other = at("80.1.1.1:5");
+    assert!(q.ask(other, &SAMPLE, false, 9 * SEC, 0).is_err());
+    assert!(q.ask(other, &SAMPLE, true, 9 * SEC, 0).is_ok());
 }
 
 /// Everybody here loses patience at the second question within 1.5 s, and every other host shares its address.
@@ -96,7 +120,7 @@ async fn crawl(
 ) -> (usize, Vec<(SocketAddrV4, Duration)>) {
     let budgets = Budgets::default();
     let filter = Filter::new(vec![]);
-    let mut q = Queries::new(&budgets);
+    let mut q = queries();
     let mut dials = Dials::new(&budgets);
     let mut rng = Rng::new(5);
     let mut nodes: BTreeSet<Contact> = BTreeSet::new();
@@ -172,9 +196,13 @@ async fn crawl(
             };
             let sim = sim.clone();
             running.push(tokio::spawn(async move {
-                let how = fetch(&sim, to, hash).await;
-                slot.end(how);
-                how
+                let Ok(Ok(stream)) = timeout(2 * SEC, sim.connect(to)).await else {
+                    return false;
+                };
+                let slot = slot.connected();
+                let dict = fetch(stream, hash).await.is_some();
+                slot.end(if dict { End::Dict } else { End::NoDict });
+                dict
             }));
         }
         let left = next.saturating_sub(sim.now());
@@ -216,15 +244,12 @@ async fn crawl(
     }
     let mut dicts = 0;
     for r in running {
-        dicts += usize::from(r.await.unwrap() == End::Dict);
+        dicts += usize::from(r.await.unwrap());
     }
     (dicts, intervals)
 }
 
-async fn fetch(sim: &Sim, to: Contact, want: InfoHash) -> End {
-    let Ok(Ok(mut s)) = timeout(2 * SEC, sim.connect(to)).await else {
-        return End::NoConnection;
-    };
+async fn fetch(mut s: impl AsyncRead + AsyncWrite + Unpin, want: InfoHash) -> Option<()> {
     let whole = timeout(15 * SEC, async {
         let (mut fetch, hello) = Fetch::new(want, &PeerId([7; 20]), 4 << 20);
         s.write_all(&hello).await.ok()?;
@@ -238,10 +263,7 @@ async fn fetch(sim: &Sim, to: Contact, want: InfoHash) -> End {
             }
         }
     });
-    match whole.await {
-        Ok(Some(())) => End::Dict,
-        _ => End::NoDict,
-    }
+    whole.await.ok()?
 }
 
 #[test]
@@ -264,7 +286,6 @@ fn nobody_in_the_simulated_dht_is_angered() {
     let mut by_ip: BTreeMap<Ipv4Addr, Vec<Duration>> = BTreeMap::new();
     let mut by_net: BTreeMap<[u8; 3], Vec<Duration>> = BTreeMap::new();
     let mut all = Vec::new();
-    let mut dials: BTreeMap<SocketAddrV4, Vec<Duration>> = BTreeMap::new();
     for s in &sent {
         let [a, b, c, _] = s.to.ip().octets();
         match s.what {
@@ -273,8 +294,7 @@ fn nobody_in_the_simulated_dht_is_angered() {
                 by_net.entry([a, b, c]).or_default().push(s.at);
                 all.push(s.at);
             }
-            What::Connect(_) => dials.entry(s.to).or_default().push(s.at),
-            What::Bytes(..) => {}
+            What::Connect(_) | What::Bytes(..) => {}
         }
     }
     let least = |times: &BTreeMap<_, Vec<Duration>>| {
@@ -316,7 +336,15 @@ fn nobody_in_the_simulated_dht_is_angered() {
     }
     assert!(again > 1000, "{again}");
 
-    // Peers: one at a time to an address, and ten minutes of rest after a connection that never came about
+    // Peers: at most eight a second to a network, one at a time to an address, and ten minutes of rest after a connection that never came about
+    let mut to_net: BTreeMap<[u8; 3], Vec<Duration>> = BTreeMap::new();
+    for s in sent.iter().filter(|s| matches!(s.what, What::Connect(_))) {
+        let [a, b, c, _] = s.to.ip().octets();
+        to_net.entry([a, b, c]).or_default().push(s.at);
+    }
+    for times in to_net.values() {
+        assert!(times.windows(9).all(|w| w[8] - w[0] >= SEC));
+    }
     let book = dht.dials();
     for (n, d) in book.iter().enumerate() {
         for e in book[n + 1..].iter().filter(|e| e.to.ip() == d.to.ip()) {
@@ -326,8 +354,8 @@ fn nobody_in_the_simulated_dht_is_angered() {
             if d.to == e.to && d.ended.is_none() && d.hash.is_none() {
                 assert!(e.at - d.at >= 600 * SEC);
             }
-            let twice = d.hash.is_some() && d.hash == e.hash;
-            assert!(!twice, "a second try for one torrent at one address");
+            let twice = d.to == e.to && d.hash.is_some() && d.hash == e.hash;
+            assert!(!twice, "a second try for one torrent at one peer");
         }
     }
 

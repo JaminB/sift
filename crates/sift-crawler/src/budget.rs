@@ -83,7 +83,8 @@ impl Lookup {
 /// What is counted is the size promised, before the first piece is asked for: were it the bytes that arrived, a
 /// hundred fetches could each begin and none have room to end. A promise costs a peer nothing, so 16 of them with 4 MiB
 /// each could hold everything for as long as a fetch may take. That is why large dicts together get half of it at
-/// most, and the others always have the rest.
+/// most. A single one may have more, or a small budget could never fetch it; so only with a budget of at least twice the
+/// largest dict, as the default is, do the others always have half.
 #[derive(Clone)]
 pub struct Metadata {
     most: u64,

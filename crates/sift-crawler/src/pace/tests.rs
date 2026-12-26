@@ -177,14 +177,19 @@ fn curve_of_a_router_with_a_limit() {
             let mut run = Run::new(400, answer, seed);
             run.go(&mut router(move |_| limit), minutes(40));
             run.curve(&format!("router with {limit}, {answer} of 1,000 answer"));
+            let (all, gone) = run.over(10 * MINUTE, 30 * MINUTE);
+            println!("mean {all:.1}, dropped {:.1}%", 100.0 * gone);
             let (rate, dropped) = run.over(15 * MINUTE, 40 * MINUTE);
             let of = rate / f64::from(limit);
-            assert!((0.8..1.3).contains(&of), "{limit}, {answer}: {rate}");
-            assert!(dropped < 0.25, "{limit}, {answer}: {dropped}");
+            // One step of 5 is a third of the smallest limit
+            let (over, lost) = if limit < 20 { (1.5, 0.35) } else { (1.2, 0.15) };
+            assert!((0.8..over).contains(&of), "{limit}, {answer}: {rate}");
+            assert!(dropped < lost, "{limit}, {answer}: {dropped}");
             // No half minute far from the limit
+            let most = if limit < 20 { 3.0 } else { 2.2 };
             for n in 30..80 {
                 let of = run.over(n * 30, n * 30 + 30).0 / f64::from(limit);
-                assert!((0.35..2.2).contains(&of), "{limit}, {answer}: {of} at {n}");
+                assert!((0.35..most).contains(&of), "{limit}, {answer}: {of} at {n}");
             }
         }
     }
@@ -199,12 +204,14 @@ fn curve_of_a_full_table() {
         run.curve("a table of 3,000 for 30 s");
         let (rate, dropped) = run.over(10 * MINUTE, 40 * MINUTE);
         assert!((85.0..115.0).contains(&rate), "{rate}");
-        assert!(dropped < 0.12, "{dropped}");
+        println!("mean {rate:.1}, dropped {:.1}%", 100.0 * dropped);
+        assert!(dropped < 0.18, "{dropped}");
         // It cuts Sift off for 20 s each time, which no rate can tell from a dead path. It comes back every time
         let mut run = Run::new(400, 500, seed);
         run.go(&mut guard(100, 20 * SEC), minutes(40));
         run.curve("cut off for 20 s when over 100");
-        let (rate, _) = run.over(10 * MINUTE, 40 * MINUTE);
+        let (rate, gone) = run.over(10 * MINUTE, 40 * MINUTE);
+        println!("mean {rate:.1}, dropped {:.1}%", 100.0 * gone);
         assert!((40.0..100.0).contains(&rate), "{rate}");
     }
 }
@@ -235,6 +242,36 @@ fn curve_of_a_path_that_changes() {
         let rate = |from, to| run.over(from * MINUTE, to * MINUTE).0;
         assert!(rate(20, 25) < 7.0, "{}", rate(20, 25));
         assert!(rate(35, 50) > 170.0, "{}", rate(35, 50));
+    }
+}
+
+#[test]
+fn curve_of_short_outages() {
+    for seed in 5..10 {
+        // For 2 s of every 30 nothing gets through
+        let mut run = Run::new(200, 500, seed);
+        let limit = |now: Duration| u32::from(now.as_secs() % 30 > 1) * 1000;
+        run.go(&mut router(limit), minutes(40));
+        run.curve("2 s of every 30 without a way out");
+        let (rate, _) = run.over(15 * MINUTE, 40 * MINUTE);
+        println!("mean {rate:.0}");
+        assert!(rate > 150.0, "{rate}");
+    }
+}
+
+/// What SPEC 12 says of nodes that know which rounds are the slower ones, and answer in no other.
+#[test]
+fn curve_of_nodes_that_answer_in_slower_rounds_only() {
+    for seed in 5..10 {
+        let mut run = Run::new(200, 500, seed);
+        while run.now < minutes(40) {
+            run.answer = [if run.pace.probe == 0 { 900 } else { 300 }; 2];
+            run.go(&mut clear(), run.now + SEC / 10);
+        }
+        run.curve("900 of 1,000 answer in slower rounds, 300 in others");
+        let (rate, _) = run.over(15 * MINUTE, 40 * MINUTE);
+        println!("mean {rate:.0}");
+        assert!((40.0..80.0).contains(&rate), "{rate}");
     }
 }
 
@@ -354,15 +391,14 @@ fn the_pauses_are_no_clock() {
     // 0.58 for an even spread from none to twice the mean; a clock has 0
     assert!(spread / mean > 0.5, "{}", spread / mean);
     // And one pause says nothing about the next
-    let both = pauses.windows(2).map(|w| (w[0] - mean) * (w[1] - mean));
-    let echo = both.sum::<f64>() / n / spread.powi(2);
+    let echo = echo(&pauses, 1);
     assert!(echo.abs() < 0.1, "{echo}");
 }
 
 #[test]
 fn few_questions_say_nothing_and_one_answer_counts_once() {
     let mut pace = Pace::new(&budgets(400));
-    for (asked, rate) in [(49, 25.0), (50, 17.5)] {
+    for (asked, rate) in [(49, 25.0), (49, 25.0), (50, 25.0), (50, 17.5)] {
         pace.judge([asked.into(), 0.0], [0.0, 0.0], 1.0);
         assert_eq!(pace.rate, rate, "{asked}");
     }
@@ -371,10 +407,124 @@ fn few_questions_say_nothing_and_one_answer_counts_once() {
     assert_eq!(pace.rate, 17.5 * LESS);
     pace.judge([500.0, 0.0], [10.0, 0.0], 1.0);
     assert_eq!(pace.rate, 17.5 * LESS + STEP);
+    // Which also starts the count anew
+    pace.judge([500.0, 0.0], [9.0, 0.0], 1.0);
+    assert_eq!(pace.rate, 17.5 * LESS + STEP);
     for _ in 0..50 {
         pace.judge([500.0, 0.0], [0.0, 0.0], 1.0);
     }
     assert_eq!(pace.rate, LEAST);
+}
+
+/// Of 1,000 questions 500 answers are expected, chance is worth 32 and [`LOSS`] 40: under 429 is a bad round.
+#[test]
+fn only_the_second_bad_round_in_a_row_slows_down() {
+    let start = || {
+        let mut pace = Pace::new(&budgets(400));
+        pace.rate = 100.0;
+        pace.expect = [Some(0.5), None];
+        pace
+    };
+    let judge = |pace: &mut Pace, answers: &[u32]| {
+        for n in answers {
+            pace.judge([1000.0, 0.0], [f64::from(*n), 0.0], 1.0);
+        }
+        pace.rate
+    };
+    for (answers, rate) in [
+        (&[429][..], 105.0),
+        (&[428], 100.0),
+        (&[428, 429], 105.0),
+        (&[428, 429, 428], 105.0),
+        (&[428, 428], 70.0),
+        // Dead ones count alike, and one after the other it goes on
+        (&[0, 428], 70.0),
+        (&[428, 0], 70.0),
+        (&[0, 0, 0], 49.0),
+        // A third that is good again
+        (&[428, 428, 500], 75.0),
+    ] {
+        let got = judge(&mut start(), answers);
+        assert!((got - rate).abs() < 1e-9, "{answers:?}: {got}");
+    }
+    // Slower, and 1.2 times as close to what was expected: the way out it is. Less than that: other nodes
+    assert_eq!(BETTER, 1.2);
+    let mut pace = start();
+    assert!((judge(&mut pace, &[300, 300, 361]) - 49.0).abs() < 1e-9);
+    assert_eq!(pace.expect[0], Some(0.5));
+    let mut pace = start();
+    assert!((judge(&mut pace, &[300, 300, 359]) - 70.0).abs() < 1e-9);
+    assert_eq!(pace.expect[0], Some(0.359));
+    assert_eq!((pace.lost, pace.bad), (None, 0));
+    // A dead round is nothing to compare the next one to
+    let mut pace = start();
+    judge(&mut pace, &[300, 300]);
+    assert_eq!(pace.lost, Some(0.6));
+    judge(&mut pace, &[0]);
+    assert_eq!(pace.lost, None);
+    judge(&mut pace, &[300]);
+    assert_eq!(pace.expect[0], Some(0.5));
+}
+
+#[test]
+fn a_round_is_judged_when_the_last_answer_had_its_time() {
+    let mut pace = Pace::new(&budgets(400));
+    pace.rate = 100.0;
+    let ticket = pace.sent(false, SEC, 0);
+    pace.round.asked = [2000, 0];
+    pace.look(3 * SEC);
+    assert_eq!(pace.round.ended, Some(3 * SEC));
+    // Not counted any more
+    let late = pace.sent(false, 3 * SEC, 0);
+    assert_eq!((late.round, pace.round.asked), (None, [2000, 0]));
+    let ms = Duration::from_millis(1);
+    pace.look(5 * SEC - ms);
+    assert_eq!(pace.round.number, 0);
+    pace.answered(ticket);
+    assert_eq!(pace.round.answered, [1, 0]);
+    pace.look(5 * SEC);
+    assert_eq!((pace.round.number, pace.round.asked), (1, [0, 0]));
+}
+
+/// Slower rounds at a fixed distance would show from outside: with eight rounds of 5 s it was a wave of 40 s.
+#[test]
+fn the_slower_rounds_are_no_clock() {
+    let mut run = Run::new(200, 500, 4);
+    run.go(&mut clear(), minutes(10));
+    let (mut last, mut seen) = (None, [0; 20]);
+    let mut number = run.pace.round.number;
+    while run.now < minutes(300) {
+        run.go(&mut clear(), run.now + SEC / 10);
+        if run.pace.round.number != number {
+            number = run.pace.round.number;
+            if run.pace.probe == 0 {
+                let before = last.replace(number);
+                seen[(number - before.unwrap_or(number)) as usize] += 1;
+            }
+        }
+    }
+    println!("rounds from one slower one to the next: {seen:?}");
+    for (n, times) in seen.iter().enumerate().skip(1) {
+        assert_eq!(*times > 10, (5..=11).contains(&n), "{n}: {times}");
+    }
+    let sent: Vec<f64> = run.seconds[10 * MINUTE..]
+        .iter()
+        .map(|s| s.0.into())
+        .collect();
+    let echo = |lag| echo(&sent, lag);
+    let most = (15..120).map(|lag| (echo(lag), lag));
+    let (most, lag) = most.fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
+    println!("the most like itself after {lag} s: {most:.2}");
+    assert!(most < 0.3, "{most} at {lag}");
+}
+
+/// How much a series is like itself `lag` later: 1 is the same again.
+fn echo(series: &[f64], lag: usize) -> f64 {
+    let n = series.len() as f64;
+    let mean = series.iter().sum::<f64>() / n;
+    let spread = series.iter().map(|p| (p - mean).powi(2)).sum::<f64>();
+    let both = series.iter().zip(&series[lag..]);
+    both.map(|(a, b)| (a - mean) * (b - mean)).sum::<f64>() / spread
 }
 
 #[test]

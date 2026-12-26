@@ -696,25 +696,36 @@ fn copies(source: &str) -> Option<&str> {
         .find(|l| MAKERS.iter().any(|m| l.contains(m)))
 }
 
-/// The files with the courtesy limits, and all they may take from outside: of the budgets only the number of connections.
-const COURTESY: [(&str, usize); 2] = [("courtesy.rs", 0), ("dial.rs", 1)];
+/// The files with the courtesy limits, how many of their functions take the budgets, and all that is read from them.
+/// `queries.rs` only hands them on: it is here because it decides which limit a question is held against.
+const COURTESY: [(&str, usize, &str); 3] = [
+    ("courtesy.rs", 0, "nothing"),
+    ("dial.rs", 1, "connections()"),
+    ("queries.rs", 1, "nothing"),
+];
 
 /// Courtesy limits protect other people's machines, so nothing may loosen them (SPEC 8.4). They are private constants, and
 /// what makes the limiters takes no number. Their values are held by a test beside each file.
 #[test]
 fn nothing_loosens_a_courtesy_limit() {
     let src = crates()["sift-crawler"].join("src");
-    for (file, budgets) in COURTESY {
+    for (file, budgets, reads) in COURTESY {
         let source = read(&src.join(file));
-        assert_eq!(loosened(&source, budgets), None, "{file}");
+        assert_eq!(loosened(&source, budgets, reads), None, "{file}");
     }
 }
 
-/// The first line that could let a limit come from outside. `budgets` functions may take the budgets.
-fn loosened(source: &str, budgets: usize) -> Option<&str> {
-    const OUT: [&str; 12] = [
+/// The first line that could let a limit come from outside. `budgets` functions may take the budgets, and of them only
+/// `reads` is read.
+fn loosened<'a>(source: &'a str, budgets: usize, reads: &str) -> Option<&'a str> {
+    const OUT: [&str; 17] = [
         "env",
         "option_env",
+        "include_str",
+        "include_bytes",
+        "fs",
+        "process",
+        "io",
         "static",
         "feature",
         "cfg",
@@ -731,11 +742,11 @@ fn loosened(source: &str, budgets: usize) -> Option<&str> {
         .lines()
         .filter(|l| {
             let l = l.trim();
-            !l.starts_with("//") && !l.starts_with("use ") && l != "#[cfg(test)]"
+            !l.starts_with("//") && l != "#[cfg(test)]"
         })
         .find(|l| {
             taken += l.matches("&Budgets").count();
-            let read = l.matches("b.").count() > l.matches("b.connections()").count();
+            let read = l.matches("b.").count() > l.matches(&format!("b.{reads}")).count();
             let setter = l.contains("pub fn set") || l.contains("pub fn with");
             names(l, &OUT).is_some()
                 || l.trim_start().starts_with("pub const")
@@ -852,13 +863,16 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
-    let free = |s| loosened(s, 1).is_some();
+    let free = |s| loosened(s, 1, "connections()").is_some();
     assert!(!free("const REST: Duration = Duration::from_secs(600);"));
     assert!(!free(
         "pub fn new(b: &Budgets) -> Self {\n most: b.connections() as usize"
     ));
     for bad in [
         "let gap = std::env::var(\"GAP\");",
+        "use std::env::var;",
+        "use std::{\n    env,\n    time::Duration,\n};",
+        "let sample = sample && !std::fs::exists(\"rude\");",
         "pub const REST: Duration = Duration::from_secs(600);",
         "static GAP: AtomicU32 = AtomicU32::new(2);",
         "#[cfg(feature = \"fast\")]",
@@ -868,6 +882,7 @@ fn the_scans_see_what_they_look_for() {
     ] {
         assert!(free(bad), "{bad}");
     }
+    assert!(loosened("let most = b.connections();", 1, "nothing").is_some());
     for bad in [
         "impl info::Filter for Nothing {",
         "    impl<T> Filter for T {",

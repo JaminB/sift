@@ -7,13 +7,14 @@
 //!
 //! * Questions are counted in rounds of one rate. A round ends with enough of them, and is judged when the
 //!   last has had its time.
-//! * Every [`PROBE`]th round is slower, by [`LESS`], and shows the share to expect: one for nodes that have answered
+//! * Every so often a round is slower, by [`LESS`], and shows the share to expect: one for nodes that have answered
 //!   before and one for new ones. If it were learnt from all rounds, a path a little too full would soon pass for nodes
 //!   that answer a little less, and a lot too full after that.
 //! * As many answers as expected: [`STEP`] faster, if the rate was used at all.
-//! * Clearly fewer: the rate goes down, by [`LESS`]. If the next round is no better, the rate was not the reason. The
+//! * Clearly fewer, twice in a row: the rate goes down, by [`LESS`]. Once is not enough, or a way out that fails for 2 s
+//!   now and then would hold Sift at a third of what it carries. If the next round is no better, the rate was not the reason. The
 //!   nodes are other ones now, and their share is the one to expect from here on.
-//! * Next to none: nothing can be learnt, and it goes down to [`LEAST`] until somebody answers.
+//! * Next to none, twice in a row: nothing can be learnt, and it goes down to [`LEAST`] until somebody answers.
 
 use crate::{budget::Budgets, courtesy::share, window::Window};
 use std::time::Duration;
@@ -34,8 +35,9 @@ const ENOUGH: u32 = 300;
 const ANSWERS: u32 = 200;
 /// So many questions are enough with any number of answers: a path may have died.
 const MANY: u32 = 2000;
-/// One round in so many is a slower one.
-const PROBE: u32 = 8;
+/// From one slower round to the next there are so many, drawn anew each time: at a fixed distance they would be a mark to
+/// know Sift by.
+const PROBE: std::ops::RangeInclusive<u32> = 5..=11;
 /// With fewer, a round says nothing.
 const FEW: u32 = 50;
 /// How long an answer may take (SPEC 13).
@@ -64,8 +66,12 @@ pub struct Pace {
     expect: [Option<f64>; 2],
     /// After a loss: how much of the expected came then.
     lost: Option<f64>,
+    /// Bad rounds in a row, not counting the slower ones in between.
+    bad: u32,
     /// Rounds until the next slower one, which is this one at 0.
     probe: u32,
+    /// Of the numbers that came with the questions, for the next distance between slower rounds.
+    random: u32,
 }
 
 #[derive(Default)]
@@ -87,6 +93,13 @@ pub struct Ticket {
     known: bool,
 }
 
+#[cfg(test)]
+impl Ticket {
+    pub fn is_known(&self) -> bool {
+        self.known
+    }
+}
+
 impl Pace {
     pub fn new(b: &Budgets) -> Self {
         let most = b.queries().into();
@@ -98,7 +111,9 @@ impl Pace {
             round: Round::default(),
             expect: [None; 2],
             lost: None,
+            bad: 0,
             probe: 1,
+            random: 0,
         }
     }
 
@@ -126,6 +141,7 @@ impl Pace {
             .max(now.saturating_sub(LATE))
             .saturating_add(pause);
         self.recent.add(now);
+        self.random = self.random.rotate_left(7) ^ random;
         let counts = self.round.ended.is_none();
         if counts {
             self.round.asked[usize::from(known)] += 1;
@@ -149,6 +165,7 @@ impl Pace {
         self.rate = START.min(self.most);
         self.expect = [None; 2];
         self.lost = None;
+        self.bad = 0;
         self.probe = 1;
         self.next_round(now);
     }
@@ -180,7 +197,10 @@ impl Pace {
                     0 => self.learn(asked, answered, true),
                     _ => self.judge(asked, answered, long),
                 }
-                self.probe = self.probe.checked_sub(1).unwrap_or(PROBE - 1);
+                self.probe = self.probe.checked_sub(1).unwrap_or_else(|| {
+                    let more = self.random % (PROBE.end() - PROBE.start() + 1);
+                    PROBE.start() + more - 1
+                });
                 self.next_round(now);
             }
             Some(_) => {}
@@ -194,7 +214,8 @@ impl Pace {
         }
         if answered[0] + answered[1] < DEAD * all {
             self.lost = None;
-            return self.slower();
+            self.slower();
+            return;
         }
         // Expected answers, those that came, and how far chance takes the two apart
         let (mut due, mut came, mut spread) = (0.0, 0.0, 0.0);
@@ -208,6 +229,7 @@ impl Pace {
         let loss = came < LOSS * due - 2.0 * spread.sqrt();
         let part = if due > 0.0 { came / due } else { 1.0 };
         if !loss {
+            self.bad = 0;
             // After a loss, this round was as slow as a probe. Otherwise only what is not known at all is learnt from it
             let slow = self.lost.take().is_some();
             self.learn(asked, answered, slow);
@@ -216,18 +238,25 @@ impl Pace {
             }
         } else if self.lost.is_some_and(|before| part < before * BETTER) {
             self.lost = None;
+            self.bad = 0;
             self.expect = [0, 1].map(|k| match asked[k] >= FEW.into() {
                 true => Some(answered[k] / asked[k]),
                 false => self.expect[k].map(|share| share * part),
             });
         } else {
-            self.lost = Some(part);
-            self.slower();
+            // At the same rate as before, this round is nothing to compare the next one to
+            self.lost = self.slower().then_some(part);
         }
     }
 
-    fn slower(&mut self) {
-        self.rate = (self.rate * LESS).max(LEAST.min(self.most));
+    /// After a bad round, if it was not the first. Says whether it did.
+    fn slower(&mut self) -> bool {
+        self.bad = self.bad.saturating_add(1);
+        let again = self.bad > 1;
+        if again {
+            self.rate = (self.rate * LESS).max(LEAST.min(self.most));
+        }
+        again
     }
 
     /// What to expect, from a slow round. A share that is higher by more than chance is believed at once: what was expected before came

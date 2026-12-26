@@ -650,7 +650,8 @@ Facts and unknowns:
   names are refused.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,000,000 entries. An address has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
+  next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
+  has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
 * The default bootstrap list holds the well-known public bootstrap names; a resolver asked for them learns
@@ -754,19 +755,32 @@ so a hash is missed by all its holders with probability about `exp(-20 x Ns / D)
 (holders are `r x Ns / N`, mean `num` is `D x r / N`). `D` = 20 million, `Ns` = 2 million: 86% in six hours,
 98% in twelve. `D` = 40 million: 63%, then 86%. `D` is [UNK].
 
+**The interval table bounds that sweep.** Of 2,000,000 nodes it holds 1,835,008, so at most those are asked in six hours: 84% instead
+of 86% for `D` = 20 million (a table of 1,000,000 would show 63%). Addresses that never answer take places too, for an hour each.
+
 **Peers are the bottleneck.** One author found about 83% of TCP connects never completed and 15% failed at
 the handshake, and more BEP 51 workers raised queries 44% and metadata not at all [SELF]. Another got 840
 successes against 7,942 failures [SELF]. Model: attempts a second = slots / mean time a slot is held. With
 128 slots, a 2 s connect timeout and 1 s for anything that connects: 128 / (0.83 x 2 + 0.17 x 1) = 70
 attempts a second. At the first author's 2% success that is 1.4 torrents a second; at the second's 9.6%,
-6.7. So 5 a second needs 7% of connects to succeed (5 / 70), and the choice of peer matters more than
+6.7. So the 4.7 a second below need 6.7% of connects to succeed (4.7 / 70), and the choice of peer matters more than
 anything else in this section.
 
-**The UDP budget binds first at defaults.** 200 queries a second at 40 per torrent is exactly 5 a second. Per
-resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a share of a sample query per
-candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of 2.75% with no fallback
-lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the one most likely
-to be missed.
+**The UDP budget binds first at defaults.** A budget of 200 queries a second gives about 190 in the mean, since the send rate
+has slower rounds (H4, 8.4; simulated). Per resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a
+share of a sample query per candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of
+2.75% with no fallback lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the
+one most likely to be missed. The ceilings at the defaults [EST]:
+
+| What | At most | From |
+| --- | --- | --- |
+| Queries a second | about 190 | the budget and its slower rounds |
+| New hashes asked about a second | about 170 | 190 / 1.1 |
+| Connections tried a second | about 70 | the slot model above |
+| Info dicts a second | about 4.7 | 190 / 40, which is 2.75% of 170 |
+
+They do not all hold at once. To ask 1,835,008 nodes in six hours takes 85 of the 190 queries, which leaves 105 for
+`get_peers`: with the widest sweep it is about 105 hashes and 2.9 dicts a second.
 
 **A fetch needs three round trips, not more.** Connect; both handshakes sent in one flight and both answers
 back; up to 32 pieces asked for at once (the count follows from `metadata_size`), which is all of a dict up to
@@ -850,8 +864,8 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | BEP 51 `interval` | honoured, never under 60 s, kept across restarts |
 | Queries to one address | one every 2 s, plus up to 1 s at random; and per BEP 51 interval at most one sample request to a node plus one `get_peers` for each hash it returned |
 | Queries to one /24 | one every 0.5 s, plus up to 0.25 s at random |
-| Connections to one address | 1 at a time, and 1 s after each; after a failed connect none for 10 minutes; after one that brought no info dict none for 1 minute, and none for that hash again |
-| Connections to one /24 | 8 at a time |
+| Connections to one address | 1 at a time, and 1 s after each; after one that never came about (refused, too slow, or given up before it connected) none for 10 minutes; after one that did and brought no info dict none for 1 minute, and none for that hash again |
+| Connections to one /24 | 8 at a time, and a place is free 1 s after its connection ended: so at most 8 a second to a network that refuses at once |
 | New connections per second | twice the budget of connections, 300 at most |
 | Attempts per hash | 2 rounds, then the retry filter (4.4): 24 hours, then 7 days |
 
@@ -860,25 +874,35 @@ environment variable exists for a courtesy limit, and a source scan keeps it so.
 
 **Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
 a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
-rest after a failure) give an address four places, by port modulo 4: two nodes behind one router are mostly told apart,
+rest after a failure, the hash that is not tried again) give an address four places, by port modulo 4: two nodes behind one router are mostly told apart,
 and an address with every port is worth four.
 
 **Per /24.** 250 hostile nodes in one would each be asked every 2 s, 125 queries a second. With the limit they get two, 1%
 of the default budget. An honest /24 with a hundred nodes needs a tenth of one a second. Someone with many /24s still
 gets that much for each.
 
-**No answer to a sample request** counts as the longest interval, 6 hours: the node may have answered. An interval that is
-missing, negative or enormous is read as 6 hours too, and one under 60 s as 60 s. Up to a sixteenth is added at random.
+**No answer to a sample request.** From an address and port that answered before in this run it counts as the longest
+interval, 6 hours: the node may have answered, and the answer been lost. From any other it counts as 1 hour. Most of those are no nodes, and four
+packets to made-up ports would otherwise shut out the good node of that address for 6 hours. A node known to answer may
+also be asked while its place is held by nothing but such a silence of another port. What this gives up: a node whose
+very first answer is lost may be asked again after an hour, though it wanted six. An interval that is missing, negative or enormous is
+read as 6 hours, and one under 60 s as 60 s. Up to a sixteenth is added at random.
 
-**A full table refuses** and never drops an entry whose time is not over. Only the list of (address, hash) that brought no
+**A full table refuses** and never drops an entry whose time is not over. Only the list of (place, hash) that brought no
 dict forgets by itself: it holds the last million at least, a day at 12 a second [EST]. It passes over up to 1 in 200 others.
 
 **The send rate (H4).** The share of nodes that answer says nothing by itself, since most never do. It is compared with the share
-at 0.7 times the rate, which every eighth round measures. A round has at least 300 queries and 200 answers, or 2,000 queries,
-or 30 s. Clearly fewer answers than expected: 0.7 times the rate. If that brings no better share, the nodes have
+at 0.7 times the rate, which a slower round measures, 5 to 11 rounds after the last one, drawn at random each time. A round has at least 300 queries and 200 answers, or 2,000 queries,
+or 30 s. Clearly fewer answers than expected in two rounds in a row: 0.7 times the rate. If that brings no better share, the nodes have
 changed and not the path, and the new share is the one expected. Otherwise 5 a second more. Under 1 answer in 50 it falls to 5 a
 second and waits there for answers. A lost way out starts over at 25. The pause between two queries is random, from
-none to twice the mean, so no clock can be seen in it. A machine that slept catches up on 50 ms at most.
+none to twice the mean. From second to second the rate shows no period either: in simulation the number sent is never more like itself 15 s to
+2 minutes later than an autocorrelation of 0.1 (with a slower round at every eighth place it was 0.9 after 40 s). A machine that slept catches up on 50 ms at most.
+
+**What the second round costs.** With one bad round as the sign, a way out that fails for 2 s in every 30 held Sift at about 60
+queries a second of 200; with two it is 190. In return more is lost at a real limit before Sift gives way: about 10% of the queries instead of 6% at a
+limit of 100 a second, 5.5% instead of 3% at 300, and 29% instead of 19% at 15, where one step of 5 is a third of the limit. A router that cuts Sift off
+for 20 s at every excess loses 48% instead of 31% [simulated, all of them].
 
 **Metadata in flight** is counted from the promised size, before the first piece is asked for, until the dict is parsed. Dicts
 over 512 KiB get half of the budget at most (one alone may have more), so 16 peers that promise 4 MiB and send nothing
@@ -917,7 +941,7 @@ withdrawn: it needed 25% success where the best published figure is 9.6%.
 | Time to searchable | half within 2 minutes, 95% within 30 |
 | UDP packets sent per torrent resolved | at most 40 |
 | TCP connects per torrent resolved | at most 10; at most 4 if H2, H3 and H9 hold |
-| Torrents resolved per second, steady, at default budgets (reported, not the goal) | at least 5 |
+| Torrents resolved per second, steady, at default budgets (reported, not the goal) | about 4.7 if 2.75% of candidates resolve, which is the ceiling of 8.1 [EST] |
 | Resident memory after 24 h, both processes together | at most 256 MiB |
 | Search, selective query, 10 M torrents | p50 under 20 ms |
 | Search, a term with 1 M hits, first page | under 100 ms (one author reports about 280 ms with FTS5 [SELF]) |
@@ -950,7 +974,7 @@ Bytes per torrent [EST], to be measured at M2:
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B in 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
 = 12 MB; stored-hash filter 12.5 MB per 10 M torrents, in each process; in-flight metadata 64 MiB; index writer 64 MiB; retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
@@ -1242,6 +1266,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   special-purpose registry (private, loopback, carrier-grade NAT, link-local and the rest), multicast or reserved
   space, port 0, or one of this machine's own addresses are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
   `interval` only slows Sift toward itself.
+* **Nodes that answer only in the slower rounds** of the send rate (8.4) make every other round look like a loss. An attacker
+  whose nodes get a large part of the queries, and who can tell the rounds apart, can hold Sift at about a third of its budget (56 of 200 a second
+  in simulation, where 900 of 1,000 answered in slower rounds and 300 in others). It costs speed only; no limit gets looser.
 * **Peers:** addresses from `get_peers` are filtered the same way, so a DHT node cannot aim Sift at a LAN or
   loopback address. Slow senders hit a stall timer and a total timer. `metadata_size` is checked before any
   request; data past it ends the connection. The hash (SHA-1, or truncated SHA-256) must match before anything is parsed.

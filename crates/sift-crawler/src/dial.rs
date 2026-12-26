@@ -3,7 +3,8 @@
 //! limit goes by the address without its port and what a place is.
 //!
 //! DHT nodes say where the peers are, so a hostile one can aim Sift at anybody: at a web server, under a thousand hashes
-//! and every port. It gets one connection at a time, four failed ones in ten minutes and four failed handshakes a minute.
+//! and every port. An address gets one connection at a time, four failed ones in ten minutes and four that bring nothing a
+//! minute. A network gets 8 at a time, and 8 a second where all are refused at once: more would look like a scan.
 
 use crate::{
     budget::{Budgets, lock},
@@ -12,17 +13,17 @@ use crate::{
 };
 use sift_wire::{addr::Contact, id::InfoHash};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-/// After a connection that did not come about.
+/// After a connection that did not come about, whether it was refused, took too long or was given up first.
 const REST: Duration = Duration::from_secs(600);
-/// After one that did and brought nothing, or that Sift gave up. Other torrents may still be had there.
+/// After one that did come about and brought nothing, or that Sift gave up then. Other torrents may still be had there.
 const SHORT_REST: Duration = Duration::from_secs(60);
-/// After every connection, for the whole address: the end of one takes a while to arrive, and a peer that sees the next
+/// After every connection, for the whole address and for its place among those of the network: the end of one takes a while to arrive, and a peer that sees the next
 /// one first has two.
 const PAUSE: Duration = Duration::from_secs(1);
 /// Stands for all places of an address.
@@ -45,6 +46,8 @@ pub struct Dials {
     recent: Window,
     open: HashSet<u32>,
     nets: HashMap<u32, u8>,
+    /// Networks with a connection that ended, and when its place is free. The first is free first.
+    leaving: VecDeque<(Duration, u32)>,
     resting: Table<Place>,
     tried: Tried,
     /// Ended, and not yet looked at.
@@ -58,7 +61,7 @@ pub enum No {
     Never,
     /// This address, or its network, has to be left alone until then.
     Rest(Duration),
-    /// There is one to this address, or there are enough to its network. Try again when one has ended.
+    /// There is one to this address, or there are enough to its network, all of them open. Try again when one has ended.
     Busy,
     /// The budget is used up. Try again when one has ended.
     Full,
@@ -66,15 +69,13 @@ pub enum No {
     Pace(Duration),
 }
 
-/// How a connection ended.
+/// How a connection that came about ended. One that did not has no end to choose from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
     /// With the info dict.
     Dict,
-    /// It came about and brought no dict: a failed handshake, or anything after it.
+    /// Without: a failed handshake, or anything after it.
     NoDict,
-    /// It never came about.
-    NoConnection,
     /// Sift ended it before it was decided: another peer was faster (H5), the way out was lost, a shutdown.
     GivenUp,
 }
@@ -82,7 +83,8 @@ pub enum End {
 struct Ended {
     to: Contact,
     hash: InfoHash,
-    how: End,
+    /// None if it never came about, or if nobody said.
+    how: Option<End>,
 }
 
 impl Dials {
@@ -93,6 +95,7 @@ impl Dials {
             recent: Window::new((2 * b.connections()).min(PER_SECOND)),
             open: HashSet::new(),
             nets: HashMap::new(),
+            leaving: VecDeque::new(),
             resting: Table::new(RESTING),
             tried: Tried::new(TRIED_BITS, TRIED),
             ended: Arc::default(),
@@ -111,8 +114,12 @@ impl Dials {
             return Err(No::Rest(until));
         }
         let there = self.nets.get(&net(to)).copied().unwrap_or(0);
-        if self.open.contains(&ip(to)) || there >= NET_OPEN {
+        if self.open.contains(&ip(to)) {
             return Err(No::Busy);
+        }
+        if there >= NET_OPEN {
+            let free = self.leaving.iter().find(|(_, n)| *n == net(to));
+            return Err(free.map_or(No::Busy, |(until, _)| No::Rest(*until)));
         }
         if self.open.len() >= self.most {
             return Err(No::Full);
@@ -123,69 +130,89 @@ impl Dials {
         self.recent.add(now);
         self.open.insert(ip(to));
         self.nets.insert(net(to), there + 1);
-        Ok(Slot {
+        Ok(Slot(Guard {
             ended: Some(Ended {
                 to,
                 hash: *hash,
-                // What it is when nobody says: the one with the longest rest
-                how: End::NoConnection,
+                how: None,
             }),
             back: self.ended.clone(),
-        })
+        }))
     }
 
     /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be.
     fn settle(&mut self, now: Duration) {
         for Ended { to, hash, how } in std::mem::take(&mut *lock(&self.ended)) {
             self.open.remove(&ip(to));
-            if let Some(n) = self.nets.get_mut(&net(to)) {
+            let pause = now.saturating_add(PAUSE);
+            self.leaving.push_back((pause, net(to)));
+            self.resting.keep((ip(to), WHOLE), pause, ());
+            let rest = match how {
+                Some(End::Dict) => continue,
+                Some(End::NoDict | End::GivenUp) => SHORT_REST,
+                None => REST,
+            };
+            self.resting.keep(place(to), now.saturating_add(rest), ());
+            if how == Some(End::NoDict) {
+                self.tried.add(to, &hash);
+            }
+        }
+        while let Some((_, net)) = self.leaving.pop_front_if(|(until, _)| *until <= now) {
+            if let Some(n) = self.nets.get_mut(&net) {
                 *n -= 1;
                 if *n == 0 {
-                    self.nets.remove(&net(to));
+                    self.nets.remove(&net);
                 }
-            }
-            self.resting
-                .keep((ip(to), WHOLE), now.saturating_add(PAUSE));
-            let rest = match how {
-                End::Dict => continue,
-                End::NoConnection => REST,
-                End::NoDict | End::GivenUp => SHORT_REST,
-            };
-            self.resting.keep(place(to), now.saturating_add(rest));
-            if how == End::NoDict {
-                self.tried.add(to, &hash);
             }
         }
     }
 }
 
-/// The permission for one connection, to be kept as long as it lasts. When it is dropped the connection counts as ended,
-/// and as never come about if [`end`](Self::end) was not called: who forgets to say it is on the careful side.
+/// The permission for one connection, while it is not there yet. When it is dropped, no connection came about: it was
+/// refused, took too long, or Sift gave it up because another peer was faster (H5). That one is often dead, so all of them
+/// rest alike.
 #[must_use = "the connection counts as failed when this is dropped"]
-pub struct Slot {
+pub struct Slot(Guard);
+
+impl Slot {
+    /// Call it when TCP has connected, and not before: only from here on can a connection end with a shorter rest.
+    pub fn connected(self) -> Open {
+        Open(self.0)
+    }
+}
+
+/// The same for a connection that came about, to be kept as long as it lasts. If it is dropped without [`end`](Self::end)
+/// it rests as if it had failed: who forgets to say it is on the careful side.
+#[must_use = "the connection counts as failed when this is dropped"]
+pub struct Open(Guard);
+
+impl Open {
+    /// Call it once the connection is closed.
+    pub fn end(mut self, how: End) {
+        if let Some(e) = &mut self.0.ended {
+            e.how = Some(how);
+        }
+    }
+}
+
+struct Guard {
     ended: Option<Ended>,
     back: Arc<Mutex<Vec<Ended>>>,
 }
 
-impl Slot {
-    /// Call it once the connection is closed.
-    pub fn end(mut self, how: End) {
-        if let Some(e) = &mut self.ended {
-            e.how = how;
-        }
-    }
-}
-
-impl Drop for Slot {
+impl Drop for Guard {
     fn drop(&mut self) {
         lock(&self.back).extend(self.ended.take());
     }
 }
 
-/// The addresses that brought no dict, each with its torrent: two Bloom filters, of which the older one is emptied when
+/// The places (see [`courtesy`](crate::courtesy)) that brought no dict, each with its torrent: two Bloom filters, of which the older one is emptied when
 /// the newer has its million. So at least the last million failures are known, at 12 a second [EST] those of a day, and at
 /// [`PER_SECOND`] those of an hour. After that a torrent is tried once a day at most (4.4), so this is how often a peer
 /// that was forgotten can be bothered again.
+///
+/// By place and not by address: a stranger who names port 22 of a good peer's address must not bar that peer. An address with
+/// every port gets four connections for one torrent.
 ///
 /// Up to 1 in 200 others is taken for one in here and passed over. The hash has a key of its own in every run, so nobody
 /// can aim at another.
@@ -230,7 +257,7 @@ impl Tried {
     }
 
     fn bits(&self, to: Contact, hash: &InfoHash) -> [(usize, u64); 4] {
-        let h = self.keys.hash_one((ip(to), hash));
+        let h = self.keys.hash_one((place(to), hash));
         let (start, step) = (h >> 32, h | 1);
         std::array::from_fn(|n| {
             let bit =

@@ -6,6 +6,7 @@ use crate::{
     courtesy::Nodes,
     pace::{Pace, Ticket},
 };
+use sift_core::mark::InstallKey;
 use sift_wire::{addr::Contact, krpc::Query};
 use std::time::Duration;
 
@@ -24,15 +25,16 @@ pub enum Wait {
 }
 
 impl Queries {
-    pub fn new(b: &Budgets) -> Self {
+    /// `key` is that of the install: the times of the nodes are kept across restarts under it.
+    pub fn new(b: &Budgets, key: &InstallKey) -> Self {
         Self {
             pace: Pace::new(b),
-            nodes: Nodes::default(),
+            nodes: Nodes::new(key),
         }
     }
 
     /// Whether this question may be sent to this node. If so, it is counted, and has to be sent at once. A refusal counts
-    /// nothing. `known` says that the node has answered before in this run; `random` is from the system's generator, new
+    /// nothing. `known` says that this address has answered from this port in this run; `random` is from the system's generator, new
     /// each time.
     pub fn ask(
         &mut self,
@@ -46,11 +48,11 @@ impl Queries {
             return Err(Wait::Pace(until));
         }
         let sample = matches!(what, Query::SampleInfohashes { .. });
-        if let Some(until) = self.nodes.wait(to, sample, now) {
+        if let Some(until) = self.nodes.wait(to, sample, known, now) {
             return Err(Wait::Node(until));
         }
         let [a, b] = [random as u32, (random >> 32) as u32];
-        self.nodes.asked(to, sample, now, a);
+        self.nodes.asked(to, sample, known, now, a);
         Ok(self.pace.sent(known, now, b))
     }
 

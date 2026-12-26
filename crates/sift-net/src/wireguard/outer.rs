@@ -17,7 +17,7 @@ pub(super) trait Outer: Send + Sync + 'static {
     /// `buf` is never too short for a datagram.
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
     /// Ties the socket to the address this machine has now, which may not be the one it had. While that fails nothing
-    /// leaves.
+    /// leaves, but for [`io::ErrorKind::PermissionDenied`]: the sandbox does not let it (SPEC 3), and all is as before.
     fn renew(&self) -> io::Result<()>;
     /// Ready when `send` may work again.
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()>;

@@ -100,7 +100,7 @@ What was run, where, and what never was. Do not paper over them.
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
 * The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
   memory: never another implementation, a provider or a real network. A change of this machine's address was run on Linux
-  only, between two network namespaces; never on Windows or macOS, and never a real sleep.
+  only, between two network namespaces and without the sandbox, which forbids what helped there; never on Windows or macOS, and never a real sleep.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.

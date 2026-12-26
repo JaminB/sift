@@ -31,6 +31,9 @@ pub struct Outage {
     /// What the system says of sending to the endpoint, if it complained lately: most likely this machine has no network.
     /// Without it, what Sift sends leaves and the endpoint does not answer.
     pub socket: Option<ErrorKind>,
+    /// The sandbox does not let the socket take another address of this machine. Should that be the reason, only a new
+    /// crawler brings the tunnel back. Known from the first try on, less than 30 s after a loss.
+    pub fixed: bool,
 }
 
 pub(super) struct Health {
@@ -46,6 +49,8 @@ pub(super) struct Health {
     began: Option<Instant>,
     /// When the socket was last tied to an address.
     tied: Instant,
+    /// It may not be again.
+    fixed: bool,
 }
 
 fn since(then: Option<Instant>, now: Instant) -> Option<Duration> {
@@ -62,6 +67,7 @@ impl Health {
             failed: None,
             began: None,
             tied: now,
+            fixed: false,
         }
     }
 
@@ -78,6 +84,11 @@ impl Health {
     pub fn socket_failed(&mut self, now: Instant, why: ErrorKind) {
         self.broken.get_or_insert(now);
         self.failed = Some((now, why));
+    }
+
+    /// The socket may not be tied to another address. That is no complaint about the network, and asking again is no use.
+    pub fn socket_fixed(&mut self) {
+        self.fixed = true;
     }
 
     /// A packet came that only the endpoint can have made.
@@ -110,6 +121,7 @@ impl Health {
         Some(Outage {
             lasts: since(self.lost, now)?,
             socket: self.failed.filter(lately).map(|(_, why)| why),
+            fixed: self.fixed,
         })
     }
 
@@ -117,7 +129,7 @@ impl Health {
     /// as doing it.
     pub fn socket_due(&mut self, now: Instant) -> bool {
         let old = now.saturating_duration_since(self.tied) >= RENEW;
-        let due = self.lost.is_some() && self.began == Some(now) && old;
+        let due = !self.fixed && self.lost.is_some() && self.began == Some(now) && old;
         if due {
             self.tied = now;
         }

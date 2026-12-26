@@ -551,6 +551,51 @@ fn it_comes_back_with_another_address_of_this_machine() {
     });
 }
 
+/// In the sandbox on Linux the socket cannot be connected anew. As long as the address is the same, nothing needs that.
+#[test]
+fn a_silent_endpoint_comes_back_to_a_socket_that_stays_as_it_is() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.wire.lines().forbidden = true;
+        pair.far().silent = true;
+        pair.sift.send(peer(1), b"x").unwrap();
+        pair.until(State::Lost).await;
+        let before = pair.kinds()[1];
+        sleep(seconds(300)).await;
+        let outage = pair.sift.outage().unwrap();
+        assert_eq!((outage.socket, outage.fixed), (None, true));
+        assert_eq!(pair.wire.lines().refused, 1);
+        // Every handshake left all the same
+        assert!(pair.kinds()[1] - before >= 50, "{:?}", pair.kinds());
+        pair.far().silent = false;
+        assert!(pair.until(State::Ready).await < seconds(6));
+        assert_eq!(pair.sift.outage(), None);
+    });
+}
+
+/// Here only a new crawler helps, and whoever can start one has to hear of it.
+#[test]
+fn a_new_address_is_told_when_the_socket_cannot_take_it() {
+    run(async {
+        let pair = Pair::ready().await;
+        {
+            let mut lines = pair.wire.lines();
+            (lines.moved, lines.forbidden) = (true, true);
+        }
+        pair.sift.send(peer(1), b"x").unwrap();
+        pair.until(State::Lost).await;
+        sleep(seconds(30)).await;
+        for _ in 0..10 {
+            let outage = pair.sift.outage().unwrap();
+            let unreachable = Some(ErrorKind::NetworkUnreachable);
+            assert_eq!((outage.socket, outage.fixed), (unreachable, true));
+            sleep(seconds(30)).await;
+        }
+        assert_eq!(pair.wire.lines().refused, 1);
+        assert_eq!(pair.state(), State::Lost);
+    });
+}
+
 /// A busy endpoint answers with a cookie that is worth something from the same source port alone.
 #[test]
 fn the_source_port_stays_for_a_few_handshakes() {

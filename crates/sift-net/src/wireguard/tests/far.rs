@@ -104,6 +104,9 @@ pub struct Lines {
     pub moved: bool,
     /// There is no network at all, so connecting fails too.
     pub unplugged: bool,
+    /// The sandbox lets no socket be connected any more. Each time it was asked.
+    pub forbidden: bool,
+    pub refused: usize,
     /// When the socket was connected anew.
     pub renewed: Vec<Instant>,
     /// How often the driver asked for something to read.
@@ -174,6 +177,10 @@ impl Outer for Arc<Wire> {
 
     fn renew(&self) -> io::Result<()> {
         let mut lines = self.lines();
+        if lines.forbidden {
+            lines.refused += 1;
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if lines.unplugged {
             return Err(io::ErrorKind::NetworkUnreachable.into());
         }

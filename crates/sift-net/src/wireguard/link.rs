@@ -78,7 +78,10 @@ impl Link {
         if self.health.socket_due(now)
             && let Err(e) = outer.renew()
         {
-            self.health.socket_failed(now, e.kind());
+            match e.kind() {
+                io::ErrorKind::PermissionDenied => self.health.socket_fixed(),
+                why => self.health.socket_failed(now, why),
+            }
         }
     }
 

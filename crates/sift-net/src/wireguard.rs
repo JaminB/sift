@@ -8,7 +8,8 @@
 //!
 //! No route, interface or right of an administrator is involved. After [`Wireguard::open`] no further socket is made,
 //! so the crawler can give up the right to (SPEC 3). When this machine gets another address, the same socket is connected
-//! anew, to the same endpoint.
+//! anew, to the same endpoint. Where the sandbox forbids that too, on Linux, [`Outage::fixed`] says so, and a new crawler
+//! has to take over.
 
 mod health;
 mod link;

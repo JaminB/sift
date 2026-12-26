@@ -116,6 +116,7 @@ fn an_outage_says_how_long_and_why() {
         Some(Outage {
             lasts: seconds(lasts),
             socket,
+            fixed: false,
         })
     };
     assert_eq!(h.outage(now + seconds(60)), outage(60, None));
@@ -146,6 +147,13 @@ fn the_socket_is_tied_anew_only_while_lost_and_with_a_handshake() {
     assert!(!h.socket_due(later), "it was done");
     h.began_handshake(later + RETRY);
     assert!(!h.socket_due(later + RETRY));
+
+    h.socket_fixed();
+    let much_later = later + 10 * RENEW;
+    h.began_handshake(much_later);
+    assert!(!h.socket_due(much_later), "it was refused");
+    let outage = h.outage(much_later).unwrap();
+    assert_eq!((outage.socket, outage.fixed), (None, true));
 
     let mut h = ready(now);
     h.began_handshake(later);

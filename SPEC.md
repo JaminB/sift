@@ -626,12 +626,19 @@ Facts and unknowns:
 * **After a sleep** of the machine the session is too old, and nothing is sealed with it, whoever asks first. The tunnel
   is lost and comes back with the first handshake that is answered.
 * **After a change of network** the system may keep the socket tied to an address this machine no longer has: Linux does,
-  for good. While the tunnel is lost Sift connects the same socket to the same endpoint again, every 20 s with a
-  handshake, which takes the address the machine has then. It needs no new socket, a right the sandbox takes away (3).
-  The source port seen outside may change with it. Run on Linux with two addresses in namespaces of their own: 8 s
-  after the address was gone the tunnel was lost, and it was back 10 s after a new one was there, and 15 s after when
-  there had been none for 35 s. On Windows only the choice of the new address was tried, on one machine; on macOS it
-  follows from the system's source and was not.
+  for good. What brings the tunnel back depends on the sandbox (3).
+  * *Windows and macOS:* while the tunnel is lost Sift connects the same socket to the same endpoint again, every 20 s
+    with a handshake, which takes the address the machine has then. The source port seen outside may change with it.
+  * *Linux:* the sandbox refuses `connect` once the socket is open. It has to: a filter cannot see the address, so a
+    crawler that was taken over could otherwise aim the one socket at anybody and show the owner's address. Sift asks
+    once, hears no, goes on with handshakes over the old socket, and says in the state of the tunnel that a new address
+    needs a new crawler. When the tunnel has been lost for about a minute in that state, the crawler ends with a reason
+    of its own and the keeper starts another at once, with growing pauses. That is no crash and does not count as one.
+    An endpoint that was only silent costs such a start too: nothing tells the two apart.
+  * Run by hand: on Linux without the sandbox, between two network namespaces, connecting again was enough. The tunnel was
+    lost 8 s after the address was gone and back 10 s after a new one was there, or 15 s after when there had been none
+    for 35 s. On Windows only the choice of the new address was tried, on one machine. On macOS it follows from the
+    system's source and was not tried, nor was the new crawler on Linux.
 * **A loss is final for what was under way.** Every connection breaks, waiting packets and unread datagrams are thrown
   away, and name lookups fail. The tunnel says how long it has been lost and whether the system complains (no network) or
   the endpoint is silent, for the keeper to show and log.

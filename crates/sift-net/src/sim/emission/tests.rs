@@ -469,6 +469,7 @@ fn planted() -> Vec<(Rule, Tape)> {
         OtherExtension,
         after(&[ask("0"), message(4, "d8:msg_typei0e5:piecei1ee")].concat()),
     ));
+    all.push((HelloTwice, after(&message(0, "d8:msg_typei0e5:piecei0ee"))));
     all.push((PieceNumber, after(&ask("1024"))));
     all.push((PieceNumber, after(&ask("-1"))));
     all.push((PieceNumber, after(&ask("99999999999"))));

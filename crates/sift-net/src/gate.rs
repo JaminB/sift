@@ -1,13 +1,13 @@
-//! Whether the way out may be used. Every implementation of `Transport` asks its gate before each byte.
+//! Whether the way out may be used. Every implementation of `Transport` hands bytes on inside [`Gate::pass`].
 
 use std::{fmt, io};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
-    /// Packets may leave.
+    /// Sift's packets may leave.
     Ready,
-    /// The way out is not there: nothing leaves, and there is no other way (SPEC 6.4).
+    /// The way out is not there: Sift's packets wait or are dropped, and there is no other way (SPEC 6.4).
     Lost,
 }
 
@@ -48,11 +48,11 @@ impl Gate {
         });
     }
 
-    pub fn check(&self) -> Result<(), Lost> {
-        match *self.0.borrow() {
-            State::Ready => Ok(()),
-            State::Lost => Err(Lost),
-        }
+    /// Runs `send` if the way out is there, and holds the state until it is done: once `set(State::Lost)` has returned,
+    /// nothing that asked before is still sending. `send` must not wait, and must not set the state.
+    pub fn pass<T>(&self, send: impl FnOnce() -> T) -> Result<T, Lost> {
+        let state = self.0.borrow();
+        (*state == State::Ready).then(send).ok_or(Lost)
     }
 
     pub fn watch(&self) -> watch::Receiver<State> {

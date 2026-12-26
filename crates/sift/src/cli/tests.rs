@@ -13,6 +13,12 @@ fn known_options() {
 }
 
 #[test]
+fn setup_takes_one_file() {
+    assert_eq!(p(&["setup", "a b.conf"]), Action::Setup("a b.conf".into()));
+    assert_eq!(p(&["setup", "./-x"]), Action::Setup("./-x".into()));
+}
+
+#[test]
 fn anything_else_is_refused() {
     for args in [
         &[][..],
@@ -20,6 +26,10 @@ fn anything_else_is_refused() {
         &["version"],
         &["--Version"],
         &["run"],
+        &["setup"],
+        &["setup", "--help"],
+        &["setup", "a", "b"],
+        &["Setup", "a"],
         &["--version", "--help"],
     ] {
         assert!(matches!(p(args), Action::Usage(_)), "{args:?}");

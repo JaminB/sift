@@ -5,6 +5,7 @@ use socket2::SockRef;
 use std::{
     io,
     net::Ipv4Addr,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     task::{Context, Poll},
 };
 use tokio::{io::ReadBuf, net::UdpSocket};
@@ -29,32 +30,47 @@ const RECEIVE_BUFFER: usize = 2 << 20;
 
 /// Connected to the endpoint, so the system lets nothing else in and sends nothing elsewhere. The system chooses the
 /// source port, a new one per run, and on Linux also whenever the socket is connected anew.
-pub(super) struct Socket(UdpSocket, Endpoint);
+pub(super) struct Socket {
+    socket: UdpSocket,
+    endpoint: Endpoint,
+    /// Not so after it could not be connected anew, for want of a network.
+    connected: AtomicBool,
+}
 
 impl Socket {
     pub async fn open(endpoint: Endpoint) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
         // A smaller one costs speed and nothing else
         let _ = SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
-        let socket = Self(socket, endpoint);
+        let socket = Self {
+            socket,
+            endpoint,
+            connected: AtomicBool::new(false),
+        };
         socket.connect()?;
         Ok(socket)
     }
 
     /// Sends nothing, and is done at once. Never told another address, however often it is asked.
     fn connect(&self) -> io::Result<()> {
-        SockRef::from(&self.0).connect(&self.1.addr().into())
+        let done = SockRef::from(&self.socket).connect(&self.endpoint.addr().into());
+        self.connected.store(done.is_ok(), Relaxed);
+        done
     }
 }
 
 impl Outer for Socket {
     fn send(&self, datagram: &[u8]) -> io::Result<()> {
-        self.0.try_send(datagram).map(drop)
+        if !self.connected.load(Relaxed) {
+            // The system would say only that it was given no address
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        self.socket.try_send(datagram).map(drop)
     }
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut buf = ReadBuf::new(buf);
-        self.0
+        self.socket
             .poll_recv(cx, &mut buf)
             .map_ok(|()| buf.filled().len())
     }
@@ -62,13 +78,13 @@ impl Outer for Socket {
     fn renew(&self) -> io::Result<()> {
         // Elsewhere connecting again is enough
         #[cfg(target_os = "linux")]
-        sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.0))?;
+        sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.socket))?;
         self.connect()
     }
 
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()> {
         // An error shows itself at the next send
-        self.0.poll_send_ready(cx).map(drop)
+        self.socket.poll_send_ready(cx).map(drop)
     }
 }
 

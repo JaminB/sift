@@ -457,8 +457,8 @@ fn the_tunnel_has_one_socket_and_one_address() {
         [
             "socket.connect()?;",
             "fn connect(&self) -> io::Result<()> {",
-            "SockRef::from(&self.0).connect(&self.1.addr().into())",
-            "sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.0))?;",
+            "let done = SockRef::from(&self.socket).connect(&self.endpoint.addr().into());",
+            "sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.socket))?;",
             "self.connect()",
         ]
     );

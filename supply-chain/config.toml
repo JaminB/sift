@@ -10,23 +10,19 @@ url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-c
 [imports.google]
 url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
 
+[imports.isrg]
+url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
+
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[imports.zcash]
+url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
 [[exemptions.aead]]
 version = "0.5.2"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
-[[exemptions.base64]]
-version = "0.22.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
-
-[[exemptions.bitflags]]
-version = "1.3.2"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
 
 [[exemptions.bitflags]]
 version = "2.13.2"
@@ -37,11 +33,6 @@ notes = "Not audited by us and not read; exempted because smoltcp needs it, or t
 version = "0.10.6"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
-[[exemptions.block-buffer]]
-version = "0.10.4"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited this version, but only as safe to run."
 
 [[exemptions.boringtun]]
 version = "0.7.1"
@@ -75,11 +66,6 @@ notes = "Not audited by us and not read; exempted because boringtun's handshake 
 
 [[exemptions.chacha20poly1305]]
 version = "0.10.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
-[[exemptions.cipher]]
-version = "0.4.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
@@ -118,16 +104,6 @@ version = "0.10.7"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. The imported audits end at 0.10.6 and start from a version nobody audited."
 
-[[exemptions.errno]]
-version = "0.3.15"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because tokio's signal handling needs it on Unix. Bytecode Alliance audited the changes from 0.3.14 to this version; from 0.3.3 to 0.3.14 the imported audits have gaps."
-
-[[exemptions.fiat-crypto]]
-version = "0.2.9"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun makes the keys of a session with it. It is the usual implementation of X25519 in Rust."
-
 [[exemptions.find-msvc-tools]]
 version = "0.1.18"
 criteria = "safe-to-deploy"
@@ -152,21 +128,6 @@ notes = "Not audited by us and not read; exempted because smoltcp needs it, or t
 version = "0.9.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
-
-[[exemptions.hex]]
-version = "0.4.3"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
-
-[[exemptions.hmac]]
-version = "0.12.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
-[[exemptions.inout]]
-version = "0.1.4"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
 [[exemptions.ip_network]]
 version = "0.4.1"
@@ -193,11 +154,6 @@ version = "0.4.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's locks need it. Mozilla and the Bytecode Alliance trust the publisher of most of these, or audited earlier versions."
 
-[[exemptions.managed]]
-version = "0.8.0"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
-
 [[exemptions.mio]]
 version = "1.2.6"
 criteria = "safe-to-deploy"
@@ -212,11 +168,6 @@ notes = "Not audited; exempted because only tests build it: the clock of boringt
 version = "0.31.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
-
-[[exemptions.opaque-debug]]
-version = "0.3.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
 [[exemptions.parking_lot]]
 version = "0.12.5"
@@ -248,16 +199,6 @@ version = "1.0.109"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
 
-[[exemptions.quote]]
-version = "1.0.47"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
-
-[[exemptions.rand_core]]
-version = "0.6.4"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
 [[exemptions.redox_syscall]]
 version = "0.5.18"
 criteria = "safe-to-deploy"
@@ -268,20 +209,10 @@ version = "0.17.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun seals and opens packets with it. It holds C and assembly. Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
 
-[[exemptions.rustc_version]]
-version = "0.4.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because build scripts of boringtun's tree need it. It runs while Sift is built."
-
 [[exemptions.scopeguard]]
 version = "1.2.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's locks need it. Mozilla and the Bytecode Alliance trust the publisher of most of these, or audited earlier versions."
-
-[[exemptions.semver]]
-version = "1.0.28"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because build scripts of boringtun's tree need it. It runs while Sift is built."
 
 [[exemptions.serde]]
 version = "1.0.230"
@@ -302,16 +233,6 @@ notes = "Not audited; exempted because it stands in the lock file only: an optio
 version = "1.1.3"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it reads only sift.toml, the owner's own file, and it is the TOML parser cargo itself uses."
-
-[[exemptions.sha2]]
-version = "0.10.8"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because it is the RustCrypto SHA-256 that SPEC 17 names. Mozilla audited the changes from 0.10.2 to this version, nobody we import the whole."
-
-[[exemptions.shlex]]
-version = "2.0.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because ring's C and assembly are built with it. It runs while Sift is built and starts the compiler of the system."
 
 [[exemptions.signal-hook-registry]]
 version = "1.4.9"
@@ -337,11 +258,6 @@ notes = "Not audited by us and not read. Part of tokio's own tree, for the one s
 version = "1.2.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
-
-[[exemptions.subtle]]
-version = "2.6.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because the crates that handle keys compare them with it."
 
 [[exemptions.syn]]
 version = "2.0.119"
@@ -408,25 +324,10 @@ version = "1.0.27"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
 
-[[exemptions.universal-hash]]
-version = "0.5.1"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
-
-[[exemptions.untrusted]]
-version = "0.9.0"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
-
 [[exemptions.wasi]]
 version = "0.11.1+wasi-snapshot-preview1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because it stands in the lock file only: mio needs it on WebAssembly, which Sift is not built for."
-
-[[exemptions.windows-link]]
-version = "0.2.1"
-criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it is Microsoft's own binding to the Windows API: declarations, no logic."
 
 [[exemptions.windows-link]]
 version = "0.101.0"

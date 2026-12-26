@@ -784,43 +784,142 @@ fn wiping_leaves_nothing_and_keeps_the_room() {
     assert!(tokens.len() >= 3 && tokens.iter().all(|t| *t == Token::default()));
 
     let mut n = Normaliser::new();
-    n.read(b"z0rb bl1ck zorb blick");
-    let places = |n: &Normaliser| {
-        let mut all = vec![n.spelt[0].text.out.as_ptr()];
-        all.extend(
-            n.forms
-                .iter()
-                .flat_map(|f| [f.text.as_ptr(), f.run.as_ptr()]),
-        );
-        all
-    };
-    let before = places(&n);
+    n.read(EVERYWHERE);
+    let mut before = Vec::new();
+    texts_of(&n, |s| before.push((s.as_ptr(), s.capacity())));
+    assert!(!is_wiped(&n));
     n.wipe();
-    assert!(n.bytes.is_empty() && n.bytes.capacity() >= ROOM);
-    assert!(n.spelt[0].text.out.is_empty() && n.forms.iter().all(|f| *f == Form::default()));
-    assert_eq!(places(&n), before);
+    assert!(is_wiped(&n));
+    let mut after = Vec::new();
+    texts_of(&n, |s| after.push((s.as_ptr(), s.capacity())));
+    assert_eq!(after, before);
     assert_eq!(n.read(b"zorb").forms[0].text(), "zorb");
+}
+
+/// Fills every buffer: an escape for the name as it was written, and a bad byte for the old encodings.
+const EVERYWHERE: &[u8] = b"z%6Frb bl1ck \xf6 quen";
+
+/// Every buffer that holds text.
+fn texts_of(n: &Normaliser, mut see: impl FnMut(&String)) {
+    n.spelt.iter().for_each(|s| see(&s.text.out));
+    n.forms.iter().flat_map(|f| [&f.text, &f.run]).for_each(see);
+}
+
+/// Whether nothing is left in any buffer. That those are zeroed too, `wipe` itself checks.
+pub(super) fn is_wiped(n: &Normaliser) -> bool {
+    let forms = n
+        .forms
+        .iter()
+        .all(|f| (&f.text, &f.run, &f.tokens) == (&String::new(), &String::new(), &vec![]));
+    forms && n.bytes.is_empty() && n.spelt.iter().all(|s| s.text == Spelling::default())
 }
 
 thread_local! {
     static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Called at the end of `Drop`, before the buffers go: whether they are empty.
-pub(super) fn dropped(n: &Normaliser) {
-    let forms = n.forms.iter().all(|f| *f == Form::default());
-    DROPPED.set(Some(
-        forms && n.bytes.is_empty() && n.spelt.iter().all(|s| s.text == Spelling::default()),
-    ));
+pub(super) fn dropped(wiped: bool) {
+    DROPPED.set(Some(wiped));
+}
+
+/// Called when a buffer moved.
+pub(super) fn moved() {
+    MOVED.set(MOVED.get() + 1);
 }
 
 #[test]
 fn dropping_wipes() {
     let mut n = Normaliser::new();
-    n.read(b"zorb");
-    assert_eq!(DROPPED.get(), None);
+    let mut tail = Tail::NONE;
+    n.read(EVERYWHERE);
+    n.tail(99, &mut tail);
+    assert!(
+        n.spelt
+            .iter()
+            .all(|s| !s.text.out.is_empty() && !s.text.words.is_empty())
+    );
+    assert!(
+        [&tail.undone, &tail.written]
+            .iter()
+            .all(|s| !s.out.is_empty() && !s.words.is_empty())
+    );
+    assert!(tail.undone != tail.written);
+    DROPPED.set(None);
     drop(n);
+    assert_eq!(DROPPED.replace(None), Some(true));
+    drop(tail);
     assert_eq!(DROPPED.get(), Some(true));
+}
+
+/// A buffer that moves leaves nothing in the old one, and none moves in any other way.
+#[test]
+fn a_buffer_that_grows_wipes_the_one_it_was() {
+    let mut buffer = Vec::with_capacity(4);
+    buffer.extend_from_slice(b"zorb");
+    let place = buffer.as_ptr();
+    let old = grow(&mut buffer, 3);
+    assert_eq!((buffer.as_slice(), buffer.capacity()), (&b"zorb"[..], 8));
+    assert_eq!((old.as_ptr(), old.len()), (place, 0));
+    assert!(zeroed(old).iter().all(|b| *b == 0));
+
+    let (mut n, mut tail) = (Normaliser::new(), Tail::NONE);
+    // Where all buffers are and what room they have. A new form brings new ones, which nothing was in
+    let places = |n: &Normaliser, tail: &Tail| {
+        let mut all = vec![(n.bytes.as_ptr() as usize, n.bytes.capacity())];
+        let spellings = n
+            .spelt
+            .iter()
+            .map(|s| &s.text)
+            .chain([&tail.undone, &tail.written]);
+        for s in spellings {
+            all.push((s.out.as_ptr() as usize, s.out.capacity()));
+            all.push((s.words.as_ptr() as usize, s.words.capacity()));
+        }
+        for f in &n.forms {
+            all.extend([&f.text, &f.run].map(|s| (s.as_ptr() as usize, s.capacity())));
+            all.push((f.tokens.as_ptr() as usize, f.tokens.capacity()));
+        }
+        all
+    };
+    // As many as there can be
+    n.read(b"1a1a\xc3\x8d1 1a1 1 $1\xe2\x97\x8ba1\xce\x9d1 b$1 %41 \xcd\xe6I");
+    let mut seen = 0;
+    for len in [3, 40, 9, 700, 30, 5_000, 1_000, 30_000, 2] {
+        for unit in [
+            "zorb",
+            "z ",
+            "\u{fdfa}",
+            "1$a ",
+            "%41",
+            "\u{e01}\u{e31}",
+            "\u{ac01}",
+        ] {
+            let raw = [unit.repeat(len).as_bytes(), b"\xf6"].concat();
+            for letters in [len, 4] {
+                let (before, forms) = (places(&n, &tail), n.forms.len());
+                MOVED.set(0);
+                n.read_behind(&tail, &raw);
+                n.tail(letters, &mut tail);
+                assert_eq!(n.forms.len(), forms);
+                let after = places(&n, &tail);
+                let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+                // One may move twice in one name, and is seen once
+                assert!(MOVED.get() >= moved, "{unit:?} {len}: {moved} moved");
+                assert_eq!(MOVED.get() == 0, moved == 0);
+                seen += moved;
+            }
+        }
+    }
+    assert!(seen > 20, "{seen}");
+    // Then all have the room they need
+    let before = places(&n, &tail);
+    for raw in ["quokkel", "zorb blick quen veldro mimble 1234 tazzig"] {
+        n.read_behind(&tail, raw.as_bytes());
+        n.tail(9, &mut tail);
+    }
+    assert_eq!(places(&n, &tail), before);
 }
 
 #[test]
@@ -1157,7 +1256,8 @@ fn a_tail_takes_no_form_away() {
     }
 }
 
-/// Behind a tail a name has the very forms it has behind the whole name, seen from its own first word.
+/// Behind a tail a name has the very forms it has behind the whole name, seen from its own first word. For names that
+/// are UTF-8: the next test has the others.
 #[test]
 fn a_tail_is_as_good_as_the_whole_name_before() {
     let (mut n, mut whole) = (Normaliser::new(), Normaliser::new());
@@ -1190,6 +1290,20 @@ fn a_tail_is_as_good_as_the_whole_name_before() {
     }
 }
 
+/// The one thing a tail loses, and what says so.
+#[test]
+fn a_tail_holds_no_old_encoding() {
+    let has = |names: Names, word: &str| names.forms.iter().any(|f| f.run().contains(word));
+    let (mut n, mut tail) = (Normaliser::new(), Tail::NONE);
+    assert!(has(n.read(b"qu\xf6k/kel"), "quokkel"));
+    let first = n.read(b"qu\xf6k");
+    assert!(!first.utf8);
+    assert!(has(first, "quok"));
+    n.tail(20, &mut tail);
+    assert!(!has(n.read_behind(&tail, b"kel"), "quokkel"));
+    assert!(has(n.read_behind(&tail, b"kel"), "kkel"));
+}
+
 #[test]
 fn the_work_is_counted_and_follows_the_input() {
     let mut n = Normaliser::new();
@@ -1202,9 +1316,14 @@ fn the_work_is_counted_and_follows_the_input() {
     let most = "1a1aÍ1 1a1 1 $1○a1Ν1 b$1 ●";
     let counted = ["zorb blick", "z0rb.blick.2020", most].map(|raw| work(raw.as_bytes()));
     assert_eq!(counted, [159, 886, 25_180]);
+    // One character that becomes many, and bytes that are no text
+    assert!(work("\u{fdfa}".as_bytes()) > 3 * work("\u{4e00}".as_bytes()));
+    assert!(work(&[0xff; 60]) > 3 * work(&[b' '; 60]));
     let mut tail = Tail::NONE;
     n.read(&b"zorb ".repeat(50));
-    n.tail(200, &mut tail);
+    let few = n.tail(5, &mut tail);
+    let all = n.tail(200, &mut tail);
+    assert!(few >= 20 && all > 10 * few, "{few} {all}");
     assert!(n.read_behind(&tail, b"a").work > 2 * n.read(b"a").work);
 }
 

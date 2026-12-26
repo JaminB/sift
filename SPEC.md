@@ -109,12 +109,40 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
 | Cannot | create, write or rename a file | connect anywhere, or send a datagram |
-| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, `install.key`, and read-only views of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
+| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
 and the keeper writes the log from enum values, so no string from the network reaches it. Update bytes are
 fetched by the crawler and verified by the keeper.
+
+The pipe is the crawler's standard input and output. A message is a length, a kind and a body, and each kind has its
+own longest body, checked before any of it is taken in; a record is at most 16 MiB. The keeper believes nothing it
+reads there: a message that makes no sense ends the crawler, events are let through at 6 a minute and 200 a day and the rest
+counted (more would wash the log away), and nothing is queued between the pipe and the writer, so a crawler that floods only waits. The two sets
+arrive as copies in the start message, which says of each part whether it is there: an empty do-not-fetch set is not a
+missing one (4.9). The crawler opens no file, and it gets none of the keeper's environment (on Windows
+only `SystemRoot`, which its sockets need) and does not start in its directory. Still to be added, each with its issue: the node
+cache on its way back at shutdown (8.2), and update bytes.
+
+If either process ends, so does the other. A keeper that is gone, however it went, closes the pipe, and the crawler
+then has 5 s to end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to
+stop has 10 s and is then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
+to 1,024 messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it
+ends the keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays is
+killed before the last commit, so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
+error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
+abort that could leave a memory dump. A crash of another kind can still leave one, if the system is set to keep them
+(for the sandbox to rule out).
+
+What the split does not do until there is a sandbox (the next list):
+
+* A crawler that was taken over can still write to the terminal Sift was started from: it can attach to its parent's
+  console on Windows and open `/dev/tty` elsewhere. Sift gives it neither.
+* Not everything is wiped (4.1, rule 4). Wiped are the frames both sides write, the parts of the start message, and a
+  record that proves too long for the pipe. Not wiped are what each side has just read from the pipe, the `install.key` in
+  use, a record that was sent, and copies on the stack. Out of reach are pages the system moves to its swap file, and a
+  memory dump that someone asks for (`SIGQUIT`, a debugger).
 
 What the OS enforces is per system and shown in `sift status`:
 
@@ -804,8 +832,10 @@ For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports a
 for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 12.5 MB per 10 M; in-flight metadata 64 MiB; index writer 64 MiB; the
-do-not-fetch set is memory-mapped.
+= 12 MB; in-flight metadata 64 MiB; index writer 64 MiB. Each process holds a copy of the two sets (3): the keeper to save
+them, the crawler to ask them. So the stored-hash filter takes 2 x 12.5 MB per 10 M torrents and the do-not-fetch set 2 x 17.5 MB per
+10 M refusals. With 10 M of each that is about 240 MB of the 256 MiB target; 100 M refusals alone would take 350 MB and
+break it. Whether the crawler's copy can be shared instead is for the issues that build the sets (#33, #35).
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
@@ -1130,6 +1160,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | File identities kept per torrent | 64 | the largest files first; the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
+| Record on the pipe (3) | 16 MiB | refused |
 | One rule-source entry, compiled | 4,096 alternatives, 4 windows, 3 characters of fixed text at least | the rule build fails |
 
 "Refused" means refused whole and added to the do-not-fetch set (rule 2 of 4.1). Every row has a test for

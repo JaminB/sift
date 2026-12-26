@@ -528,6 +528,26 @@ fn a_refused_torrent_leaves_nothing_behind() {
 }
 
 #[test]
+fn what_is_new_in_a_run() {
+    let new = |run: &str, other: &str| {
+        // What is there already stays as it is, also when it would touch
+        let mut into = vec![(0, 0)];
+        let all = news(run.as_bytes(), other.as_bytes(), &mut into);
+        (all, into.split_off(1))
+    };
+    assert_eq!(new("zorb", "zorb"), (0, vec![]));
+    assert_eq!(new("zorb", "xorb"), (1, vec![(0, 1)]));
+    assert_eq!(new("zorblik", "zaablix"), (3, vec![(1, 3), (6, 7)]));
+    // One more, or one less: what stood on both sides is new together
+    assert_eq!(new("zorxb", "zorb"), (1, vec![(3, 4)]));
+    assert_eq!(new("zorb", "zorxb"), (0, vec![(3, 3)]));
+    assert_eq!(new("aaa", "aa"), (1, vec![(2, 3)]));
+    assert_eq!(new("aa", "aaa"), (0, vec![(2, 2)]));
+    assert_eq!(new("", "zorb"), (0, vec![(0, 0)]));
+    assert_eq!(new("zorb", ""), (4, vec![(0, 4)]));
+}
+
+#[test]
 fn the_lengths_of_a_mask() {
     assert_eq!(bits(0).count(), 0);
     assert_eq!(bits(0b1010_0001).collect::<Vec<_>>(), [1, 6, 8]);

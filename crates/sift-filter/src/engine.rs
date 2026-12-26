@@ -244,8 +244,8 @@ impl Engine {
     fn search(names: &mut Normaliser, search: &mut Search, tail: &Tail, text: &[u8]) -> Option<()> {
         let names = names.read_behind(tail, text);
         search.spend(names.work)?;
-        for (n, form) in names.forms.iter().enumerate() {
-            search.form(form, n == 0)?;
+        for n in 0..names.forms.len() {
+            search.form(&names.forms[..=n])?;
         }
         Some(())
     }
@@ -289,7 +289,7 @@ struct Search {
     hits: Vec<Hit>,
     /// Those of the run at hand, before each of its bytes and after the last.
     sums: Vec<u64>,
-    /// The stretches of it that the first form has not.
+    /// The stretches of it that are new.
     news: Vec<(usize, usize)>,
 }
 
@@ -315,19 +315,20 @@ impl Search {
         (self.classes & self.rules.partners(class) == 0).then_some(())
     }
 
-    /// Looks up all that a form has and the tail before it had not. `first` is the plain form: what consists of tokens
-    /// that it has too was looked up with it.
-    fn form(&mut self, form: &Form, first: bool) -> Option<()> {
+    /// Looks up all that the last of these forms has and the tail before it had not. What an earlier one has too was
+    /// looked up with that.
+    fn form(&mut self, forms: &[Form]) -> Option<()> {
+        let (form, before) = forms.split_last()?;
+        let first = before.is_empty();
         for last in form.before()..form.len() {
             self.ending(form, last, first)?;
         }
-        self.windows_of(form, first)
+        self.windows_of(form, before)
     }
 
-    fn windows_of(&mut self, form: &Form, first: bool) -> Option<()> {
+    fn windows_of(&mut self, form: &Form, before: &[Form]) -> Option<()> {
         let lengths = self.rules.lengths();
         let in_token = lengths.start | lengths.end | lengths.any;
-        // A form is there because something in it is new, but that may be in the tail
         if in_token | lengths.run == 0 {
             return Some(());
         }
@@ -340,7 +341,7 @@ impl Search {
             let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {
                 let end = start + form.sequence(n, 1)?.len();
-                if first || !form.is_plain(n) {
+                if before.is_empty() || !form.is_plain(n) {
                     self.token(run, start, end)?;
                 }
                 start = end;
@@ -348,7 +349,7 @@ impl Search {
         }
         match lengths.run {
             0 => Some(()),
-            lengths => self.run(form, first, lengths),
+            lengths => self.run(form, before, lengths),
         }
     }
 
@@ -477,28 +478,27 @@ impl Search {
         Some(())
     }
 
-    /// The windows of the run that reach into the string itself.
-    fn run(&mut self, form: &Form, first: bool, lengths: u64) -> Option<()> {
+    /// The windows of the run that reach into the string itself: the others were looked at with the string before.
+    fn run(&mut self, form: &Form, before: &[Form], lengths: u64) -> Option<()> {
         let run = form.run().as_bytes();
-        // Only what reaches into the string itself: the rest was looked at with the string before
         let own = form.joined(0, form.before()).map_or(0, str::len);
-        let mut news = mem::take(&mut self.news);
-        news.clear();
-        if first {
-            room(&mut news, 1);
-            news.push((own, run.len()));
-        } else {
-            // A tail read in another way changes what a word behind it makes with it
-            let mut to = 0;
-            for n in 0..form.len() {
-                let from = to;
-                to += form.sequence(n, 1)?.len();
-                match news.last_mut() {
-                    _ if form.is_plain(n) => {}
-                    Some((_, end)) if *end == from => *end = to,
-                    _ => {
-                        room(&mut news, 1);
-                        news.push((from, to));
+        let mut new = mem::take(&mut self.news);
+        new.clear();
+        match before {
+            [] => {
+                room(&mut new, 1);
+                new.push((own, run.len()));
+            }
+            // Mostly the form before is the one most like it, else the first
+            [first, rest @ ..] => {
+                self.spend(run.len() as u64)?;
+                let last = rest.last().unwrap_or(first);
+                let few = news(run, last.run().as_bytes(), &mut new);
+                if !rest.is_empty() && few > 1 {
+                    let end = new.len();
+                    match news(run, first.run().as_bytes(), &mut new) < few {
+                        true => new.drain(..end).for_each(drop),
+                        false => new.truncate(end),
                     }
                 }
             }
@@ -510,13 +510,14 @@ impl Search {
             };
             // Up to where the windows of this length were looked at
             let mut done = (own + 1).saturating_sub(length);
-            for (from, to) in &news {
+            for (from, to) in &new {
+                // A stretch without any length still is a place where two sides met
                 let from = done.max((from + 1).saturating_sub(length));
                 done = from.max(end.min(*to));
                 self.windows(run, length, from, done)?;
             }
         }
-        self.news = news;
+        self.news = new;
         let rules = Arc::clone(&self.rules);
         for n in 0..self.hits.len() {
             for chain in rules.chains(self.hits[n].window) {
@@ -528,6 +529,43 @@ impl Search {
         }
         Some(())
     }
+}
+
+/// Adds the stretches of `run` that `other` has not at the same place, counted from the start or from the end. So what
+/// lies between two stretches is in `other` too. Gives their length together.
+fn news(run: &[u8], other: &[u8], into: &mut Vec<(usize, usize)>) -> usize {
+    let same = |(a, b): &(&u8, &u8)| a == b;
+    if run.len() != other.len() {
+        let head = run.iter().zip(other).take_while(same).count();
+        let (run, other) = (&run[head..], &other[head..]);
+        let tail = run
+            .iter()
+            .rev()
+            .zip(other.iter().rev())
+            .take_while(same)
+            .count();
+        // Where only something is missing, what stood on both sides of it is new together
+        room(into, 1);
+        into.push((head, head + run.len() - tail));
+        return run.len() - tail;
+    }
+    let (mut all, begin) = (0, into.len());
+    for (at, _) in run
+        .iter()
+        .zip(other)
+        .enumerate()
+        .filter(|(_, both)| !same(both))
+    {
+        all += 1;
+        match into[begin..].last_mut() {
+            Some((_, end)) if *end == at => *end = at + 1,
+            _ => {
+                room(into, 1);
+                into.push((at, at + 1));
+            }
+        }
+    }
+    all
 }
 
 /// The lengths that a mask holds, the shortest first.

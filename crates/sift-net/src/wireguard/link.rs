@@ -13,7 +13,7 @@ use tokio::time::Instant;
 pub(super) const QUEUE: usize = 256;
 /// TCP waits when this many do, so that it leaves room for datagrams: it can wait and they cannot.
 pub(super) const TCP_QUEUE: usize = 128;
-/// Messages about the tunnel itself that wait.
+/// Messages about the tunnel itself that wait. The oldest makes way for one more.
 const CONTROL: usize = 8;
 
 pub(super) struct Link {
@@ -93,9 +93,11 @@ impl Link {
         if message.begins_handshake() {
             self.health.began_handshake(now);
         }
-        if self.control.len() < CONTROL {
-            self.control.push_back(message);
+        // Only the last handshake begun can still be answered
+        if self.control.len() == CONTROL {
+            self.control.pop_front();
         }
+        self.control.push_back(message);
     }
 
     pub fn judge(&mut self, now: Instant) -> State {

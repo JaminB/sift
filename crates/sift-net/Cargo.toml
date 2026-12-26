@@ -30,6 +30,8 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
     "iface-max-addr-count-1",
     "iface-max-route-count-1",
 ] }
+# Only to give the tunnel's socket a larger buffer: tokio has no call for it, and depends on this itself
+socket2 = "0.6"
 # The version boringtun brings through rand_core
 getrandom = "0.2"
 mock_instant = { version = "0.3", default-features = false, optional = true }

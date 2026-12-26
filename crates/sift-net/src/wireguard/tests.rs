@@ -269,6 +269,82 @@ fn a_silent_endpoint_is_a_loss_and_breaks_streams_for_good() {
 }
 
 #[test]
+fn what_waited_at_a_loss_is_never_sent() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.wire.lines().full = true;
+        pair.sift.send(peer(1), &[1; 1000]).unwrap();
+        pair.until(State::Lost).await;
+        // Long enough for more handshakes than are kept
+        sleep(seconds(300)).await;
+        let before = pair.wire.lines().sent.len();
+        pair.wire.has_room();
+        // The last of them is one the endpoint can answer
+        assert!(pair.until(State::Ready).await < Duration::from_millis(100));
+        sleep(seconds(5)).await;
+        let sent = pair.wire.lines().sent.split_off(before);
+        let handshakes = sent.iter().filter(|(_, m)| m[0] == 1).count();
+        assert_eq!(handshakes, 8);
+        assert!(sent.iter().all(|(_, m)| m.len() < 1000));
+    });
+}
+
+/// Whoever once saw a handshake of the endpoint can send it again, so that alone brings nothing back.
+#[test]
+fn a_handshake_of_the_other_end_does_not_make_it_ready() {
+    run(async {
+        let pair = Pair::new();
+        pair.far().declines = true;
+        for _ in 0..20 {
+            pair.far().begin = true;
+            sleep(seconds(1)).await;
+            assert_eq!(pair.state(), State::Lost);
+        }
+        // It was answered: the other end thinks that there is a tunnel
+        assert!(pair.kinds()[2] > 1, "{:?}", pair.kinds());
+        assert_eq!(pair.kinds()[4], 0);
+    });
+}
+
+/// Anyone who saw a handshake can make a cookie for it.
+#[test]
+fn a_cookie_is_no_sign_of_life() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.far().busy = true;
+        pair.sift.send(peer(1), b"x").unwrap();
+        let waited = pair.until(State::Lost).await;
+        assert!(waited < seconds(21), "{waited:?}");
+        assert!(pair.wire.lines().came.iter().any(|m| message(m) == Some(3)));
+        pair.far().busy = false;
+        assert!(pair.until(State::Ready).await < seconds(6));
+    });
+}
+
+#[test]
+fn signs_of_life_leave_when_the_config_asks_for_them() {
+    run(async {
+        for (every, least) in [(None, 0), (Some(10), 9)] {
+            let mut config = plain("");
+            config.keepalive = every;
+            let pair = Pair::with(config, Far::new(2, false, MTU));
+            pair.until(State::Ready).await;
+            sleep(seconds(1)).await;
+            pair.wire.lines().sent.clear();
+            sleep(seconds(100)).await;
+            let empty = pair
+                .wire
+                .lines()
+                .sent
+                .iter()
+                .filter(|(_, m)| m.len() == 32)
+                .count();
+            assert!((least..=least + 2).contains(&empty), "{every:?}: {empty}");
+        }
+    });
+}
+
+#[test]
 fn whoever_waits_hears_of_the_loss() {
     run(async {
         let pair = Pair::ready().await;
@@ -458,21 +534,21 @@ fn nothing_answers_a_stranger() {
 #[test]
 fn a_small_mtu_is_kept_both_ways() {
     run(async {
-        let pair = Pair::with(plain("MTU = 576"), Far::new(2, false, 1420));
+        let pair = Pair::with(plain("MTU = 580"), Far::new(2, false, 1420));
         pair.until(State::Ready).await;
         // Too long for this tunnel: dropped, not cut up
-        pair.sift.send(peer(1), &[1; 549]).unwrap();
+        pair.sift.send(peer(1), &[1; 553]).unwrap();
         assert_eq!(pair.recv().await, None);
         assert_eq!(pair.sift.counts().unsent, 1);
-        pair.sift.send(peer(1), &[1; 548]).unwrap();
-        assert_eq!(pair.recv().await.unwrap(), [1; 548]);
+        pair.sift.send(peer(1), &[1; 552]).unwrap();
+        assert_eq!(pair.recv().await.unwrap(), [1; 552]);
         let mut stream = pair.connect(ECHO).await.unwrap();
         echo(&mut stream, &[7; 3000]).await.unwrap();
         let lines = pair.wire.lines();
         let sent = lines.sent.iter().map(|(_, m)| m.len()).max();
         let came = lines.came.iter().map(Vec::len).max();
         // The peer keeps to it because the handshake of the connection said so
-        assert_eq!((sent, came), (Some(576 + 32), Some(576 + 32)));
+        assert_eq!((sent, came), (Some(580 + 32), Some(580 + 32)));
     });
 }
 
@@ -636,13 +712,16 @@ fn connections_wait_for_room() {
         for _ in 0..200 {
             pair.sift.send(peer(1), b"x").unwrap();
         }
-        let first = pair.sift.counts().unsent;
         stream.write_all(b"marble").await.unwrap();
         sleep(seconds(3)).await;
-        assert_eq!(pair.sift.counts().unsent, first);
+        // It took no place of theirs
+        for _ in 200..link::QUEUE {
+            pair.sift.send(peer(1), b"x").unwrap();
+        }
+        assert_eq!(pair.sift.counts().unsent, 0);
         pair.wire.has_room();
         let mut back = [0; 6];
-        let read = timeout(seconds(1), stream.read_exact(&mut back)).await;
+        let read = timeout(Duration::from_millis(100), stream.read_exact(&mut back)).await;
         read.expect("sent as soon as there is room").unwrap();
         assert_eq!(&back, b"marble");
     });
@@ -906,8 +985,18 @@ fn an_attempt_given_up_leaves_nothing() {
 
 #[test]
 fn five_hundred_and_twelve_connections_at_once() {
-    run(async {
+    many_connections(0);
+}
+
+#[test]
+fn five_hundred_and_twelve_connections_at_once_with_loss() {
+    many_connections(50);
+}
+
+fn many_connections(lossy: u64) {
+    run(async move {
         let pair = Pair::ready().await;
+        pair.far().lossy = lossy;
         let all_there = Arc::new(tokio::sync::Barrier::new(MAX_CONNECTIONS + 1));
         let done = Arc::new(tokio::sync::Barrier::new(MAX_CONNECTIONS + 1));
         let mut tasks = Vec::new();
@@ -924,11 +1013,11 @@ fn five_hundred_and_twelve_connections_at_once() {
                 done.wait().await;
             }));
         }
-        timeout(seconds(60), all_there.wait()).await.unwrap();
+        timeout(seconds(200), all_there.wait()).await.unwrap();
         assert_eq!(pair.connections(), MAX_CONNECTIONS);
         let one_more = pair.connect(ECHO).await.err().unwrap();
         assert_eq!(one_more.kind(), ErrorKind::QuotaExceeded);
-        timeout(seconds(60), done.wait()).await.unwrap();
+        timeout(seconds(200), done.wait()).await.unwrap();
         for t in tasks {
             t.await.unwrap();
         }

@@ -1,6 +1,7 @@
 //! The one socket of the tunnel: all that this machine's own network sees of Sift (SPEC 6.4).
 
 use sift_wire::tunnel::Endpoint;
+use socket2::SockRef;
 use std::{
     io,
     net::Ipv4Addr,
@@ -18,6 +19,11 @@ pub(super) trait Outer: Send + Sync + 'static {
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()>;
 }
 
+/// Asked of the system for what arrived and was not read yet: more than one connection may send at once, or every burst
+/// would lose packets, which TCP is slow to make up for. Windows gives 64 KiB unasked. Linux gives less than this when
+/// its `net.core.rmem_max` says so.
+const RECEIVE_BUFFER: usize = 2 << 20;
+
 /// Connected to the endpoint, so the system lets nothing else in and sends nothing elsewhere. The system chooses the
 /// source port, a new one per run.
 pub(super) struct Socket(UdpSocket);
@@ -25,6 +31,8 @@ pub(super) struct Socket(UdpSocket);
 impl Socket {
     pub async fn open(endpoint: Endpoint) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        // A smaller one costs speed and nothing else
+        let _ = SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
         socket.connect(endpoint.addr()).await?;
         Ok(Self(socket))
     }

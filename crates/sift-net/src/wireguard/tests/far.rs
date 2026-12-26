@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use boringtun::{
-    noise::{Tunn, TunnResult},
+    noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
 use sift_wire::tunnel::{self, Tunnel};
@@ -195,6 +195,10 @@ pub struct Far {
     pub handshakes: usize,
     /// Begin a handshake from this end.
     pub begin: bool,
+    /// Answers no handshake of Sift's.
+    pub declines: bool,
+    /// Says that it is too busy: every handshake gets a cookie, and nothing else gets an answer.
+    pub busy: bool,
     rng: Rng,
 }
 
@@ -226,6 +230,8 @@ impl Far {
             inject: Vec::new(),
             handshakes: 0,
             begin: false,
+            declines: false,
+            busy: false,
             rng: Rng::new(5),
         };
         PORTS.iter().for_each(|p| far.listen(*p));
@@ -268,6 +274,20 @@ impl Far {
         lane.out = std::mem::take(&mut self.inject);
         for datagram in came {
             if self.rng.below(1000) < self.lossy {
+                continue;
+            }
+            if self.busy {
+                // From another address each time, so that no cookie is ever the right one
+                let from = Ipv4Addr::from(self.rng.number() as u32);
+                let limit = RateLimiter::new(&PublicKey::from(&secret(2)), 0);
+                if let Err(TunnResult::WriteToNetwork(cookie)) =
+                    limit.verify_packet(Some(from.into()), &datagram, &mut buf)
+                {
+                    out.push(cookie.to_vec());
+                }
+                continue;
+            }
+            if self.declines && datagram[0] == 1 {
                 continue;
             }
             let packet = match self.tunn.decapsulate(None, &datagram, &mut buf) {

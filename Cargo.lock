@@ -607,6 +607,7 @@ dependencies = [
  "sift-net",
  "sift-wire",
  "smoltcp",
+ "socket2",
  "tokio",
 ]
 

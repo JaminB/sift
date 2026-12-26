@@ -1115,6 +1115,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Tunnel: packets waiting for the socket / datagrams waiting to be read | 256, of which TCP fills 128 / 1,024 | dropped and counted; TCP waits |
 | Tunnel: memory per connection, received / to send | 128 KiB / 4 KiB | the other side, or Sift, waits |
 | Tunnel: a closed connection whose other side does not close | 2 s | reset |
+| Tunnel: asked of the system for what arrived and was not read yet | 2 MiB; the system may give less | packets lost, which TCP makes up for slowly |
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |

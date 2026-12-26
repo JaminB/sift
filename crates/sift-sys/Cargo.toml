@@ -1,0 +1,9 @@
+[package]
+name = "sift-sys"
+description = "System calls for Sift: the only crate with unsafe code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true

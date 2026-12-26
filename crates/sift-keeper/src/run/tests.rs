@@ -1,6 +1,8 @@
 use super::*;
 use crate::files::tests::{Dir, loosen};
+use sift_store::deny::{MAX_BYTES, View};
 use sift_sys::owner_only;
+use sift_wire::id::InfoHash;
 use std::{fs, io::Write, path::PathBuf};
 
 fn secret(dir: &Dir, name: &str, bytes: &[u8]) -> PathBuf {
@@ -10,12 +12,256 @@ fn secret(dir: &Dir, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
+fn now() -> Now {
+    Now {
+        wall: SystemTime::now(),
+        running: Duration::ZERO,
+    }
+}
+
+fn desk(data: &Data) -> Desk {
+    Desk::new(Log::open(data).unwrap(), Crawler::default().stopper())
+}
+
+fn mark(n: u32) -> Mark {
+    let mut hash = [0; 20];
+    hash[..4].copy_from_slice(&n.to_be_bytes());
+    Mark::of(&InstallKey::new([7; 32]), &InfoHash(hash))
+}
+
+#[test]
+fn the_pipe_takes_the_largest_set() {
+    assert_eq!(Part::Denied.cap(), MAX_BYTES);
+}
+
+#[test]
+fn what_the_crawler_refuses_is_saved_and_a_flood_is_told() {
+    let dir = Dir::new("run-refused");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    secret(&dir, "install.key", &[7; 32]);
+    let mut config = Config::default();
+    // 90 marks an hour
+    config.budget.queries = 1;
+    let (_, deny, _) = start(&config, &data, now()).unwrap();
+    let mut desk = desk(&data);
+    // Without a set there is nowhere to put it
+    desk.refused(mark(0));
+    desk.with(|inside| inside.deny = deny);
+    (0..92).for_each(|n| desk.refused(mark(n)));
+    desk.finish(Duration::ZERO);
+    let (_, deny, events) = start(&config, &data, now()).unwrap();
+    let deny = deny.unwrap();
+    assert!((0..90).all(|n| deny.holds(&mark(n))) && !deny.holds(&mark(90)));
+    assert_eq!(events, []);
+    let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    let said = Event::DenyTooFast.to_string();
+    assert_eq!(text.lines().filter(|l| l.ends_with(&said)).count(), 1);
+}
+
+/// The crawler may send nothing more for a long time.
+#[test]
+fn marks_are_saved_while_the_crawler_is_silent() {
+    let dir = Dir::new("run-silent");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    secret(&dir, "install.key", &[7; 32]);
+    let (_, deny, _) = start(&Config::default(), &data, now()).unwrap();
+    let mut desk = desk(&data);
+    desk.with(|inside| {
+        inside.deny = deny;
+        inside.began = Instant::now().checked_sub(Duration::from_secs(20)).unwrap();
+    });
+    desk.refused(mark(1));
+    let (done, wait) = mpsc::channel();
+    let looking = desk.clone();
+    let looks = thread::spawn(move || looking.save_until(&wait, Duration::from_millis(5)));
+    let before = Instant::now();
+    let saved = || {
+        let bytes = fs::read(dir.0.join("deny.bin")).unwrap();
+        let view = View::read(&bytes[..], &InstallKey::new([7; 32]));
+        view.is_ok_and(|v| v.holds(&mark(1)))
+    };
+    while !saved() {
+        assert!(before.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(done);
+    looks.join().unwrap();
+}
+
+/// Holds `deny.bin` as a backup does that copies it and lets others only read. Elsewhere than on Windows that stops nobody,
+/// so there a folder stands in its place.
+struct Held {
+    path: PathBuf,
+    #[cfg(windows)]
+    file: Option<fs::File>,
+}
+
+impl Held {
+    fn new(dir: &Dir) -> Held {
+        let path = dir.0.join("deny.bin");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            let mut open = fs::OpenOptions::new();
+            let file = open.read(true).share_mode(FILE_SHARE_READ).open(&path);
+            let file = Some(file.unwrap());
+            Held { path, file }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            Held { path }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.file.take());
+        if self.path.is_dir() {
+            fs::remove_dir(&self.path).unwrap();
+        }
+    }
+}
+
+/// A set that is open, on a desk, and the crawler that would be stopped.
+fn set_on_desk(dir: &Dir) -> (Arc<Data>, Desk, Crawler) {
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    secret(dir, "install.key", &[7; 32]);
+    let (_, deny, _) = start(&Config::default(), &data, now()).unwrap();
+    let crawler = Crawler::default();
+    let desk = Desk::new(Log::open(&data).unwrap(), crawler.stopper());
+    desk.with(|inside| inside.deny = deny);
+    (data, desk, crawler)
+}
+
+fn after(seconds: u64) -> Now {
+    Now {
+        running: Duration::from_secs(seconds),
+        ..now()
+    }
+}
+
+/// What the log says about saving: failures and recoveries.
+fn said(dir: &Dir) -> (usize, usize) {
+    let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    let count = |what| text.matches(what).count();
+    (
+        count("deny.bin could not be saved"),
+        count("deny.bin is saved again"),
+    )
+}
+
+fn is_saved(data: &Arc<Data>, n: u32) -> bool {
+    let (_, deny, _) = start(&Config::default(), data, now()).unwrap();
+    deny.unwrap().holds(&mark(n))
+}
+
+/// SPEC 4.9: fetching goes on only while refusals are remembered, but a file that others hold for a moment is no reason
+/// to stop.
+#[test]
+fn only_a_minute_of_failures_ends_the_crawler() {
+    let dir = Dir::new("run-not-saved");
+    let (data, mut desk, crawler) = set_on_desk(&dir);
+    let held = Held::new(&dir);
+    desk.refused(mark(1));
+    // Not yet 10 s old
+    desk.save(after(9), Deny::tick);
+    assert_eq!(said(&dir), (0, 0));
+    for running in [10, 15, 40, 69] {
+        desk.save(after(running), Deny::tick);
+    }
+    assert!(!crawler.was_asked());
+    assert_eq!(said(&dir), (1, 0));
+    drop(held);
+    // Not at once, and nothing that waits counts as saved
+    desk.save(after(73), Deny::tick);
+    assert_eq!(said(&dir), (1, 0));
+    desk.save(after(74), Deny::tick);
+    assert_eq!(said(&dir), (1, 1));
+    assert!(is_saved(&data, 1));
+
+    // The minute begins anew
+    let held = Held::new(&dir);
+    desk.refused(mark(2));
+    desk.save(after(100), Deny::tick);
+    desk.save(after(159), Deny::tick);
+    assert!(!crawler.was_asked());
+    desk.save(after(164), Deny::tick);
+    assert!(crawler.was_asked());
+    desk.save(after(170), Deny::tick);
+    assert!(!crawler.was_asked());
+    assert_eq!(said(&dir), (2, 1));
+    let failed = || desk.with(|inside| inside.failed.clone()).flatten();
+    assert!(matches!(failed(), Some(files::Error::Io("deny.bin", _))));
+    drop(held);
+    // The last commit still saves them, and Sift says why it ended
+    desk.clone().finish(Duration::ZERO);
+    assert!(is_saved(&data, 2) && failed().is_some());
+}
+
+/// In real time.
+#[test]
+fn a_file_held_for_two_seconds_at_the_end_costs_nothing() {
+    let dir = Dir::new("run-held-at-end");
+    let (data, mut desk, crawler) = set_on_desk(&dir);
+    desk.refused(mark(1));
+    let held = Held::new(&dir);
+    let failing = desk.clone();
+    let other = thread::spawn(move || {
+        // On a busy disk the first try may come late
+        while failing.with(|inside| inside.failing.is_none()) == Some(true) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_secs(2));
+        drop(held);
+    });
+    desk.finish(Duration::from_secs(120));
+    other.join().unwrap();
+    assert!(is_saved(&data, 1) && !crawler.was_asked());
+    assert_eq!(said(&dir), (1, 1));
+    assert_eq!(desk.with(|inside| inside.failed.clone()), Some(None));
+
+    desk.refused(mark(2));
+    let held = Held::new(&dir);
+    desk.finish(Duration::ZERO);
+    drop(held);
+    let failed = desk.with(|inside| inside.failed.take()).flatten();
+    assert!(matches!(failed, Some(files::Error::Io("deny.bin", _))));
+}
+
+#[test]
+fn the_last_commit_is_tried_until_the_time_is_up() {
+    let tries = |limit: u64, works_at: u32| {
+        let slept = std::cell::Cell::new(Duration::ZERO);
+        let mut n = 0;
+        let saved = keep_trying(
+            Duration::from_millis(limit),
+            || slept.get(),
+            |wait| slept.set(slept.get() + wait),
+            || {
+                n += 1;
+                n == works_at
+            },
+        );
+        (saved, n)
+    };
+    assert_eq!(tries(0, 1), (true, 1));
+    assert_eq!(tries(0, 2), (false, 1));
+    assert_eq!(tries(1000, 5), (true, 5));
+    assert_eq!(tries(1000, 6), (false, 5));
+}
+
 #[test]
 fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
     let dir = Dir::new("start");
-    let data = Data::open(&dir.0).unwrap();
-    let nothing = start(&Config::default(), &data).unwrap();
-    assert_eq!(nothing, Start::default());
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let (nothing, deny, events) = start(&Config::default(), &data, now()).unwrap();
+    assert_eq!((nothing, events), (Start::default(), Vec::new()));
+    assert!(deny.is_none());
 
     secret(&dir, "install.key", &[7; 32]);
     let mut config = Config {
@@ -30,27 +276,35 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
         tunnel: Some(b"invented".to_vec().into()),
         budget: config.budget,
     };
-    assert_eq!(start(&config, &data).unwrap(), Start::new(want));
+    let (given, deny, events) = start(&config, &data, now()).unwrap();
+    assert_eq!(given.settings, want);
+    // An empty set, not none, and the log says that there was no file
+    let view = View::read(given.part(Part::Denied).unwrap(), &InstallKey::new([7; 32]));
+    assert!(view.is_ok() && deny.is_some());
+    assert_eq!(events, [Event::DenyMissing]);
+    fs::write(dir.0.join("deny.bin"), "plum").unwrap();
+    let damaged = start(&config, &data, now()).unwrap_err();
+    assert_eq!(damaged, files::Error::Unreadable("deny.bin"));
 }
 
 /// SPEC 4.9: then there is no crawler.
 #[test]
 fn a_key_or_tunnel_that_cannot_be_used_ends_the_start() {
     let dir = Dir::new("no-start");
-    let data = Data::open(&dir.0).unwrap();
+    let data = Arc::new(Data::open(&dir.0).unwrap());
     let config = Config {
         egress: Egress::WireGuard {
             config: dir.0.join("none.conf"),
         },
         ..Config::default()
     };
-    assert!(start(&config, &data).is_err());
+    assert!(start(&config, &data, now()).is_err());
 
     let key = secret(&dir, "install.key", &[7; 31]);
-    let unreadable = start(&Config::default(), &data).unwrap_err();
+    let unreadable = start(&Config::default(), &data, now()).unwrap_err();
     assert_eq!(unreadable, files::Error::Unreadable("install.key"));
     loosen(&key);
-    let loose = start(&Config::default(), &data).unwrap_err();
+    let loose = start(&Config::default(), &data, now()).unwrap_err();
     assert_eq!(loose, files::Error::Loose("install.key"));
 }
 
@@ -70,10 +324,10 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
     assert!(ended.to_string().contains("no message"), "{ended}");
 
     let data = Data::open(&places.data).unwrap();
-    let mut log = Shared::new(Log::open(&data).unwrap(), Crawler::default().stopper());
+    let mut log = desk(&data);
     log.event(pipe::Event::WayOutLost);
     log.events_lost(4);
-    log.finish();
+    log.finish(Duration::ZERO);
     let text = fs::read_to_string(places.data.join("sift.log")).unwrap();
     let said: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
     assert_eq!(

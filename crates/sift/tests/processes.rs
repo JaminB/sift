@@ -534,7 +534,7 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     fn events_lost(&mut self, number: u64) {
         self.note(|s| s.lost += number);
     }
-    fn finish(&mut self) {
+    fn finish(&mut self, _: Duration) {
         self.note(|s| s.finished += 1);
     }
 }

@@ -8,3 +8,4 @@ pub mod files;
 pub mod log;
 pub mod places;
 pub mod run;
+pub mod setup;

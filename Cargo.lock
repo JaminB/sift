@@ -202,6 +202,7 @@ version = "0.0.1"
 dependencies = [
  "sift-core",
  "sift-sys",
+ "sift-wire",
  "toml",
 ]
 

@@ -51,7 +51,7 @@ fn start(config: &Config, data: &Data) -> Result<Start, files::Error> {
         Loaded::Missing | Loaded::SetAside => None,
     };
     let tunnel = match &config.egress {
-        Egress::WireGuard { config } => Some(Hidden(files::load_tunnel(config)?)),
+        Egress::WireGuard { config } => Some(Hidden(files::load_tunnel(config)?.to_vec())),
         _ => None,
     };
     Ok(Start::new(Settings {

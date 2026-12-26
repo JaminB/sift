@@ -64,7 +64,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Crate | Holds | May not |
 | --- | --- | --- |
-| `sift-wire` | bencode, KRPC, peer messages: bytes in, values out | touch sockets, files or the clock |
+| `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
 | `sift-core` | the messages between the two processes, records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
@@ -84,6 +84,7 @@ What was run, where, and what never was. Do not paper over them.
   for Ctrl+C: nothing is crawled or stored yet.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
+* `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
 * A data directory that was there before and that other accounts can write to is used without a word: they could swap a file.

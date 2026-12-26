@@ -20,6 +20,12 @@ fn the_crawler_is_known_but_not_in_the_help() {
 }
 
 #[test]
+fn setup_takes_one_file() {
+    assert_eq!(p(&["setup", "a b.conf"]), Action::Setup("a b.conf".into()));
+    assert_eq!(p(&["setup", "./-x"]), Action::Setup("./-x".into()));
+}
+
+#[test]
 fn anything_else_is_refused() {
     for args in [
         &[][..],
@@ -30,6 +36,10 @@ fn anything_else_is_refused() {
         &["Run"],
         &["run", "fast"],
         &[CRAWLER, "x"],
+        &["setup"],
+        &["setup", "--help"],
+        &["setup", "a", "b"],
+        &["Setup", "a"],
         &["--version", "--help"],
     ] {
         assert!(matches!(p(args), Action::Usage(_)), "{args:?}");

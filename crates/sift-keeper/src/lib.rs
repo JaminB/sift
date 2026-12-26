@@ -7,3 +7,4 @@ pub mod deny;
 pub mod files;
 pub mod log;
 pub mod places;
+pub mod setup;

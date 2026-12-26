@@ -146,6 +146,9 @@ dependencies = [
 [[package]]
 name = "sift"
 version = "0.0.1"
+dependencies = [
+ "sift-keeper",
+]
 
 [[package]]
 name = "sift-core"

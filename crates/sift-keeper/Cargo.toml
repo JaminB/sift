@@ -15,6 +15,7 @@ workspace = true
 sift-core = { path = "../sift-core" }
 sift-store = { path = "../sift-store" }
 sift-sys = { path = "../sift-sys" }
+sift-wire = { path = "../sift-wire" }
 toml = { version = "1.1.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]

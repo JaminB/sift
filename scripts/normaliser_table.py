@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the table of the text normaliser, crates/sift-filter/src/normalise/table.rs, from Unicode's own files.
+"""Writes the table of the text normaliser, crates/sift-filter/src/normalise/table.rs, from Unicode's own files, and
+beside it looks.txt, the look-alikes its tests ask about.
 
     python scripts/normaliser_table.py FOLDER            writes the table
     python scripts/normaliser_table.py FOLDER --check    fails when the table in the repository is another one
@@ -12,13 +13,15 @@ needs the rule set built again.
 What a character becomes, in this order:
 
 1. Compatibility decomposition (NFKD), full case folding, NFKD again.
-2. Zero-width characters, bidirectional controls and everything else Unicode calls ignorable go.
+2. Zero-width characters, bidirectional controls, control characters and everything else that shows nothing go. Tab
+   and the ends of lines separate words.
 3. A decimal digit of any script becomes the ASCII digit of its value.
 4. A combining mark goes, unless it is a vowel or the like in a script that spells with marks.
 5. A letter becomes the ASCII letter it looks like (UTS 39 confusables, by its small form first, then by its capital),
    or the one its name says it is a variant of. Failing that, it becomes a look-alike of its own script, but not where
    words are spelt with marks: there common letters that differ would fall together. Never a digit: words of other
    scripts would turn into numbers.
+   A capital can look like another letter than its small form does: Greek has three. It gets both looks (`LOOKS`).
 6. A symbol that looks like a letter becomes a sign, written as that letter's capital. normalise.rs says when a sign
    counts as the letter and when it separates words. What is left separates words.
 """
@@ -36,13 +39,23 @@ FILES = {
     "Scripts.txt": "0071fd81b6aeae25f6e8bce8efec3066a6476a91b49bdb2f52dc76e817862a6a",
     "confusables.txt": "6ed3ee967c9dfdf6677d563c9985182fbc50a2efb7d6059cd57b2e2ce18f5b92",
 }
-TARGET = Path(__file__).resolve().parent.parent / "crates/sift-filter/src/normalise/table.rs"
+TARGET = Path(__file__).resolve().parent.parent / "crates/sift-filter/src/normalise"
 
 LAST = 0x10FFFF
 # Hangul, which UnicodeData.txt does not decompose
 SYLLABLES = range(0xAC00, 0xAC00 + 11172)
 # Signs keep apart from letters: no capital is ever a letter of the output. "!" may be an "i" or an "l".
 SIGNS = {0x21: "!", 0x24: "S", 0x40: "A", 0x7C: "L", 0xA3: "L", 0x20AC: "E"}
+CIRCLES = [
+    0x2299, 0x25C9, 0x25CB, 0x25CE, 0x25CF, 0x25E6, 0x25EF, 0x26AA, 0x26AB, 0x26AC, 0x2B24, 0x2B55, 0x1F534, 0x1F535,
+    *range(0x1F7E0, 0x1F7E5),
+]
+SIGNS.update((c, "O") for c in CIRCLES)
+# Missing in Unicode's list, or there with a target that is less like it: kra, schwa, omega, and the barred c, which
+# stands for the Greek epsilon and its like
+LOOKS_LIKE = {0x138: "k", 0x259: "e", 0x3C9: "w", 0xA793: "e"}
+# Shows as empty space
+BLANK = 0x2800
 CAPITALS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
 DIGITS = frozenset("0123456789")
@@ -106,12 +119,16 @@ class Unicode:
             if f[12]:
                 self.upper[c] = int(f[12], 16)
         self.fold = {int(f[0], 16): text(f[2]) for f in lines(folder, "CaseFolding.txt") if f[1] in "CF"}
-        self.ignorable, self.alphabetic = set(), set()
+        self.ignorable, self.alphabetic, self.uppercase, self.lowercase = set(), set(), set(), set()
         for f in lines(folder, "DerivedCoreProperties.txt"):
             if f[1] == "Default_Ignorable_Code_Point":
                 self.ignorable.update(span(f[0]))
             elif f[1] == "Alphabetic":
                 self.alphabetic.update(span(f[0]))
+            elif f[1] == "Uppercase":
+                self.uppercase.update(span(f[0]))
+            elif f[1] == "Lowercase":
+                self.lowercase.update(span(f[0]))
         self.script = {}
         for f in lines(folder, "Scripts.txt"):
             self.script.update((c, f[1]) for c in span(f[0]))
@@ -143,6 +160,7 @@ class Table:
         self.u = u
         self.known = {}
         self.open = set()
+        self.pairs = []
         self.spelt = {u.script[c] for c, category in u.category.items() if category[0] == "M" and self.keeps_mark(c)}
 
     def of(self, c):
@@ -152,7 +170,27 @@ class Table:
             return TRADE[c]
         if m := APART.match(u.name.get(c, "")):
             return f" {m[1].lower()} "
-        return "".join(self.one(ord(ch)) for ch in u.folded(chr(c)))
+        look = self.own_look(c)
+        if not look and c in u.decomposition:
+            parts = "".join(self.of(ord(ch)) for ch in u.decomposition[c])
+            return parts if parts == "I" else parts.replace("I", "i")
+        plain = "".join(self.one(ord(ch)) for ch in u.folded(chr(c)))
+        if plain == "i" and c in u.uppercase:
+            return "I"  # may be an "l"
+        if look and len(plain) == 1 and plain not in DIGITS and plain not in CAPITALS and look != plain != " ":
+            pair = (plain, look)
+            if pair not in self.pairs:
+                self.pairs.append(pair)
+            return chr(PAIRS + self.pairs.index(pair))
+        return plain
+
+    def own_look(self, c):
+        """The ASCII letter `c` looks like as it is drawn, before its case is folded."""
+        if c < 128 or self.u.category.get(c, "Cn")[0] not in "LN":
+            return None
+        target = self.u.confusable.get(c, "")
+        look = "".join(ch for ch in target if self.u.category[ord(ch)][0] != "M" or self.keeps_mark(ord(ch))).lower()
+        return look if len(look) == 1 and look in LETTERS else None
 
     def one(self, c):
         """The same for a character that is already decomposed and folded."""
@@ -171,7 +209,11 @@ class Table:
             return ch
         if c in SIGNS:
             return SIGNS[c]
-        if c in u.ignorable or category == "Cf" or c == STRETCH:
+        if c in LOOKS_LIKE:
+            return LOOKS_LIKE[c]
+        if c in u.ignorable or category == "Cf" or c in (STRETCH, BLANK):
+            return ""
+        if category == "Cc" and ch not in "\t\n\r":
             return ""
         if c < 128 or category[0] in "CZ":
             return " "
@@ -185,6 +227,8 @@ class Table:
         if category[0] == "S" and len(looks) == 1 and looks in LETTERS:
             return "!" if looks == "i" else looks.upper()
         if category[0] == "S" and len(looks) == 1 and (looks in CAPITALS or looks == "!"):
+            return looks
+        if category == "No" and len(looks) == 1 and looks in LETTERS:
             return looks
         if category[0] in "SP" or category == "No":
             return " "
@@ -220,7 +264,11 @@ class Table:
 
 
 SEPARATOR, GONE, LETTER, ALONE, SYLLABLE, MARK, STRINGS = 0, 1, 2, 3, 4, 256, 512
+# Added to the value of a small letter
+SMALL = 0x8000
 BLOCK = 128
+# The first of the private characters that stand for a letter with two looks
+PAIRS = 0xE000
 
 
 def build(u):
@@ -229,13 +277,32 @@ def build(u):
     # Closed: what comes out of the table comes out of it unchanged
     for c, s in out.items():
         for ch in s:
-            assert ch in " !" or ch in CAPITALS or out[ord(ch)] == ch, f"{c:04X} gives {ord(ch):04X}, which changes"
-        assert out.get(u.upper.get(c), s) == s, f"{c:04X} depends on its case"
-    return out
+            is_open = ch in " !" or ch in CAPITALS or PAIRS <= ord(ch) < PAIRS + len(table.pairs)
+            assert is_open or out[ord(ch)] == ch, f"{c:04X} gives {ord(ch):04X}, which changes"
+    for a, b in table.pairs:
+        assert out[ord(a)] == a and b in LETTERS
+    return out, table.pairs
+
+
+def plain(s, pairs):
+    return "".join(pairs[ord(ch) - PAIRS][0] if PAIRS <= ord(ch) < PAIRS + len(pairs) else ch for ch in s)
+
+
+def look_alikes(u):
+    """The entries of confusables.txt that stand for one ASCII letter, by letter."""
+    found = {}
+    for c, target in u.confusable.items():
+        letter = target.replace("rn", "m").lower()
+        if letter in LETTERS and c > 127:
+            found.setdefault(letter, []).append(c)
+    out = [f"# Made by scripts/normaliser_table.py: a letter and what looks like it, from confusables.txt {UNICODE}"]
+    for letter, codes in sorted(found.items()):
+        out += [f"{letter}{row.replace(',', '')[3:]}" for row in rows([f"{c:X}" for c in sorted(codes)])]
+    return "\n".join(out) + "\n"
 
 
 def value(u, c, s, strings):
-    if s == chr(c) and s not in " !":
+    if s == chr(c) and s not in " !I":
         if u.category[c][0] == "M":
             return MARK + u.ccc[c]
         return ALONE if u.script[c] in SOLO else LETTER
@@ -280,9 +347,13 @@ def escaped(s):
     return "".join(ch if 32 < ord(ch) < 127 or ch == " " else f"\\u{{{ord(ch):x}}}" for ch in s)
 
 
-def rust(u, out):
+def rust(u, out, pairs):
+    for c, s in out.items():
+        same = plain(out.get(u.upper.get(c), s), pairs).lower()
+        assert same == plain(s, pairs).lower(), f"{c:04X} depends on its case"
     strings = {}
     values = [value(u, c, out[c], strings) if c in out else SEPARATOR for c in range(LAST + 1)]
+    values = [v + SMALL if c in u.lowercase else v for c, v in enumerate(values)]
     blocks, stage = {}, []
     for at in range(0, LAST + 1, BLOCK):
         stage.append(blocks.setdefault(tuple(values[at:at + BLOCK]), len(blocks)))
@@ -290,7 +361,7 @@ def rust(u, out):
     assert STRINGS + len(strings) < 1 << 16 and len(blocks) < 1 << 16
     text = [
         f"//! Made by scripts/normaliser_table.py from the data files of Unicode {UNICODE}; never edited by hand.",
-        "//! The data is (c) 1991-2026 Unicode, Inc., under the Unicode licence v3 (LICENSE-UNICODE beside this file).",
+        "//! The data is (c) 1991-2026 Unicode, Inc., under the Unicode licence v3 (see NOTICE).",
         "",
         "/// The Unicode version everything here was made from.",
         f'pub const UNICODE: &str = "{UNICODE}";',
@@ -316,6 +387,13 @@ def rust(u, out):
         *rows(f'"{escaped(s)}"' for s in strings),
         "];",
         "",
+        "/// The letters with two looks: the plain one, by the small letter, and the one of the character as drawn. The",
+        f"/// character U+{PAIRS:04X} and those after it stand for them in `STRINGS`, in this order.",
+        "#[rustfmt::skip]",
+        f"pub(super) static LOOKS: [(char, char); {len(pairs)}] = [",
+        *rows(f"('{escaped(a)}', '{b}')" for a, b in pairs),
+        "];",
+        "",
         "/// First and last code point and a number for the script, of every script that spells with marks.",
         "#[rustfmt::skip]",
         f"pub(super) static SPELLING: [(u32, u32, u8); {len(ranges)}] = [",
@@ -330,13 +408,13 @@ def main():
     if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--check"]):
         sys.exit(__doc__)
     u = Unicode(Path(sys.argv[1]))
-    made = rust(u, build(u))
+    for name, made in {"table.rs": rust(u, *build(u)), "looks.txt": look_alikes(u)}.items():
+        if not sys.argv[2:]:
+            (TARGET / name).write_text(made, encoding="utf-8", newline="\n")
+        elif (TARGET / name).read_text(encoding="utf-8") != made:
+            sys.exit(f"the {name} in the repository is not the one these files give")
     if sys.argv[2:]:
-        if TARGET.read_text(encoding="utf-8") != made:
-            sys.exit("the table in the repository is not the one these files give")
-        print("the table is the one these files give")
-    else:
-        TARGET.write_text(made, encoding="utf-8", newline="\n")
+        print("the files in the repository are the ones Unicode's files give")
 
 
 if __name__ == "__main__":

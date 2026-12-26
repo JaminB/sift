@@ -12,15 +12,20 @@ thread_local! {
 }
 
 fuzz_target!(|raw: &[u8]| BOTH.with_borrow_mut(|[first, again]| {
-    let forms = first.read(raw);
+    let forms = first.read(raw).forms;
     assert!((1..=MAX_FORMS).contains(&forms.len()));
     for (at, form) in forms.iter().enumerate() {
-        assert!(forms[..at].iter().all(|other| other != form));
+        assert!(forms[..at].iter().all(|other| other.text() != form.text()));
         assert!(form.text().len() <= raw.len() * 11);
         assert!(form.tokens().all(|t| !t.is_empty()));
         assert!(form.run().chars().all(is_letter));
         assert!(form.tokens().flat_map(str::chars).eq(form.run().chars()));
-        assert_eq!(&again.read(form.text().as_bytes())[0], form);
-        assert_eq!(again.read(form.run().as_bytes())[0].run(), form.run());
+        assert_eq!(form.joined(0, form.len()).unwrap_or(""), form.run());
+        assert_eq!(form.sequence(0, form.len()).unwrap_or(""), form.text());
+        assert_eq!(
+            again.read(form.text().as_bytes()).forms[0].text(),
+            form.text()
+        );
+        assert_eq!(again.read(form.run().as_bytes()).forms[0].run(), form.run());
     }
 }));

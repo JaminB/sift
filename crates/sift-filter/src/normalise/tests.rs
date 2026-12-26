@@ -3,7 +3,7 @@
 use super::*;
 
 fn forms(raw: impl AsRef<[u8]>) -> Vec<Form> {
-    Normaliser::new().read(raw.as_ref()).to_vec()
+    Normaliser::new().read(raw.as_ref()).forms.to_vec()
 }
 
 fn plain(raw: impl AsRef<[u8]>) -> String {
@@ -14,10 +14,6 @@ fn texts(raw: &str) -> Vec<String> {
     forms(raw).iter().map(|f| f.text().to_owned()).collect()
 }
 
-fn runs(raw: &str) -> Vec<String> {
-    forms(raw).iter().map(|f| f.run().to_owned()).collect()
-}
-
 #[track_caller]
 fn same(cases: &[(&str, &str)]) {
     for (raw, expected) in cases {
@@ -25,14 +21,27 @@ fn same(cases: &[(&str, &str)]) {
     }
 }
 
-/// Whether some form of `raw` holds the plain form of `rule` as adjacent tokens, as the engine looks for it.
+/// What the engine is to look up (SPEC 4.2), and no more: tokens and sequences, and as one token every two neighbours
+/// and every piece of a stretch of single letters. Windows are not in here.
 fn found(rule: &str, raw: &str) -> bool {
     let rule = &forms(rule)[0];
     assert!(!rule.is_empty());
     forms(raw).iter().any(|f| {
-        (0..f.len()).any(|n| f.sequence(n, rule.len()) == Some(rule.text()))
-            || f.run().contains(rule.run())
+        let mut starts = 0..f.len();
+        if rule.len() > 1 {
+            return starts.any(|n| f.sequence(n, rule.len()) == Some(rule.text()));
+        }
+        let single = |n| f.sequence(n, 1).is_some_and(|t| t.chars().count() == 1);
+        starts.any(|n| {
+            let stretch = (n..f.len()).take_while(|n| single(*n)).count();
+            (1..=stretch.max(2)).any(|count| f.joined(n, count) == Some(rule.text()))
+        })
     })
+}
+
+/// Whether some form has exactly this text.
+fn reads(raw: &str, text: &str) -> bool {
+    forms(raw).iter().any(|f| f.text() == text)
 }
 
 #[test]
@@ -43,13 +52,14 @@ fn separators_collapse_and_case_goes() {
         ("Zorb.BLICK_quen-Tam", "zorb blick quen tam"),
         ("  zorb ... blick  ", "zorb blick"),
         (
-            "zorb/blick\\quen\ttam\nvel\0dro",
+            "zorb/blick\\quen\ttam\nvel\rdro",
             "zorb blick quen tam vel dro",
         ),
         ("zorb\u{3000}blick\u{a0}quen", "zorb blick quen"),
         ("zorb’s «blick»…quen—tam", "zorb s blick quen tam"),
         ("STRAẞE straße", "strasse strasse"),
         ("ΖΛΟΣ ζλος", "zλoo zλoo"),
+        ("ΝΗΥΕ νηυε", "vnue vnue"),
         ("ЖЛЁД жлёд", "жлeд жлeд"),
     ]);
 }
@@ -136,6 +146,13 @@ fn invisible_characters_leave_nothing() {
         '\u{180e}',
         '\u{640}',
         '\u{fffa}',
+        '\0',
+        '\u{8}',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{9f}',
+        '\u{2800}',
     ] {
         let raw = format!("{c}z{c}{c}or{c}b{c} {c}blick");
         assert_eq!(plain(&raw), "zorb blick", "{:x}", c as u32);
@@ -145,13 +162,78 @@ fn invisible_characters_leave_nothing() {
 }
 
 #[test]
-fn bytes_that_are_no_text_separate() {
-    assert_eq!(plain(b"zo\xffrb"), "zo rb");
-    assert_eq!(forms(b"zo\xff\xfe\xc3rb")[0].run(), "zorb");
-    assert_eq!(plain(b"\xc0\x80zorb\xed\xa0\x80\xf0\x9f"), "zorb");
+fn a_name_that_is_no_utf8_is_read_in_old_encodings_too() {
+    let mut n = Normaliser::new();
+    let mut read = |raw: &[u8]| {
+        let names = n.read(raw);
+        let texts: Vec<_> = names.forms.iter().map(|f| f.text().to_owned()).collect();
+        (texts, names.utf8)
+    };
+    assert_eq!(read(b"zorb blick"), (vec!["zorb blick".into()], true));
+    // "Quökkel" in Latin-1, and "жлёд" in Windows-1251
+    let (texts, utf8) = read(b"Qu\xf6kkel");
+    assert_eq!(texts, ["qu kkel", "quokkel", "quцkkel"]);
+    assert!(!utf8);
+    let (texts, utf8) = read(b"\xe6\xeb\xb8\xe4 zorb");
+    assert!(!utf8 && texts.contains(&"жлeд zorb".into()));
+    // One bad byte does not hide what is good, digits are undone in every encoding
+    let (texts, _) = read("жлёд z0rb\u{fffd}".as_bytes());
+    assert!(texts.contains(&"жлeд zorb".into()));
+    let (texts, utf8) = read(&["жлёд z0rb".as_bytes(), b"\xff"].concat());
+    assert!(!utf8 && texts.contains(&"жлeд zorb".into()));
+    let (texts, _) = read(b"qu\xf60kkel");
+    assert!(texts.contains(&"quookkel".into()), "{texts:?}");
+    // Nothing is said about other encodings, and the flag says that
+    assert!(!read(b"\x83\x5c\x83\x7b").1);
+    // Characters that are no text separate
     assert_eq!(plain("zo\u{fffd}rb\u{e000}x\u{ffff}y"), "zo rb x y");
+    assert_eq!(plain(b"zo\xff\xfe\xc3rb"), "zo rb");
     // A capital I after a small letter, but with rubbish between
-    assert_eq!(forms(b"zorb\xffIe").len(), 1);
+    assert_eq!(read(b"zorb\xffIe").0[0], "zorb ie");
+    assert!(!read(b"zorb\xffIe").0.contains(&"zorb le".into()));
+}
+
+#[test]
+fn the_old_encodings_are_the_ones_their_names_say() {
+    let all = |page: Page| (0x80..=0xff).map(|b| page.char(b)).collect::<String>();
+    let western = all(Page::Windows1252);
+    assert!(
+        western.starts_with(
+            "€\u{fffd}‚ƒ„…†‡ˆ‰Š‹Œ\u{fffd}Ž\u{fffd}\u{fffd}‘’“”•–—˜™š›œ\u{fffd}žŸ\u{a0}¡"
+        )
+    );
+    assert!(western.ends_with("ðñòóôõö÷øùúûüýþÿ"));
+    let cyrillic = all(Page::Windows1251);
+    assert!(cyrillic.starts_with("ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ"));
+    assert!(cyrillic.ends_with(
+        "°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя"
+    ));
+    assert_eq!(western.chars().count() + cyrillic.chars().count(), 256);
+}
+
+#[test]
+fn escapes_are_undone() {
+    same(&[
+        ("Zorb%20Blick%2Equen", "zorb blick quen"),
+        ("qu%6F%6bkel", "quokkel"),
+        ("qu&#111;kk&#x65;l &#X7a;orb", "quokkel zorb"),
+        ("%D0%B6%d0%bb", "жл"),
+        ("%F0%9D%93%A9orb", "zorb"),
+        // Escaped again, and no more than three times
+        (
+            "qu%256fkkel qu%25256fkkel qu&#37;6fkkel",
+            "quokkel quokkel quokkel",
+        ),
+        ("%2525256f", "6f"),
+        // No escape, or none of a whole character
+        ("100%beef 50% %zz %4", "100 beef 50 zz 4"),
+        ("%D0zorb%D0%20%e2%82", "d0zorb d0 e2 82"),
+        (
+            "&#; &#x; &#xzorb; &#12ab; &#1114112; &#xd800; &#123456789; &",
+            "x xzorb 12ab 1114112 xd800 123456789",
+        ),
+        ("&zorb; &#122", "zorb 122"),
+    ]);
 }
 
 #[test]
@@ -161,41 +243,131 @@ fn numbers_stay_numbers() {
         ("zorb ٢٠٢٠ २०२० ๒๐๒๐ ２０", "zorb 2020 2020 2020 20"),
         ("❷ ➌", "2 3"),
     ]);
-    // Every form but the last two keeps a year
-    let all = texts("Z0rb 2020");
-    assert_eq!(all, ["z0rb 2020", "zorb 2020", "zorb zozo"]);
+    assert_eq!(texts("Z0rb 2020"), ["z0rb 2020", "zorb 2020", "zorb zozo"]);
 }
 
 #[test]
-fn digits_and_signs_are_undone_in_the_other_forms() {
+fn digits_are_undone_in_the_other_forms() {
     assert_eq!(texts("zorb"), ["zorb"]);
     assert_eq!(texts("Z0RB"), ["z0rb", "zorb"]);
     assert_eq!(texts("bl1ck"), ["bl1ck", "blick", "bllck"]);
-    // The number behind a word, and a word that is all digits
+    // A number behind a word, before it, and a word that is all digits
     assert_eq!(texts("z0rb3"), ["z0rb3", "zorb3", "zorbe"]);
     assert_eq!(texts("3z0rb"), ["3z0rb", "3zorb", "ezorb"]);
+    assert!(reads("7z0", "7zo") && reads("7zok1", "7zoki") && reads("7zok1", "7zokl"));
     assert_eq!(texts("5cora 20"), ["5cora 20", "scora 20", "scora zo"]);
     assert_eq!(texts("20"), ["20", "zo"]);
-    assert_eq!(texts("0123456789").last().unwrap(), "olzeasgtbg");
-    assert_eq!(texts("$c0ra bl@tt"), ["c0ra bl tt", "scora blatt"], "signs");
-    assert_eq!(texts("v€l¥ x¢"), ["v l x", "vely xc"]);
-    // Between letters these may be one, at the end of a word they are not
     assert_eq!(
-        texts("bl!ck b|ick!!"),
-        ["bl ck b ick", "blick biick", "bllck blick"]
+        texts("0123456789"),
+        ["0123456789", "oizeasgtbg", "olzeasbtbq"]
     );
+    // Without a 1 there is no second reading for the sake of 6 and 9
+    assert_eq!(texts("69"), ["69", "gg"]);
+}
+
+#[test]
+fn signs_separate_in_some_forms_and_are_letters_in_others() {
+    assert_eq!(
+        texts("$c0ra bl@tt"),
+        ["c0ra bl tt", "cora bl tt", "scora blatt"]
+    );
+    assert_eq!(texts("v€l¥ x¢"), ["v l x", "vely xc"]);
+    assert_eq!(texts("z○rb ● quen"), ["z rb quen", "zorb o quen"]);
+    assert!(reads("bl!ck b|ick!!", "blick biick") && reads("bl!ck b|ick!!", "bllck blick"));
+    // At the end of a word these are what they look like, at its start they may be a letter
     assert_eq!(texts("zorb! | blick|"), ["zorb blick"]);
+    assert_eq!(texts("!vel"), ["vel", "ivel", "lvel"]);
     assert_eq!(texts("!"), [""]);
-    // Spaced out: only the run says it
-    assert!(runs("z.0.r.b").contains(&"zorb".into()));
+    // A sign beside a word does not keep its digits from being undone
+    for raw in [
+        "zorb|qu0kkel|blick",
+        "qu0kkel@zorb.example",
+        "!qu0kkel",
+        "@qu0kkel",
+        "$qu0kkel$",
+        "20€|qu0kkel20|",
+    ] {
+        assert!(found("quokkel", raw) || reads(raw, "20 quokkel20"), "{raw}");
+    }
+}
+
+#[test]
+fn a_greek_capital_is_also_what_it_looks_like() {
+    for raw in ["ZORΝEL", "ΖΟRΝΕL", "ZOR𝚴EL", "ΖΟᎡ𝞜Εꓡ"] {
+        assert!(reads(raw, "zornel"), "{raw}");
+        assert_eq!(plain(raw), "zorvel", "{raw}");
+    }
+    assert!(reads("ZORΗEL", "zorhel") && reads("ZOR𝛨EL", "zorhel"));
+    assert!(reads("ZORΥEL", "zoryel") && reads("ZOR𝞤EL", "zoryel"));
+    assert!(reads("ϹORA ϲora", "cora cora"));
+    assert!(reads("ZORΉEL ZORΗ\u{301}EL ZORἨEL", "zorhel zorhel zorhel"));
+    assert!(reads("ZORΫEL", "zoryel"));
+    assert!(reads("Z0RΝE1", "zornel"));
+    // Case makes no difference to the plain form, which is what a rule in Greek has
+    assert_eq!(plain("ΝΗΣΥ"), plain("νησυ"));
+    assert_eq!(texts("νησυ").len(), 1);
+}
+
+/// Every entry of Unicode's list that stands for one ASCII letter, and why some do not become it here.
+#[test]
+fn every_look_alike_unicode_lists_becomes_its_letter() {
+    const EXCEPTIONS: [(&str, &str); 4] = [
+        (
+            "digits have their value",
+            "\u{665}\u{6f5}\u{667}\u{6f7}\u{118e3}\u{118e5}\u{118e6}\u{118e9}\u{1e145}",
+        ),
+        (
+            "ends a sentence or breaks a line, and so separates",
+            "\u{a1}\u{5c0}\u{964}\u{104a}\u{166e}\u{a8ce}\u{aa5d}\u{fe31}\u{11047}\u{110c0}\u{11141}\u{111c5}\u{113d4}\
+             \u{1144b}\u{115c5}\u{11641}\u{11c41}",
+        ),
+        (
+            "vowel signs, which count only in their own script",
+            "\u{c02}\u{c82}\u{d02}\u{d82}\u{11302}\u{1bea}\u{1bec}",
+        ),
+        ("a capital sharp s", "\u{a7b4}"),
+    ];
+    let mut excepted = 0;
+    let mut entries = 0;
+    for line in include_str!("looks.txt").lines().skip(1) {
+        let mut fields = line.split(' ');
+        let letter = fields.next().unwrap();
+        for code in fields {
+            let c = char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap();
+            // In front of a letter, since a sign at the end of a word is none
+            let there = reads(&format!("x{c}x"), &format!("x{letter}x"));
+            let exception = EXCEPTIONS.iter().any(|(_, all)| all.contains(c));
+            assert_ne!(there, exception, "{letter} {code}");
+            excepted += usize::from(exception);
+            entries += 1;
+        }
+    }
+    assert!(entries > 1400, "{entries}");
+    assert_eq!(
+        excepted,
+        EXCEPTIONS.iter().map(|e| e.1.chars().count()).sum()
+    );
+    // Not in the list, or there with another target
+    assert!(["ĸ", "κ"].iter().all(|c| plain(c) == "k"));
+    assert!(["ə", "ε", "є", "ɛ"].iter().all(|c| plain(c) == "e"));
+    assert_eq!(plain("ωԛ"), "wq");
 }
 
 #[test]
 fn a_capital_i_behind_a_small_letter_may_be_an_l() {
     assert_eq!(texts("veIdro"), ["veidro", "veldro"]);
     assert_eq!(texts("VEIDRO Ir"), ["veidro ir"]);
-    // The same letter from the table is never open
+    // The same with every capital that looks like it, and behind every small letter
+    for i in ["Ι", "І", "Ｉ", "𝐈", "Ⓘ"] {
+        assert_eq!(texts(&format!("ve{i}dro")), ["veidro", "veldro"], "{i}");
+        assert_eq!(
+            texts(&format!("vе{i}dro {i}r")),
+            ["veidro ir", "veldro ir"],
+            "{i}"
+        );
+    }
     assert_eq!(texts("veｉdro"), ["veidro"]);
+    assert_eq!(texts("vel Ir 3I"), ["vel ir 3i", "vel ir ei"]);
 }
 
 #[test]
@@ -210,12 +382,28 @@ fn a_disguised_word_is_found() {
         "zorbe1",
         "z\u{3099}o\u{e34}rb\u{94d}e\u{93f}l",
         "żørƀéł",
-        "ᴢ𝟎𝐫𝐛ⓔ|x",
-        "ʟevel zоrЬеl1",
+        "ᴢ𝟎𝐫𝐛ⓔⓛ",
+        "ʟevel zоrЬеl z1",
+        "z.o.r.b.e.l",
+        "1 Z 0 R B 3 L 2020",
+        "zor-bel",
+        "zor💚bel",
+        "zor\u{0}b\u{2800}el",
+        "zorb%65l",
+        "[zorbeΙ]@quen",
     ] {
         assert!(found("zorbel", raw), "{raw:?}");
     }
-    for raw in ["zorbet", "zor bat el", "zerbol", "", "2020"] {
+    for raw in [
+        "zorbet",
+        "zor bat el",
+        "zerbol",
+        "",
+        "2020",
+        "z.or.bel",
+        "xzorbel",
+        "zorbel20",
+    ] {
         assert!(!found("zorbel", raw), "{raw:?}");
     }
     assert!(found("zorb 3", "Z0RB_3"));
@@ -237,6 +425,7 @@ fn scripts_without_spaces_give_a_token_for_each_letter() {
         ("ظبيق ظَبِیق", "ظبىق ظبىق"),
     ]);
     assert!(found("夭竹", "龠夭竹龠"));
+    assert!(!found("夭竹", "竹夭 龠竹"));
     // Hangul, whole, in loose letters and in the letters of the keyboard
     assert_eq!(
         plain("쿰빌"),
@@ -284,16 +473,47 @@ fn a_form_gives_pieces_ready_to_hash() {
     assert_eq!(form.sequence(0, 2), Some("zorb 夭"));
     assert_eq!(form.sequence(1, 2), Some("夭 blick"));
     assert_eq!(form.sequence(0, 3), Some(form.text()));
+    assert_eq!(form.joined(0, 2), Some("zorb夭"));
+    assert_eq!(form.joined(1, 2), Some("夭blick"));
+    assert_eq!(form.joined(2, 1), Some("blick"));
+    assert_eq!(form.joined(0, 3), Some(form.run()));
     for (first, count) in [(0, 0), (2, 2), (3, 1), (usize::MAX, 1), (1, usize::MAX)] {
         assert_eq!(form.sequence(first, count), None, "{first} {count}");
+        assert_eq!(form.joined(first, count), None, "{first} {count}");
     }
     let empty = &forms("...")[0];
     assert!(empty.is_empty() && empty.sequence(0, 1).is_none());
 }
 
+#[test]
+fn a_form_says_which_tokens_the_first_one_has() {
+    let plain = |raw: &str, text: &str| -> Vec<bool> {
+        let all = forms(raw);
+        let f = all.iter().find(|f| f.text() == text).expect("a form");
+        (0..f.len()).map(|n| f.is_plain(n)).collect()
+    };
+    let raw = "z0rb blick 20 a@b quen";
+    assert_eq!(plain(raw, "z0rb blick 20 a b quen"), [true; 6]);
+    assert_eq!(
+        plain(raw, "zorb blick 20 a b quen"),
+        [false, true, true, true, true, true]
+    );
+    assert_eq!(
+        plain(raw, "zorb blick zo aab quen"),
+        [false, true, false, false, true]
+    );
+    // The same word from another place is not the same token
+    assert_eq!(plain("zo 20", "zo zo"), [true, false]);
+    assert_eq!(plain("x @x x", "x ax x"), [true, false, true]);
+    assert!(!forms("zorb")[0].is_plain(1));
+    // Another encoding has other places
+    let other = forms(b"zorb \xf6");
+    assert!(other[1..].iter().all(|f| !f.is_plain(0)));
+}
+
 /// What every input must hold to. The fuzz target asks the same.
 fn check(n: &mut Normaliser, again: &mut Normaliser, raw: &[u8]) {
-    let forms = n.read(raw);
+    let forms = n.read(raw).forms;
     assert!((1..=MAX_FORMS).contains(&forms.len()));
     for (at, f) in forms.iter().enumerate() {
         assert!(forms[..at].iter().all(|g| g.text != f.text));
@@ -302,8 +522,21 @@ fn check(n: &mut Normaliser, again: &mut Normaliser, raw: &[u8]) {
         assert!(f.tokens().all(|t| !t.is_empty()));
         assert!(f.run.chars().all(is_letter));
         // Once is as good as twice
-        assert_eq!(&again.read(f.text.as_bytes())[0], f);
-        assert_eq!(again.read(f.run.as_bytes())[0].run, f.run);
+        assert_eq!(again.read(f.text.as_bytes()).forms[0].text, f.text);
+        assert_eq!(again.read(f.run.as_bytes()).forms[0].run, f.run);
+        neighbours(&forms[0], f);
+    }
+}
+
+/// Plain tokens side by side lie side by side in the first form too, as [`Form::is_plain`] promises.
+fn neighbours(first: &Form, f: &Form) {
+    let place = |t: &Token| first.tokens.iter().position(|p| p.from == t.from);
+    for (n, pair) in f.tokens.windows(2).enumerate() {
+        if pair.iter().all(|t| t.plain) {
+            let at = place(&pair[0]).unwrap();
+            assert_eq!(place(&pair[1]), Some(at + 1));
+            assert_eq!(first.sequence(at, 2), f.sequence(n, 2));
+        }
     }
 }
 
@@ -313,10 +546,8 @@ fn the_table_is_closed_over_every_character() {
     for c in '\0'..=char::MAX {
         if let Kind::Text(text) = Kind::of(c) {
             for c in text.chars() {
-                assert!(
-                    c == ' ' || c == '!' || c.is_ascii_uppercase() || is_letter(c),
-                    "{text:?}"
-                );
+                assert!(c == ' ' || is_open(c) || is_letter(c), "{text:?}");
+                assert!(c != AMBIGUOUS || text == "I");
             }
         }
         if is_letter(c) {
@@ -335,7 +566,7 @@ fn the_table_is_closed_over_every_character() {
 fn any_mixture_holds() {
     // Characters that act on their neighbours, more often than chance would bring them together
     let pool: Vec<char> =
-        "zorbIl10238!|$@€ .-ｚ𝟎\u{200b}\u{202e}\u{301}\u{3099}\u{309a}かカ가ᄋ夭กิู่ब\u{93f}\u{94d}ཀ\
+        "zorbIl10238!|$@€ %&#;6ΝΥІ○\0.-ｚ𝟎\u{200b}\u{202e}\u{301}\u{3099}\u{309a}かカ가ᄋ夭กิู่ब\u{93f}\u{94d}ཀ\
                            \u{f71}\u{f72}\u{f74}\u{f80}ང္\u{fdfa}™🇿ßİſ\u{fffd}оΣʼー"
             .chars()
             .collect();
@@ -381,7 +612,11 @@ fn a_name_does_not_depend_on_the_one_before() {
     for before in names {
         for name in names {
             n.read(before.as_bytes());
-            assert_eq!(n.read(name.as_bytes()), forms(name), "{before:?} {name:?}");
+            assert_eq!(
+                n.read(name.as_bytes()).forms,
+                forms(name),
+                "{before:?} {name:?}"
+            );
         }
     }
 }
@@ -400,39 +635,60 @@ fn huge_inputs_cost_no_more_than_their_length() {
         ("夭\u{3099}", 300_000),
         ("\u{fdfa}", 100_000),
         ("\u{ff}", 1_000_000),
+        ("%", 1_000_000),
+        ("%2", 500_000),
+        ("%25", 400_000),
+        ("&#1", 400_000),
+        ("a b@", 250_000),
         (".", 1_000_000),
     ] {
         let raw = format!("ཀ{}", unit.repeat(times));
-        for f in n.read(raw.as_bytes()) {
+        for f in n.read(raw.as_bytes()).forms {
             assert!(f.text.len() <= raw.len() * 11);
         }
     }
-    assert!(n.read(&vec![0xff; 1_000_000])[0].is_empty());
+    assert!(n.read(&vec![0xff; 1_000_000]).forms[0].is_empty());
 }
 
 #[test]
 fn a_name_of_the_longest_length_never_outgrows_its_room() {
     let mut n = Normaliser::new();
-    let rooms = |n: &Normaliser| {
-        let mut all = vec![n.spelt.out.capacity()];
-        all.extend(
-            n.forms
-                .iter()
-                .flat_map(|f| [f.text.capacity(), f.run.capacity()]),
-        );
-        all
+    // What makes the most forms
+    n.read(b"1a1 1 a$1 $ 1a \xc5\xc6");
+    let made = n.forms.len();
+    let full = |n: &Normaliser| {
+        let texts = n.forms.iter().flat_map(|f| [&f.text, &f.run]);
+        n.bytes.capacity() == ROOM && texts.chain([&n.spelt.out]).all(|s| s.capacity() == ROOM)
     };
-    let before = rooms(&n);
+    assert!(full(&n));
     for c in '\0'..=char::MAX {
-        // The characters that grow. The digit makes all seven forms
+        // The characters that grow
         if matches!(Kind::of(c), Kind::Text(t) if t.len() > 2 * c.len_utf8())
             || matches!(c, '1' | '夭' | '가' | '각')
         {
-            let raw = format!("1{}", c.to_string().repeat(1024 / c.len_utf8()));
+            let raw = format!("1${}", c.to_string().repeat(1022 / c.len_utf8()));
             n.read(raw.as_bytes());
         }
     }
-    assert_eq!(rooms(&n), before);
+    for b in 0x80..=0xff {
+        n.read(&[b; 1024]);
+    }
+    assert!(full(&n));
+    assert!(n.forms.len() >= made);
+}
+
+/// The numbers the documentation gives.
+#[test]
+fn the_number_of_forms_is_bounded() {
+    let count = |raw: &str| forms(raw).len();
+    assert_eq!(count("Zorb Blick - Vel Dro"), 1);
+    assert_eq!(count("Zorb.Blick.2020.720p.x264-QUEN"), 4);
+    assert_eq!(count("Zorb.Blick.S01E02.1080p.WEB.x264-QUEN"), 7);
+    assert_eq!(count("Zorb.Blick.2020.S01E02.1080p.WEB.x264-QUEN"), 9);
+    let most = "1a1a1 1a1 1 $1a1a1 b$";
+    assert_eq!(count(most), 17);
+    let bad = [most.as_bytes(), b" \xe6"].concat();
+    assert_eq!(forms(bad).len(), MAX_FORMS);
 }
 
 #[test]
@@ -457,9 +713,29 @@ fn wiping_leaves_nothing_and_keeps_the_room() {
     };
     let before = places(&n);
     n.wipe();
+    assert!(n.bytes.is_empty() && n.bytes.capacity() >= ROOM);
     assert!(n.spelt.out.is_empty() && n.forms.iter().all(|f| *f == Form::default()));
     assert_eq!(places(&n), before);
-    assert_eq!(n.read(b"zorb")[0].text(), "zorb");
+    assert_eq!(n.read(b"zorb").forms[0].text(), "zorb");
+}
+
+thread_local! {
+    static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called at the end of `Drop`, before the buffers go: whether they are empty.
+pub(super) fn dropped(n: &Normaliser) {
+    let forms = n.forms.iter().all(|f| *f == Form::default());
+    DROPPED.set(Some(forms && n.bytes.is_empty() && n.spelt.out.is_empty()));
+}
+
+#[test]
+fn dropping_wipes() {
+    let mut n = Normaliser::new();
+    n.read(b"zorb");
+    assert_eq!(DROPPED.get(), None);
+    drop(n);
+    assert_eq!(DROPPED.get(), Some(true));
 }
 
 #[test]
@@ -468,7 +744,7 @@ fn nothing_prints_what_a_stranger_wrote() {
     n.read(b"zorb blick");
     assert_eq!(format!("{n:?}"), "Normaliser");
     assert_eq!(
-        format!("{:?}", n.read(b"zorb blick")[0]),
+        format!("{:?}", n.read(b"zorb blick").forms[0]),
         "2 tokens, 10 bytes"
     );
 }
@@ -499,27 +775,47 @@ fn every_fact_about_characters_comes_from_the_table() {
 #[test]
 fn a_change_of_the_results_is_a_new_version() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
-    let mut n = Normaliser::new();
-    let mut add = |raw: &[u8]| {
-        for f in n.read(raw) {
-            for b in f.text.bytes().chain([0xff]) {
-                digest = (digest ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-            }
+    let mut add = |bytes: &[u8]| {
+        for b in bytes.iter().chain(&[0xff]) {
+            digest = (digest ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
         }
     };
+    // All the table says of each character: a mark, for one, does nothing in most names
     for c in '\0'..=char::MAX {
-        add(format!("x{c}कy").as_bytes());
+        add(&(value(c) & (SMALL | 511)).to_le_bytes());
+        if let Kind::Text(text) = Kind::of(c) {
+            add(text.as_bytes());
+        }
+        add(&[spelling(c).unwrap_or(0xfe)]);
     }
+    for (plain, drawn) in LOOKS {
+        add(format!("{plain}{drawn}").as_bytes());
+    }
+    // What is done with it
+    let mut n = Normaliser::new();
+    let mut add_name = |raw: &[u8]| {
+        n.read(raw)
+            .forms
+            .iter()
+            .for_each(|f| add(f.text.as_bytes()));
+    };
     for raw in [
-        "z0rb3 20 b!1ck| $1",
-        "veIdro 0123456789",
-        "ཀ\u{f72}\u{f71}\u{f72}",
+        "z0rb3 20 b!1ck| $1 7z0",
+        "veIdro ZΝΗΥ 0123456789",
+        "zorb%20blick &#122;",
+        "가각夭竹zorb",
+        // Two marks each: with a class, in both orders, and without
+        "ཀ\u{f71}\u{f72} ཀ\u{f72}\u{f71}\u{f72} ཀ\u{f74}\u{f72}\u{f80}",
+        "ब\u{93f}\u{940} ब\u{940}\u{93f}\u{93f} ก\u{e35}\u{e38} ก\u{e38}\u{e35}",
+        "क\u{bbf} ཀ\u{e35} か\u{3099}\u{309a} カ\u{309a}\u{3099}",
     ] {
-        add(raw.as_bytes());
+        add_name(raw.as_bytes());
     }
+    let page: Vec<u8> = (0x80..=0xff).flat_map(|b| [b, b'x']).collect();
+    add_name(&page);
     assert_eq!(
         (VERSION, UNICODE, digest),
-        (1, "18.0.0", 9_711_122_239_619_952_674)
+        (1, "18.0.0", 6_290_282_196_787_922_177)
     );
 }
 
@@ -552,10 +848,12 @@ fn spellings_unicode_calls_the_same_are_the_same() {
         };
         // A mark counts only behind a letter, so each case is tried behind one as well
         for lead in ["", "か", "ཀ", "ก"] {
-            let first = n.read(format!("{lead}{}", c[0]).as_bytes());
-            for spelling in &c[1..] {
-                let raw = format!("{lead}{spelling}");
-                assert_eq!(first, other.read(raw.as_bytes()), "{line}");
+            let first = n.read(format!("{lead}{}", c[0]).as_bytes()).forms;
+            for (at, spelling) in c.iter().enumerate().skip(1) {
+                let forms = other.read(format!("{lead}{spelling}").as_bytes()).forms;
+                assert_eq!(first[0], forms[0], "{line}");
+                // The last two spellings may be drawn otherwise, so the letter may have other looks
+                assert!(at > 2 || first == forms, "{line}");
             }
         }
         cases += 1;

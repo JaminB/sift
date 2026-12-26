@@ -1,3 +1,10 @@
+Sift is under the MIT licence (LICENSE). It holds data of others, under the terms below.
+
+================================================================================
+Unicode data files, version 18.0.0
+crates/sift-filter/src/normalise/table.rs and looks.txt are made from them.
+================================================================================
+
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE

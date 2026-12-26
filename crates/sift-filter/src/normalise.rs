@@ -10,31 +10,48 @@
 //!
 //! * The first is plain: digits are digits, and `$`, `@` and other signs separate words. **A rule's own text is always
 //!   brought into this form**, and no other.
-//! * The others follow only when they differ from it. They take digits and signs for the letters they resemble: only
-//!   those inside a word (its numbers at either end stay), all those in a word that holds a letter, or all. Each comes
-//!   with `1`, `!` and `|` as an `i` and as an `l`.
+//! * The others follow only when they differ from those before. Digits in them are letters: those inside a word (its
+//!   numbers at either end stay), all but a number at its start, all of a word that holds a letter, or simply all.
+//!   Signs separate, or are the letters they resemble. What has two looks is read in both: `1`, `!`, `|` and a capital
+//!   `I` behind a small letter as an `i` and as an `l`; in a name with one of these, `6` also as a `b` and `9` as a `q`.
+//!   A Greek capital that looks like another letter than its small form (`Ν`, `Η`, `Υ`) is here what it looks like.
 //!
-//! A rule matches a name when it matches any one of its forms. There are never more than [`MAX_FORMS`].
+//! A rule matches a name when it matches any one of its forms. Release names with numbers mostly have 4 to 9;
+//! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::is_plain`] says which need
+//! no second look.
 //!
 //! **The alphabet.** A form's text holds the characters for which [`is_letter`] is true, and single spaces between its
 //! tokens. The 36 of [`ASCII`] are the only ASCII ones, and whatever looks like one of them has become it. The others
-//! are letters and vowel signs of other scripts that resemble none, about 140,000, so a wildcard for "any character"
-//! can be written out over the 36 only. Text is counted in characters, not bytes.
+//! are letters and vowel signs of other scripts that resemble none, about 140,000. Text is counted in characters, not
+//! bytes.
 //!
 //! **Tokens.** A token is a run of letters and digits. In scripts written without spaces between words (Chinese,
 //! Japanese, Thai, Lao, Khmer, Burmese and a few more) nothing says where a word ends, so each letter, with its vowel
-//! signs, is a token of its own, and a word is a sequence of adjacent tokens.
+//! signs, is a token of its own, and a word is a sequence of adjacent tokens. A word that was pulled apart is in no
+//! token: [`Form::joined`] gives adjacent tokens as one, and SPEC 4.2 says which are to be looked up so.
 //!
-//! **What it does not undo**, on purpose or for want of a way: two letters drawn as one (`rn` for `m`), a word
-//! turned upside down, letters doubled or left out, a capital `I` for an `l` at the start of a word or among
-//! capitals, both readings of `1` inside one word, hiragana for katakana, and traditional for simplified Chinese.
+//! **Bytes.** Percent escapes and numeric character references are undone first. A name that is no UTF-8 is read as if
+//! its bad bytes were separators, and again as Windows-1252 (Latin-1) and as Windows-1251 (Cyrillic). In any other old
+//! encoding (GBK, Big5, Shift-JIS, EUC-KR) its words are lost, so [`Names::utf8`] says that this may have happened.
+//!
+//! **What it does not undo**, on purpose or for want of a way:
+//!
+//! * two letters drawn as one (`rn` for `m`, `vv` for `w`), one written as two (`ß` is `ss`, never `b`), and letters
+//!   doubled, left out or replaced (`qu*kkel`);
+//! * a word turned upside down or written backwards;
+//! * look-alikes that Unicode does not list: `+` and `†` for `t`, `п` for `n`, `Я` for `r`, `Λ` for `a`;
+//! * a capital `I` for an `l` at the start of a word or among capitals;
+//! * both looks of `1` within one form, in a word or in neighbouring words of a sequence;
+//! * letters used as digits (`1O` for `10`), and a digit used as a letter before a number that is meant (`5cora2`);
+//! * a number glued to a word (`quokkel20` is one token): that takes a window;
+//! * hiragana for katakana, and traditional for simplified Chinese.
 //!
 //! [`read`]: Normaliser::read
 
 mod table;
 
 use std::{fmt, hint::black_box, mem};
-use table::{BLOCKS, SPELLING, STAGE, STRINGS};
+use table::{BLOCKS, LOOKS, SPELLING, STAGE, STRINGS};
 
 pub use table::UNICODE;
 
@@ -42,11 +59,11 @@ pub use table::UNICODE;
 /// and useless with another. A test holds a digest of the results, so this cannot be forgotten.
 pub const VERSION: u32 = 1;
 
-/// The digits and letters that are the same in every form, and what a wildcard stands for.
+/// The ASCII characters a form can hold: they are what they are in the plain form.
 pub const ASCII: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// The plain form, and three ways to take digits for letters with two readings of `1`.
-pub const MAX_FORMS: usize = 7;
+/// The plain form and the 16 others, for each of three encodings. A name in UTF-8 has only the first 17.
+pub const MAX_FORMS: usize = 51;
 
 /// Room kept from the start in each buffer. A name of the longest length allowed (1,024 bytes, SPEC 13) fits whatever
 /// it holds, so its text is never moved, and [`Normaliser::wipe`] reaches every copy.
@@ -70,15 +87,22 @@ enum Kind {
     Syllable,
     /// A vowel sign or the like, with its canonical combining class.
     Mark(u8),
-    /// Something else, one or more characters: letters, spaces for separators, and signs. A sign is `!`, or the capital
-    /// of the letter it resembles, which no letter of a form can be.
+    /// Something else, one or more characters: letters, spaces for separators, and characters still open, which no
+    /// letter of a form can be (see [`is_open`]).
     Text(&'static str),
+}
+
+/// Set in the table for a small letter.
+const SMALL: u16 = 0x8000;
+
+fn value(c: char) -> u16 {
+    let c = c as usize;
+    BLOCKS[STAGE[c >> 7] as usize][c & 127]
 }
 
 impl Kind {
     fn of(c: char) -> Kind {
-        let c = c as usize;
-        match BLOCKS[STAGE[c >> 7] as usize][c & 127] {
+        match value(c) & !SMALL {
             0 => Kind::Separator,
             1 => Kind::Gone,
             2 => Kind::Letter,
@@ -88,6 +112,22 @@ impl Kind {
             v => Kind::Text(STRINGS[v as usize - 512]),
         }
     }
+}
+
+/// The capital of the letter a sign resembles, or `!`. A capital `I` is no sign.
+fn is_sign(c: char) -> bool {
+    c == '!' || (c.is_ascii_uppercase() && c != AMBIGUOUS)
+}
+
+/// The two looks of a letter, for the private characters by which the table names them.
+fn looks(c: char) -> Option<(char, char)> {
+    let n = (c as usize).checked_sub(0xE000)?;
+    LOOKS.get(n).copied()
+}
+
+/// Whether what `c` is depends on the reading.
+fn is_open(c: char) -> bool {
+    c == '!' || c.is_ascii_uppercase() || c.is_ascii_digit() || looks(c).is_some()
 }
 
 /// The script a letter or mark spells in, for the scripts whose vowels are marks.
@@ -105,16 +145,34 @@ fn syllable(c: char) -> [Option<char>; 3] {
     [Some(0x1100 + n / 588), Some(0x1161 + n % 588 / 28), last].map(|c| c.and_then(char::from_u32))
 }
 
+/// One token of a form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Token {
+    /// Where it ends in `text`.
+    end: usize,
+    /// Where it began in [`Spelt`].
+    from: usize,
+    plain: bool,
+}
+
 /// One way to read a name: its tokens, and all of them run together.
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Form {
     text: String,
     run: String,
-    /// Where each token ends in `text`.
-    ends: Vec<usize>,
+    tokens: Vec<Token>,
 }
 
 impl Form {
+    fn roomy() -> Form {
+        Form {
+            text: String::with_capacity(ROOM),
+            run: String::with_capacity(ROOM),
+            tokens: Vec::new(),
+        }
+    }
+
     /// The tokens with one space between them.
     pub fn text(&self) -> &str {
         &self.text
@@ -126,58 +184,91 @@ impl Form {
     }
 
     pub fn tokens(&self) -> impl Iterator<Item = &str> {
-        (0..self.ends.len()).filter_map(|n| self.sequence(n, 1))
+        (0..self.len()).filter_map(|n| self.sequence(n, 1))
     }
 
     /// How many tokens there are.
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.tokens.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.tokens.is_empty()
+    }
+
+    /// Whether token `n` is also a token of the first form, from the same place in the name. When that holds for
+    /// neighbours they are neighbours there too, so a sequence or a joined piece of such tokens alone was already
+    /// looked up in the first form.
+    pub fn is_plain(&self, n: usize) -> bool {
+        self.tokens.get(n).is_some_and(|t| t.plain)
     }
 
     /// `count` adjacent tokens from the token `first` on, with one space between them: a piece of [`Form::text`], ready
     /// to be hashed. The space keeps "ab c" and "a bc" apart. `None` when there are not that many, or for none at all.
     pub fn sequence(&self, first: usize, count: usize) -> Option<&str> {
-        let last = first.checked_add(count.checked_sub(1)?)?;
-        let end = *self.ends.get(last)?;
-        let start = first
-            .checked_sub(1)
-            .map_or(0, |before| self.ends[before] + 1);
+        let (start, end) = self.span(first, count)?;
         Some(&self.text[start..end])
     }
 
-    fn clear(&mut self) {
-        self.text.clear();
-        self.run.clear();
-        self.ends.clear();
+    /// The same tokens as one, a piece of [`Form::run`]: what a word was before someone spaced it out.
+    pub fn joined(&self, first: usize, count: usize) -> Option<&str> {
+        let (start, end) = self.span(first, count)?;
+        // `text` has one space more for each token before
+        Some(&self.run[start - first..end - (first + count - 1)])
     }
 
-    /// Reads the tokens of [`Spelt`] in one way.
+    /// Where these tokens lie in `text`.
+    fn span(&self, first: usize, count: usize) -> Option<(usize, usize)> {
+        let last = first.checked_add(count.checked_sub(1)?)?;
+        let end = self.tokens.get(last)?.end;
+        let start = first
+            .checked_sub(1)
+            .map_or(0, |before| self.tokens[before].end + 1);
+        Some((start, end))
+    }
+
+    /// Reads the words of [`Spelt`] in one way.
     fn fill(&mut self, spelt: &str, reading: Reading) {
-        self.clear();
-        for word in spelt.split(' ') {
+        self.text.clear();
+        self.run.clear();
+        self.tokens.clear();
+        let mut next = 0;
+        for word in spelt.split(|c| c == ' ' || (!reading.signs && is_sign(c))) {
+            let from = next;
+            // Signs are ASCII, so whatever ended the word is one byte
+            next += word.len() + 1;
             // At the end of a word these are what they look like
             let word = word.trim_end_matches(['!', 'L']);
-            let digits = Digits::of(word, reading);
-            let mut fresh = true;
+            if word.is_empty() {
+                continue;
+            }
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            let letters = reading.digits.letters(word);
             for (at, c) in word.char_indices() {
-                let Some(c) = reading.letter(c, digits.are_letters(at)) else {
-                    fresh = true;
-                    continue;
-                };
-                if mem::take(&mut fresh) && !self.text.is_empty() {
-                    self.ends.push(self.text.len());
-                    self.text.push(' ');
-                }
+                let c = reading.letter(c, letters.contains(&at));
                 self.text.push(c);
                 self.run.push(c);
             }
+            self.tokens.push(Token {
+                end: self.text.len(),
+                from,
+                plain: false,
+            });
         }
-        if !self.text.is_empty() {
-            self.ends.push(self.text.len());
+    }
+
+    /// Marks the tokens that `first` has too. Both are in the order of the name.
+    fn compare(&mut self, first: &Form) {
+        let mut theirs = 0;
+        for n in 0..self.len() {
+            let from = self.tokens[n].from;
+            while first.tokens.get(theirs).is_some_and(|t| t.from < from) {
+                theirs += 1;
+            }
+            self.tokens[n].plain = first.tokens.get(theirs).is_some_and(|t| t.from == from)
+                && first.sequence(theirs, 1) == self.sequence(n, 1);
         }
     }
 }
@@ -189,104 +280,116 @@ impl fmt::Debug for Form {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reading {
-    Plain,
-    /// Digits and signs are letters, and what may be an `i` or an `l` is `one`.
-    Disguised {
-        which: Which,
-        one: char,
-    },
+/// How the open characters are read.
+#[derive(Clone, Copy)]
+struct Reading {
+    digits: Digits,
+    /// Signs are letters.
+    signs: bool,
+    /// Letters with two looks are what they look like as they stand.
+    drawn: bool,
+    /// What may be an `i` or an `l` is an `l`, and the like.
+    second: bool,
 }
 
 /// Which digits are letters.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Which {
+#[derive(Clone, Copy)]
+enum Digits {
+    None,
     /// Those with something else on both sides. "z0rb3" is "zorb3".
     Inner,
+    /// All but a number at the start of a word. "3z0r8" is "3zorb".
+    BehindNumber,
     /// Those of a word that holds anything else. "z0rb3 20" is "zorbe 20".
     InWords,
     All,
 }
 
-impl Reading {
-    const ALL: [Reading; MAX_FORMS] = {
-        const fn read(which: Which, one: char) -> Reading {
-            Reading::Disguised { which, one }
+impl Digits {
+    /// The part of `word` where digits are letters.
+    fn letters(self, word: &str) -> std::ops::Range<usize> {
+        let digit = |c: char| c.is_ascii_digit();
+        let start = word.len() - word.trim_start_matches(digit).len();
+        match self {
+            Digits::None => 0..0,
+            Digits::Inner => start..word.trim_end_matches(digit).len(),
+            Digits::BehindNumber => start..word.len(),
+            Digits::InWords if start == word.len() => 0..0,
+            Digits::InWords | Digits::All => 0..word.len(),
         }
-        [
-            Reading::Plain,
-            read(Which::Inner, 'i'),
-            read(Which::Inner, 'l'),
-            read(Which::InWords, 'i'),
-            read(Which::InWords, 'l'),
-            read(Which::All, 'i'),
-            read(Which::All, 'l'),
-        ]
+    }
+}
+
+impl Reading {
+    const PLAIN: Reading = Reading {
+        digits: Digits::None,
+        signs: false,
+        drawn: false,
+        second: false,
     };
 
-    /// What `c` is in this reading, or `None` for a separator.
-    fn letter(self, c: char, digit_is_letter: bool) -> Option<char> {
-        let one = match self {
-            Reading::Disguised { one, .. } => one,
-            Reading::Plain => {
-                return match c {
-                    AMBIGUOUS => Some('i'),
-                    '!' | 'A'..='Z' => None,
-                    _ => Some(c),
-                };
-            }
-        };
-        Some(match c {
-            AMBIGUOUS | '!' | 'L' => one,
+    /// The readings that can differ for what [`Spelt`] found, plain first.
+    fn all(open: Open) -> impl Iterator<Item = Reading> {
+        const DIGITS: [Digits; 4] = [
+            Digits::Inner,
+            Digits::BehindNumber,
+            Digits::InWords,
+            Digits::All,
+        ];
+        let others = if open == Open::default() { 0 } else { 1 };
+        let digits = &DIGITS[..if open.digit { 4 } else { others }];
+        let signs = &[false, true][..if open.sign { 2 } else { 1 }];
+        let seconds = &[false, true][..if open.one { 2 } else { 1 }];
+        let rest = signs.iter().flat_map(move |signs| {
+            digits.iter().flat_map(move |digits| {
+                seconds.iter().map(move |second| Reading {
+                    digits: *digits,
+                    signs: *signs,
+                    drawn: true,
+                    second: *second,
+                })
+            })
+        });
+        std::iter::once(Reading::PLAIN).chain(rest)
+    }
+
+    /// What `c` is in this reading. Signs come here only when they are letters.
+    fn letter(self, c: char, digit_is_letter: bool) -> char {
+        let either = |first, second| if self.second { second } else { first };
+        match c {
+            AMBIGUOUS | '!' | 'L' => either('i', 'l'),
             'A'..='Z' => c.to_ascii_lowercase(),
             '0'..='9' if digit_is_letter => match c {
                 '0' => 'o',
-                '1' => one,
+                '1' => either('i', 'l'),
                 '2' => 'z',
                 '3' => 'e',
                 '4' => 'a',
                 '5' => 's',
+                '6' => either('g', 'b'),
                 '7' => 't',
                 '8' => 'b',
-                _ => 'g',
+                _ => either('g', 'q'),
             },
-            _ => c,
-        })
+            _ => looks(c).map_or(c, |(plain, drawn)| if self.drawn { drawn } else { plain }),
+        }
     }
 }
 
-/// The part of a word whose digits are letters.
-struct Digits {
-    from: usize,
-    to: usize,
-}
-
-impl Digits {
-    fn of(word: &str, reading: Reading) -> Digits {
-        let digit = |c: char| c.is_ascii_digit();
-        let (from, to) = match reading {
-            Reading::Plain => (0, 0),
-            Reading::Disguised { which, .. } => match which {
-                Which::Inner => (
-                    word.len() - word.trim_start_matches(digit).len(),
-                    word.trim_end_matches(digit).len(),
-                ),
-                Which::InWords if word.chars().all(digit) => (0, 0),
-                Which::InWords | Which::All => (0, word.len()),
-            },
-        };
-        Digits { from, to }
-    }
-
-    fn are_letters(&self, at: usize) -> bool {
-        (self.from..self.to).contains(&at)
-    }
-}
-
-/// Stands in [`Spelt`] for a capital `I` behind a small letter, where a name has no reason for one: it is an `i` or an
-/// `l`. The table never gives it for a sign.
+/// Stands in [`Spelt`] for a capital `I`, or what looks like one, behind a small letter, where a name has no reason for
+/// one: it is an `i` or an `l`. The table gives it for every capital `I`.
 const AMBIGUOUS: char = 'I';
+
+/// What [`Spelt`] holds that can be read in more than one way.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Open {
+    digit: bool,
+    sign: bool,
+    /// Something that may be an `i` or an `l`.
+    one: bool,
+    /// A letter with two looks.
+    drawn: bool,
+}
 
 /// The first pass: every character replaced by what the table says, words separated by one space, digits and signs
 /// still open.
@@ -299,19 +402,21 @@ struct Spelt {
     alone: bool,
     /// The script of the last letter, as [`spelling`] gives it.
     script: Option<u8>,
-    /// The last character read was a small ASCII letter.
+    /// The last character read was a small letter.
     small: bool,
-    /// Something in it can be read in more than one way.
-    open: bool,
+    open: Open,
 }
 
 impl Spelt {
-    fn read(&mut self, raw: &[u8]) {
+    fn read(&mut self, raw: &[u8], encoding: Encoding) {
         self.out.clear();
         *self = Spelt {
             out: mem::take(&mut self.out),
             ..Spelt::default()
         };
+        if let Encoding::Page(page) = encoding {
+            return raw.iter().for_each(|b| self.char(page.char(*b)));
+        }
         for chunk in raw.utf8_chunks() {
             chunk.valid().chars().for_each(|c| self.char(c));
             if !chunk.invalid().is_empty() {
@@ -326,12 +431,15 @@ impl Spelt {
         if let Kind::Gone = kind {
             return;
         }
-        let after_small = mem::replace(&mut self.small, c.is_ascii_lowercase());
+        let after_small = mem::replace(&mut self.small, value(c) & SMALL != 0);
         match kind {
-            _ if c == 'I' && after_small => self.letter(AMBIGUOUS, false),
-            Kind::Text(text) => text.chars().for_each(|c| match Kind::of(c) {
-                _ if c == '!' || c.is_ascii_uppercase() => self.letter(c, false),
-                kind => self.put(c, kind),
+            Kind::Text("I") => self.letter(if after_small { AMBIGUOUS } else { 'i' }, false),
+            Kind::Text(text) => text.chars().for_each(|c| {
+                if is_open(c) {
+                    self.letter(c, false)
+                } else {
+                    self.put(c, Kind::of(c))
+                }
             }),
             Kind::Syllable => syllable(c).into_iter().flatten().for_each(|c| self.char(c)),
             kind => self.put(c, kind),
@@ -356,7 +464,10 @@ impl Spelt {
         self.out.push(c);
         self.alone = alone;
         self.script = spelling(c);
-        self.open |= c == '!' || c.is_ascii_uppercase() || c.is_ascii_digit();
+        self.open.digit |= c.is_ascii_digit();
+        self.open.sign |= is_sign(c);
+        self.open.one |= matches!(c, '1' | '!' | 'L' | AMBIGUOUS);
+        self.open.drawn |= looks(c).is_some();
     }
 
     /// Keeps a mark only on a letter of its own script: anywhere else it spells nothing and only hides a word.
@@ -380,12 +491,68 @@ impl Spelt {
     }
 }
 
+/// How bytes become characters.
+#[derive(Clone, Copy)]
+enum Encoding {
+    Utf8,
+    Page(Page),
+}
+
+/// The two old one-byte encodings that names are most often found in.
+#[derive(Clone, Copy)]
+enum Page {
+    /// Western European. Latin-1 is the same but for its 32 control characters, which no name has.
+    Windows1252,
+    /// Cyrillic.
+    Windows1251,
+}
+
+impl Page {
+    /// Bytes without a character are the replacement character, a separator.
+    fn char(self, b: u8) -> char {
+        #[rustfmt::skip]
+        const WESTERN: [char; 32] = [
+            '€', '\u{fffd}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{fffd}', 'Ž', '\u{fffd}',
+            '\u{fffd}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{fffd}', 'ž', 'Ÿ',
+        ];
+        #[rustfmt::skip]
+        const CYRILLIC: [char; 64] = [
+            'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ',
+            'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{fffd}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ',
+            '\u{a0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{ad}', '®', 'Ї',
+            '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+        ];
+        let at = usize::from(b & 0x7f);
+        match (self, b) {
+            (_, ..0x80) => char::from(b),
+            (Page::Windows1252, 0x80..0xa0) => WESTERN[at],
+            (Page::Windows1252, _) => char::from(b),
+            (Page::Windows1251, 0x80..0xc0) => CYRILLIC[at],
+            (Page::Windows1251, _) => {
+                char::from_u32(0x410 + u32::from(b - 0xc0)).unwrap_or('\u{fffd}')
+            }
+        }
+    }
+}
+
+/// What [`Normaliser::read`] gives for one name.
+#[derive(Debug)]
+pub struct Names<'a> {
+    /// Plain first, and no two the same.
+    pub forms: &'a [Form],
+    /// Whether the name was UTF-8. If not, it may be in an encoding that is not read here, and then the forms say
+    /// nothing about it: no match does not mean that there is no word a rule names.
+    pub utf8: bool,
+}
+
 /// Reads names one after the other into the same buffers: a torrent may have 100,000 of them.
 ///
 /// The cost is linear in the input. Nothing limits the length here: that is the parser's part (SPEC 13).
 pub struct Normaliser {
+    bytes: Vec<u8>,
     spelt: Spelt,
-    forms: [Form; MAX_FORMS],
+    /// As many as any name needed so far.
+    forms: Vec<Form>,
 }
 
 impl Default for Normaliser {
@@ -396,42 +563,69 @@ impl Default for Normaliser {
 
 impl Normaliser {
     pub fn new() -> Self {
-        let room = || String::with_capacity(ROOM);
         Normaliser {
+            bytes: Vec::with_capacity(ROOM),
             spelt: Spelt {
-                out: room(),
+                out: String::with_capacity(ROOM),
                 ..Spelt::default()
             },
-            forms: std::array::from_fn(|_| Form {
-                text: room(),
-                run: room(),
-                ends: Vec::new(),
-            }),
+            forms: Vec::new(),
         }
     }
 
-    /// The forms of one string, plain first and no two the same. Bytes that are not UTF-8 separate words.
-    pub fn read(&mut self, raw: &[u8]) -> &[Form] {
-        self.spelt.read(raw);
-        let readings = if self.spelt.open { MAX_FORMS } else { 1 };
+    pub fn read(&mut self, raw: &[u8]) -> Names<'_> {
+        const ENCODINGS: [Encoding; 3] = [
+            Encoding::Utf8,
+            Encoding::Page(Page::Windows1252),
+            Encoding::Page(Page::Windows1251),
+        ];
+        let utf8 = std::str::from_utf8(raw).is_ok();
+        self.bytes.clear();
+        self.bytes.extend_from_slice(raw);
+        unescape(&mut self.bytes);
         let mut used = 0;
-        for reading in &Reading::ALL[..readings] {
-            let (before, rest) = self.forms.split_at_mut(used);
-            rest[0].fill(&self.spelt.out, *reading);
-            if !before.iter().any(|f| f.text == rest[0].text) {
+        for (n, encoding) in ENCODINGS[..if utf8 { 1 } else { 3 }].iter().enumerate() {
+            self.spelt.read(&self.bytes, *encoding);
+            for reading in Reading::all(self.spelt.open) {
+                if self.forms.len() == used {
+                    self.forms.push(Form::roomy());
+                }
+                let (before, rest) = self.forms.split_at_mut(used);
+                rest[0].fill(&self.spelt.out, reading);
+                if before.iter().any(|f| f.text == rest[0].text) {
+                    continue;
+                }
+                match before.first() {
+                    None => rest[0].tokens.iter_mut().for_each(|t| t.plain = true),
+                    // The places in the name are the same only where its bytes were read the same way
+                    Some(first) if n == 0 => rest[0].compare(first),
+                    Some(_) => {}
+                }
                 used += 1;
             }
         }
-        &self.forms[..used]
+        Names {
+            forms: &self.forms[..used],
+            utf8,
+        }
     }
 
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).
     pub fn wipe(&mut self) {
+        self.bytes = zeroed(mem::take(&mut self.bytes));
+        self.bytes.clear();
         wipe(&mut self.spelt.out);
         for form in &mut self.forms {
             wipe(&mut form.text);
             wipe(&mut form.run);
-            form.ends.clear();
+            let nothing = Token {
+                end: 0,
+                from: 0,
+                plain: false,
+            };
+            form.tokens.clear();
+            form.tokens.resize(form.tokens.capacity(), nothing);
+            black_box(&mut form.tokens).clear();
         }
     }
 }
@@ -439,6 +633,8 @@ impl Normaliser {
 impl Drop for Normaliser {
     fn drop(&mut self) {
         self.wipe();
+        #[cfg(test)]
+        tests::dropped(self);
     }
 }
 
@@ -446,6 +642,77 @@ impl fmt::Debug for Normaliser {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Normaliser")
     }
+}
+
+/// Undoes `%7A`, `&#122;` and `&#x7a;` in place, up to three times over, since an escape can be escaped again. What is
+/// no whole character stays as it is: `100%beef` holds no escape.
+fn unescape(bytes: &mut Vec<u8>) {
+    for _ in 0..3 {
+        if !bytes.contains(&b'%') && !bytes.contains(&b'&') {
+            return;
+        }
+        let (mut from, mut to) = (0, 0);
+        while from < bytes.len() {
+            let (utf8, len, used) = match escape(&bytes[from..]) {
+                Some((c, used)) => {
+                    let mut utf8 = [0; 4];
+                    let len = c.encode_utf8(&mut utf8).len();
+                    (utf8, len, used)
+                }
+                None => ([bytes[from], 0, 0, 0], 1, 1),
+            };
+            // Never longer than what it stands for, so nothing unread is overwritten
+            bytes[to..to + len].copy_from_slice(&utf8[..len]);
+            from += used;
+            to += len;
+        }
+        if to == from {
+            return;
+        }
+        bytes.truncate(to);
+    }
+}
+
+/// The character escaped at the start of `bytes`, and how many bytes say so.
+fn escape(bytes: &[u8]) -> Option<(char, usize)> {
+    if bytes[0] == b'%' {
+        let byte = |n: usize| match bytes.get(3 * n..3 * n + 3)? {
+            [b'%', a, b] => Some(hex(*a)? << 4 | hex(*b)?),
+            _ => None,
+        };
+        let first = byte(0)?;
+        let len = match first {
+            ..0x80 => 1,
+            0xc0..0xe0 => 2,
+            0xe0..0xf0 => 3,
+            0xf0.. => 4,
+            _ => return None,
+        };
+        let mut utf8 = [0; 4];
+        for (n, b) in utf8[..len].iter_mut().enumerate() {
+            *b = byte(n)?;
+        }
+        let c = std::str::from_utf8(&utf8[..len]).ok()?.chars().next()?;
+        return Some((c, 3 * len));
+    }
+    let number = bytes.strip_prefix(b"&#")?;
+    let (digits, radix) = match number {
+        [b'x' | b'X', rest @ ..] => (rest, 16),
+        _ => (number, 10),
+    };
+    // The longest are "1114111" and "10ffff"
+    let len = digits.iter().take(8).position(|b| *b == b';')?;
+    let digits = &digits[..len];
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let c = u32::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()?;
+    let used = bytes.len() - number.len() + usize::from(radix == 16) + len + 1;
+    Some((char::from_u32(c)?, used))
+}
+
+fn hex(b: u8) -> Option<u8> {
+    char::from(b).to_digit(16).map(|d| d as u8)
 }
 
 /// Empties a string, zeroes its whole buffer and keeps its room.

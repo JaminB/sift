@@ -287,31 +287,39 @@ impl Form {
         // Most words can be read in one way only
         if open == Open::default() {
             self.text.push_str(word);
+            self.run.push_str(word);
         } else {
             let letters = reading.digits.letters(word);
             let mut short = [0; 32];
             match short.get_mut(..word.len()).filter(|_| word.is_ascii()) {
                 // Most words that are left. The same as below, and a test compares the two
                 Some(short) => {
-                    short.copy_from_slice(word.as_bytes());
                     let (digits, all) = reading.ascii();
-                    short[letters]
-                        .iter_mut()
-                        .for_each(|b| *b = digits[usize::from(*b & 127)]);
-                    short
-                        .iter_mut()
-                        .for_each(|b| *b = all[usize::from(*b & 127)]);
-                    self.text.push_str(std::str::from_utf8(short).unwrap_or(""));
+                    for (at, b) in word.bytes().enumerate() {
+                        let table = if letters.contains(&at) { digits } else { all };
+                        short[at] = table[usize::from(b & 127)];
+                    }
+                    if short.len() > 4 {
+                        let read = std::str::from_utf8(short).unwrap_or("");
+                        self.text.push_str(read);
+                        self.run.push_str(read);
+                    } else {
+                        // Cheaper than two calls to copy so little
+                        for b in short {
+                            self.text.push(char::from(*b));
+                            self.run.push(char::from(*b));
+                        }
+                    }
                 }
                 None => {
                     for (at, c) in word.char_indices() {
-                        self.text.push(reading.letter(c, letters.contains(&at)));
+                        let c = reading.letter(c, letters.contains(&at));
+                        self.text.push(c);
+                        self.run.push(c);
                     }
                 }
             }
         }
-        let start = self.tokens.last().map_or(0, |t| t.end + 1);
-        self.run.push_str(&self.text[start..]);
         self.tokens.push(Token {
             end: self.text.len(),
             from,
@@ -465,34 +473,33 @@ impl Reading {
         std::iter::once(Reading::PLAIN).chain(rest.filter(wanted))
     }
 
-    /// [`letter`](Self::letter) for ASCII as two tables: what a digit is where digits are letters, and what everything
-    /// is after that.
+    /// [`letter`](Self::letter) for ASCII as two tables: where digits are letters, and where they are not.
     fn ascii(self) -> &'static (Ascii, Ascii) {
         static BOTH: [[(Ascii, Ascii); 2]; 2] = [
-            [Reading::tables('i', 'i'), Reading::tables('i', 'l')],
-            [Reading::tables('l', 'i'), Reading::tables('l', 'l')],
+            [Reading::tables(b'i', b'i'), Reading::tables(b'i', b'l')],
+            [Reading::tables(b'l', b'i'), Reading::tables(b'l', b'l')],
         ];
         &BOTH[usize::from(self.ones.0 == 'l')][usize::from(self.ones.1 == 'l')]
     }
 
-    const fn tables(one: char, alike: char) -> (Ascii, Ascii) {
-        let (mut digits, mut all) = ([0; 128], [0; 128]);
+    const fn tables(one: u8, alike: u8) -> (Ascii, Ascii) {
+        let mut all = [0; 128];
         let mut b = 0;
         while b < 128 {
-            digits[b] = b as u8;
             all[b] = (b as u8).to_ascii_lowercase();
             b += 1;
         }
+        all[b'!' as usize] = one;
+        all[b'L' as usize] = one;
+        all[AMBIGUOUS as usize] = one;
+        all[ALIKE as usize] = alike;
+        let mut digits = all;
         let mut n = 0;
         while n < 10 {
             digits[b'0' as usize + n] = b"oizeasgtbg"[n];
             n += 1;
         }
-        digits[b'1' as usize] = one as u8;
-        all[b'!' as usize] = one as u8;
-        all[b'L' as usize] = one as u8;
-        all[AMBIGUOUS as usize] = one as u8;
-        all[ALIKE as usize] = alike as u8;
+        digits[b'1' as usize] = one;
         (digits, all)
     }
 
@@ -595,7 +602,10 @@ struct Word {
 
 impl Spelling {
     fn word(&self, n: usize) -> &str {
-        let end = self.words.get(n + 1).map_or(self.out.len(), |w| w.start - 1);
+        let end = self
+            .words
+            .get(n + 1)
+            .map_or(self.out.len(), |w| w.start - 1);
         &self.out[self.words[n].start..end]
     }
 

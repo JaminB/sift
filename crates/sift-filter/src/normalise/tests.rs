@@ -715,7 +715,10 @@ fn a_name_of_the_longest_length_never_outgrows_its_room() {
     let made = n.forms.len();
     let full = |n: &Normaliser| {
         let texts = n.forms.iter().flat_map(|f| [&f.text, &f.run]);
-        n.bytes.capacity() == ROOM && texts.chain(n.spelt.iter().map(|s| &s.text.out)).all(|s| s.capacity() == ROOM)
+        n.bytes.capacity() == ROOM
+            && texts
+                .chain(n.spelt.iter().map(|s| &s.text.out))
+                .all(|s| s.capacity() == ROOM)
     };
     assert!(full(&n));
     for c in '\0'..=char::MAX {
@@ -806,7 +809,9 @@ thread_local! {
 /// Called at the end of `Drop`, before the buffers go: whether they are empty.
 pub(super) fn dropped(n: &Normaliser) {
     let forms = n.forms.iter().all(|f| *f == Form::default());
-    DROPPED.set(Some(forms && n.bytes.is_empty() && n.spelt.iter().all(|s| s.text == Spelling::default())));
+    DROPPED.set(Some(
+        forms && n.bytes.is_empty() && n.spelt.iter().all(|s| s.text == Spelling::default()),
+    ));
 }
 
 #[test]
@@ -940,4 +945,273 @@ fn spellings_unicode_calls_the_same_are_the_same() {
         cases += 1;
     }
     assert!(cases > 19_000, "{cases}");
+}
+
+/// Makes the next number of a fixed row.
+struct Row(u64);
+
+impl Row {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % below
+    }
+
+    /// A short name of what the readings, the fast paths and the escapes turn on.
+    fn name(&mut self) -> Vec<u8> {
+        #[rustfmt::skip]
+        const PIECES: [&str; 52] = [
+            "a", "b", "z", "l", "I", "L", "A", "Z", "S", "+", "0", "1", "2", "5", "9", "!", "$", "@", "|", " ", ".", "-",
+            "_", "/", "%7A", "%25", "%", "&#111;", "&#x31;", "zorb", "Quokkel", "2020", "x264", "Í", "Ν", "○", "●", "é",
+            "\u{301}", "\u{200b}", "夭", "각", "ཀ\u{f72}", "\u{f71}", "ﷺ", "ก", "ж", "ⅿ", "½", "ß", "🄰", "№",
+        ];
+        let mut raw = Vec::new();
+        for _ in 0..self.next(16) {
+            match self.next(20) {
+                0 => raw.push(self.next(256) as u8),
+                1 => {
+                    let c = char::from_u32(self.next(0x20000) as u32).unwrap_or('a');
+                    raw.extend_from_slice(c.to_string().as_bytes());
+                }
+                _ => raw.extend_from_slice(PIECES[self.next(PIECES.len())].as_bytes()),
+            }
+        }
+        raw
+    }
+}
+
+/// The two passes without their short cuts: every character goes through the table, and every word through
+/// [`Reading::letter`]. This is how they were first written, before a torrent of 100,000 names had to be quick.
+fn slow(raw: &[u8]) -> Vec<(String, String)> {
+    let utf8 = std::str::from_utf8(raw).is_ok();
+    let mut undone = raw.to_vec();
+    unescape(&mut undone);
+    let sources = [
+        (Source::Undone, true),
+        (Source::Written, undone.len() < raw.len()),
+        (Source::Page(Page::Windows1252), !utf8),
+        (Source::Page(Page::Windows1251), !utf8),
+    ];
+    let mut all: Vec<(String, String)> = Vec::new();
+    for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
+        let bytes = if source == Source::Written {
+            raw
+        } else {
+            &undone
+        };
+        let mut spelt = Spelt::default();
+        if let Source::Page(page) = source {
+            bytes.iter().for_each(|b| spelt.char(page.char(*b)));
+        } else {
+            for chunk in bytes.utf8_chunks() {
+                chunk.valid().chars().for_each(|c| spelt.char(c));
+                if !chunk.invalid().is_empty() {
+                    spelt.small = None;
+                    spelt.apart = true;
+                }
+            }
+        }
+        let open = spelt.text.out.chars().map(Open::of);
+        for r in Reading::all(open.fold(Open::default(), Open::or), source) {
+            let words = spelt.text.out.split(|c| c == ' ' || r.signs.separate(c));
+            let words = words.map(|w| w.trim_end_matches(['!', 'L']));
+            let read = |word: &str| -> String {
+                let letters = r.digits.letters(word);
+                let letter = |(at, c)| r.letter(c, letters.contains(&at));
+                word.char_indices().map(letter).collect()
+            };
+            let words: Vec<_> = words.filter(|w| !w.is_empty()).map(read).collect();
+            let form = (words.join(" "), words.concat());
+            if !all.contains(&form) {
+                all.push(form);
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn the_short_cuts_change_nothing() {
+    let (mut n, mut row) = (Normaliser::new(), Row(0x5eed));
+    let mut compare = |raw: &[u8]| {
+        let fast = n.read(raw).forms.iter();
+        let fast: Vec<_> = fast.map(|f| (f.text.clone(), f.run.clone())).collect();
+        assert_eq!(fast, slow(raw), "{raw:?}");
+    };
+    (0..=0x7f_u8).for_each(|b| {
+        for around in ["", "a", "Z", "1", "夭", "$"] {
+            compare(&[around.as_bytes(), &[b], around.as_bytes()].concat());
+        }
+    });
+    // Both sides of the lengths where the way of copying changes
+    for len in [3, 4, 5, 31, 32, 33] {
+        compare(
+            &b"a1Zb0!L5"[..]
+                .iter()
+                .copied()
+                .cycle()
+                .take(len)
+                .collect::<Vec<_>>(),
+        );
+    }
+    for _ in 0..60_000 {
+        compare(&row.name());
+    }
+}
+
+/// Both ends of a number are its start: this was once a slice that ended before it began.
+#[test]
+fn a_word_of_digits_alone_is_read_in_every_way() {
+    for word in [
+        "1",
+        "20",
+        "2020",
+        "5007",
+        "10101010101010101010101010101010101010",
+    ] {
+        assert_eq!(Digits::Inner.letters(word), word.len()..word.len());
+        assert!(reads(word, word));
+    }
+    assert!(reads("2020", "zozo") && reads("zorb 20", "zorb zo"));
+}
+
+/// The name's own part of a form.
+fn own(f: &Form) -> &str {
+    f.sequence(f.before(), f.len() - f.before()).unwrap_or("")
+}
+
+#[test]
+fn a_word_cut_by_a_separator_is_whole_behind_a_tail() {
+    let (mut n, mut tail) = (Normaliser::new(), Tail::NONE);
+    n.read(b"Blick/vel quok");
+    n.tail(20, &mut tail);
+    let f = &n.read_behind(&tail, b"kel.dro").forms[0];
+    assert_eq!((f.text(), f.before()), ("blick vel quok kel dro", 3));
+    assert_eq!(f.joined(2, 2), Some("quokkel"));
+    // Whole words, as few as hold enough
+    n.read(b"Blick/vel quok");
+    n.tail(5, &mut tail);
+    assert_eq!(n.read_behind(&tail, b"kel").forms[0].text(), "vel quok kel");
+    // Over more than two parts, one letter each
+    let mut tail = Tail::NONE;
+    for part in ["q", "u", "o", "k", "k", "e"] {
+        n.read_behind(&tail, part.as_bytes());
+        n.tail(20, &mut tail);
+    }
+    let f = &n.read_behind(&tail, b"l").forms[0];
+    assert_eq!((f.joined(0, 7), f.before()), (Some("quokkel"), 6));
+    // Nothing of its own, and nothing before
+    assert_eq!(n.read_behind(&tail, b"..").forms[0].before(), 6);
+    assert_eq!(n.read_behind(&Tail::NONE, b"l").forms[0].before(), 0);
+}
+
+#[test]
+fn a_tail_is_read_as_its_name_is() {
+    let (mut n, mut tail) = (Normaliser::new(), Tail::NONE);
+    let mut behind = |before: &[u8], raw: &[u8], wanted: &str| {
+        n.read(before);
+        n.tail(20, &mut tail);
+        let forms = n.read_behind(&tail, raw).forms;
+        forms.iter().any(|f| f.joined(0, f.len()) == Some(wanted))
+    };
+    // Digits, signs and escapes on either side
+    assert!(behind(b"qu0k", b"kel", "quokkel"));
+    assert!(behind(b"quok", b"k3l", "quokkel"));
+    assert!(behind(b"qu%6Fk", b"kel", "quokkel"));
+    assert!(behind(b"quok", b"k&#101;l", "quokkel"));
+    assert!(behind(b"%5co", b"ra", "5cora"));
+    // One way of reading for all of it: escapes are undone on both sides or on neither
+    assert!(!behind(b"%5co", b"&#114;a", "5cora"));
+    // What is not there in every reading does not count: signs here stand between two halves
+    let signs = [&b"quok "[..], &[b'$'; 60]].concat();
+    assert!(behind(&signs, b"kel", "quokkel"));
+}
+
+/// What a name says alone it also says behind any other: a tail only adds.
+#[test]
+fn a_tail_takes_no_form_away() {
+    let (mut n, mut alone) = (Normaliser::new(), Normaliser::new());
+    let (mut row, mut tail) = (Row(0x7a11), Tail::NONE);
+    for turn in 0..40_000 {
+        let (before, raw) = (row.name(), row.name());
+        // Bad bytes are read in other encodings, which a name before it need not be in
+        let utf8 = String::from_utf8_lossy(&raw).into_owned();
+        n.read(&before);
+        let letters = [0, 1, 7, 30][turn % 4];
+        n.tail(letters, &mut tail);
+        let behind = n.read_behind(&tail, utf8.as_bytes()).forms;
+        for f in alone.read(utf8.as_bytes()).forms {
+            let same = behind.iter().any(|b| own(b) == f.text());
+            assert!(same, "{before:?} {utf8:?} {:?}", f.text());
+        }
+        for f in behind {
+            assert!(
+                f.tokens[..f.before]
+                    .iter()
+                    .all(|t| t.from < f.tokens.get(f.before).map_or(usize::MAX, |t| t.from))
+            );
+            assert_eq!(f.tokens().collect::<Vec<_>>().join(" "), f.text);
+            neighbours(&behind[0], f);
+        }
+    }
+}
+
+/// Behind a tail a name has the very forms it has behind the whole name, seen from its own first word.
+#[test]
+fn a_tail_is_as_good_as_the_whole_name_before() {
+    let (mut n, mut whole) = (Normaliser::new(), Normaliser::new());
+    let (mut row, mut tail) = (Row(0xd1f), Tail::NONE);
+    const LETTERS: usize = 6;
+    for _ in 0..40_000 {
+        let [before, raw] =
+            [row.name(), row.name()].map(|r| String::from_utf8_lossy(&r).into_owned());
+        n.read(before.as_bytes());
+        n.tail(LETTERS, &mut tail);
+        // The last letters before the name, and all of the name
+        let ends = |f: &Form, before: usize| -> (String, String) {
+            let run = f.joined(0, before).unwrap_or("");
+            let from = run
+                .char_indices()
+                .rev()
+                .nth(LETTERS - 1)
+                .map_or(0, |(at, _)| at);
+            let own = f.sequence(before, f.len() - before).unwrap_or("");
+            (run[from..].to_owned(), own.to_owned())
+        };
+        let behind = n.read_behind(&tail, raw.as_bytes()).forms.iter();
+        let behind: Vec<_> = behind.map(|f| ends(f, f.before())).collect();
+        let path = format!("{before}/{raw}");
+        for f in whole.read(path.as_bytes()).forms {
+            // Where the name begins in this form is where some form behind the tail has it
+            let found = (0..=f.len()).any(|at| behind.contains(&ends(f, at)));
+            assert!(found, "{path:?} {:?}", f.text());
+        }
+    }
+}
+
+#[test]
+fn the_work_is_counted_and_follows_the_input() {
+    let mut n = Normaliser::new();
+    let mut work = |raw: &[u8]| n.read(raw).work;
+    let (short, long) = (work(b"zorb blick"), work(&b"zorb blick ".repeat(100)));
+    assert!(short >= 10 && long > 50 * short);
+    // Readings that give nothing new are paid for as well
+    assert!(work(b"1$1$1$1$1$") > 2 * work(b"zzzzzzzzzz"));
+    assert_eq!(work(b"z0rb blick"), work(b"z0rb blick"));
+    let mut tail = Tail::NONE;
+    n.read(&b"zorb ".repeat(50));
+    n.tail(200, &mut tail);
+    assert!(n.read_behind(&tail, b"a").work > 2 * n.read(b"a").work);
+}
+
+#[test]
+fn a_tail_says_nothing_and_is_wiped() {
+    let (mut n, mut tail) = (Normaliser::new(), Tail::NONE);
+    n.read(b"z%6Frb");
+    n.tail(9, &mut tail);
+    assert_eq!(format!("{tail:?}"), "Tail");
+    assert!(tail != Tail::NONE);
+    tail.wipe();
+    assert_eq!(tail, Tail::NONE);
 }

@@ -316,7 +316,8 @@ fn crawler(own: u32) -> Calls {
     calls
 }
 
-/// What gives a process a new socket, or lets one that is open speak to another address.
+/// What gives a process a new socket, or lets one that is open speak to another address. `connect` on the open socket is
+/// denied on purpose, since a filter cannot see to which address: who needs another one starts a new crawler.
 fn sockets() -> Calls {
     vec![
         (libc::SYS_socket, vec![]),

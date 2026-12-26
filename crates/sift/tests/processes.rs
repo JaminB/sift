@@ -223,7 +223,8 @@ fn play(role: &str) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         "old-way" => {
             held.unwrap();
-            testkit::old_way();
+            println!("inside");
+            println!("{}", testkit::old_way());
         }
         "clings" => {
             let _alive = connect(address);
@@ -479,7 +480,10 @@ fn stay_offline() {
     let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let own = udp.local_addr().unwrap();
     udp.send_to(b"x", own).unwrap();
+    // A machine may refuse rings to everybody, so not all of them
+    assert!(!testkit::refused()[..6].contains(&true));
     sandbox::no_connections().unwrap();
+    assert_eq!(testkit::refused(), [true; 7]);
     // What is open cannot be pointed at anybody either
     assert_refused(udp.send_to(b"x", own));
     assert_refused(udp.connect(own));
@@ -1049,8 +1053,10 @@ fn old_way() {
     use std::os::unix::process::ExitStatusExt;
     let run = |role: &str| {
         let mut child = Command::new(myself());
-        let child = child.arg(format!("{ROLE}{role}")).stdout(Stdio::piped());
-        let child = child.spawn().unwrap();
+        let child = child.arg(format!("{ROLE}{role}")).stdin(Stdio::piped());
+        let mut child = child.stdout(Stdio::piped()).spawn().unwrap();
+        // Open to the end: a crawler whose keeper is gone does not enter the sandbox
+        let _keeper = child.stdin.take();
         (child.id(), child.wait_with_output().unwrap())
     };
     let (id, free) = run("old-way@free");
@@ -1058,8 +1064,12 @@ fn old_way() {
         println!("  this kernel does not know the calls of 32 bits");
         return;
     }
+    let held = run("old-way").1;
+    let said = String::from_utf8(held.stdout).unwrap();
+    assert!(said.starts_with("inside\n"), "the sandbox was refused");
+    assert_eq!(said, "inside\n", "the call was let through");
     // SIGSYS
-    assert_eq!(run("old-way").1.status.signal(), Some(31));
+    assert_eq!(held.status.signal(), Some(31));
 }
 
 #[cfg(target_os = "linux")]

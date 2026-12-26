@@ -76,7 +76,7 @@ pub use system::hand_on;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use linux::old_way;
 #[cfg(target_os = "linux")]
-pub use linux::{let_dumps_be_made, ring, without};
+pub use linux::{let_dumps_be_made, refused, ring, without};
 
 #[cfg(unix)]
 mod system {
@@ -180,6 +180,27 @@ mod linux {
         let mut room = [0u32; 30];
         // SAFETY: a place of the size that the call writes.
         opened(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, room.as_mut_ptr()) })
+    }
+
+    /// Every call that makes a socket or points one at somebody, each by itself: programs use more than one, and the
+    /// first to be refused hides the others. True where the filter refused; the kernel finds these wrong for other reasons.
+    pub fn refused() -> Vec<bool> {
+        let calls = [
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_io_uring_setup,
+        ];
+        let refused = |call| {
+            // SAFETY: there is no file -1, no family -1 and no ring of -1 entries, so nothing follows the address, which
+            // is there to be seen by the filter.
+            let result = unsafe { libc::syscall(call, -1, 0usize, 0usize, 0usize, 1usize, 0usize) };
+            result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+        calls.map(refused).to_vec()
     }
 
     /// Asks for the process id as programs for 32 bits do, where every call has another number.

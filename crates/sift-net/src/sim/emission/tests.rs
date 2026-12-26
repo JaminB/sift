@@ -74,6 +74,13 @@ impl Tape {
         tx
     }
 
+    /// At a place that shares its first 8 bytes with this one.
+    fn aim_near(&mut self, id: [u8; 20]) {
+        let mut target: [u8; 20] = self.rng.bytes();
+        target[..8].copy_from_slice(&id[..8]);
+        self.aim(1, "find_node", target);
+    }
+
     fn sample(&mut self, to: u8) -> [u8; 4] {
         let target = self.rng.bytes();
         self.aim(to, "sample_infohashes", target)
@@ -378,6 +385,14 @@ fn planted() -> Vec<(Rule, Tape)> {
             t.aim(1, "find_node", target);
         }
     });
+    datagram(Target, &|t| {
+        // Again, with another in between
+        let (one, other) = (t.rng.bytes(), t.rng.bytes());
+        for target in [one, other, one] {
+            t.aim(1, "find_node", target);
+        }
+    });
+    datagram(Target, &|t| t.aim_near(t.id));
     datagram(Name, &|t| {
         let mut target: [u8; 20] = t.rng.bytes();
         let version = env!("CARGO_PKG_VERSION").as_bytes();
@@ -387,14 +402,25 @@ fn planted() -> Vec<(Rule, Tape)> {
             t.aim(1, "find_node", target);
         }
     });
+    // Where we are, said by a node: nobody can before the first question. A later claim hides nothing
+    let ours = |t: &mut Tape, last| {
+        let form = "d2:ip{}1:rde1:t2:aa1:y1:re";
+        t.hear(1, text(form, &[&[93, 184, 7, last, 1, 2]]));
+    };
     datagram(Name, &|t| {
-        // Before anything is sent, a stranger says where we are
-        t.hear(
-            4,
-            text("d2:ip{}1:rde1:t2:aa1:y1:re", &[&[93, 184, 7, 8, 1, 2]]),
-        );
         t.id[6..10].copy_from_slice(&[93, 184, 7, 8]);
         t.sample(1);
+        ours(t, 8);
+        ours(t, 9);
+        t.sample(1);
+    });
+    datagram(Name, &|t| {
+        ours(t, 8);
+        for n in 0..3 {
+            let mut target: [u8; 20] = t.rng.bytes();
+            target[5 * n..][..4].copy_from_slice(&[93, 184, 7, 8]);
+            t.aim(1, "find_node", target);
+        }
     });
 
     // Who learns of a hash
@@ -424,6 +450,10 @@ fn planted() -> Vec<(Rule, Tape)> {
     datagram(HashAsTarget, &|t| {
         let hash = t.sampled(1);
         t.aim(1, "find_node", hash);
+    });
+    datagram(HashAsTarget, &|t| {
+        let hash = t.sampled(1);
+        t.aim_near(hash);
     });
     datagram(Stranger, &|t| t.push(9, What::Connect(1)));
     datagram(Stranger, &|t| {
@@ -569,6 +599,19 @@ fn planted() -> Vec<(Rule, Tape)> {
         let id = t.id;
         peer_id(id)(t, hash);
     });
+    // Made from the hash or the node id, wherever the part stands
+    for (from, at) in [(0, 0), (12, 5)] {
+        stream(PeerId, &|t, hash| {
+            let mut id: [u8; 20] = t.rng.bytes();
+            id[at..at + 8].copy_from_slice(&hash[from..from + 8]);
+            peer_id(id)(t, hash);
+        });
+        stream(PeerId, &|t, hash| {
+            let mut id: [u8; 20] = t.rng.bytes();
+            id[at..at + 8].copy_from_slice(&t.id[from..from + 8]);
+            peer_id(id)(t, hash);
+        });
+    }
     stream(PeerId, &|t, hash| {
         let hello = t.hello(&hash);
         t.write(7, 9, &hello);
@@ -732,12 +775,161 @@ fn a_lookup_stays_within_its_budget() {
     // Who sampled it is asked first and counts for nothing
     (1..=17).for_each(|n| _ = t.get_peers(n, &hash));
     assert_eq!(rules(&t.events), []);
+    // Not a little after 23 hours
+    t.at = Duration::from_secs(23 * 3600 + 60);
+    t.get_peers(18, &hash);
+    assert_eq!(rules(&t.events), [Rule::Budget]);
+    t.events.pop();
     // A day later it may be tried again
     t.at += DAY;
     (30..46).for_each(|n| _ = t.get_peers(n, &hash));
     assert_eq!(rules(&t.events), []);
     t.get_peers(46, &hash);
     assert_eq!(rules(&t.events), [Rule::Budget]);
+}
+
+/// Seven bytes in common are no sign yet: in a large run a few come up by chance.
+#[test]
+fn seven_shared_bytes_are_allowed() {
+    let (mut t, hash) = Tape::dialled(4);
+    for near in [hash, t.id] {
+        let mut target: [u8; 20] = t.rng.bytes();
+        target[..7].copy_from_slice(&near[..7]);
+        t.aim(1, "find_node", target);
+        let mut id: [u8; 20] = t.rng.bytes();
+        id[5..12].copy_from_slice(&near[..7]);
+        let hello = t.hello_as(&hash, &id);
+        let n = t.events.len() as u64 + 20;
+        t.push(9, What::Connect(n));
+        t.write(n, 9, &hello);
+    }
+    assert_eq!(rules(&t.events), []);
+}
+
+#[test]
+fn a_higher_setting_allows_two_rounds_of_it() {
+    let judged = |lookups, others: u8| {
+        let mut t = Tape::new(4);
+        let hash = t.sampled(1);
+        (1..=1 + others).for_each(|n| _ = t.get_peers(n, &hash));
+        let mut checker = Checker::new();
+        checker.allow_lookups(lookups);
+        for e in &t.events {
+            match e {
+                Event::Sent(s) => checker.sent(s),
+                Event::Heard(from, data) => checker.heard(*from, data),
+                Event::Failed(_) => panic!(),
+            }
+        }
+        checker.finish().is_ok()
+    };
+    for (lookups, most) in [(0, 0), (8, 16), (10, 20), (16, 32)] {
+        assert!(judged(lookups, most) && !judged(lookups, most + 1));
+    }
+    let text = failure(|| Checker::new().allow_lookups(17));
+    assert!(text.contains("more than the setting"), "{text}");
+    // And through the simulator
+    run(async {
+        let sim = Sim::new(1, Link::default(), Small);
+        sim.allow_lookups(9);
+        assert_eq!(sim.inner().emission.lookups, 9);
+    });
+    let late = || run(async { small(1).await.0.allow_lookups(9) });
+    assert!(failure(late).contains("before anything is sent"));
+}
+
+/// How #22 may measure H1 off (SPEC 8.3): with this one rule waived, every other holds.
+#[test]
+fn the_sampler_may_be_left_out_for_a_measurement() {
+    let mut t = Tape::new(4);
+    let hash = t.sampled(1);
+    (2..=16).for_each(|n| _ = t.get_peers(n, &hash));
+    t.named(17, &hash, 9);
+    t.push(9, What::Connect(1));
+    assert_eq!(rules(&t.events), [Rule::NotTheSampler]);
+    assert_eq!(check(&t.events, &[Rule::NotTheSampler]), Ok(()));
+}
+
+/// The first and last address of each special range, those beside it, and what Sift itself refuses.
+#[test]
+fn only_public_places_are_sent_to() {
+    let bad = |to: SocketAddrV4| {
+        let mut t = Tape::new(4);
+        t.sample(1);
+        t.push(1, What::Connect(1));
+        let one = |e: &Event| {
+            let Event::Sent(s) = e else { panic!() };
+            let mut checker = Checker::new();
+            checker.waive(&[Rule::Stranger]);
+            checker.sent(&Sent { to, ..s.clone() });
+            let faults = checker.broken.faults;
+            assert!(faults.iter().all(|f| f.rule == Rule::Destination));
+            !faults.is_empty()
+        };
+        let [datagram, connection] = [&t.events[0], &t.events[1]].map(one);
+        assert_eq!(datagram, connection, "{to}");
+        datagram
+    };
+    let at = |ip: &str| bad(SocketAddrV4::new(ip.parse().unwrap(), 6881));
+    for range in [
+        "0.0.0.0 0.255.255.255",
+        "10.0.0.0 10.255.255.255",
+        "100.64.0.0 100.127.255.255",
+        "127.0.0.0 127.255.255.255",
+        "169.254.0.0 169.254.255.255",
+        "172.16.0.0 172.31.255.255",
+        "192.0.0.0 192.0.0.255",
+        "192.0.2.0 192.0.2.255",
+        "192.31.196.0 192.31.196.255",
+        "192.52.193.0 192.52.193.255",
+        "192.88.99.0 192.88.99.255",
+        "192.168.0.0 192.168.255.255",
+        "192.175.48.0 192.175.48.255",
+        "198.18.0.0 198.19.255.255",
+        "198.51.100.0 198.51.100.255",
+        "203.0.113.0 203.0.113.255",
+        "224.0.0.0 255.255.255.255",
+    ] {
+        assert!(range.split(' ').all(at), "{range}");
+    }
+    for fine in [
+        "1.0.0.0",
+        "9.255.255.255",
+        "11.0.0.0",
+        "100.63.255.255",
+        "100.128.0.0",
+        "126.255.255.255",
+        "128.0.0.0",
+        "169.253.255.255",
+        "169.255.0.0",
+        "172.15.255.255",
+        "172.32.0.0",
+        "191.255.255.255",
+        "192.0.1.0",
+        "192.0.3.0",
+        "192.31.195.255",
+        "192.52.194.0",
+        "192.88.98.255",
+        "192.88.100.0",
+        "192.167.255.255",
+        "192.169.0.0",
+        "192.175.49.0",
+        "198.17.255.255",
+        "198.20.0.0",
+        "198.51.99.255",
+        "203.0.114.0",
+        "223.255.255.255",
+    ] {
+        assert!(!at(fine), "{fine}");
+    }
+    assert!(bad("185.0.0.1:0".parse().unwrap()));
+    // Two lists written apart, that must agree
+    let filter = Filter::new(vec![]);
+    for n in 0..1 << 24 {
+        let ip = Ipv4Addr::from_bits(n << 8 | 7);
+        let allowed = filter.allow(SocketAddrV4::new(ip, 1)).is_some();
+        assert!(public(ip) == allowed, "{ip}");
+    }
 }
 
 #[test]
@@ -789,6 +981,8 @@ fn an_answer_counts_for_a_while_and_only_whole() {
     };
     assert_eq!(after(2, 0), []);
     assert_eq!(after(2, 1), [Rule::Unheard]);
+    // Asked before the turn, answered behind it
+    assert_eq!(after(20, 0), []);
     assert_eq!(after(31, 0), [Rule::Unheard]);
 }
 
@@ -888,6 +1082,27 @@ fn names_are_found_in_either_case_and_chance_is_not_blamed() {
     assert!(plain(&few(9)) && !plain(&few(10)));
 }
 
+#[test]
+fn the_machine_and_the_user_are_named_by_the_environment() {
+    let with = |set: &'static str| Names::of(move |v| (v == set).then(|| "Mirrelbox".to_owned()));
+    let mut id: [u8; 20] = Rng::new(1).bytes();
+    id[3..12].copy_from_slice(b"mirrelBOX");
+    for var in ["USER", "USERNAME", "LOGNAME", "COMPUTERNAME", "HOSTNAME"] {
+        assert!(with(var).inside(&id), "{var}");
+    }
+    assert!(!with("OTHER").inside(&id));
+    // And it is this environment that is asked. Every system the tests run on names the user
+    let names = Names::of_this_machine();
+    let user = ["USER", "USERNAME"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok());
+    if let Some(user) = user.filter(|u| u.len() >= 4) {
+        let part = &user.as_bytes()[..user.len().min(12)];
+        id[4..4 + part.len()].copy_from_slice(part);
+        assert!(names.inside(&id));
+    }
+}
+
 /// Everybody samples one hash, names one peer, and takes any connection.
 struct Small;
 
@@ -918,7 +1133,11 @@ impl World for Small {
 
 /// The run of a careful Sift up to an open connection, and the hello for it.
 async fn small(seed: u64) -> (Sim, Tape) {
-    let sim = Sim::new(1, Link::default(), Small);
+    small_in(seed, Small).await
+}
+
+async fn small_in(seed: u64, world: impl World) -> (Sim, Tape) {
+    let sim = Sim::new(1, Link::default(), world);
     let mut t = Tape::new(seed);
     t.sample(1);
     sim.send(contact(1), last_datagram(&t)).unwrap();
@@ -1055,6 +1274,56 @@ fn half_a_message_fails_a_run_unless_the_way_out_went() {
     half(true);
     let text = failure(|| half(false));
     assert!(text.contains("ends inside a message"), "{text}");
+}
+
+/// Like `Small`, but each peer resets the connection after a second.
+struct Resets;
+
+impl World for Resets {
+    fn datagram(&mut self, to: SocketAddrV4, data: &[u8], at: Duration) -> Vec<Reply> {
+        Small.datagram(to, data, at)
+    }
+
+    fn connection(&mut self, _: SocketAddrV4, _: Duration) -> Answer {
+        Answer::Accept(Box::new(|open| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                open.reset();
+            })
+        }))
+    }
+}
+
+/// Sift need not notice by writing: it may just give up.
+#[test]
+fn half_a_message_is_excused_when_the_connection_broke_and_nothing_was_written_after() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Reset,
+        Lost,
+        ClosedThenReset,
+        Nothing,
+    }
+    let half = |end: End| {
+        run(async {
+            let (sim, mut t) = small_in(1, Resets).await;
+            let mut s = sim.connect(contact(9)).await.unwrap();
+            s.write_all(&t.hello(&HASH)[..50]).await.unwrap();
+            match end {
+                End::Reset => {}
+                End::Lost => return sim.set(crate::gate::State::Lost),
+                End::ClosedThenReset => s.shutdown().await.unwrap(),
+                End::Nothing => return,
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+    };
+    half(End::Reset);
+    half(End::Lost);
+    for end in [End::ClosedThenReset, End::Nothing] {
+        let text = failure(move || half(end));
+        assert!(text.contains("ends inside a message"), "{text}");
+    }
 }
 
 #[test]

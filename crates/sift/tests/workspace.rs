@@ -638,7 +638,7 @@ fn written(source: &str, encoder: &str) -> Vec<String> {
 }
 
 /// Words of messages Sift never sends (SPEC 6.3), as they stand in a string: alone, or behind bencode's length.
-const NEVER_SAID: [&str; 17] = [
+const NEVER_SAID: [&str; 19] = [
     "announce_peer",
     "announce",
     "ping",
@@ -656,6 +656,9 @@ const NEVER_SAID: [&str; 17] = [
     "M-SEARCH",
     "1:y1:r",
     "1:y1:e",
+    // A query or a version put together outside the encoder
+    "1:q",
+    "1:v",
 ];
 /// Parts of the names of functions, types and variables that would do what Sift never does.
 const NEVER_DONE: [&str; 17] = [
@@ -679,14 +682,10 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 8] = [
+const ONLY_READ: [(&str, &str); 6] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
-    // The file with the token of the API, which only this machine sees
-    ("sift-keeper/src/files.rs", "token"),
-    // An error's text
-    ("sift-wire/src/bencode.rs", "values"),
     // Read in what strangers send
     ("sift-wire/src/krpc.rs", "announce_peer"),
     ("sift-wire/src/krpc.rs", "values"),
@@ -712,9 +711,8 @@ fn forbidden_in(dir: &Path) -> Vec<(String, &'static str)> {
     for f in files {
         let name = f.strip_prefix(dir).unwrap().to_str().unwrap();
         let name = name.replace('\\', "/");
-        let test = name.contains("/tests/") || name.ends_with("/tests.rs");
         let simulator = name.starts_with("sift-net/src/sim/") || name == "sift-net/src/sim.rs";
-        if !test && !simulator {
+        if !simulator && !tests_only(dir, &f) {
             let words = BTreeSet::from_iter(forbidden(&read(&f)));
             found.extend(words.into_iter().map(|w| (name.clone(), w)));
         }
@@ -722,13 +720,36 @@ fn forbidden_in(dir: &Path) -> Vec<(String, &'static str)> {
     found
 }
 
+/// Whether the program is built without this file: a crate's own `tests` directory, or a `mod tests` behind
+/// `#[cfg(test)]` and what lies in it. `dir` holds the crates.
+fn tests_only(dir: &Path, file: &Path) -> bool {
+    let inside = file.strip_prefix(dir).unwrap();
+    if inside.iter().nth(1).is_some_and(|d| d == "tests") {
+        return true;
+    }
+    let depth = inside.iter().count();
+    let above = file.ancestors().take(depth - 1).skip(1);
+    let unit = above.filter(|d| d.ends_with("tests"));
+    let mut unit = unit
+        .map(|d| d.with_extension("rs"))
+        .chain([file.to_owned()]);
+    unit.any(|f| f.ends_with("tests.rs") && is_only_for_tests(&f))
+}
+
+/// Words of ordinary text too, so only as a whole string or behind bencode's length.
+const ALSO_PROSE: [&str; 4] = ["put", "vote", "token", "values"];
+
 fn forbidden(source: &str) -> Vec<&'static str> {
     let (code, strings) = split(source);
     let said = strings.iter().flat_map(|s| {
-        NEVER_SAID.into_iter().filter(|w| {
+        NEVER_SAID.into_iter().filter(move |w| {
             let coded = format!("{}:{w}", w.len());
             let bencode = w.contains(':') && s.contains(w);
-            names(s, &[w]).is_some() || s.contains(&coded) || bencode
+            let word = match ALSO_PROSE.contains(w) {
+                true => s == w,
+                false => names(s, &[w]).is_some(),
+            };
+            word || s.contains(&coded) || bencode
         })
     });
     let done = code
@@ -806,10 +827,7 @@ fn split(source: &str) -> (String, Vec<String>) {
 fn a_planted_message_is_found() {
     for (planted, word) in [
         ("(b\"q\", Out::bytes(b\"ping\"))", "ping"),
-        (
-            "send(b\"d1:ad2:id20:\")\nlet x = b\"e1:q4:ping1:t\";",
-            "ping",
-        ),
+        ("send(b\"d1:ad2:id20:\")\nlet x = b\"e4:ping1:t\";", "ping"),
         ("br\"13:announce_peer\"", "announce_peer"),
         ("r##\"GET /announce?x\"##", "announce"),
         ("\"x?info_hash=%01\"", "info_hash="),
@@ -818,6 +836,10 @@ fn a_planted_message_is_found() {
         ("b\"d1:rde1:t4:aaaa1:y1:re\"", "1:y1:r"),
         ("(b\"ut_pex\", Out::Int(2))", "ut_pex"),
         ("c == '\"' || s == \"token\"", "token"),
+        ("b\"put\"", "put"),
+        ("b\"3:put\"", "put"),
+        ("b\"e1:q9:find_node\"", "1:q"),
+        ("b\"1:v4:SI01\"", "1:v"),
         ("fn answer_ping() {}", "ping"),
         ("struct UtpSocket;", "utp"),
         ("socket.join_multicast_v4(a, b)", "multicast"),
@@ -835,6 +857,7 @@ fn a_planted_message_is_found() {
         "\"with \\\" in it\" // ping",
         "let r = mapping(\"computed\");",
         "Out::bytes(b\"get_peers\")",
+        "\"put the token beside the values, then vote\"",
     ] {
         assert_eq!(forbidden(fine), [""; 0], "{fine}");
     }
@@ -846,39 +869,77 @@ fn a_planted_message_is_found() {
         "a/src/deep/er.rs",
         "a/src/b/tests.rs",
         "a/src/b/tests/more.rs",
+        "a/src/c/tests.rs",
+        "a/src/c/tests/more.rs",
+        "a/src/tests/alone.rs",
+        "a/tests/whole.rs",
     ] {
         let file = dir.join(file);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, "fn ping() {}").unwrap();
     }
+    fs::write(dir.join("a/src/b.rs"), "#[cfg(test)]\nmod tests;").unwrap();
+    // Program code that only has the name
+    fs::write(dir.join("a/src/c.rs"), "mod tests;").unwrap();
     let found = forbidden_in(&dir);
     fs::remove_dir_all(&dir).unwrap();
-    let expected = ["a/src/deep/er.rs", "sift-net/src/simple.rs"];
+    let expected = [
+        "a/src/c/tests/more.rs",
+        "a/src/c/tests.rs",
+        "a/src/deep/er.rs",
+        "a/src/tests/alone.rs",
+        "sift-net/src/simple.rs",
+    ];
     assert_eq!(found, expected.map(|f| (f.to_owned(), "ping")));
 }
 
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
-/// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here.
-const WAIVERS: [(&str, &str); 8] = [
+/// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
+/// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
+const WAIVERS: [(&str, &str); 20] = [
     (
         "sift-net/src/sim/dht/tests.rs",
         "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
     ),
     // Known hashes and fixed ids: the form of each message is still checked
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Unheard,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::NotTheSampler,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Budget,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Stranger,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::HashAsTarget,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Target,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Transaction,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::PeerId,"),
     ("sift-net/src/sim/dht/tests.rs", "sim.waive(KNOWN);"),
     // A crawler that asks everyone
+    (
+        "sift-net/src/sim/dht/tests.rs",
+        "const CARELESS: &[Rule] = &[Rule::Budget, Rule::HashAsTarget, Rule::Target];",
+    ),
     ("sift-net/src/sim/dht/tests.rs", "sim.waive(CARELESS);"),
     // Nonsense and old questions, to see how nodes and peers take them
     ("sift-net/src/sim/dht/tests.rs", "sim.waive(Rule::ALL);"),
     // Bytes that only have to travel
     ("sift-net/src/sim/tests.rs", "sim.waive(Rule::ALL);"),
-    // The way to waive
+    // The ways to waive and to widen
     ("sift-net/src/sim.rs", "use emission::{Checker, Rule};"),
+    (
+        "sift-net/src/sim.rs",
+        "assert!(ids.len() == count, \"Sift sent {}\", Rule::NodeIdReused);",
+    ),
     (
         "sift-net/src/sim.rs",
         "pub fn waive(&self, rules: &[Rule]) {",
     ),
     ("sift-net/src/sim.rs", "self.inner().emission.waive(rules);"),
+    (
+        "sift-net/src/sim.rs",
+        "pub fn allow_lookups(&self, lookups: u8) {",
+    ),
+    (
+        "sift-net/src/sim.rs",
+        "self.inner().emission.allow_lookups(lookups);",
+    ),
 ];
 
 #[test]
@@ -906,12 +967,16 @@ fn the_emission_check_is_left_out_only_here() {
     assert_eq!(found, WAIVERS);
 }
 
-/// The lines that waive, or name anything of the check, which `check` can be told to leave out too.
+/// The lines that waive or widen, or name anything of the check, which `check` can be told to leave out too. Rules in a
+/// constant count as well.
 fn waivers(source: &str) -> Vec<String> {
     let lines = source.lines().map(str::trim);
     lines
         .filter(|l| !l.starts_with("//"))
-        .filter(|l| names(l, &["waive", "waived"]).is_some() || l.contains("emission::"))
+        .filter(|l| {
+            let ways = ["waive", "waived", "allow_lookups"];
+            names(l, &ways).is_some() || l.contains("emission::") || l.contains("Rule::")
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -923,6 +988,9 @@ fn a_planted_waiver_is_found() {
         "sift_net::sim::emission::check(&events, &[Rule::Ping]).unwrap();",
         "Sim::waive(&s, Rule::ALL)",
         ".waive(",
+        "Rule::Unheard,",
+        "const A: Rule = Rule::Ping;",
+        "sim.allow_lookups(16);",
     ] {
         assert_eq!(waivers(bad), [bad]);
     }

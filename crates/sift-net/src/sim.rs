@@ -255,6 +255,11 @@ impl Sim {
         self.inner().emission.waive(rules);
     }
 
+    /// For a run whose setting `lookups` is higher than its default of 8: 16 at most. The same scan lists every use.
+    pub fn allow_lookups(&self, lookups: u8) {
+        self.inner().emission.allow_lookups(lookups);
+    }
+
     /// One more thing that may never be sent, such as a name the test gave this machine. 4 bytes or more.
     pub fn never_sends(&self, name: &[u8]) {
         self.inner().emission.never(name);
@@ -453,17 +458,22 @@ impl Transport for Sim {
             let Some(sim) = shared.upgrade().map(Sim) else {
                 return Ok(());
             };
+            // No panic here: this may run while something is dropped
+            let failed = || {
+                let inner = sim.0.inner.lock();
+                inner.into_iter().for_each(|mut i| i.emission.failed(id));
+                Err(Lost)
+            };
+            let Wrote::Bytes(bytes) = wrote else {
+                return failed();
+            };
             let mut inner = sim.inner();
-            match wrote {
-                Wrote::Bytes(bytes) if inner.still(losses).is_ok() => {
-                    sim.record(&mut inner, to, What::Bytes(id, bytes.to_vec()));
-                    Ok(())
-                }
-                _ => {
-                    inner.emission.failed(id);
-                    Err(Lost)
-                }
+            if inner.still(losses).is_err() {
+                drop(inner);
+                return failed();
             }
+            sim.record(&mut inner, to, What::Bytes(id, bytes.to_vec()));
+            Ok(())
         };
         let rng = Rng::new(inner.rng.number());
         let (near, far, pipes) = pipe::pair(there, back, Box::new(recorder), rng);

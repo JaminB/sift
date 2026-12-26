@@ -565,7 +565,11 @@ fn it_finds_the_limit_of_the_simulated_link() {
         sim::{Answer, Link, Reply, Sim, What, World, run, until},
         transport::Transport,
     };
-    use sift_wire::addr::Filter;
+    use sift_wire::{
+        addr::Filter,
+        id::NodeId,
+        krpc::{Query, Tx},
+    };
     use std::{collections::HashMap, net::SocketAddrV4};
     use tokio::time::timeout;
 
@@ -593,9 +597,11 @@ fn it_finds_the_limit_of_the_simulated_link() {
         let sim = Sim::new(1, link, Half);
         let filter = Filter::new(vec![]);
         let mut rng = Rng::new(8);
+        let mut ids = Rng::new(9);
+        let own = NodeId(ids.bytes());
         let mut pace = Pace::new(&budgets(400));
         let mut open = HashMap::new();
-        for n in 0u32.. {
+        loop {
             while let Some(next) = pace.wait(sim.now()) {
                 let left = next - sim.now();
                 if let Ok((_, data)) = timeout(left, sim.recv()).await {
@@ -609,10 +615,11 @@ fn it_finds_the_limit_of_the_simulated_link() {
                 break;
             }
             let to = SocketAddrV4::new((80 << 24 | rng.below(1 << 24) as u32).into(), 6881);
-            let data = n.to_be_bytes();
+            let target = NodeId(ids.bytes());
+            let data = Query::FindNode { target }.encode(&own, Tx(ids.bytes()));
             sim.send(filter.allow(to).unwrap(), &data).unwrap();
             let ticket = pace.sent(false, sim.now(), rng.number() as u32);
-            open.insert(data.to_vec(), ticket);
+            open.insert(data, ticket);
         }
         let sent = sim.sent();
         let mut minute = [0u32; 30];

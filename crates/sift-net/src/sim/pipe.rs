@@ -239,9 +239,14 @@ impl Drop for SimStream {
     fn drop(&mut self) {
         let at = Instant::now() + self.write.delay;
         let mut s = self.write.state();
+        // Whoever closed before it broke has no excuse for half a message
+        let broken = s.broken.is_some() && s.ended.is_none();
         s.ended.get_or_insert(at);
         s.wake();
         drop(s);
+        if broken && let Some(record) = &self.recorder {
+            _ = record(Wrote::Failed);
+        }
         let mut s = self.read.state();
         s.unread = true;
         s.wake();

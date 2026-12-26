@@ -17,15 +17,18 @@ use super::{Sent, What};
 use shape::{Question, Said};
 use spread::{Names, Spread, plain};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fmt,
     hash::{BuildHasherDefault, Hasher},
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
 
-/// Nodes asked about one hash that did not sample it, in [`DAY`] (SPEC 8.4: the hard maximum of the lookup fallback).
-const MAX_LOOKUP: u8 = 16;
+/// Nodes one round of lookup may ask about a hash that did not sample it: the default of `lookups`, and the most it can be
+/// set to (SPEC 8.4). A hash gets [`ROUNDS`] in a [`DAY`].
+const LOOKUPS: u8 = 8;
+const MAX_LOOKUPS: u8 = 16;
+const ROUNDS: u8 = 2;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// How long a question is remembered at least. An answer Sift may still believe comes within 2 s (SPEC 13).
 const REMEMBERED: Duration = Duration::from_secs(30);
@@ -96,16 +99,16 @@ rules! {
     // Who learns which hash
     Unheard: "an info-hash nobody told Sift of",
     NotTheSampler: "a hash asked about elsewhere before the node that sampled it",
-    Budget: "more nodes asked about one hash than a lookup may",
+    Budget: "more nodes asked about one hash than two rounds of lookup may",
     Stranger: "a connection to someone nobody named as a peer, or not for this hash",
-    HashAsTarget: "an info-hash as the target of another question",
+    HashAsTarget: "an info-hash, or something near it, as the target of another question",
     // What must say nothing
     NodeIdChanged: "another node id than before in this run",
     NodeIdReused: "the node id of another run",
     NodeId: "a node id that is not random",
-    Target: "targets that are not random",
+    Target: "targets that are not random, one used twice, or one near the own node id",
     Transaction: "transaction ids that are constant or predictable",
-    PeerId: "peer ids that are not random, or one used twice",
+    PeerId: "peer ids that are not random, one used twice, or one made from another id",
     Name: "a name of the program, its version, this machine, its user or its address",
 }
 
@@ -162,7 +165,7 @@ pub enum Event {
     Sent(Sent),
     /// A datagram that reached Sift, and where it came from.
     Heard(SocketAddrV4, Vec<u8>),
-    /// A write on this connection failed, so it may end inside a message.
+    /// This connection broke, by a loss of the way out, a reset or a failed write: it may end inside a message.
     Failed(u64),
 }
 
@@ -211,6 +214,37 @@ fn short(id: &[u8; 20]) -> u64 {
     mix(mix(part(0), part(8)), part(12))
 }
 
+/// The first 8 bytes. Two ids that share them were not drawn apart.
+fn front(id: &[u8; 20]) -> u64 {
+    mix(u64::from_le_bytes(std::array::from_fn(|i| id[i])), 1)
+}
+
+/// Whether 8 bytes in a row of one stand in the other.
+fn share(a: &[u8; 20], b: &[u8; 20]) -> bool {
+    a.windows(8).any(|x| b.windows(8).any(|y| x == y))
+}
+
+/// Whether an address belongs to somebody on the public internet. Written from IANA's registry of special addresses, not
+/// from `sift_wire::addr`, which decides the same for Sift.
+fn public(ip: Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        [0 | 10 | 127 | 224..=255, ..]
+            | [100, 64..=127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 31, 196, _]
+            | [192, 52, 193, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [192, 175, 48, _]
+            | [198, 18 | 19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+    )
+}
+
 fn place(a: SocketAddrV4) -> u64 {
     u64::from(a.ip().to_bits()) << 16 | u64::from(a.port())
 }
@@ -254,6 +288,7 @@ struct Stream {
 /// Follows one run of Sift, packet by packet.
 pub struct Checker {
     waived: Vec<Rule>,
+    lookups: u8,
     names: Names,
     broken: Broken,
     /// Packets and writes so far, and the one looked at.
@@ -262,6 +297,7 @@ pub struct Checker {
     to: Option<SocketAddrV4>,
     node_id: Option<[u8; 20]>,
     targets: Spread<20>,
+    targets_seen: Set,
     transactions: Spread<4>,
     peer_ids: Spread<20>,
     peer_ids_seen: Set,
@@ -269,6 +305,8 @@ pub struct Checker {
     asked: [Map<Option<u64>>; 2],
     turned: Duration,
     hashes: Map<Known>,
+    /// How each of them starts.
+    fronts: Set,
     /// Hash and address: who sampled it beyond the first eight, and who was named as its peer. And every such peer.
     samplers: Set,
     named: Set,
@@ -286,6 +324,7 @@ impl Checker {
     pub fn new() -> Self {
         Self {
             waived: Vec::new(),
+            lookups: LOOKUPS,
             names: Names::of_this_machine(),
             broken: Broken {
                 faults: Vec::new(),
@@ -296,12 +335,14 @@ impl Checker {
             to: None,
             node_id: None,
             targets: Spread::default(),
+            targets_seen: Set::default(),
             transactions: Spread::default(),
             peer_ids: Spread::default(),
             peer_ids_seen: Set::default(),
             asked: Default::default(),
             turned: Duration::ZERO,
             hashes: Map::default(),
+            fronts: Set::default(),
             samplers: Set::default(),
             named: Set::default(),
             peers: Set::default(),
@@ -316,6 +357,13 @@ impl Checker {
         // Counted to see whether anything is left to check
         self.waived.sort_unstable();
         self.waived.dedup();
+    }
+
+    /// For a run whose setting `lookups` is higher than its default. Before anything is sent.
+    pub fn allow_lookups(&mut self, lookups: u8) {
+        assert_eq!(self.count, 0, "say it before anything is sent");
+        assert!(lookups <= MAX_LOOKUPS, "more than the setting can be");
+        self.lookups = lookups;
     }
 
     /// One more name that may never be sent, of 4 bytes or more: a shorter one turns up in random bytes by chance.
@@ -382,14 +430,7 @@ impl Checker {
 
     /// `Contact` sees to it already. This is the second look.
     fn destination(&mut self, to: SocketAddrV4) {
-        let ip = to.ip();
-        let bad = ip.is_multicast()
-            || ip.is_broadcast()
-            || ip.is_private()
-            || ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_unspecified();
-        if bad || to.port() == 0 {
+        if !public(*to.ip()) || to.port() == 0 {
             self.fault(Rule::Destination);
         }
     }
@@ -416,7 +457,11 @@ impl Checker {
         let hash = match q.said {
             Said::Target(target) => {
                 self.targets.add(target);
-                if self.hashes.contains_key(&short(target)) {
+                let again = !self.targets_seen.insert(short(target));
+                if again || front(target) == front(q.id) {
+                    self.fault(Rule::Target);
+                }
+                if self.fronts.contains(&front(target)) {
                     self.fault(Rule::HashAsTarget);
                 }
                 if self.names.told(target) {
@@ -431,6 +476,17 @@ impl Checker {
             }
         };
         self.remember(to, &q, hash);
+    }
+
+    /// A hash Sift was told of.
+    fn learn(&mut self, hash: &[u8; 20]) -> &mut Known {
+        match self.hashes.entry(short(hash)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                self.fronts.insert(front(hash));
+                new.insert(Known::default())
+            }
+        }
     }
 
     fn remember(&mut self, to: SocketAddrV4, q: &Question, hash: Option<u64>) {
@@ -457,7 +513,7 @@ impl Checker {
             (known.others, known.from) = (0, self.at);
         }
         known.others = known.others.saturating_add(1);
-        let over = known.others > MAX_LOOKUP;
+        let over = known.others > ROUNDS * self.lookups;
         if elsewhere {
             self.fault(Rule::NotTheSampler);
         }
@@ -490,7 +546,9 @@ impl Checker {
         }
         self.peer_ids.add(&hello.peer_id);
         let again = !self.peer_ids_seen.insert(short(&hello.peer_id));
-        if again || plain(&hello.peer_id) || Some(hello.peer_id) == self.node_id {
+        let made = share(&hello.peer_id, &hello.hash)
+            || self.node_id.is_some_and(|id| share(&hello.peer_id, &id));
+        if again || made || plain(&hello.peer_id) {
             self.fault(Rule::PeerId);
         }
         if self.names.told(&hello.peer_id) {
@@ -498,7 +556,7 @@ impl Checker {
         }
     }
 
-    /// A write on this connection failed: what was sent may end anywhere.
+    /// This connection broke: what was sent may end anywhere.
     pub fn failed(&mut self, id: u64) {
         if let Some(s) = self.streams.get_mut(&id) {
             s.failed = true;
@@ -518,7 +576,7 @@ impl Checker {
             self.names.address(own);
         }
         if let Some(hash) = heard.asked_about {
-            self.hashes.entry(short(hash)).or_default();
+            self.learn(hash);
         }
         let Some(tx) = heard.answers else {
             return;
@@ -529,9 +587,8 @@ impl Checker {
         };
         let sampler = mark(from);
         for hash in heard.samples() {
-            let hash = short(hash);
-            if !self.hashes.entry(hash).or_default().add(sampler) {
-                self.samplers.insert(mix(hash, place(from)));
+            if !self.learn(hash).add(sampler) {
+                self.samplers.insert(mix(short(hash), place(from)));
             }
         }
         if let Some(hash) = question {
@@ -556,6 +613,10 @@ impl Checker {
             }
         }
         (self.count, self.to) = (count, None);
+        // The first question goes out before anyone can say where this machine is
+        if self.node_id.is_some_and(|id| self.names.located(&id)) {
+            self.fault(Rule::Name);
+        }
         if !self.targets.random() {
             self.fault(Rule::Target);
         }

@@ -37,7 +37,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
   source file as covered code.
 * Every run in the simulator ends with the emission check (`sim/emission.rs`), which fails on any byte SPEC 6.2 does not
-  list. Do not waive a rule in a test of Sift. A new kind of packet changes 6.2 and the checker in the same PR.
+  list. Do not waive a rule in a test of Sift. One exception: the measurement of H1 (#22) may waive
+  `NotTheSampler`, and only that. A new kind of packet changes 6.2 and the checker in the same PR.
 * A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
   never follows from the order of a `HashMap`.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a

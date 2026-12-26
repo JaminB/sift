@@ -84,6 +84,9 @@ pub(super) fn plain(id: &[u8; 20]) -> bool {
     id[0] == b'-' && id[7] == b'-' && id[1..7].iter().all(u8::is_ascii_alphanumeric)
 }
 
+/// Claims of this machine's address that are kept.
+const CLAIMS: usize = 256;
+
 /// Names that say who sends.
 pub(super) struct Names {
     /// In small letters.
@@ -91,6 +94,8 @@ pub(super) struct Names {
     /// Bytes a name starts with, in either case.
     starts: [bool; 256],
     address: Option<[u8; 4]>,
+    /// Every address claimed so far, as far as there is room.
+    addresses: Vec<[u8; 4]>,
     looked: u64,
     /// Short names found. They come up in random bytes too: 4 letters once in 16 million ids.
     short: u64,
@@ -100,17 +105,22 @@ impl Names {
     /// The program, its version, and the machine and the user as far as the environment names them: no crate of the crawler
     /// may read a file, also not for this.
     pub fn of_this_machine() -> Self {
+        Self::of(|var| std::env::var(var).ok())
+    }
+
+    pub fn of(environment: impl Fn(&str) -> Option<String>) -> Self {
         let mut names = Names {
             names: Vec::new(),
             starts: [false; 256],
             address: None,
+            addresses: Vec::new(),
             looked: 0,
             short: 0,
         };
         names.add(b"sift");
         names.add(env!("CARGO_PKG_VERSION").as_bytes());
         for var in ["USER", "USERNAME", "LOGNAME", "COMPUTERNAME", "HOSTNAME"] {
-            if let Ok(name) = std::env::var(var) {
+            if let Some(name) = environment(var) {
                 names.add(name.as_bytes());
             }
         }
@@ -129,9 +139,21 @@ impl Names {
         self.names.push(name);
     }
 
-    /// This machine's address as a node saw it: a claim, so only the last one is kept.
+    /// This machine's address as a node saw it: a claim, so what is sent often is held against the last one only.
     pub fn address(&mut self, own: Ipv4Addr) {
-        self.address = Some(own.octets());
+        let own = own.octets();
+        if self.address.replace(own) != Some(own)
+            && self.addresses.len() < CLAIMS
+            && !self.addresses.contains(&own)
+        {
+            self.addresses.push(own);
+        }
+    }
+
+    /// Whether any address claimed for this machine stands in there. For what is sent once, looked at again at the end.
+    pub fn located(&self, id: &[u8; 20]) -> bool {
+        let claimed = |four: &[u8]| self.addresses.iter().any(|a| a == four);
+        id.windows(4).any(claimed)
     }
 
     /// The length of the longest name in there, 0 for none.
@@ -139,9 +161,6 @@ impl Names {
         let mut longest = 0;
         for at in 0..=16 {
             let rest = &id[at..];
-            if self.address.is_some_and(|a| rest.starts_with(&a)) {
-                longest = longest.max(4);
-            }
             if self.starts[usize::from(id[at])] {
                 let here =
                     |n: &&Vec<u8>| rest.len() >= n.len() && rest[..n.len()].eq_ignore_ascii_case(n);
@@ -152,7 +171,7 @@ impl Names {
         longest
     }
 
-    /// For what is sent once in a run.
+    /// For what is sent once in a run. An address is looked for at its end, by [`Names::located`].
     pub fn inside(&self, id: &[u8; 20]) -> bool {
         self.find(id) > 0
     }
@@ -160,7 +179,8 @@ impl Names {
     /// For what is sent often: a name of 6 bytes counts at once, a shorter one when it comes more often than by chance.
     pub fn told(&mut self, id: &[u8; 20]) -> bool {
         self.looked += 1;
-        match self.find(id) {
+        let here = self.address.is_some_and(|a| id.windows(4).any(|w| w == a));
+        match self.find(id).max(4 * usize::from(here)) {
             0 => false,
             1..6 => {
                 self.short += 1;

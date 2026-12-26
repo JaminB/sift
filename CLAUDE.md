@@ -52,6 +52,7 @@ cargo test --locked
 cargo run -p sift -- --version
 cargo deny --locked check          # licences, advisories, sources (deny.toml)
 cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
+python scripts/normaliser_table.py FOLDER --check  # the filter's Unicode table against Unicode's files (see the script)
 scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
 
@@ -74,7 +75,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |
 
-To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
+`fuzz/` holds the cargo-fuzz targets, a workspace of its own that CI does not run yet (#25).
+
+To come, each with its issue: `ui/` (the interface), `bench/`.
 
 ## Known gaps
 
@@ -96,4 +99,8 @@ What was run, where, and what never was. Do not paper over them.
   was never tried either.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
+* The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
+  come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
+  never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield
+  measured there says how two crawlers compare, not what a real one gets.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

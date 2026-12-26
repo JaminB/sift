@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Made by scripts/normaliser_table.py
+crates/sift-filter/src/normalise/table.rs linguist-generated=true
+crates/sift-filter/src/normalise/looks.txt linguist-generated=true

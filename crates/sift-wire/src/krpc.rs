@@ -45,11 +45,8 @@ impl Query {
             ),
             Query::GetPeers { info_hash } => (
                 &b"get_peers"[..],
-                Out::dict([
-                    id,
-                    (b"info_hash", Out::bytes(&info_hash.0)),
-                    (b"scrape", Out::Int(1)),
-                ]),
+                // Never with `scrape` (BEP 33): libtorrent then answers with the filters in place of the peers
+                Out::dict([id, (b"info_hash", Out::bytes(&info_hash.0))]),
             ),
         };
         Out::dict([

@@ -14,6 +14,12 @@ fn key(short: &[u8]) -> [u8; 32] {
     key
 }
 
+fn hmac(key: &[u8; 32], parts: &[&[u8]]) -> Vec<u8> {
+    let mut sealing = Sealing::new(key);
+    parts.iter().for_each(|p| sealing.add(p));
+    sealing.done().to_vec()
+}
+
 #[test]
 fn hmac_gives_the_published_answers() {
     // RFC 4231, cases 1 to 3
@@ -34,7 +40,9 @@ fn hmac_gives_the_published_answers() {
             "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
         ),
     ] {
-        assert_eq!(hmac(&k, &data).to_vec(), hex(want));
+        let (a, b) = data.split_at(5);
+        assert_eq!(hmac(&k, &[&data]), hex(want));
+        assert_eq!(hmac(&k, &[a, b]), hex(want));
     }
 }
 
@@ -47,4 +55,21 @@ fn a_mark_depends_on_key_and_hash_and_shows_neither() {
     assert_ne!(mark, Mark::of(&k, &InfoHash([0xce; 20])));
     assert_ne!(&mark.bytes()[..20], &h.0);
     assert_eq!(format!("{mark:?} {k:?}"), "Mark InstallKey");
+}
+
+#[test]
+fn a_seal_is_no_mark_and_depends_on_everything() {
+    let (k, h) = (InstallKey::new([0xab; 32]), InfoHash([0xcd; 20]));
+    let label = "a plum tree in an orchard";
+    let seal = k.seal(label, &[&h.0]);
+    assert_ne!(&seal, Mark::of(&k, &h).bytes());
+    assert_ne!(seal, k.seal("a pear tree in an orchard", &[&h.0]));
+    assert_ne!(seal, k.seal(label, &[&[0xce; 20]]));
+    assert_ne!(seal, InstallKey::new([0xac; 32]).seal(label, &[&h.0]));
+}
+
+#[test]
+#[should_panic]
+fn a_label_as_short_as_a_hash_is_refused() {
+    InstallKey::new([1; 32]).seal("twenty bytes of text", &[]);
 }

@@ -48,8 +48,9 @@ pub trait Sink: Send + 'static {
     fn event(&mut self, event: Event);
     /// So many events were left out, because they came too fast.
     fn events_lost(&mut self, number: u64);
-    /// Nothing more will come, however the crawler ended: commit. Called once.
-    fn finish(&mut self);
+    /// Nothing more will come, however the crawler ended: commit, and take no longer than `limit` to try again what
+    /// fails. Called once.
+    fn finish(&mut self, limit: Duration);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +80,8 @@ impl Default for Limits {
 const LEAVE: Duration = Duration::from_secs(2);
 /// The same when the system is about to end the keeper too.
 const LEAVE_NOW: Duration = Duration::from_millis(300);
+/// How long the last commit may be tried again then: with `stop_now` and `LEAVE_NOW` this stays below the 5 s of Windows.
+const COMMIT_NOW: Duration = Duration::from_secs(1);
 /// How often the keeper looks whether the process is still there.
 const LOOK: Duration = Duration::from_millis(250);
 /// How long a request to stop may come after the death it explains: Ctrl+C reaches both at the same moment.
@@ -179,6 +182,11 @@ impl Crawler {
         Stopper(self.notify.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn was_asked(&self) -> bool {
+        matches!(self.notices.try_recv(), Ok(Notice::Stop))
+    }
+
     /// Runs `program` as the crawler until it has ended. `Ok(Ok(()))` is a crawler that was asked to stop and did.
     ///
     /// The start message goes through the pipe and nowhere else: arguments and environment can be read by other
@@ -224,6 +232,7 @@ impl Crawler {
         };
         let result = watch.run(|| child.is_gone());
         let leave = watch.leave();
+        let commit = if watch.now { COMMIT_NOW } else { limits.stop };
         match result {
             // It said it was done: let it leave by itself. One that stays still holds its sockets, and the commit may
             // take long
@@ -239,7 +248,7 @@ impl Crawler {
                 }
             }
         }
-        desk.finish();
+        desk.finish(commit);
         // Dropping the child kills what is left of it
         Ok(result)
     }
@@ -580,7 +589,7 @@ impl<S: Sink> Desk<S> {
     }
 
     /// Waits for a message that the sink is still busy with.
-    fn finish(&self) {
+    fn finish(&self, limit: Duration) {
         // Poisoned is a sink that panicked: there is nothing to commit with
         let Ok(mut desk) = self.sink.lock() else {
             return;
@@ -589,7 +598,7 @@ impl<S: Sink> Desk<S> {
             if meter.lost > 0 {
                 sink.events_lost(meter.lost);
             }
-            sink.finish();
+            sink.finish(limit);
         }
     }
 }

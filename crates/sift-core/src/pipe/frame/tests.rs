@@ -143,6 +143,8 @@ fn fields_are_read_only_when_they_are_whole_and_short_enough() {
     assert_eq!(Reader::new(&w.0[13..]).bytes(3), None);
     assert_eq!(Reader::new(&w.0[13..19]).bytes(4), None);
     assert_eq!(Reader::new(&[1, 0, 0, 0, 0xff]).text(9), None);
+    assert_eq!(Reader::new(&[1, 0, 0, 0, b'a']).text(1), Some("a"));
+    assert_eq!(Reader::new(&[1, 0, 0, 0, b'a']).text(0), None);
 }
 
 #[test]

@@ -136,6 +136,13 @@ impl<M: Message> Decoder<M> {
 pub struct Writer(pub(crate) Wiped);
 
 impl Writer {
+    /// Makes room for a long body, so that it need not move on the way.
+    pub(crate) fn reserve(&mut self, more: usize) {
+        let mut roomy = Wiped::with_capacity(self.0.len() + more);
+        roomy.push(&self.0);
+        self.0 = roomy;
+    }
+
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
         self.0.push(bytes);
     }
@@ -199,9 +206,13 @@ impl<'a> Reader<'a> {
         Some(first)
     }
 
-    pub(crate) fn text(&mut self, max: usize) -> Option<String> {
-        let bytes = self.bytes(max)?;
-        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    pub(crate) fn text(&mut self, max: usize) -> Option<&'a str> {
+        std::str::from_utf8(self.bytes(max)?).ok()
+    }
+
+    /// How many bytes are left.
+    pub(crate) fn left(&self) -> usize {
+        self.0.len()
     }
 
     /// All that is left.

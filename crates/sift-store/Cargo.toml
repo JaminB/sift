@@ -8,5 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+sift-core = { path = "../sift-core" }
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+sift-wire = { path = "../sift-wire" }

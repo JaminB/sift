@@ -146,7 +146,7 @@ fn syllable(c: char) -> [Option<char>; 3] {
 }
 
 /// One token of a form.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Token {
     /// Where it ends in `text`.
     end: usize,
@@ -612,20 +612,12 @@ impl Normaliser {
 
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).
     pub fn wipe(&mut self) {
-        self.bytes = zeroed(mem::take(&mut self.bytes));
-        self.bytes.clear();
-        wipe(&mut self.spelt.out);
+        wipe(&mut self.bytes);
+        wipe_text(&mut self.spelt.out);
         for form in &mut self.forms {
-            wipe(&mut form.text);
-            wipe(&mut form.run);
-            let nothing = Token {
-                end: 0,
-                from: 0,
-                plain: false,
-            };
-            form.tokens.clear();
-            form.tokens.resize(form.tokens.capacity(), nothing);
-            black_box(&mut form.tokens).clear();
+            wipe_text(&mut form.text);
+            wipe_text(&mut form.run);
+            wipe(&mut form.tokens);
         }
     }
 }
@@ -700,12 +692,12 @@ fn escape(bytes: &[u8]) -> Option<(char, usize)> {
         [b'x' | b'X', rest @ ..] => (rest, 16),
         _ => (number, 10),
     };
-    // The longest are "1114111" and "10ffff"
-    let len = digits.iter().take(8).position(|b| *b == b';')?;
-    let digits = &digits[..len];
-    if !digits.iter().all(u8::is_ascii_hexdigit) {
+    // Any number of zeros may lead. A long row of digits is gone through once: none of them begins an escape
+    let len = digits.iter().position(|b| !b.is_ascii_hexdigit())?;
+    if digits[len] != b';' {
         return None;
     }
+    let digits = &digits[..len];
     let c = u32::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()?;
     let used = bytes.len() - number.len() + usize::from(radix == 16) + len + 1;
     Some((char::from_u32(c)?, used))
@@ -715,19 +707,24 @@ fn hex(b: u8) -> Option<u8> {
     char::from(b).to_digit(16).map(|d| d as u8)
 }
 
-/// Empties a string, zeroes its whole buffer and keeps its room.
-fn wipe(s: &mut String) {
-    let mut bytes = zeroed(mem::take(s).into_bytes());
-    bytes.clear();
+/// Empties a buffer, zeroes all of it and keeps its room.
+fn wipe<T: Copy + Default>(buffer: &mut Vec<T>) {
+    *buffer = zeroed(mem::take(buffer));
+    buffer.clear();
+}
+
+fn wipe_text(s: &mut String) {
+    let mut bytes = mem::take(s).into_bytes();
+    wipe(&mut bytes);
     *s = String::from_utf8(bytes).unwrap_or_default();
 }
 
 /// The same buffer filled with zeros to the end of its room, where text longer than the last may have been.
-fn zeroed(mut bytes: Vec<u8>) -> Vec<u8> {
-    bytes.clear();
-    bytes.resize(bytes.capacity(), 0);
+fn zeroed<T: Copy + Default>(mut buffer: Vec<T>) -> Vec<T> {
+    buffer.clear();
+    buffer.resize(buffer.capacity(), T::default());
     // Or the compiler may see that nobody reads the zeros
-    black_box(bytes)
+    black_box(buffer)
 }
 
 #[cfg(test)]

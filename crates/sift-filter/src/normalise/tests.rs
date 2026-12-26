@@ -217,6 +217,7 @@ fn escapes_are_undone() {
         ("Zorb%20Blick%2Equen", "zorb blick quen"),
         ("qu%6F%6bkel", "quokkel"),
         ("qu&#111;kk&#x65;l &#X7a;orb", "quokkel zorb"),
+        ("&#0000000122;orb &#x000000007A;orb", "zorb zorb"),
         ("%D0%B6%d0%bb", "жл"),
         ("%F0%9D%93%A9orb", "zorb"),
         // Escaped again, and no more than three times
@@ -639,6 +640,8 @@ fn huge_inputs_cost_no_more_than_their_length() {
         ("%2", 500_000),
         ("%25", 400_000),
         ("&#1", 400_000),
+        ("&#", 500_000),
+        ("&#11111111111111111111", 50_000),
         ("a b@", 250_000),
         (".", 1_000_000),
     ] {
@@ -699,6 +702,10 @@ fn wiping_leaves_nothing_and_keeps_the_room() {
     let bytes = zeroed(bytes);
     assert_eq!((bytes.as_ptr(), bytes.len()), (place, room));
     assert!(bytes.iter().all(|b| *b == 0));
+    let mut tokens = forms("zorb blick quen").remove(0).tokens;
+    tokens.truncate(1);
+    let tokens = zeroed(tokens);
+    assert!(tokens.len() >= 3 && tokens.iter().all(|t| *t == Token::default()));
 
     let mut n = Normaliser::new();
     n.read(b"z0rb bl1ck zorb blick");

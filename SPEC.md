@@ -630,8 +630,11 @@ broadcast; UPnP or NAT-PMP; `interested`, `request`, `piece`, `have`, `bitfield`
 reject) to a peer's own `ut_metadata` request; a listening TCP port; uTP; any IPv6 packet; telemetry, crash
 reports or usage counts; a DNS query through the system resolver.
 
-Each line is enforced by test: the simulator records every byte emitted and a checker parses it back against
-the table in 6.2 (section 15).
+Each line is enforced by test: the simulator records every byte emitted and a checker reads it back against
+the table in 6.2 (section 15, which also says what that check does not cover).
+
+"Random target" in 6.2 means drawn anew for each question: none is used twice in a run. A target is never an info-hash Sift
+heard of, or near one, which would tell a node what Sift is interested in, and never near its own id.
 
 ### 6.4 Egress
 
@@ -918,6 +921,10 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 
 A budget over its hard maximum is an error in the config, and the crawler refuses it once more. No key, message or
 environment variable exists for a courtesy limit, and a source scan keeps it so.
+
+**Who learns of a hash in a day.** The attempts above and the budget for lookups together bound it: the nodes that sampled the
+hash, and at most two rounds of `lookups` others in 24 hours. That is 16 by default and 32 at the highest setting. The emission
+check counts them (15).
 
 **Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
 a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
@@ -1416,10 +1423,31 @@ loopback, so an accidental public send fails the build.
   send them. The world knows which hashes and info dicts can be found, so coverage and yield are measured against the
   truth; hashes from answers a careful crawler must not believe exist nowhere else in it,
   and the nodes in answers it must drop are at addresses nothing else names.
-* **Emission proofs:** every simulated run records each byte Sift emits; a checker parses it and fails on
-  anything not in 6.2: a query type outside the three, a missing `ro=1`, a `v` key, any response, any
-  extended-handshake key but `m`, any peer message but the two handshakes and `ut_metadata` requests. A
-  source scan fails on the strings of forbidden messages and on any socket opened outside `Transport`.
+* **Emission proofs:** every simulated run records each byte Sift emits, and `run` fails at its end when any of it is not
+  in 6.2. No test has to ask for it, and a simulator cannot be made outside `run`. The checker shares no code with Sift's
+  encoders and parsers. It checks:
+  * *Form.* Each of the three questions, both handshakes and a request has one form, compared byte by byte. A stream is read
+    over its whole length, however it was cut into writes; it may end inside a message only when the way out was lost,
+    the peer reset the connection or a later write on it failed. What does not fit is named: a query outside the three, a missing `ro=1`, `v`, `scrape`, any response or
+    error, any extended-handshake key but `m`, each other peer message, a piece asked for twice.
+  * *Who learns of a hash.* `get_peers` only for a hash that an answer or a stranger's question named, first to a node that
+    sampled it, then to at most two rounds of others in 24 hours (8.4): 16, or more for a run that names a higher `lookups`. A connection only to a peer that was named, and a handshake
+    only for a hash it was named for. Answers count only from the address asked and with its transaction id.
+  * *What must say nothing.* One node id in a run, and another in the next. Transaction ids, targets and peer ids show no
+    constant, counter, fixed part or small set of values. No target and no peer id comes twice, no target is near a known
+    hash or the node id, and no peer id holds a part of its hash or of the node id. Node ids, targets and peer ids do not hold
+    the program's name or version, or the machine's name, user or address. In a transaction id four letters come up by chance,
+    so there only a repeated part is found.
+
+  A fault names the packet's number, time, destination and rule, never its bytes. A test of the simulator that sends
+  something else on purpose waives rules by name, and a scan lists every such line, and every one that names a higher
+  `lookups`. A run of Sift itself waives nothing, with one exception: the measurement of H1 (8.3) may waive "the sampler is
+  asked first", and only that, since with H1 off the sampler is not. Source scans fail on the words of
+  forbidden messages in the program, on any other word in the two encoders, and on any socket opened outside `Transport`.
+  * *Not covered:* what goes around the simulator: the tunnel's own packets and its DNS questions, the system's sockets in
+    `direct` mode, SOCKS5 and HTTPS (rows 1, 5 and 8 to 10 of 6.2). Each needs its own recording; `emission::check` judges
+    the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
+    how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:
   sending stops within the stated time in the simulator. In `wireguard` mode the outer socket's bytes are
   recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, none after the first

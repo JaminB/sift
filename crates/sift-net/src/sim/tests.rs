@@ -13,6 +13,13 @@ fn contact(last: u8) -> Contact {
     Filter::new(vec![]).allow(to).unwrap()
 }
 
+/// A simulator for bytes Sift would never send: these tests are about how bytes travel.
+fn free(seed: u64, link: Link, world: impl World) -> Sim {
+    let sim = Sim::new(seed, link, world);
+    sim.waive(Rule::ALL);
+    sim
+}
+
 /// Sends every datagram back after 5 ms. What a connection does goes by the last byte of the address.
 struct Echo;
 
@@ -79,7 +86,7 @@ fn mixed(seed: u64) -> (Vec<Sent>, Vec<Duration>) {
             lost_per_mille: 200,
             ..Link::default()
         };
-        let sim = Sim::new(seed, link, Echo);
+        let sim = free(seed, link, Echo);
         for n in 0..50 {
             sim.send(contact(n), &[n; 30]).unwrap();
         }
@@ -105,7 +112,7 @@ fn one_seed_gives_one_run() {
 #[test]
 fn a_datagram_takes_its_time_and_is_recorded() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         sim.send(contact(9), b"mirrel").unwrap();
         let (from, data) = sim.recv().await;
         assert_eq!((from, &data[..]), (contact(9).addr(), &b"mirrel"[..]));
@@ -131,7 +138,7 @@ fn a_waiting_receiver_hears_what_is_sent_later_and_the_earliest_first() {
         }
     }
     run(async {
-        let sim = Sim::new(1, fixed(), Slow);
+        let sim = free(1, fixed(), Slow);
         let other = sim.clone();
         let heard = tokio::spawn(async move {
             let mut heard = Vec::new();
@@ -158,7 +165,7 @@ fn a_giant_datagram_never_arrives() {
         vec![Reply { from, data, after }]
     };
     run(async {
-        let sim = Sim::new(1, fixed(), Told(told, giant));
+        let sim = free(1, fixed(), Told(told, giant));
         sim.send(contact(9), &[1]).unwrap();
         sim.send(contact(9), &[0]).unwrap();
         assert_eq!(sim.recv().await.1.len(), MAX_DATAGRAM);
@@ -169,7 +176,7 @@ fn a_giant_datagram_never_arrives() {
 #[test]
 #[should_panic(expected = "nothing this long")]
 fn sift_sends_no_giants() {
-    run(async { Sim::new(1, fixed(), Echo).send(contact(9), &[0; MAX_SENT + 1]) }).unwrap();
+    run(async { free(1, fixed(), Echo).send(contact(9), &[0; MAX_SENT + 1]) }).unwrap();
 }
 
 /// How many of 1,000 datagrams reach the world, and how many answers come back.
@@ -185,7 +192,7 @@ fn lossy(lost_per_mille: u32) -> (usize, usize) {
         vec![Reply { from, data, after }]
     };
     let answers = run(async {
-        let sim = Sim::new(5, link, Told(told, same));
+        let sim = free(5, link, Told(told, same));
         let mut n = 0;
         for _ in 0..1000 {
             sim.send(contact(9), b"x").unwrap();
@@ -213,7 +220,7 @@ fn datagrams_are_lost_both_ways() {
 fn the_clock_of_the_world_never_goes_back() {
     let (told, times) = std::sync::mpsc::channel();
     run(async {
-        let sim = Sim::new(3, Link::default(), Told(told, |_, _: &[u8]| vec![]));
+        let sim = free(3, Link::default(), Told(told, |_, _: &[u8]| vec![]));
         for n in 0..60 {
             sim.send(contact(9), b"x").unwrap();
             if n % 20 == 7 {
@@ -233,7 +240,7 @@ fn the_clock_of_the_world_never_goes_back() {
 #[test]
 fn what_sift_sent_before_a_loss_is_not_answered_after_it() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         for wait in [5 * MS, 12 * MS, 60 * MS] {
             // On the way there, on the way back, and long there with nobody to take it
             sim.send(contact(9), b"mirrel").unwrap();
@@ -249,7 +256,7 @@ fn what_sift_sent_before_a_loss_is_not_answered_after_it() {
 fn a_router_that_is_full_drops_the_rest() {
     run(async {
         let per_second = Some(10);
-        let sim = Sim::new(
+        let sim = free(
             1,
             Link {
                 per_second,
@@ -284,7 +291,7 @@ fn a_router_that_is_full_drops_the_rest() {
 #[test]
 fn connections_that_never_open() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let wait = timeout(Duration::from_secs(60), sim.connect(contact(1)));
         assert!(wait.await.is_err());
         let start = sim.now();
@@ -303,7 +310,7 @@ fn connections_that_never_open() {
 #[test]
 fn a_connection_carries_everything_both_ways() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let s = sim.connect(contact(9)).await.unwrap();
         assert_eq!(sim.now().as_millis(), 20);
         let (mut read, mut write) = tokio::io::split(s);
@@ -337,7 +344,7 @@ fn a_connection_carries_everything_both_ways() {
 #[test]
 fn one_read_is_not_one_message() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let mut s = sim.connect(contact(9)).await.unwrap();
         let data = [7; 60_000];
         let taken = s.write(&data).await.unwrap();
@@ -358,7 +365,7 @@ fn one_read_is_not_one_message() {
 #[test]
 fn a_writer_waits_for_a_reader_that_does_not_read() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         // This peer never reads
         let mut s = sim.connect(contact(4)).await.unwrap();
         let mut taken = 0;
@@ -399,7 +406,7 @@ fn a_waiting_writer_hears_that_the_peer_is_gone() {
         (false, io::ErrorKind::BrokenPipe),
     ] {
         run(async {
-            let sim = Sim::new(1, fixed(), Ends(reset));
+            let sim = free(1, fixed(), Ends(reset));
             let mut s = sim.connect(contact(9)).await.unwrap();
             let writing = timeout(Duration::from_secs(5), s.write_all(&[0; 100_000]));
             assert_eq!(writing.await.unwrap().unwrap_err().kind(), kind);
@@ -417,7 +424,7 @@ fn a_waiting_writer_hears_that_the_peer_is_gone() {
 fn the_end_comes_after_the_last_bytes_and_as_late() {
     for data in [&b""[..], b"quokk"] {
         run(async {
-            let sim = Sim::new(1, fixed(), Echo);
+            let sim = free(1, fixed(), Echo);
             let mut s = sim.connect(contact(9)).await.unwrap();
             s.write_all(data).await.unwrap();
             s.shutdown().await.unwrap();
@@ -442,7 +449,7 @@ fn a_test_fails_when_its_peer_does() {
         }
     }
     run(async {
-        let sim = Sim::new(1, fixed(), Fails);
+        let sim = free(1, fixed(), Fails);
         let mut s = sim.connect(contact(9)).await.unwrap();
         assert_eq!(s.read(&mut [0; 9]).await.unwrap(), 0);
     });
@@ -451,7 +458,7 @@ fn a_test_fails_when_its_peer_does() {
 #[test]
 fn bytes_are_as_late_as_the_way_is_long() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let mut s = sim.connect(contact(9)).await.unwrap();
         let start = sim.now();
         s.write_all(b"quokk").await.unwrap();
@@ -464,7 +471,7 @@ fn bytes_are_as_late_as_the_way_is_long() {
 #[test]
 fn a_peer_that_closes_is_noticed() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let mut s = sim.connect(contact(3)).await.unwrap();
         assert_eq!(s.read(&mut [0; 9]).await.unwrap(), 0);
         let e = s.write_all(b"x").await.unwrap_err();
@@ -475,7 +482,7 @@ fn a_peer_that_closes_is_noticed() {
 #[test]
 fn nothing_leaves_while_the_way_out_is_lost() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         let mut open = sim.connect(contact(4)).await.unwrap();
         let mut quiet = sim.connect(contact(4)).await.unwrap();
         let waiting = |last| {
@@ -522,7 +529,7 @@ fn nothing_leaves_while_the_way_out_is_lost() {
 #[test]
 fn a_connection_opened_across_a_loss_does_not_open() {
     run(async {
-        let sim = Sim::new(1, fixed(), Echo);
+        let sim = free(1, fixed(), Echo);
         // Silent, refused and accepted; lost on the way there and on the way back
         for (last, wait) in [(1, 5), (1, 90), (2, 5), (2, 15), (9, 5), (9, 15)] {
             let other = sim.clone();
@@ -544,10 +551,10 @@ fn nothing_leaves_after_a_loss_on_many_threads_either() {
         .enable_time()
         .build()
         .unwrap();
-    rt.block_on(async {
+    run_on(rt, async {
         for round in 0..100 {
             let latency = Duration::ZERO..=3 * MS;
-            let sim = Sim::new(
+            let sim = free(
                 round,
                 Link {
                     latency,

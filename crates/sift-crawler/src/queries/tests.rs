@@ -25,7 +25,6 @@ use tokio::{
 };
 
 const SEC: Duration = Duration::from_secs(1);
-const OWN: NodeId = NodeId([9; 20]);
 const SAMPLE: Query = Query::SampleInfohashes {
     target: NodeId([0; 20]),
 };
@@ -123,10 +122,13 @@ async fn crawl(
     let mut q = queries();
     let mut dials = Dials::new(&budgets);
     let mut rng = Rng::new(5);
+    // Apart, for what is sent and must be random (SPEC 6.2)
+    let mut ids = Rng::new(6);
+    let own = NodeId(ids.bytes());
     let mut nodes: BTreeSet<Contact> = BTreeSet::new();
     let mut known: BTreeSet<Contact> = BTreeSet::new();
     let mut todo: VecDeque<(Duration, Contact, Query)> = VecDeque::new();
-    let mut open: BTreeMap<u32, Asked> = BTreeMap::new();
+    let mut open: BTreeMap<[u8; 4], Asked> = BTreeMap::new();
     let mut peers: VecDeque<(Duration, Contact, InfoHash)> = VecDeque::new();
     let mut hashes = BTreeSet::new();
     let mut running = Vec::new();
@@ -136,7 +138,6 @@ async fn crawl(
         nodes.insert(c);
         todo.push_back((Duration::ZERO, c, SAMPLE));
     }
-    let mut number = 0u32;
     while sim.now() < end {
         let now = sim.now();
         let mut next = now + SEC / 4;
@@ -163,14 +164,19 @@ async fn crawl(
             } else {
                 None
             };
-            number += 1;
-            let tx = Tx(number.to_be_bytes());
-            sim.send(to, &what.encode(&OWN, tx)).unwrap();
+            let tx: [u8; 4] = ids.bytes();
+            let fresh = match what {
+                Query::SampleInfohashes { .. } => Query::SampleInfohashes {
+                    target: NodeId(ids.bytes()),
+                },
+                what => what,
+            };
+            sim.send(to, &fresh.encode(&own, Tx(tx))).unwrap();
             // Again as soon as it is allowed
             if matches!(what, Query::SampleInfohashes { .. }) {
                 todo.push_back((now + SEC, to, what));
             }
-            open.insert(number, Asked { to, what, ticket });
+            open.insert(tx, Asked { to, what, ticket });
             if !polite {
                 next = now + SEC / 100;
                 break;
@@ -195,12 +201,13 @@ async fn crawl(
                 }
             };
             let sim = sim.clone();
+            let id = PeerId(ids.bytes());
             running.push(tokio::spawn(async move {
                 let Ok(Ok(stream)) = timeout(2 * SEC, sim.connect(to)).await else {
                     return false;
                 };
                 let slot = slot.connected();
-                let dict = fetch(stream, hash).await.is_some();
+                let dict = fetch(stream, hash, &id).await.is_some();
                 slot.end(if dict { End::Dict } else { End::NoDict });
                 dict
             }));
@@ -214,11 +221,10 @@ async fn crawl(
             Ok(Message::Error(tx, _)) => (tx, None),
             _ => continue,
         };
-        let number = u32::from_be_bytes(tx.0);
-        if open.get(&number).is_none_or(|a| a.to.addr() != from) {
+        if open.get(&tx.0).is_none_or(|a| a.to.addr() != from) {
             continue;
         }
-        let asked = open.remove(&number).unwrap();
+        let asked = open.remove(&tx.0).unwrap();
         asked.ticket.into_iter().for_each(|t| q.pace.answered(t));
         known.insert(asked.to);
         let Some(r) = answer else { continue };
@@ -249,9 +255,13 @@ async fn crawl(
     (dicts, intervals)
 }
 
-async fn fetch(mut s: impl AsyncRead + AsyncWrite + Unpin, want: InfoHash) -> Option<()> {
+async fn fetch(
+    mut s: impl AsyncRead + AsyncWrite + Unpin,
+    want: InfoHash,
+    own: &PeerId,
+) -> Option<()> {
     let whole = timeout(15 * SEC, async {
-        let (mut fetch, hello) = Fetch::new(want, &PeerId([7; 20]), 4 << 20);
+        let (mut fetch, hello) = Fetch::new(want, own, 4 << 20);
         s.write_all(&hello).await.ok()?;
         let mut buf = vec![0; 1 << 16];
         loop {

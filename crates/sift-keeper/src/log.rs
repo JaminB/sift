@@ -3,7 +3,11 @@
 //! What can be written is an [`Event`], and no event has room for text, an address or a hash: that is the protection.
 //! Every line also passes [`redact`], which knows only some of what must not be there.
 
-use crate::files::{self, Data, Error, Kept};
+use crate::{
+    crawler::Fault,
+    files::{self, Data, Error, Kept},
+};
+use sift_core::pipe;
 use sift_sys::owner_only;
 use std::{
     fmt,
@@ -31,6 +35,11 @@ pub enum Event {
     /// The file holds a secret and others can open it.
     Loose(Kept),
     NotSaved(Kept, io::ErrorKind),
+    /// The crawler says so.
+    Crawler(pipe::Event),
+    /// The crawler said more than the log takes from it.
+    CrawlerCutShort(u64),
+    CrawlerEnded(Fault),
     /// This many events did not get into the log.
     Lost(u64),
 }
@@ -51,6 +60,12 @@ impl fmt::Display for Event {
             }
             Event::Loose(k) => write!(f, "{} can be opened by other accounts", k.name()),
             Event::NotSaved(k, kind) => write!(f, "{} could not be saved: {kind}", k.name()),
+            Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
+            Event::Crawler(pipe::Event::WayOutLost) => {
+                f.write_str("the way out is lost: nothing is sent")
+            }
+            Event::CrawlerCutShort(n) => write!(f, "{n} events of the crawler were left out"),
+            Event::CrawlerEnded(fault) => fault.fmt(f),
             Event::Lost(n) => write!(f, "{n} lines were not written"),
         }
     }

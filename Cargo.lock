@@ -200,6 +200,7 @@ name = "sift-crawler"
 version = "0.0.1"
 dependencies = [
  "sift-core",
+ "sift-net",
  "sift-sys",
  "sift-wire",
  "tokio",

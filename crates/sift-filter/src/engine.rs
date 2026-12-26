@@ -1,0 +1,514 @@
+//! The rule engine (SPEC 4.2, stage 2): reads every string of one torrent and says whether it may be kept.
+//!
+//! **What it looks up.** For each form of each string ([`normalise`](crate::normalise)):
+//!
+//! * every token, and every sequence of adjacent tokens as long as some rule;
+//! * every two adjacent tokens joined, and every piece of a stretch of one-character tokens joined, since a word can be
+//!   pulled apart by separators;
+//! * windows: pieces of a token at its start, at its end or anywhere, up to four of them in order, and pieces of the run;
+//! * all of that over the parts of a path too, with the torrent's name as the first of them: `quok/kel` is `quokkel`.
+//!
+//! What a text gives is a refusal or a class. Two classes that are a pair refuse the torrent, wherever in it they were.
+//!
+//! **It fails closed.** Without a [`RuleSet`] there is no engine. Refused are also a torrent with a name that is not
+//! UTF-8, since what it says cannot be known; one that takes more than [`BUDGET`]; one whose strings come in an order
+//! that hides what belongs together; one of which nothing was read; and one whose reading was cut off by a panic.
+//!
+//! **It says nothing else.** The answer is one `bool`. No rule, no place, no class and no reason leaves this module, and
+//! nothing here can print one. How long it took does depend on what was found, and that is fine: the only ones who
+//! could measure it are on this machine, where the rule set and the names are too. A peer sees neither the answer nor
+//! when it was given.
+
+use crate::{
+    normalise::{Form, Normaliser, Tail},
+    rules::{RuleSet, Then},
+};
+use std::{fmt, mem, sync::Arc};
+
+/// How much work one torrent may take, in steps of about half a nanosecond on a desktop of 2024. Counted and not
+/// timed, so that every machine says the same of the same torrent. Measured, see SPEC 4.2: 100,000 files with names of
+/// 64 bytes take about a third of it.
+pub const BUDGET: u64 = 1_500_000_000;
+
+/// What a string costs before any of it is read.
+const STRING: u64 = 200;
+/// To ask the bitmap about one text.
+const ASK: u64 = 8;
+/// To hash one in earnest and look it up.
+const LOOK_UP: u64 = 200;
+
+/// Parts of a path, more than a parser lets through (SPEC 13).
+const MAX_DEPTH: usize = 64;
+/// `name` and `name.utf-8`.
+const MAX_NAMES: usize = 2;
+const WAYS: usize = 4;
+
+/// Where a string stood. As `sift_core::info::Place` has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// The torrent's name. It comes before any part of a path, since it is the directory they are in.
+    Name,
+    /// One part of a path. The parts read last before it at depth 0, 1, 2 and so on are the ones before it.
+    Component {
+        depth: usize,
+    },
+    Other,
+}
+
+/// Reads one torrent after the other. Keeps its buffers, so it is worth keeping; each thread needs one of its own, and
+/// all can share a rule set.
+pub struct Engine {
+    names: Normaliser,
+    search: Search,
+    /// Names of the torrent so far.
+    roots: usize,
+    /// The path at hand: the torrent's name, then a directory for each depth. Only the first `depth` count.
+    path: Vec<Level>,
+    depth: usize,
+    refused: bool,
+    /// Something was read.
+    begun: bool,
+    /// A string is being read. Still so when the next call comes only if a panic ended this one.
+    reading: bool,
+    unreadable: bool,
+    unreadable_torrents: u64,
+}
+
+/// The ends of one part of a path, each way it can be read behind each name. Mostly they are all the same.
+#[derive(Default)]
+struct Level {
+    /// No two the same, and only the first `count` count.
+    tails: Vec<Tail>,
+    count: usize,
+    /// Which of them is that of a way behind a name.
+    of: [[usize; WAYS]; MAX_NAMES],
+}
+
+impl Engine {
+    pub fn new(rules: Arc<RuleSet>) -> Engine {
+        Engine {
+            names: Normaliser::new(),
+            search: Search {
+                rules,
+                work: 0,
+                classes: 0,
+                hits: Vec::new(),
+            },
+            roots: 0,
+            path: Vec::new(),
+            depth: 0,
+            refused: false,
+            begun: false,
+            reading: false,
+            unreadable: false,
+            unreadable_torrents: 0,
+        }
+    }
+
+    /// Reads one string in the four ways that a program may show it: way by way, a whole path is read as one.
+    pub fn read(&mut self, place: Place, ways: [&[u8]; WAYS]) {
+        self.begun = true;
+        if self.refused || mem::replace(&mut self.reading, true) {
+            self.refused = true;
+            return;
+        }
+        // From here on `None` is the one refusal there is
+        self.refused = self.look(place, ways).is_none();
+        self.reading = false;
+    }
+
+    /// Whether the torrent may be kept, now that all of it was read. The next string begins another torrent.
+    pub fn passes(&mut self) -> bool {
+        let passes = self.begun && !self.refused && !self.reading;
+        if !passes {
+            self.wipe();
+        }
+        self.unreadable_torrents += u64::from(self.unreadable);
+        self.search.work = 0;
+        self.search.classes = 0;
+        (self.roots, self.depth) = (0, 0);
+        (self.refused, self.begun) = (false, false);
+        (self.reading, self.unreadable) = (false, false);
+        passes
+    }
+
+    /// How many torrents had a name that is not UTF-8 and were refused for it. A number for the whole run, so that it
+    /// can be seen what this rule costs (SPEC 4.2); it belongs to no torrent and must not be written beside one.
+    pub fn unreadable(&self) -> u64 {
+        self.unreadable_torrents
+    }
+
+    /// Overwrites all it holds of the names it read.
+    fn wipe(&mut self) {
+        self.names.wipe();
+        let tails = self.path.iter_mut().flat_map(|l| &mut l.tails);
+        tails.for_each(Tail::wipe);
+    }
+
+    fn look(&mut self, place: Place, ways: [&[u8]; WAYS]) -> Option<()> {
+        // Which way each is the same as. Mostly there is only the first
+        let same: [usize; WAYS] =
+            std::array::from_fn(|n| (0..n).find(|m| ways[*m] == ways[n]).unwrap_or(n));
+        let new = |n: &usize| same[*n] == *n;
+        self.search.spend(STRING)?;
+        for n in (0..WAYS).filter(new) {
+            self.search.spend(ways[n].len() as u64 / 8)?;
+            if std::str::from_utf8(ways[n]).is_err() {
+                self.unreadable = true;
+                return None;
+            }
+        }
+        let depth = match place {
+            Place::Other => {
+                for n in (0..WAYS).filter(new) {
+                    self.text(&Tail::NONE, ways[n])?;
+                }
+                return Some(());
+            }
+            Place::Name if self.depth <= 1 && self.roots < MAX_NAMES => 0,
+            Place::Component { depth } if self.roots > 0 && depth < MAX_DEPTH => depth + 1,
+            _ => return None,
+        };
+        // Everything it stands in must have been read
+        if depth > self.depth {
+            return None;
+        }
+        if self.path.len() == depth {
+            self.path.push(Level::default());
+        }
+        let mut level = mem::take(self.path.get_mut(depth)?);
+        let roots = match place {
+            Place::Name => {
+                self.roots += 1;
+                self.roots - 1..self.roots
+            }
+            _ => 0..self.roots,
+        };
+        if roots.start == 0 {
+            level.count = 0;
+        }
+        // Behind which tail each way was read, and what tail it gave
+        let mut done = [(0, 0, 0); WAYS * MAX_NAMES];
+        let mut reads = 0;
+        for root in roots {
+            for way in 0..WAYS {
+                let before = match depth.checked_sub(1) {
+                    Some(up) => self.path.get(up)?.of[root][way],
+                    None => 0,
+                };
+                let once = (before, same[way]);
+                let known = done[..reads].iter().find(|(b, w, _)| (*b, *w) == once);
+                level.of[root][way] = match known {
+                    Some((_, _, tail)) => *tail,
+                    None => {
+                        self.behind(depth, before, ways[way])?;
+                        let tail = level.add(&self.names, self.search.rules.reach());
+                        done[reads] = (before, same[way], tail);
+                        reads += 1;
+                        tail
+                    }
+                };
+            }
+        }
+        self.path[depth] = level;
+        self.depth = depth + 1;
+        Some(())
+    }
+
+    /// Reads a string behind one of the tails of the part before it.
+    fn behind(&mut self, depth: usize, tail: usize, text: &[u8]) -> Option<()> {
+        match depth.checked_sub(1) {
+            None => self.text(&Tail::NONE, text),
+            Some(up) => {
+                let tail = self.path.get(up)?.tails.get(tail)?;
+                Self::search(&mut self.names, &mut self.search, tail, text)
+            }
+        }
+    }
+
+    fn text(&mut self, tail: &Tail, text: &[u8]) -> Option<()> {
+        Self::search(&mut self.names, &mut self.search, tail, text)
+    }
+
+    fn search(names: &mut Normaliser, search: &mut Search, tail: &Tail, text: &[u8]) -> Option<()> {
+        let names = names.read_behind(tail, text);
+        search.spend(names.work as u64)?;
+        for (n, form) in names.forms.iter().enumerate() {
+            search.form(form, n == 0)?;
+        }
+        Some(())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl fmt::Debug for Engine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Engine")
+    }
+}
+
+impl Level {
+    /// Keeps the tail of what was read last and gives its number.
+    fn add(&mut self, names: &Normaliser, letters: usize) -> usize {
+        if self.tails.len() == self.count {
+            self.tails.push(Tail::NONE);
+        }
+        let (before, rest) = self.tails.split_at_mut(self.count);
+        names.tail(letters, &mut rest[0]);
+        before
+            .iter()
+            .position(|t| *t == rest[0])
+            .unwrap_or_else(|| {
+                self.count += 1;
+                self.count - 1
+            })
+    }
+}
+
+/// Holds the strings of one torrent against the rules. Every function gives `None` for a refusal, whatever it is for.
+struct Search {
+    rules: Arc<RuleSet>,
+    work: u64,
+    /// A bit for each class that was found.
+    classes: u64,
+    hits: Vec<Hit>,
+}
+
+/// A window that was found in the token or run at hand.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Hit {
+    window: u32,
+    start: usize,
+    end: usize,
+}
+
+impl Search {
+    fn spend(&mut self, work: u64) -> Option<()> {
+        self.work = self.work.saturating_add(work);
+        (self.work <= BUDGET).then_some(())
+    }
+
+    fn then(&mut self, then: Then) -> Option<()> {
+        let Then::Class(class) = then else {
+            return None;
+        };
+        self.classes |= 1 << (class & 63);
+        (self.classes & self.rules.partners(class) == 0).then_some(())
+    }
+
+    /// Looks up all that a form has and the tail before it had not. `first` is the plain form: what consists of tokens
+    /// that it has too was looked up with it.
+    fn form(&mut self, form: &Form, first: bool) -> Option<()> {
+        for last in form.before()..form.len() {
+            self.ending(form, last, first)?;
+        }
+        let lengths = self.rules.lengths();
+        if lengths.start | lengths.end | lengths.any != 0 {
+            for n in form.before()..form.len() {
+                if first || !form.is_plain(n) {
+                    self.token(form.sequence(n, 1)?.as_bytes())?;
+                }
+            }
+        }
+        if lengths.run != 0 {
+            self.run(form, first, lengths.run)?;
+        }
+        Some(())
+    }
+
+    /// Every token, sequence and joined piece that ends with the token `last`.
+    fn ending(&mut self, form: &Form, last: usize, first: bool) -> Option<()> {
+        let longest = self.rules.longest();
+        let most = self.rules.longest_sequence();
+        let (mut plain, mut single, mut bytes, mut asked) = (!first, true, 0, 1);
+        for count in 1..=last + 1 {
+            let from = last + 1 - count;
+            let token = form.sequence(from, 1)?;
+            bytes += token.len();
+            // One of them alone is looked at in any case, and all others hold more
+            if bytes > longest {
+                break;
+            }
+            plain &= form.is_plain(from);
+            single &= token.chars().nth(1).is_none();
+            if !plain {
+                asked += 1;
+                self.whole(form.joined(from, count)?, count == 2, count <= 2 || single)?;
+                if self.rules.has_sequences_of(count) {
+                    asked += 1;
+                    self.whole(form.sequence(from, count)?, false, true)?;
+                }
+            }
+            if count >= most.max(2) && !single {
+                break;
+            }
+        }
+        self.spend(ASK * asked)
+    }
+
+    /// `pair` says that two tokens were joined for it.
+    fn whole(&mut self, text: &str, pair: bool, wanted: bool) -> Option<()> {
+        if !wanted || !self.rules.may_hold(text.as_bytes()) {
+            return Some(());
+        }
+        self.spend(LOOK_UP)?;
+        match self.rules.whole(text.as_bytes()) {
+            Some(rule) if !(pair && rule.apart) => self.then(rule.then),
+            _ => Some(()),
+        }
+    }
+
+    /// The windows of one token, and the chains they make.
+    fn token(&mut self, token: &[u8]) -> Option<()> {
+        self.hits.clear();
+        let lengths = self.rules.lengths();
+        let fit = match token.len() {
+            n @ ..64 => (1 << n) - 1,
+            _ => u64::MAX,
+        };
+        for length in bits((lengths.start | lengths.end | lengths.any) & fit) {
+            let last = token.len() - length;
+            let bit = 1 << (length - 1);
+            if lengths.any & bit != 0 {
+                self.windows(token, length, 0, last + 1)?;
+                continue;
+            }
+            if lengths.start & bit != 0 {
+                self.windows(token, length, 0, 1)?;
+            }
+            if lengths.end & bit != 0 && (last > 0 || lengths.start & bit == 0) {
+                self.windows(token, length, last, last + 1)?;
+            }
+        }
+        if self.hits.is_empty() {
+            return Some(());
+        }
+        let mut hits = mem::take(&mut self.hits);
+        hits.sort_unstable();
+        let found = self.chains(&hits, token.len());
+        self.hits = hits;
+        found
+    }
+
+    /// Looks up the windows of `length` bytes that begin at `from` and up to before `to`.
+    fn windows(&mut self, text: &[u8], length: usize, from: usize, to: usize) -> Option<()> {
+        self.spend(ASK * to.saturating_sub(from) as u64)?;
+        let all = text.get(from..to + length - 1).unwrap_or(&[]);
+        for (n, window) in all.windows(length).enumerate() {
+            if !self.rules.may_hold(window) {
+                continue;
+            }
+            self.spend(LOOK_UP)?;
+            if let Some(window) = self.rules.window(window) {
+                let start = from + n;
+                self.hits.push(Hit {
+                    window,
+                    start,
+                    end: start + length,
+                });
+            }
+        }
+        Some(())
+    }
+
+    /// The chains in a token of so many bytes, given all its windows in order.
+    fn chains(&mut self, hits: &[Hit], token: usize) -> Option<()> {
+        let rules = Arc::clone(&self.rules);
+        self.spend(ASK * hits.len() as u64)?;
+        for of_one in hits.chunk_by(|a, b| a.window == b.window) {
+            for chain in rules.chains(of_one[0].window) {
+                self.spend(ASK * 4)?;
+                if !chain.in_run()
+                    && lies(chain.steps(), chain.at_start(), chain.at_end(), hits, token)
+                {
+                    self.then(chain.then())?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The windows of the run that reach into the string itself.
+    fn run(&mut self, form: &Form, first: bool, lengths: u64) -> Option<()> {
+        let run = form.run().as_bytes();
+        let own = form.joined(0, form.before()).map_or(0, str::len);
+        self.hits.clear();
+        for length in bits(lengths) {
+            // The first place that was not looked at, and the one behind the last there is
+            let mut next = own.saturating_sub(length - 1);
+            let Some(end) = (run.len() + 1).checked_sub(length) else {
+                break;
+            };
+            if first {
+                self.windows(run, length, next, end.max(next))?;
+                continue;
+            }
+            self.spend(form.len() as u64)?;
+            let mut to = 0;
+            for n in 0..form.len() {
+                let from = to;
+                to += form.sequence(n, 1)?.len();
+                if !form.is_plain(n) {
+                    next = next.max((from + 1).saturating_sub(length));
+                    self.windows(run, length, next, to.min(end).max(next))?;
+                    next = next.max(to);
+                }
+            }
+        }
+        let rules = Arc::clone(&self.rules);
+        for n in 0..self.hits.len() {
+            for chain in rules.chains(self.hits[n].window) {
+                self.spend(ASK)?;
+                if chain.in_run() {
+                    self.then(chain.then())?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// The lengths that a mask holds, the shortest first.
+fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let n = mask.trailing_zeros();
+        mask &= mask.checked_sub(1)?;
+        Some(n as usize + 1)
+    })
+}
+
+/// Whether these windows lie one behind the other in a token of so many bytes. The leftmost place for each leaves the
+/// most room for the next, and the last one of all must be at the end if it has to be.
+fn lies(
+    steps: impl Iterator<Item = u32>,
+    at_start: bool,
+    at_end: bool,
+    hits: &[Hit],
+    token: usize,
+) -> bool {
+    let mut end = 0;
+    let mut steps = steps.enumerate().peekable();
+    while let Some((n, window)) = steps.next() {
+        let of_one = &hits[hits.partition_point(|h| h.window < window)..];
+        let mut of_one = of_one.iter().take_while(|h| h.window == window);
+        let is_last = steps.peek().is_none();
+        let found = of_one.find(|h| {
+            h.start >= end
+                && (n > 0 || !at_start || h.start == 0)
+                && (!is_last || !at_end || h.end == token)
+        });
+        match found {
+            Some(hit) => end = hit.end,
+            None => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests;

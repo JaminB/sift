@@ -2,4 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod addr;
 pub mod bencode;
+pub mod id;
+pub mod krpc;

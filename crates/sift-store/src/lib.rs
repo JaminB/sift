@@ -2,3 +2,5 @@
 //! only gets the read-only do-not-fetch and stored-hash views.
 
 #![forbid(unsafe_code)]
+
+pub mod deny;

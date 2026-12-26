@@ -99,6 +99,8 @@ pub enum Error {
     Exists(&'static str),
     /// This file was made with an `install.key` that is not there. A new key would make every mark in it meaningless.
     KeyGone(&'static str),
+    /// This file was made with another `install.key`, so nothing in it can be found.
+    OtherKey(&'static str),
     /// Marks would be lost: the file was not read in this run, or could not be.
     NotRead(&'static str),
     Io(&'static str, io::ErrorKind),
@@ -126,6 +128,10 @@ impl fmt::Display for Error {
             Error::KeyGone(name) => write!(
                 f,
                 "install.key is gone and {name} was made with it. Put the key back: no new one is made"
+            ),
+            Error::OtherKey(name) => write!(
+                f,
+                "{name} was made with another install.key. Put that key back; both were left as they are"
             ),
             Error::NotRead(name) => write!(f, "{name} was not read, so it is not replaced"),
             Error::Io(name, kind) => write!(f, "{name}: {kind}"),
@@ -235,9 +241,7 @@ impl Data {
                     }
                 }
             }
-            Kept::Deny | Kept::Files if self.known.load(Ordering::Relaxed) & file.bit() == 0 => {
-                return Err(Error::NotRead(name));
-            }
+            Kept::Deny | Kept::Files => self.was_read(file)?,
             Kept::Rules => {
                 fs::create_dir_all(self.dir.join("rules")).map_err(io(name))?;
                 sync_folder(&self.dir).map_err(io(name))?;
@@ -245,6 +249,24 @@ impl Data {
             _ => {}
         }
         replace(&path, name, file.owner_only(), fill)
+    }
+
+    /// Opens a file of marks to change bytes in the middle of it. Under the same rule as `save`, and it makes no file.
+    pub fn reopen(&self, file: Kept) -> Result<File, Error> {
+        self.was_read(file)?;
+        let path = self.dir.join(file.name());
+        patient(|| {
+            let mut open = OpenOptions::new();
+            open.read(true).write(true);
+            open.open(&path).map_err(io(file.name()))
+        })
+    }
+
+    fn was_read(&self, file: Kept) -> Result<(), Error> {
+        if self.known.load(Ordering::Relaxed) & file.bit() == 0 {
+            return Err(Error::NotRead(file.name()));
+        }
+        Ok(())
     }
 }
 

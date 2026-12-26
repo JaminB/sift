@@ -109,7 +109,7 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
 | Cannot | create, write or rename a file | connect anywhere, or send a datagram |
-| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, `install.key`, and read-only views of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
+| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, `install.key`, and read-only copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
@@ -207,18 +207,33 @@ would be a directory of the material.
 
 Decision: one **do-not-fetch set** for every reason a torrent is not stored (always-on filter, adult filter,
 over a cap once fetched and verified, malformed, operator refuse-list, user report). It is a Bloom filter over
-`HMAC(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
+`HMAC-SHA256(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
 
 * It cannot be listed, and no entry records a reason. Someone holding the file, the key and a candidate hash
-  can learn only "this install declined that hash for some reason".
-* Sized at 14 bits per entry: about 0.1% false positives in one full generation, so up to about 0.5% with four
-  full ones [EST]: that share of acceptable torrents is skipped until the generation drops out. 175 MB per 100
-  million entries [EST].
+  can learn only "this install declined that hash for some reason", and roughly when: which generation, and for the
+  latest marks, up to 16,384, their order. So whoever has both files can test a whole list of hashes against them.
+  Without the key a list of hashes is no help. The key and the set lie in one folder; the key guards a copy of the set
+  alone.
+* Sized at 16 bits per entry, in filters that double: 1 million entries, then 2, 4 and so on, up to 133 million in a
+  generation. A full filter is wrong for 0.05% of other hashes; a generation of 10 million was measured at 0.14%, so
+  four of them come to about 0.6% [EST]: that share of acceptable torrents is skipped until the generation drops out.
+  A generation of 10 million takes 30 MiB.
 * Generations: a new filter every 90 days, the oldest of four dropped, so a rule that was too broad stops
-  costing anything within a year. A refused torrent met again after that is fetched, and refused, once more.
+  costing anything within a year. A refused torrent met again after that is fetched, and refused, once more. This is
+  so for every reason: marks that stayed longer for one reason would give that reason away. A clock that is wrong ends
+  one generation at most, and a clock from before 2026 none.
+* **The file.** Whole filters under a keyed seal, then room for 16,384 new marks, each shortened to 16 bytes with a
+  keyed check. A mark goes into the next free place and is synced within the keeper's group commit; when the room is
+  full the file is written anew (11). Its length never changes in between, so a shorter file is damaged. A crash loses at
+  most the marks of the last commit. Damage in the last 256 marks looks like such a crash, and those marks are dropped.
+* **The crawler's view** is a copy in memory, built from bytes that come through the pipe. The crawler adds its own
+  refusals to it at once; a mark only the keeper knows of (report, refuse-list, new rules) is sent to it. The file is not
+  mapped into memory: that needs `unsafe`, and a file cut short by another program would end the process.
 * **Unreachable hashes are not in this set.** Most fetches fail because no peer answers (8.1), so they would
   fill it and keep good torrents out for months. They go to a separate in-memory retry filter: no attempt
-  for 24 hours after 2 failed rounds, then 7 days. It is never written to disk.
+  for 24 hours after 2 failed rounds, then 7 days after each one that follows. It is never written to disk. It forgets a
+  torrent 14 days after its last failed round. It is a table of fixed size (16 MiB, 4.2 million torrents); a full one
+  takes a torrent for another about once in 8,000 times, which only delays it, and lets go of the shortest waits first.
 * **A size over the limit that a peer only claims** is no refusal: any peer could bar any torrent that way. It ends
   the connection and counts as a failed round, so a torrent that really is too large goes to the retry filter too and
   is not tried without end.
@@ -290,7 +305,7 @@ content in either direction.
 | --- | --- | --- |
 | Rule set missing, unreadable, bad signature, or older than the binary's minimum | does not start | `503 rules` |
 | Re-scan after an update not finished | paused | `503 rules` |
-| `install.key`, the do-not-fetch set or `files.bin` unreadable | does not start; the file is left as it is and never replaced by a guess | allowed |
+| `install.key`, the do-not-fetch set or `files.bin` unreadable; `install.key` missing beside one of the two, or not the one it was made with | does not start; the file is left as it is and never replaced by a guess | allowed |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 ### 4.10 Legal
@@ -759,7 +774,8 @@ for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
 = 12 MB; stored-hash filter 12.5 MB per 10 M; in-flight metadata 64 MiB; index writer 64 MiB; the
-do-not-fetch set is memory-mapped.
+do-not-fetch set 30 MiB per 10 M in each process (measured), and as much again for a moment at the start; retry filter
+16 MiB.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
@@ -1027,7 +1043,8 @@ second, then says so and leaves it. A link that leads nowhere counts as that, no
 not mounted is no first start.
 
 `install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
-written only after they were read, or found missing, in the same run. A secret file is made owner-only in the call that
+written only after they were read, or found missing, in the same run. With the key there and no list, Sift cannot tell a
+deleted list from a first start and begins an empty one. A secret file is made owner-only in the call that
 creates it. One that another account can open is refused and left where it is; the system's administrators do not count, as
 they can read everything. Deleting a refused `endpoint.json` is safe and makes a new token; deleting `install.key` is not.
 

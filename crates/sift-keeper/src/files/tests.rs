@@ -245,11 +245,17 @@ fn marks_are_replaced_only_after_they_were_read() {
         let not_read = Err(Error::NotRead(file.name()));
         assert_eq!(put(&data, file, "plum"), not_read);
         assert_eq!(get(&data, file), Ok(Loaded::Missing));
+        // There is nothing to change in yet, and that makes nothing
+        let none = Error::Io(file.name(), io::ErrorKind::NotFound);
+        assert_eq!(data.reopen(file).unwrap_err(), none);
         put(&data, file, "plum").unwrap();
+        data.reopen(file).unwrap().write_all(b"plums").unwrap();
+        assert_eq!(get(&data, file), Ok(Loaded::Fine("plums".into())));
         // Damaged behind our back: once that is known, nothing goes over it
         fs::write(dir.0.join(file.name()), "pear").unwrap();
         assert_eq!(get(&data, file), Err(Error::Unreadable(file.name())));
         assert_eq!(put(&data, file, "plum"), not_read);
+        assert_eq!(data.reopen(file).unwrap_err(), not_read.unwrap_err());
         assert_eq!(fs::read(dir.0.join(file.name())).unwrap(), b"pear");
     }
     // A damaged rule set is what a new one is for

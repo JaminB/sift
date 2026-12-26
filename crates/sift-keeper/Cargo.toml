@@ -12,5 +12,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+sift-core = { path = "../sift-core" }
+sift-store = { path = "../sift-store" }
 sift-sys = { path = "../sift-sys" }
 toml = { version = "1.1.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+sift-wire = { path = "../sift-wire" }

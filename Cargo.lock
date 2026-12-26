@@ -150,10 +150,18 @@ version = "0.0.1"
 [[package]]
 name = "sift-core"
 version = "0.0.1"
+dependencies = [
+ "sha2",
+ "sift-wire",
+]
 
 [[package]]
 name = "sift-crawler"
 version = "0.0.1"
+dependencies = [
+ "sift-core",
+ "sift-wire",
+]
 
 [[package]]
 name = "sift-filter"
@@ -163,7 +171,10 @@ version = "0.0.1"
 name = "sift-keeper"
 version = "0.0.1"
 dependencies = [
+ "sift-core",
+ "sift-store",
  "sift-sys",
+ "sift-wire",
  "toml",
 ]
 
@@ -179,6 +190,10 @@ dependencies = [
 [[package]]
 name = "sift-store"
 version = "0.0.1"
+dependencies = [
+ "sift-core",
+ "sift-wire",
+]
 
 [[package]]
 name = "sift-sys"

@@ -171,6 +171,8 @@ pub struct Form {
     text: String,
     run: String,
     tokens: Vec<Token>,
+    /// How many tokens stand before the name itself.
+    before: usize,
 }
 
 impl Form {
@@ -179,6 +181,7 @@ impl Form {
             text: String::with_capacity(ROOM),
             run: String::with_capacity(ROOM),
             tokens: Vec::new(),
+            before: 0,
         }
     }
 
@@ -203,6 +206,11 @@ impl Form {
 
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
+    }
+
+    /// How many of the tokens are the [`Tail`] that the name was read behind. The name's own are the rest.
+    pub fn before(&self) -> usize {
+        self.before
     }
 
     /// Whether token `n` is also a token of the first form, from the same place in the name. When that holds for
@@ -236,33 +244,79 @@ impl Form {
         Some((start, end))
     }
 
-    /// Reads the words of [`Spelt`] in one way.
-    fn fill(&mut self, spelt: &str, reading: Reading) {
+    /// Reads the words of [`Spelt`] in one way. `own` is where those of the name itself begin.
+    fn fill(&mut self, spelt: &Spelling, reading: Reading, own: usize) -> usize {
         self.text.clear();
         self.run.clear();
         self.tokens.clear();
-        for word in spelt.split(|c| c == ' ' || reading.signs.separate(c)) {
-            let from = word.as_ptr() as usize - spelt.as_ptr() as usize;
-            // At the end of a word these are what they look like
-            let word = word.trim_end_matches(['!', 'L']);
-            if word.is_empty() {
+        self.before = 0;
+        let mut work = 40;
+        for (n, word) in spelt.words.iter().enumerate() {
+            if n == own {
+                self.before = self.tokens.len();
+            }
+            let text = spelt.word(n);
+            work += 10
+                + match word.open == Open::default() {
+                    true => text.len(),
+                    false => 8 * text.len(),
+                };
+            if !(word.open.sign || word.open.ornament) {
+                self.word(text, word.start, word.open, reading);
                 continue;
             }
-            if !self.text.is_empty() {
-                self.text.push(' ');
+            for part in text.split(|c| reading.signs.separate(c)) {
+                let from = word.start + (part.as_ptr() as usize - text.as_ptr() as usize);
+                // At the end of a word these are what they look like
+                let part = part.trim_end_matches(['!', 'L']);
+                if !part.is_empty() {
+                    self.word(part, from, word.open, reading);
+                }
             }
-            let letters = reading.digits.letters(word);
-            for (at, c) in word.char_indices() {
-                let c = reading.letter(c, letters.contains(&at));
-                self.text.push(c);
-                self.run.push(c);
-            }
-            self.tokens.push(Token {
-                end: self.text.len(),
-                from,
-                plain: false,
-            });
         }
+        if own >= spelt.words.len() {
+            self.before = self.tokens.len();
+        }
+        work
+    }
+
+    fn word(&mut self, word: &str, from: usize, open: Open, reading: Reading) {
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        // Most words can be read in one way only
+        if open == Open::default() {
+            self.text.push_str(word);
+        } else {
+            let letters = reading.digits.letters(word);
+            let mut short = [0; 32];
+            match short.get_mut(..word.len()).filter(|_| word.is_ascii()) {
+                // Most words that are left. The same as below, and a test compares the two
+                Some(short) => {
+                    short.copy_from_slice(word.as_bytes());
+                    let (digits, all) = reading.ascii();
+                    short[letters]
+                        .iter_mut()
+                        .for_each(|b| *b = digits[usize::from(*b & 127)]);
+                    short
+                        .iter_mut()
+                        .for_each(|b| *b = all[usize::from(*b & 127)]);
+                    self.text.push_str(std::str::from_utf8(short).unwrap_or(""));
+                }
+                None => {
+                    for (at, c) in word.char_indices() {
+                        self.text.push(reading.letter(c, letters.contains(&at)));
+                    }
+                }
+            }
+        }
+        let start = self.tokens.last().map_or(0, |t| t.end + 1);
+        self.run.push_str(&self.text[start..]);
+        self.tokens.push(Token {
+            end: self.text.len(),
+            from,
+            plain: false,
+        });
     }
 
     /// Marks the tokens that `first` has too. Both are in the order of the name.
@@ -285,6 +339,8 @@ impl fmt::Debug for Form {
         write!(f, "{} tokens, {} bytes", self.len(), self.text.len())
     }
 }
+
+type Ascii = [u8; 128];
 
 /// How the open characters are read.
 #[derive(Clone, Copy)]
@@ -336,7 +392,7 @@ impl Digits {
         let start = word.len() - word.trim_start_matches(digit).len();
         match self {
             Digits::None => 0..0,
-            Digits::Inner => start..word.trim_end_matches(digit).len(),
+            Digits::Inner => start..word.trim_end_matches(digit).len().max(start),
             Digits::BehindNumber => start..word.len(),
             Digits::InWords if start == word.len() => 0..0,
             Digits::InWords | Digits::All => 0..word.len(),
@@ -409,6 +465,37 @@ impl Reading {
         std::iter::once(Reading::PLAIN).chain(rest.filter(wanted))
     }
 
+    /// [`letter`](Self::letter) for ASCII as two tables: what a digit is where digits are letters, and what everything
+    /// is after that.
+    fn ascii(self) -> &'static (Ascii, Ascii) {
+        static BOTH: [[(Ascii, Ascii); 2]; 2] = [
+            [Reading::tables('i', 'i'), Reading::tables('i', 'l')],
+            [Reading::tables('l', 'i'), Reading::tables('l', 'l')],
+        ];
+        &BOTH[usize::from(self.ones.0 == 'l')][usize::from(self.ones.1 == 'l')]
+    }
+
+    const fn tables(one: char, alike: char) -> (Ascii, Ascii) {
+        let (mut digits, mut all) = ([0; 128], [0; 128]);
+        let mut b = 0;
+        while b < 128 {
+            digits[b] = b as u8;
+            all[b] = (b as u8).to_ascii_lowercase();
+            b += 1;
+        }
+        let mut n = 0;
+        while n < 10 {
+            digits[b'0' as usize + n] = b"oizeasgtbg"[n];
+            n += 1;
+        }
+        digits[b'1' as usize] = one as u8;
+        all[b'!' as usize] = one as u8;
+        all[b'L' as usize] = one as u8;
+        all[AMBIGUOUS as usize] = one as u8;
+        all[ALIKE as usize] = alike as u8;
+        (digits, all)
+    }
+
     /// What `c` is in this reading. Signs come here only when they are letters.
     fn letter(self, c: char, digit_is_letter: bool) -> char {
         match c {
@@ -464,11 +551,138 @@ struct Open {
     drawn: bool,
 }
 
-/// The first pass: every character replaced by what the table says, words separated by one space, digits and signs
-/// still open.
+impl Open {
+    fn of(c: char) -> Open {
+        // The letters of ASCII, and then all that a test of its own would find nothing in
+        if c.is_ascii_lowercase() {
+            return Open::default();
+        }
+        Open {
+            digit: c.is_ascii_digit(),
+            sign: is_sign(c),
+            ornament: ornament(c).is_some(),
+            one: matches!(c, '1' | '!' | 'L' | AMBIGUOUS),
+            alike: c == ALIKE,
+            drawn: looks(c).is_some(),
+        }
+    }
+
+    fn or(self, other: Open) -> Open {
+        Open {
+            digit: self.digit | other.digit,
+            sign: self.sign | other.sign,
+            ornament: self.ornament | other.ornament,
+            one: self.one | other.one,
+            alike: self.alike | other.alike,
+            drawn: self.drawn | other.drawn,
+        }
+    }
+}
+
+/// What the first pass gives: every character replaced by what the table says, words separated by one space, digits and
+/// signs still open.
+#[derive(Default, Clone, PartialEq, Eq)]
+struct Spelling {
+    out: String,
+    words: Vec<Word>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Word {
+    start: usize,
+    open: Open,
+}
+
+impl Spelling {
+    fn word(&self, n: usize) -> &str {
+        let end = self.words.get(n + 1).map_or(self.out.len(), |w| w.start - 1);
+        &self.out[self.words[n].start..end]
+    }
+
+    fn open(&self) -> Open {
+        self.words.iter().fold(Open::default(), |a, w| a.or(w.open))
+    }
+
+    /// Makes this the last words of `whole`: so many that they hold `letters` letters in every reading, or all.
+    fn end_of(&mut self, whole: &Spelling, letters: usize) {
+        self.clear();
+        let (mut first, mut held) = (whole.words.len(), 0);
+        while first > 0 && held < letters {
+            first -= 1;
+            // Signs may separate, and then they are no letters
+            held += whole.word(first).chars().filter(|c| !is_sign(*c)).count();
+        }
+        let Some(start) = whole.words.get(first).map(|w| w.start) else {
+            return;
+        };
+        self.out.push_str(&whole.out[start..]);
+        self.words.extend(whole.words[first..].iter().map(|w| Word {
+            start: w.start - start,
+            open: w.open,
+        }));
+    }
+
+    fn clear(&mut self) {
+        self.out.clear();
+        self.words.clear();
+    }
+
+    fn copy(&mut self, other: &Spelling) {
+        self.clear();
+        self.out.push_str(&other.out);
+        self.words.extend_from_slice(&other.words);
+    }
+
+    fn wipe(&mut self) {
+        wipe_text(&mut self.out);
+        wipe(&mut self.words);
+    }
+}
+
+/// The end of a name that another one follows: the directory a file stands in. See [`Normaliser::read_behind`].
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Tail {
+    undone: Spelling,
+    /// With its escapes as they were written. The same for a name without any.
+    written: Spelling,
+}
+
+impl Tail {
+    /// Nothing, as before the first name.
+    pub const NONE: Tail = Tail {
+        undone: Spelling {
+            out: String::new(),
+            words: Vec::new(),
+        },
+        written: Spelling {
+            out: String::new(),
+            words: Vec::new(),
+        },
+    };
+
+    /// Overwrites what it holds.
+    pub fn wipe(&mut self) {
+        self.undone.wipe();
+        self.written.wipe();
+    }
+}
+
+impl Drop for Tail {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl fmt::Debug for Tail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tail")
+    }
+}
+
+/// The first pass.
 #[derive(Default)]
 struct Spelt {
-    out: String,
+    text: Spelling,
     /// The next letter begins a word.
     apart: bool,
     /// So does it when the last one stands alone, but a mark still belongs to that one.
@@ -477,26 +691,73 @@ struct Spelt {
     script: Option<u8>,
     /// The last character read, if it was a small letter.
     small: Option<char>,
-    open: Open,
 }
 
 impl Spelt {
-    fn read(&mut self, raw: &[u8], source: Source) {
-        self.out.clear();
+    fn read(&mut self, behind: &Spelling, raw: &[u8], source: Source) {
+        self.text.copy(behind);
         *self = Spelt {
-            out: mem::take(&mut self.out),
+            text: mem::take(&mut self.text),
+            apart: true,
             ..Spelt::default()
         };
         if let Source::Page(page) = source {
             return raw.iter().for_each(|b| self.char(page.char(*b)));
         }
         for chunk in raw.utf8_chunks() {
-            chunk.valid().chars().for_each(|c| self.char(c));
+            self.utf8(chunk.valid());
             if !chunk.invalid().is_empty() {
                 self.small = None;
                 self.apart = true;
             }
         }
+    }
+
+    fn utf8(&mut self, text: &str) {
+        for c in text.chars() {
+            match c {
+                // Most of all names. The table says the same of them, and a test compares the two
+                'a'..='z' if !self.alone => self.small_letter(c),
+                'A'..='H' | 'J'..='Z' if !self.alone => {
+                    self.small_letter(c.to_ascii_lowercase());
+                    self.small = None;
+                }
+                '0'..='9' if !self.alone => {
+                    self.small_letter(c);
+                    self.small = None;
+                    if let Some(word) = self.text.words.last_mut() {
+                        word.open.digit = true;
+                        word.open.one |= c == '1';
+                    }
+                }
+                '.' | ' ' | '-' | '_' => {
+                    self.small = None;
+                    self.apart = true;
+                }
+                _ => self.char(c),
+            }
+        }
+    }
+
+    /// A small ASCII letter, or a digit, that does not follow a letter that stands alone.
+    fn small_letter(&mut self, c: char) {
+        if mem::take(&mut self.apart) {
+            self.begin();
+        }
+        self.text.out.push(c);
+        self.script = None;
+        self.small = Some(c);
+    }
+
+    /// Begins a word.
+    fn begin(&mut self) {
+        if !self.text.out.is_empty() {
+            self.text.out.push(' ');
+        }
+        self.text.words.push(Word {
+            start: self.text.out.len(),
+            open: Open::default(),
+        });
     }
 
     fn char(&mut self, c: char) {
@@ -537,19 +798,15 @@ impl Spelt {
     }
 
     fn letter(&mut self, c: char, alone: bool) {
-        let apart = mem::take(&mut self.apart) || self.alone || alone;
-        if apart && !self.out.is_empty() {
-            self.out.push(' ');
+        if mem::take(&mut self.apart) || self.alone || alone {
+            self.begin();
         }
-        self.out.push(c);
+        self.text.out.push(c);
         self.alone = alone;
         self.script = spelling(c);
-        self.open.digit |= c.is_ascii_digit();
-        self.open.sign |= is_sign(c);
-        self.open.one |= matches!(c, '1' | '!' | 'L' | AMBIGUOUS);
-        self.open.alike |= c == ALIKE;
-        self.open.ornament |= ornament(c).is_some();
-        self.open.drawn |= looks(c).is_some();
+        if let Some(word) = self.text.words.last_mut() {
+            word.open = word.open.or(Open::of(c));
+        }
     }
 
     /// Keeps a mark only on a letter of its own script: anywhere else it spells nothing and only hides a word.
@@ -557,11 +814,11 @@ impl Spelt {
         if self.apart || self.script != spelling(c) {
             return;
         }
-        let mut at = self.out.len();
+        let mut at = self.text.out.len();
         if class > 0 {
             // Marks of these classes may come in any order and still look the same. Sorted, and each only once, they
             // are equal; and since a script has few of them, this loop is short whatever the input is.
-            for (n, before) in self.out.char_indices().rev() {
+            for (n, before) in self.text.out.char_indices().rev() {
                 match Kind::of(before) {
                     Kind::Mark(k) if (k, before) == (class, c) => return,
                     Kind::Mark(k) if (k, before) > (class, c) => at = n,
@@ -569,7 +826,7 @@ impl Spelt {
                 }
             }
         }
-        self.out.insert(at, c);
+        self.text.out.insert(at, c);
     }
 }
 
@@ -618,6 +875,9 @@ pub struct Names<'a> {
     /// Whether the name was UTF-8. If not, it may be in an encoding that is not read here, and then the forms say
     /// nothing about it: no match does not mean that there is no word a rule names.
     pub utf8: bool,
+    /// What it cost to read, in steps that every machine counts the same. About one for a byte that is copied, eight for
+    /// one that is looked at, and what comes with each form and each of its tokens.
+    pub work: usize,
 }
 
 /// Reads names one after the other into the same buffers: a torrent may have 100,000 of them.
@@ -625,7 +885,10 @@ pub struct Names<'a> {
 /// The cost is linear in the input. Nothing limits the length here: that is the parser's part (SPEC 13).
 pub struct Normaliser {
     bytes: Vec<u8>,
-    spelt: Spelt,
+    /// As it was written, with its escapes undone or not, and in an old encoding.
+    spelt: [Spelt; 3],
+    /// Whether the last name was read as it was written, too.
+    written: bool,
     /// As many as any name needed so far.
     forms: Vec<Form>,
 }
@@ -640,41 +903,56 @@ impl Normaliser {
     pub fn new() -> Self {
         Normaliser {
             bytes: Vec::with_capacity(ROOM),
-            spelt: Spelt {
-                out: String::with_capacity(ROOM),
+            spelt: [(); 3].map(|()| Spelt {
+                text: Spelling {
+                    out: String::with_capacity(ROOM),
+                    words: Vec::new(),
+                },
                 ..Spelt::default()
-            },
+            }),
+            written: false,
             forms: Vec::new(),
         }
     }
 
     pub fn read(&mut self, raw: &[u8]) -> Names<'_> {
+        self.read_behind(&Tail::NONE, raw)
+    }
+
+    /// Reads a name that stands behind another with a separator between them, as the parts of a path do: a word can be
+    /// cut in two there. The forms begin with the tail of the one before ([`Form::before`]), each read in one way
+    /// throughout, and what follows it has all the forms that [`read`](Self::read) gives.
+    pub fn read_behind(&mut self, tail: &Tail, raw: &[u8]) -> Names<'_> {
         let utf8 = std::str::from_utf8(raw).is_ok();
         self.bytes.clear();
         self.bytes.extend_from_slice(raw);
         unescape(&mut self.bytes);
         // Each escape undone is shorter than it was
-        let escaped = self.bytes.len() < raw.len();
+        self.written = self.bytes.len() < raw.len() || tail.undone != tail.written;
         let sources = [
             (Source::Undone, true),
-            (Source::Written, escaped),
+            (Source::Written, self.written),
             (Source::Page(Page::Windows1252), !utf8),
             (Source::Page(Page::Windows1251), !utf8),
         ];
-        let mut used = 0;
+        let (mut used, mut work) = (0, 0);
         for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
-            let bytes = if source == Source::Written {
-                raw
-            } else {
-                &self.bytes
+            let (bytes, behind, spelt) = match source {
+                Source::Undone => (&self.bytes[..], &tail.undone, 0),
+                Source::Written => (raw, &tail.written, 1),
+                Source::Page(_) => (&self.bytes[..], &tail.undone, 2),
             };
-            self.spelt.read(bytes, source);
-            for reading in Reading::all(self.spelt.open, source) {
+            let own = behind.words.len();
+            let spelt = &mut self.spelt[spelt];
+            spelt.read(behind, bytes, source);
+            let spelt = &spelt.text;
+            work += 8 * bytes.len() + spelt.out.len();
+            for reading in Reading::all(spelt.open(), source) {
                 if self.forms.len() == used {
                     self.forms.push(Form::roomy());
                 }
                 let (before, rest) = self.forms.split_at_mut(used);
-                rest[0].fill(&self.spelt.out, reading);
+                work += rest[0].fill(spelt, reading, own) + 8 * used;
                 if before.iter().any(|f| f.text == rest[0].text) {
                     continue;
                 }
@@ -690,13 +968,23 @@ impl Normaliser {
         Names {
             forms: &self.forms[..used],
             utf8,
+            work,
         }
+    }
+
+    /// Makes `into` the end of what was read last, what it was read behind included: as many whole words as hold
+    /// `letters` letters in every reading.
+    pub fn tail(&self, letters: usize, into: &mut Tail) {
+        let [undone, written, _] = &self.spelt;
+        into.undone.end_of(&undone.text, letters);
+        let written = if self.written { written } else { undone };
+        into.written.end_of(&written.text, letters);
     }
 
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).
     pub fn wipe(&mut self) {
         wipe(&mut self.bytes);
-        wipe_text(&mut self.spelt.out);
+        self.spelt.iter_mut().for_each(|s| s.text.wipe());
         for form in &mut self.forms {
             wipe_text(&mut form.text);
             wipe_text(&mut form.run);

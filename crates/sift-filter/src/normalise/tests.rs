@@ -715,7 +715,7 @@ fn a_name_of_the_longest_length_never_outgrows_its_room() {
     let made = n.forms.len();
     let full = |n: &Normaliser| {
         let texts = n.forms.iter().flat_map(|f| [&f.text, &f.run]);
-        n.bytes.capacity() == ROOM && texts.chain([&n.spelt.out]).all(|s| s.capacity() == ROOM)
+        n.bytes.capacity() == ROOM && texts.chain(n.spelt.iter().map(|s| &s.text.out)).all(|s| s.capacity() == ROOM)
     };
     assert!(full(&n));
     for c in '\0'..=char::MAX {
@@ -783,7 +783,7 @@ fn wiping_leaves_nothing_and_keeps_the_room() {
     let mut n = Normaliser::new();
     n.read(b"z0rb bl1ck zorb blick");
     let places = |n: &Normaliser| {
-        let mut all = vec![n.spelt.out.as_ptr()];
+        let mut all = vec![n.spelt[0].text.out.as_ptr()];
         all.extend(
             n.forms
                 .iter()
@@ -794,7 +794,7 @@ fn wiping_leaves_nothing_and_keeps_the_room() {
     let before = places(&n);
     n.wipe();
     assert!(n.bytes.is_empty() && n.bytes.capacity() >= ROOM);
-    assert!(n.spelt.out.is_empty() && n.forms.iter().all(|f| *f == Form::default()));
+    assert!(n.spelt[0].text.out.is_empty() && n.forms.iter().all(|f| *f == Form::default()));
     assert_eq!(places(&n), before);
     assert_eq!(n.read(b"zorb").forms[0].text(), "zorb");
 }
@@ -806,7 +806,7 @@ thread_local! {
 /// Called at the end of `Drop`, before the buffers go: whether they are empty.
 pub(super) fn dropped(n: &Normaliser) {
     let forms = n.forms.iter().all(|f| *f == Form::default());
-    DROPPED.set(Some(forms && n.bytes.is_empty() && n.spelt.out.is_empty()));
+    DROPPED.set(Some(forms && n.bytes.is_empty() && n.spelt.iter().all(|s| s.text == Spelling::default())));
 }
 
 #[test]

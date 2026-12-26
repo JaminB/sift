@@ -34,6 +34,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * A PR that changes an access rule, the packet table (6.2) or the order around the filter says so in its description.
 * New and updated dependencies pass `cargo vet` before they merge.
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
+* Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
+  source file as covered code.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
   test that it can fail.
 * Measured numbers go in the issue. A number in the spec keeps its evidence label.
@@ -46,7 +48,13 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo run -p sift -- --version
+cargo deny --locked check          # licences, advisories, sources (deny.toml)
+cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
+scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
+
+CI fails below 90% of lines covered. Never lower that to pass a PR; write the missing test, and raise it when coverage
+rises. A new dependency needs a reason in the PR, a licence `deny.toml` already allows, and a `cargo vet` entry.
 
 The toolchain is pinned in `rust-toolchain.toml`.
 
@@ -71,4 +79,4 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 What was run, where, and what never was. Do not paper over them.
 
 * Only the workspace and `sift --version` exist. Every other crate is an empty shell.
-* Built and tested by hand on Windows x64 only.
+* Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

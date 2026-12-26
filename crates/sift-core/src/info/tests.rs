@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     guess::Kind,
-    record::{Derived, Extension},
+    mark::{InstallKey, Mark},
+    record::{Derived, Extension, tests::passes as goes_through_the_pipe},
 };
 use sift_wire::{
     encode::Out,
@@ -245,7 +246,8 @@ fn accepted(d: Dict) {
     record(d);
 }
 
-/// The record, and what the filter saw. Every record of these tests is checked for strings the filter did not see.
+/// The record, and what the filter saw. Every record of these tests is checked for strings the filter did not see, and
+/// has to be one the keeper takes.
 fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
     let mut seen = Seen(Vec::new(), true);
     let info = parse(bytes).unwrap_or_else(|e| panic!("{e}"));
@@ -254,6 +256,7 @@ fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
     for (place, s) in kept(&record) {
         assert!(seen.contains(&(place, s.into_bytes())), "{place:?}");
     }
+    assert!(goes_through_the_pipe(&record));
     (record, seen)
 }
 
@@ -630,6 +633,19 @@ fn both_hashes_are_known_before_anything_is_read() {
     let both = both_hashes(&dict);
     assert_eq!(both, [sha1(&bytes), sha256(&bytes).short()]);
     assert_eq!((hashes.key(), hashes.other()), (both[0], Some(both[1])));
+}
+
+/// Whichever hash it is met under later, it is known as refused.
+#[test]
+fn a_refused_torrent_leaves_two_marks() {
+    let key = InstallKey::new([7; 32]);
+    let bytes = b"not an info dict";
+    let hashes = [sha1(bytes), sha256(bytes).short()];
+    let want = hashes.map(|hash| Mark::of(&key, &hash));
+    assert_ne!(want[0], want[1]);
+    for asked in hashes {
+        assert_eq!(Mark::both(&key, &fetched(bytes, asked)), want);
+    }
 }
 
 #[test]
@@ -1180,6 +1196,7 @@ fn limit_on_files() {
     let info = parse_within(&bytes, MAX_DICT).unwrap();
     let r = info.filter(&mut Seen(Vec::new(), true)).unwrap().record();
     assert_eq!((r.files.len(), r.padding as usize), (MAX_FILES, MAX_FILES));
+    assert!(goes_through_the_pipe(&r));
 }
 
 /// A tree names a directory once and a list names it for each file, so only a tree can say much with little.

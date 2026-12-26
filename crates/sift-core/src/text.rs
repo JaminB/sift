@@ -4,7 +4,7 @@ use sift_wire::wiped::Wiped;
 use unicode_bidi::{Level, ParagraphBidiInfo};
 
 /// The most a byte can grow: one that is no text becomes U+FFFD, which takes three.
-const GROWTH: usize = 3;
+pub(crate) const GROWTH: usize = 3;
 
 /// What was found while cleaning and is worth a word later (SPEC 5.2). The characters themselves are gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -50,6 +50,19 @@ pub(crate) fn clean(raw: &[u8], mut out: impl FnMut(char)) -> Oddities {
         }
     }
     odd
+}
+
+/// Whether [`clean`] could have made this of at most `max` bytes.
+pub(crate) fn is_clean(text: &str, max: usize) -> bool {
+    let mut same = true;
+    let mut chars = text.chars();
+    let mut lost = 0;
+    clean(text.as_bytes(), |c| {
+        same &= chars.next() == Some(c);
+        lost += usize::from(c == char::REPLACEMENT_CHARACTER);
+    });
+    // Only what was lost has grown, from one byte at least
+    same && chars.next().is_none() && text.len() - lost * (GROWTH - 1) <= max
 }
 
 /// Characters of Unicode that show nothing: fillers, variation selectors, tags, and marks for direction.

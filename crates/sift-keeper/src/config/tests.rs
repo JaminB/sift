@@ -37,6 +37,7 @@ fn an_empty_file_sends_nothing_and_has_the_defaults_of_the_spec() {
             info_dict_bytes: 4 << 20,
         }
     );
+    assert_eq!(c.budget, Budget::default());
     assert_eq!((c.api.port, c.api.origins.len()), (6785, 0));
     assert_eq!((c.store.dir, c.store.max_bytes), (None, 20 << 30));
     assert_eq!(c.bootstrap.len(), 4);

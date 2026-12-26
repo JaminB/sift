@@ -182,3 +182,49 @@ fn every_mark_is_seen() {
     let hidden = b"\xe2/\x80\\\xaeakkouq";
     assert_eq!(Readings::of(hidden).all(hidden)[3], b"quokka");
 }
+
+#[test]
+fn clean_text_is_known_as_such() {
+    for good in ["", "Glass Harbour", "ü", "a\u{200d}b", "\u{fffd}", "a\\b"] {
+        assert!(is_clean(good, 13), "{good:?}");
+    }
+    for bad in [
+        "a/b",
+        "a\tb",
+        "\n",
+        "\u{1b}[31m",
+        "a\0",
+        "\u{85}",
+        "\u{202e}",
+        "a\u{202e}",
+        "\u{2028}",
+        "\u{feff}a",
+        "a\u{ad}b",
+    ] {
+        assert!(!is_clean(bad, 99), "{bad:?}");
+    }
+    // As many bytes as it may have come from at least
+    assert!(!is_clean("abcd", 3));
+    assert!(!is_clean("üü", 3));
+    assert!(is_clean("ab\u{fffd}", 3));
+    assert!(!is_clean("abc\u{fffd}", 3));
+    // Whatever comes out of `clean` passes, and at the length it came from
+    let mut n = 0x9e37_79b9_7f4a_7c15_u64;
+    for _ in 0..20_000 {
+        let raw: Vec<_> = (0..8)
+            .flat_map(|_| {
+                n ^= n << 13;
+                n ^= n >> 7;
+                n ^= n << 17;
+                let c = char::from_u32(n as u32 % 0x3000).unwrap_or('/');
+                match n >> 60 {
+                    0..=3 => vec![(n >> 40) as u8],
+                    _ => c.to_string().into_bytes(),
+                }
+            })
+            .collect();
+        let mut kept = String::new();
+        clean(&raw, |c| kept.push(c));
+        assert!(is_clean(&kept, raw.len()), "{raw:?}");
+    }
+}

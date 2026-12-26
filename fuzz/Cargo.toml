@@ -1,5 +1,5 @@
 # cargo-fuzz's own workspace: nothing here is built with Sift or ships with it.
-# Run: cargo +nightly fuzz run info (or normaliser)
+# Run: cargo +nightly fuzz run info (or normaliser, or pipe)
 [package]
 name = "sift-fuzz"
 version = "0.0.0"
@@ -27,6 +27,13 @@ bench = false
 [[bin]]
 name = "normaliser"
 path = "fuzz_targets/normaliser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipe"
+path = "fuzz_targets/pipe.rs"
 test = false
 doc = false
 bench = false

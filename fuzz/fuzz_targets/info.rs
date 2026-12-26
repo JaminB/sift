@@ -1,10 +1,14 @@
-//! An info dict to a record: no panic, and no string in the record that the filter was not shown, whole paths included.
+//! An info dict to a record: no panic, no string in the record that the filter was not shown, whole paths included, and
+//! the same record at the other end of the pipe.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
-use sift_core::info::{Filter, Place, Unfiltered};
+use sift_core::{
+    info::{Filter, Place, Unfiltered},
+    pipe::{ToKeeper, frame::Decoder},
+};
 use sift_wire::{
     id::InfoHash,
     peer::{Fetch, PIECE, PeerId, Step, Verified},
@@ -90,4 +94,9 @@ fuzz_target!(|data: &[u8]| {
     for s in kept {
         assert!(seen.all.contains(s.as_bytes()));
     }
+    // The keeper takes it, and has the same. A dict of 1 MiB cannot give one that is too long
+    let sent = ToKeeper::Record(record);
+    let mut pipe = Decoder::<ToKeeper>::default();
+    pipe.feed(sent.frame().unwrap().bytes());
+    assert!(pipe.next().unwrap() == Some(sent));
 });

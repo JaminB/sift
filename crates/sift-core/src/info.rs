@@ -40,10 +40,15 @@ pub const MAX_VALUES: usize = 1 << 21;
 
 /// The smallest piece length of BEP 52. Every other one is a power of two above it.
 const BLOCK: u64 = 16_384;
+
+pub(crate) fn v2_piece_length(n: u64) -> bool {
+    n >= BLOCK && n.is_power_of_two()
+}
 /// How older programs name the files they fill gaps with (BEP 47 marks them with `attr` instead).
 const PADDING: &[u8] = b"_____padding_file_";
 
-/// Why an info dict gives no record. None of them says what was in it. The caller marks [`both_hashes`].
+/// Why an info dict gives no record. None of them says what was in it. The caller marks it with
+/// [`Mark::both`](crate::mark::Mark::both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// Found under SHA-1 but only v2, or the other way round. No program would look for it there.
@@ -126,7 +131,8 @@ pub enum Place {
     Other,
 }
 
-/// The content filter said no. That is all there is to know about it. The caller marks [`both_hashes`].
+/// The content filter said no. That is all there is to know about it. The caller marks it with
+/// [`Mark::both`](crate::mark::Mark::both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused;
 
@@ -326,9 +332,8 @@ fn is_padding_name<'a>(mut up: impl Iterator<Item = &'a [u8]>) -> bool {
     known && up.next().is_none()
 }
 
-/// Both hashes that these bytes can be found under, whatever is in them. **Whoever refuses a torrent marks both**
-/// (SPEC 4.4): a hybrid has both, and a dict that could not be read does not say what it is.
-pub fn both_hashes(dict: &Verified) -> [InfoHash; 2] {
+/// Both hashes that these bytes can be found under, whatever is in them. For [`Mark::both`](crate::mark::Mark::both).
+pub(crate) fn both_hashes(dict: &Verified) -> [InfoHash; 2] {
     let long = V2Hash(Sha256::digest(dict.bytes()).into());
     [InfoHash(Sha1::digest(dict.bytes()).into()), long.short()]
 }
@@ -543,8 +548,7 @@ impl<'a> Parts<'a> {
             return Err(Refusal::Malformed);
         }
         let piece_length = size(piece_length)?;
-        if piece_length == 0 || is_v2 && !(piece_length >= BLOCK && piece_length.is_power_of_two())
-        {
+        if piece_length == 0 || is_v2 && !v2_piece_length(piece_length) {
             return Err(Refusal::Sizes);
         }
 

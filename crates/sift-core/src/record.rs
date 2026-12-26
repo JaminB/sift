@@ -4,9 +4,14 @@
 
 use crate::{
     guess::{self, Content, Guesses},
-    text::Oddities,
+    info::{
+        MAX_COMPONENT, MAX_DEPTH, MAX_DICT, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
+        v2_piece_length,
+    },
+    pipe::frame::{Reader, TooLong, Writer},
+    text::{GROWTH, Oddities, is_clean},
 };
-use sift_wire::id::InfoHash;
+use sift_wire::{id::InfoHash, wiped::Wiped};
 use std::{cmp::Reverse, collections::HashMap, fmt};
 
 /// Kinds of file kept in [`Derived::extensions`], the most frequent first.
@@ -38,6 +43,317 @@ pub struct Record {
     pub dict_size: u32,
     pub oddities: Oddities,
     pub derived: Derived,
+}
+
+/// A length, attributes and the length of a path.
+const FILE_BYTES: usize = 8 + 1 + 4;
+/// Everything of a record that is not in its files, at most, and more than that.
+const HEAD_BYTES: usize =
+    256 + GROWTH * (MAX_NAME + 3 * MAX_EXTRA) + MAX_OTHER_KEYS * (4 + GROWTH * MAX_EXTRA);
+/// The longest path written out.
+const MAX_PATH: usize = MAX_DEPTH * (GROWTH * MAX_COMPONENT + 1);
+
+/// The longest a record can be on the pipe that comes from an info dict of `max` bytes: as much text in paths as the dict
+/// may have bytes, all of it grown.
+pub(crate) const fn longest(max: usize) -> usize {
+    HEAD_BYTES + MAX_FILES * FILE_BYTES + GROWTH * max
+}
+
+impl Record {
+    /// For the pipe. What is derived is not written: the keeper works it out itself.
+    ///
+    /// One that does not fit is refused before any of it is written.
+    pub(crate) fn write(&self, w: &mut Writer, max: usize) -> Result<(), TooLong> {
+        // Taken apart, so that a new field has to be thought of here, and in `read` and `wipe`. If it can hold anything
+        // from the network, the filter reads it first (SPEC 4.1)
+        let Self {
+            hashes,
+            name,
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities: Oddities { direction, control },
+            derived: _,
+        } = self;
+        let paths: usize = files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
+        if paths > max || files.len() > MAX_FILES || other_keys.len() > MAX_OTHER_KEYS {
+            return Err(TooLong);
+        }
+        w.reserve(HEAD_BYTES + paths);
+        match hashes {
+            Hashes::V1(v1) => {
+                w.u8(1);
+                w.raw(&v1.0);
+            }
+            Hashes::V2(v2) => {
+                w.u8(2);
+                w.raw(&v2.0);
+            }
+            Hashes::Hybrid(v1, v2) => {
+                w.u8(3);
+                w.raw(&v1.0);
+                w.raw(&v2.0);
+            }
+        }
+        let others = [source, publisher, publisher_url];
+        let [a, b, c] = others.map(Option::is_some);
+        w.u8(bits([*single, *private, *direction, *control, a, b, c]));
+        w.u32(*padding);
+        w.u64(*piece_length);
+        w.u64(*piece_count);
+        w.u32(*similar);
+        w.u32(*collections);
+        w.u32(*dict_size);
+        w.bytes(name.as_bytes(), GROWTH * MAX_NAME)?;
+        for text in others.into_iter().flatten() {
+            w.bytes(text.as_bytes(), GROWTH * MAX_EXTRA)?;
+        }
+        w.u8(other_keys.len() as u8);
+        for key in other_keys {
+            w.bytes(key.as_bytes(), GROWTH * MAX_EXTRA)?;
+        }
+        w.u32(files.len() as u32);
+        for File {
+            path,
+            length,
+            attributes,
+        } in files
+        {
+            let Attributes {
+                executable,
+                hidden,
+                symlink,
+                padding,
+            } = *attributes;
+            w.u64(*length);
+            w.u8(bits([executable, hidden, symlink, padding]));
+            w.bytes(path.as_bytes(), MAX_PATH)?;
+        }
+        Ok(())
+    }
+
+    /// What the other process wrote, which may have been taken over: `None` for whatever [`crate::info`] could not have
+    /// made, as far as the record itself tells. What it cannot tell is whether the filter has read it, and whether the
+    /// numbers and marks are those of that torrent.
+    pub(crate) fn read(r: &mut Reader) -> Option<Self> {
+        let hashes = match r.u8()? {
+            1 => Hashes::V1(InfoHash(r.array()?)),
+            2 => Hashes::V2(V2Hash(r.array()?)),
+            3 => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
+            _ => return None,
+        };
+        let [single, private, direction, control, a, b, c] = flags(r.u8()?)?;
+        let padding = r.u32()?;
+        let piece_length = r.u64()?;
+        let piece_count = r.u64()?;
+        let (similar, collections, dict_size) = (r.u32()?, r.u32()?, r.u32()?);
+        let name = cleaned(r, MAX_NAME)?;
+        let mut other = |there| match there {
+            true => cleaned(r, MAX_EXTRA).map(Some),
+            false => Some(None),
+        };
+        let (source, publisher, publisher_url) = (other(a)?, other(b)?, other(c)?);
+        let count = usize::from(r.u8()?);
+        if count > MAX_OTHER_KEYS {
+            return None;
+        }
+        let other_keys = (0..count)
+            .map(|_| cleaned(r, MAX_EXTRA))
+            .collect::<Option<_>>()?;
+        let count = how_many_files(r)?;
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            files.push(File::read(r)?);
+        }
+        let numbers = Numbers {
+            hashes,
+            padding,
+            piece_length,
+            piece_count,
+            dict_size,
+        };
+        let related = similar.max(collections) <= dict_size;
+        // The one file of such a torrent has its name
+        let alone = files.len() == 1 && files[0].path == name;
+        if !numbers.fit(&files) || !related || single && !alone {
+            return None;
+        }
+        let derived = describe(&name, &files);
+        Some(Record {
+            hashes,
+            name,
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities: Oddities { direction, control },
+            derived,
+        })
+    }
+
+    /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
+    /// about, out of reach.
+    pub fn wipe(self) {
+        for text in self.texts() {
+            drop(Wiped::from(text.into_bytes()));
+        }
+    }
+
+    fn texts(self) -> impl Iterator<Item = String> {
+        let Self {
+            hashes: _,
+            name,
+            single: _,
+            files,
+            padding: _,
+            piece_length: _,
+            piece_count: _,
+            private: _,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar: _,
+            collections: _,
+            dict_size: _,
+            oddities: _,
+            derived:
+                Derived {
+                    total: _,
+                    largest: _,
+                    depth: _,
+                    extensions,
+                    guesses:
+                        Guesses {
+                            kind: _,
+                            title,
+                            year: _,
+                            season: _,
+                            episode: _,
+                            last_episode: _,
+                            resolution: _,
+                            codec: _,
+                            group,
+                            languages: _,
+                        },
+                },
+        } = self;
+        let single = [source, publisher, publisher_url, title, group];
+        std::iter::once(name)
+            .chain(single.into_iter().flatten())
+            .chain(other_keys)
+            .chain(files.into_iter().map(|f| f.path))
+            .chain(extensions.into_iter().map(|e| e.name))
+    }
+}
+
+impl File {
+    fn read(r: &mut Reader) -> Option<Self> {
+        let length = r.u64()?;
+        let [executable, hidden, symlink, padding] = flags(r.u8()?)?;
+        let path = r.text(MAX_PATH)?;
+        let good = path.split('/').count() <= MAX_DEPTH
+            && path.split('/').all(|part| is_clean(part, MAX_COMPONENT));
+        good.then(|| Self {
+            path: path.to_owned(),
+            length,
+            attributes: Attributes {
+                executable,
+                hidden,
+                symlink,
+                padding,
+            },
+        })
+    }
+}
+
+/// The numbers of a record that hold each other in place.
+struct Numbers {
+    hashes: Hashes,
+    padding: u32,
+    piece_length: u64,
+    piece_count: u64,
+    dict_size: u32,
+}
+
+impl Numbers {
+    /// Whether a torrent of these files can have them. After this the sum of all lengths is one that an `i64` holds.
+    fn fit(&self, files: &[File]) -> bool {
+        let total = files.iter().try_fold(0_i64, |sum, f| {
+            sum.checked_add(i64::try_from(f.length).ok()?)
+        });
+        let (Some(total), Ok(1..)) = (total, i64::try_from(self.piece_length)) else {
+            return false;
+        };
+        if self.dict_size as usize > MAX_DICT {
+            return false;
+        }
+        let v2 = !matches!(self.hashes, Hashes::V1(_));
+        if v2 && !v2_piece_length(self.piece_length) {
+            return false;
+        }
+        if let Hashes::V2(_) = self.hashes {
+            // Each file starts a piece of its own
+            let count: u64 = files
+                .iter()
+                .map(|f| f.length.div_ceil(self.piece_length))
+                .sum();
+            return self.padding == 0 && self.piece_count == count;
+        }
+        // Each file may have padding behind it, of one byte to one less than a piece
+        let (total, padding) = (total as u128, u128::from(self.padding));
+        let piece = u128::from(self.piece_length);
+        let least = (total + padding).div_ceil(piece);
+        let most = (total + padding * (piece - 1)).div_ceil(piece);
+        padding <= files.len() as u128
+            && (least..=most).contains(&self.piece_count.into())
+            // 20 bytes each in the dict
+            && self.piece_count <= u64::from(self.dict_size) / 20
+    }
+}
+
+/// Never more than there is room for in what is left, so that no memory is taken for files that are not there.
+fn how_many_files(r: &mut Reader) -> Option<usize> {
+    let count = r.u32()? as usize;
+    ((1..=MAX_FILES).contains(&count) && count <= r.left() / FILE_BYTES).then_some(count)
+}
+
+/// The text of a record: clean as [`crate::text`] leaves it, and made of at most `max` bytes.
+fn cleaned(r: &mut Reader, max: usize) -> Option<String> {
+    let text = r.text(GROWTH * max)?;
+    is_clean(text, max).then(|| text.to_owned())
+}
+
+/// The first is the lowest bit.
+fn bits<const N: usize>(of: [bool; N]) -> u8 {
+    const { assert!(N <= 8) };
+    of.iter()
+        .rev()
+        .fold(0, |all, bit| all << 1 | u8::from(*bit))
+}
+
+fn flags<const N: usize>(byte: u8) -> Option<[bool; N]> {
+    let of = std::array::from_fn(|n| byte >> n & 1 == 1);
+    (bits(of) == byte).then_some(of)
 }
 
 /// The SHA-256 of an info dict (BEP 52).
@@ -196,4 +512,4 @@ pub(crate) fn describe(name: &str, files: &[File]) -> Derived {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

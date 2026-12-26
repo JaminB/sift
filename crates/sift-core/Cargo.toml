@@ -18,5 +18,9 @@ unicode-bidi = { version = "0.3.18", default-features = false, features = ["hard
 [dev-dependencies]
 sift-wire = { path = "../sift-wire", features = ["testkit"] }
 
+# For tests of other crates only: an invented record, which nothing else may make
+[features]
+testkit = []
+
 [lints]
 workspace = true

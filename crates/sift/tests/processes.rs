@@ -113,6 +113,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     #[cfg(target_os = "linux")]
     ("a_crawler_whose_keeper_is_gone_does_not_begin", too_late),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    ("a_call_for_32_bits_ends_the_crawler", old_way),
     #[cfg(target_os = "linux")]
     ("after_the_last_socket_there_is_no_other", last_socket),
     #[cfg(target_os = "linux")]
@@ -204,6 +206,8 @@ fn play(role: &str) {
         "without" => testkit::without(&address.split('+').collect::<Vec<_>>()).unwrap(),
         #[cfg(target_os = "linux")]
         "dumps" => testkit::let_dumps_be_made(),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "old-way" if address == "free" => return println!("{}", testkit::old_way()),
         #[cfg(target_os = "linux")]
         "hostile-old" => testkit::without(&["landlock"]).unwrap(),
         _ => {}
@@ -215,6 +219,11 @@ fn play(role: &str) {
         "dumps" => {
             held.unwrap();
             process::abort();
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "old-way" => {
+            held.unwrap();
+            testkit::old_way();
         }
         "clings" => {
             let _alive = connect(address);
@@ -467,7 +476,13 @@ fn assert_refused<T>(result: io::Result<T>) {
 fn stay_offline() {
     let (listener, address) = listener();
     println!("{address}");
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let own = udp.local_addr().unwrap();
+    udp.send_to(b"x", own).unwrap();
     sandbox::no_connections().unwrap();
+    // What is open cannot be pointed at anybody either
+    assert_refused(udp.send_to(b"x", own));
+    assert_refused(udp.connect(own));
     assert_refused(TcpListener::bind("127.0.0.1:0"));
     assert_refused(TcpStream::connect(&address));
     assert_refused(std::net::UdpSocket::bind("127.0.0.1:0"));
@@ -871,7 +886,11 @@ fn not_run() {
 // The sandbox
 
 /// A folder with a file, and what the hostile roles are told of it. Removed when dropped.
-struct Prey(PathBuf);
+struct Prey {
+    folder: PathBuf,
+    #[cfg(windows)]
+    _pipe: std::os::windows::io::OwnedHandle,
+}
 
 impl Prey {
     fn new(name: &str) -> Self {
@@ -879,16 +898,20 @@ impl Prey {
         let dir = env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("secret"), INVENTED).unwrap();
-        Self(dir)
+        Self {
+            folder: dir,
+            #[cfg(windows)]
+            _pipe: testkit::pipe(),
+        }
     }
 
     fn role(&self, name: &str) -> String {
-        format!("{name}@{}|{}", self.0.display(), process::id())
+        format!("{name}@{}|{}", self.folder.display(), process::id())
     }
 
     #[cfg(any(target_os = "linux", windows))]
     fn left(&self) -> Vec<(String, String)> {
-        let files = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap());
+        let files = std::fs::read_dir(&self.folder).unwrap().map(|e| e.unwrap());
         let text = |e: &std::fs::DirEntry| std::fs::read_to_string(e.path()).unwrap();
         files
             .map(|e| (e.file_name().into_string().unwrap(), text(&e)))
@@ -898,7 +921,7 @@ impl Prey {
 
 impl Drop for Prey {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.folder);
     }
 }
 
@@ -1018,6 +1041,25 @@ fn too_late() {
         .output()
         .unwrap();
     assert_eq!(out.stdout, frame(ToKeeper::NoSandbox).bytes());
+}
+
+/// The filter goes by the numbers of the calls, so a call with the numbers of another system must not get to them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn old_way() {
+    use std::os::unix::process::ExitStatusExt;
+    let run = |role: &str| {
+        let mut child = Command::new(myself());
+        let child = child.arg(format!("{ROLE}{role}")).stdout(Stdio::piped());
+        let child = child.spawn().unwrap();
+        (child.id(), child.wait_with_output().unwrap())
+    };
+    let (id, free) = run("old-way@free");
+    if free.stdout != format!("{id}\n").as_bytes() {
+        println!("  this kernel does not know the calls of 32 bits");
+        return;
+    }
+    // SIGSYS
+    assert_eq!(run("old-way").1.status.signal(), Some(31));
 }
 
 #[cfg(target_os = "linux")]

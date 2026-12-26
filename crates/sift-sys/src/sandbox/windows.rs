@@ -402,7 +402,8 @@ impl Token {
                 std::slice::from_raw_parts(first, (*groups).GroupCount as usize),
             )
         };
-        let mut wide = [Sid::known(WinWorldSid)?, Sid::known(WinBuiltinUsersSid)?];
+        let mut everyone = Sid::known(WinWorldSid)?;
+        let mut users = Sid::known(WinBuiltinUsersSid)?;
         let is =
             |group: &SID_AND_ATTRIBUTES, flag: i32| group.Attributes & flag as u32 == flag as u32;
         let entry = |sid| SID_AND_ATTRIBUTES {
@@ -414,17 +415,16 @@ impl Token {
         let mut only_denied = vec![entry(user)];
         for group in groups {
             // SAFETY: valid SIDs.
-            let keep = wide
-                .iter_mut()
-                .any(|w| unsafe { EqualSid(w.get(), group.Sid) } != 0);
+            let keep = [everyone.get(), users.get()]
+                .iter()
+                .any(|wide| unsafe { EqualSid(*wide, group.Sid) } != 0);
             if !keep && !is(group, SE_GROUP_INTEGRITY) {
                 only_denied.push(entry(group.Sid));
             }
         }
-        // And one of these must be let in too
+        // And one of these must be let in too. Not "everyone": the pipes of other programs are open to that by default
         let mut restricted = Sid::known(WinRestrictedCodeSid)?;
-        let mut also: Vec<_> = wide.iter_mut().map(|w| entry(w.get())).collect();
-        also.push(entry(restricted.get()));
+        let also = [entry(users.get()), entry(restricted.get())];
 
         let mut token = ptr::null_mut();
         // SAFETY: an open token; the two lists have the given lengths and valid SIDs.

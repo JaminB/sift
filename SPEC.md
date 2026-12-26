@@ -176,18 +176,24 @@ the network. None of it needs administrator rights, and none of it changes anyth
 * **`wireguard` mode, Linux:** once its one socket is open the crawler also gives up `socket`, `connect`, `bind` and any
   send that names an address, so that socket is the only way out. Tested, and to be called by whoever opens the tunnel in
   the crawler.
-* **The keeper, Linux:** when the crawler has started it gives up `socket`, `connect` and `io_uring`; a listener it holds
-  goes on accepting. On the other systems the keeper is not held.
+* **The keeper, Linux:** when the crawler has started, the keeper gives up `socket`, `connect`, `bind`, `sendmsg`,
+  `sendmmsg`, `sendto` with an address, and `io_uring`. A listener it holds goes on accepting. So the order is fixed:
+  every socket of the keeper is bound and listening before the crawler starts. On the other systems the keeper is not
+  held, but the same order goes for them, and the split forbids it to connect there too: whatever Sift fetches,
+  rules and updates included (6.7), goes through the crawler's way out.
 * **A part that is missing.** Without Landlock (an old kernel, a container that refuses it) Sift starts and says so on
   the terminal and in the log: the filter refuses the same calls. Every other part is needed: when the system refuses one,
   or on Windows does not confirm the ones it can be asked about, there is no crawler and Sift ends with a word. A warning
   would be read once and left at that.
-* **What the filter does not know fails** with `EPERM` and does not end the process, so that a missing call is found.
+* **What the filter does not know fails** with `EPERM` and does not end the process, so that a missing call is found. The
+  one exception is a call made the way programs for 32 bits make it: that ends the process.
   Memory use, processor time and holes in the kernel itself are not held.
 * **Not held on Windows:** reading what every account may read, which is much of `C:\Windows` and often whole drives beside
   `C:`; reading and writing on a volume without permissions (FAT, exFAT), by reasoning and not tried; listening, and
-  connecting to this machine. An AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test
-  could show that its sockets work without a packet leaving the machine.
+  connecting to this machine; making named pipes and listing them. It cannot open another program's pipe that has the
+  access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
+  AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
+  work without a packet leaving the machine.
 * **A keeper that something halts** without its notice (`SIGSTOP`, a debugger) keeps its pipe open, and the crawler goes on.
 * There is no limit on the number of processes on Linux (`RLIMIT_NPROC`): it counts all that the account runs. The filter
   lets a thread be made and never a process.

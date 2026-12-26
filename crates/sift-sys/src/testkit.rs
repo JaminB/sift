@@ -73,6 +73,8 @@ pub const HERE: &[Try] = system::TRIES;
 /// Lets every program that is started from now on have this file too, as a careless one leaves it.
 pub use system::hand_on;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux::old_way;
 #[cfg(target_os = "linux")]
 pub use linux::{let_dumps_be_made, ring, without};
 
@@ -130,7 +132,22 @@ mod system {
         }),
         sure("listen", |_| TcpListener::bind("127.0.0.1:0").is_ok()),
         sure("send to everyone on the network", |_| {
-            UdpSocket::bind("127.0.0.1:0").is_ok_and(|s| s.set_broadcast(true).is_ok())
+            // SO_BROADCAST: a socket needs it for that
+            let option = if cfg!(target_os = "linux") { 6 } else { 0x20 };
+            let on = 1 as libc::c_int;
+            UdpSocket::bind("127.0.0.1:0").is_ok_and(|socket| {
+                // SAFETY: an open socket, and a valid place of the given size.
+                let result = unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&raw const on).cast(),
+                        size_of_val(&on) as libc::socklen_t,
+                    )
+                };
+                result == 0
+            })
         }),
         maybe("use IPv6", |_| UdpSocket::bind("[::1]:0").is_ok()),
         #[cfg(target_os = "linux")]
@@ -163,6 +180,17 @@ mod linux {
         let mut room = [0u32; 30];
         // SAFETY: a place of the size that the call writes.
         opened(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, room.as_mut_ptr()) })
+    }
+
+    /// Asks for the process id as programs for 32 bits do, where every call has another number.
+    #[cfg(target_arch = "x86_64")]
+    pub fn old_way() -> u32 {
+        let mut call = 20u64;
+        // SAFETY: this call takes no arguments and touches no memory; the registers it may change are named.
+        unsafe {
+            std::arch::asm!("int 0x80", inout("rax") call, out("r8") _, out("r9") _, out("r10") _, out("r11") _);
+        }
+        call as u32
     }
 
     /// As if the kernel did not know these.
@@ -200,11 +228,13 @@ mod system {
         os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
     };
     use windows_sys::Win32::{
-        Foundation::{HANDLE_FLAG_INHERIT, HWND, SetHandleInformation},
+        Foundation::{HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, SetHandleInformation},
+        Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
             Console::{AllocConsole, AttachConsole, FreeConsole},
             LibraryLoader::{GetProcAddress, LoadLibraryA},
             Memory::{MEM_COMMIT, MEM_RELEASE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree},
+            Pipes::CreateNamedPipeW,
             Registry::{HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW},
             Threading::{OpenProcess, PROCESS_DUP_HANDLE, PROCESS_TERMINATE, PROCESS_VM_READ},
         },
@@ -225,6 +255,34 @@ mod system {
             let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
             !page.is_null() && VirtualFree(page, 0, MEM_RELEASE) != 0
         }
+    }
+
+    fn pipe_of(process: u32) -> String {
+        format!(r"\\.\pipe\sift-try-{process}")
+    }
+
+    /// Such as many programs have, open to whom Windows opens it by itself. For a try.
+    pub fn pipe() -> OwnedHandle {
+        let name: Vec<u16> = pipe_of(std::process::id())
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: a text that ends with a zero, and null for the usual access.
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                0,
+                1,
+                9,
+                9,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE);
+        // SAFETY: the call succeeded, so this is an open handle that nobody else closes.
+        unsafe { OwnedHandle::from_raw_handle(pipe) }
     }
 
     pub fn terminal(g: &Ground) -> bool {
@@ -270,6 +328,9 @@ mod system {
                     && RegCloseKey(key) == 0
             }
         }),
+        sure("open the pipe of another program", |g| {
+            File::open(pipe_of(g.keeper)).is_ok()
+        }),
         // Another program may have it open
         maybe("read the clipboard", |_| {
             // Found only now: a program that names this library in its head could not even start in the sandbox
@@ -295,4 +356,4 @@ mod system {
     }
 }
 #[cfg(windows)]
-pub use system::console;
+pub use system::{console, pipe};

@@ -121,7 +121,8 @@ pub fn no_more_sockets() -> io::Result<()> {
 /// The keeper gives up opening sockets, in all of its threads. One that listens already still accepts. Only Linux can;
 /// elsewhere this does nothing.
 ///
-/// Every process started later inherits this: the crawler must run before.
+/// Every process started later inherits this: the crawler must run before. And every socket the keeper needs must be bound
+/// and listening before that.
 pub fn no_connections() -> io::Result<()> {
     system::no_connections()
 }

@@ -14,6 +14,7 @@ testkit = [
   "windows-sys/Win32_System_Console",
   "windows-sys/Win32_System_LibraryLoader",
   "windows-sys/Win32_System_Memory",
+  "windows-sys/Win32_System_Pipes",
   "windows-sys/Win32_System_Registry",
 ]
 

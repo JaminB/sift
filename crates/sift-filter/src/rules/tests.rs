@@ -303,6 +303,7 @@ fn a_set_that_contradicts_itself_is_refused() {
     let cases: Vec<(&str, usize, Vec<u8>)> = vec![
         ("no longest text", 60, vec![0]),
         ("a text too long", 60, vec![MAX_TEXT as u8 + 1]),
+        ("sequences in two bytes", 60, vec![2]),
         ("sequences of one", 61, vec![3]),
         ("windows of one byte", 62, vec![1]),
         ("windows of two in the run", 62 + 24, vec![2]),
@@ -318,6 +319,11 @@ fn a_set_that_contradicts_itself_is_refused() {
         ("a class too high", after, vec![64]),
         ("a class nobody pairs", after, vec![9]),
         ("windows out of order", windows, swap(windows, 8)),
+        (
+            "a window twice",
+            windows,
+            file[windows + 8..windows + 16].to_vec(),
+        ),
         ("chains out of order", chains, swap(chains, CHAIN)),
         (
             "a window there is not",
@@ -387,6 +393,26 @@ fn a_chain_of_nothing_is_no_rule() {
     body[HEAD - 6] = 1;
     body.extend([0xff; 16]);
     body.extend([0, 0]);
+    assert_eq!(refusal(&sealed(body)), Unusable::Invalid);
+}
+
+#[test]
+fn pairs_are_of_two_classes_and_there_once() {
+    let mut draft = Draft::new([3; 32], 1, NOW);
+    draft.whole("quokkel", Then::Class(62), false).unwrap();
+    draft.whole("tazzig", Then::Class(MAX_CLASS), true).unwrap();
+    draft.pair(MAX_CLASS, 62).unwrap();
+    let mut body = draft.finish().unwrap();
+    body.truncate(body.len() - DIGEST);
+    let rules = RuleSet::load(&sealed(body.clone()), NOW).expect("the highest class is one");
+    assert_eq!(rules.partners(MAX_CLASS), 1 << 62);
+    // Two texts, then what follows from each, then the pair
+    let end = body.len();
+    let mut twice = body.clone();
+    twice[HEAD - 2] = 2;
+    twice.extend([62, 63]);
+    assert_eq!(refusal(&sealed(twice)), Unusable::Invalid);
+    body[end - 4..].copy_from_slice(&[62, 62, 62, 62]);
     assert_eq!(refusal(&sealed(body)), Unusable::Invalid);
 }
 

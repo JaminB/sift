@@ -3,6 +3,9 @@
 all-features = true
 
 [licenses]
+# Development dependencies too
+include-dev = true
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "MIT-0",
@@ -31,5 +34,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 
 [advisories]
-unmaintained = "workspace"
+# Deep in the tree too. An `ignore` entry here needs its reason and what would end it.
+unmaintained = "all"
+unsound = "all"
 yanked = "deny"

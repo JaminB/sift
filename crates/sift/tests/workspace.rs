@@ -157,11 +157,32 @@ fn pure_crates_touch_nothing_outside() {
     for name in PURE {
         let mut files = Vec::new();
         sources(&all[name].join("src"), &mut files);
+        files.retain(|f| !f.ends_with("tests.rs"));
         assert!(!files.is_empty());
         for f in files {
             assert_eq!(outside(&read(&f)), None, "{}", f.display());
         }
     }
+}
+
+/// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
+/// let a PR pass the gate by adding test lines instead of covering anything.
+#[test]
+fn unit_tests_live_in_files_of_their_own() {
+    for (name, dir) in crates() {
+        let mut files = Vec::new();
+        sources(&dir.join("src"), &mut files);
+        for f in files.iter().filter(|f| !f.ends_with("tests.rs")) {
+            assert!(!inline_tests(&read(f)), "{name}: {}", f.display());
+        }
+    }
+}
+
+fn inline_tests(source: &str) -> bool {
+    source
+        .lines()
+        .map(str::trim)
+        .any(|l| l == "#[test]" || (l.starts_with("mod tests") && l.ends_with('{')))
 }
 
 #[test]
@@ -191,6 +212,9 @@ fn the_scans_see_what_they_look_for() {
     let names = |from| needs(lock, from).into_iter().collect::<Vec<_>>();
     assert_eq!(names("a"), ["b", "tokio"]);
     assert!(names("c").is_empty());
+
+    assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
+    assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));

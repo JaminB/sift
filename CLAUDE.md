@@ -98,6 +98,9 @@ What was run, where, and what never was. Do not paper over them.
 * After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
+* What the filter is shown of text that is turned around (4.1) leaves out Hebrew or Arabic written backwards under a
+  left-to-right override (U+202D), and screens whose line runs from right to left. No client was
+  ever run to see what it shows.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

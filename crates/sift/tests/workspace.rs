@@ -70,6 +70,36 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The same without unit tests. Being called `tests.rs` is not enough: only a module that the program is built without
+/// may do what the scans look for.
+fn shipped_sources(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    sources(dir, &mut files);
+    files.retain(|f| !(f.ends_with("tests.rs") && is_only_for_tests(f)));
+    files
+}
+
+fn is_only_for_tests(tests: &Path) -> bool {
+    let dir = tests.parent().unwrap();
+    let above = [
+        dir.with_extension("rs"),
+        dir.join("mod.rs"),
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+    ];
+    let mut above = above.iter().filter(|f| f.is_file()).peekable();
+    above.peek().is_some() && above.all(|f| only_tests_use_tests(&read(f)))
+}
+
+/// Whether each `mod tests;` stands right behind `#[cfg(test)]`, and there is one.
+fn only_tests_use_tests(source: &str) -> bool {
+    let lines: Vec<_> = source.lines().map(str::trim).collect();
+    let mut found = (0..lines.len())
+        .filter(|n| lines[*n].ends_with("mod tests;") && !lines[*n].starts_with("//"))
+        .peekable();
+    found.peek().is_some() && found.all(|n| n > 0 && lines[n - 1] == "#[cfg(test)]")
+}
+
 /// Whether `text` holds `line` directly under the table `table`.
 fn has(text: &str, table: &str, line: &str) -> bool {
     let mut inside = false;
@@ -213,9 +243,7 @@ fn pure_crates_need_nothing_impure() {
 fn pure_crates_touch_nothing_outside() {
     let all = crates();
     for name in PURE {
-        let mut files = Vec::new();
-        sources(&all[name].join("src"), &mut files);
-        files.retain(|f| !f.ends_with("tests.rs"));
+        let files = shipped_sources(&all[name].join("src"));
         assert!(!files.is_empty());
         for f in files {
             assert_eq!(outside(&read(&f)), None, "{}", f.display());
@@ -392,9 +420,7 @@ fn random_selects(source: &str) -> usize {
 /// A second way to make a `Contact` would be a way around the address filter.
 #[test]
 fn a_contact_is_made_only_by_the_filter() {
-    let mut files = Vec::new();
-    sources(&crates()["sift-wire"].join("src"), &mut files);
-    files.retain(|f| !f.ends_with("tests.rs"));
+    let files = shipped_sources(&crates()["sift-wire"].join("src"));
     let makers: Vec<_> = files.iter().map(|f| contact_makers(&read(f))).collect();
     assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
 }
@@ -424,6 +450,119 @@ fn contact_makers(source: &str) -> Vec<String> {
     out
 }
 
+/// The only code that writes a `Cleared` or a `Record`, by file. A `Record` has public fields, since others read them, so
+/// nothing but this list keeps one from being made without the filter.
+///
+/// That only a cleared torrent becomes a record holds in the crawler. The keeper makes one again from the bytes of a
+/// crawler that may have been taken over, so there it can only be held to what a record may look like. Whether the filter
+/// read it the keeper finds out when it filters what it reads from the store (SPEC 3, 4.6).
+const MAKERS: [(&str, &str); 6] = [
+    ("sift-core/src/info.rs", "true => Ok(Cleared {"),
+    ("sift-core/src/info.rs", "Record {"),
+    // `write` takes one apart
+    ("sift-core/src/record.rs", "let Self {"),
+    // `read`: the keeper's end of the pipe
+    ("sift-core/src/record.rs", "Some(Record {"),
+    // `wipe` takes one apart
+    ("sift-core/src/record.rs", "let Self {"),
+    // Behind a feature that only tests may ask for
+    ("sift-core/src/testkit.rs", "Record {"),
+];
+
+/// A filter that lets everything pass would be the off switch that must not exist (SPEC 4.1), and a second way to make a
+/// `Cleared` or a `Record` a way around the filter.
+#[test]
+fn only_the_filter_clears_a_torrent() {
+    let mut made = Vec::new();
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir) {
+            if f.ends_with("tests/workspace.rs") {
+                continue;
+            }
+            let source = read(&f);
+            assert!(
+                name == "sift-filter" || !is_a_filter(&source),
+                "{}",
+                f.display()
+            );
+            let file = f.strip_prefix(root().join("crates")).unwrap();
+            let file = file.to_str().unwrap().replace('\\', "/");
+            made.extend(makers(&source).into_iter().map(|l| (file.clone(), l)));
+        }
+    }
+    // Each system lists a directory in an order of its own. The lines of one file stay as they are
+    made.sort_by(|a, b| a.0.cmp(&b.0));
+    let allowed = MAKERS.map(|(f, l)| (f.to_owned(), l.to_owned()));
+    assert_eq!(made, allowed);
+}
+
+/// Whether it implements a `Filter`, however the lines are broken, or gives the trait a name this would not find.
+fn is_a_filter(source: &str) -> bool {
+    let code = code(source);
+    let words: Vec<_> = code.split_whitespace().collect();
+    let is = |w: &str| w.rsplit([':', '{', ',', '(']).next() == Some("Filter");
+    words
+        .windows(2)
+        .any(|w| is(w[0]) && ["for", "as"].contains(&w[1]))
+}
+
+/// The lines that make a `Cleared` or a `Record`, name one of them anew, or promise to make one from something else.
+fn makers(source: &str) -> Vec<String> {
+    const TYPES: [&str; 2] = ["Cleared", "Record"];
+    let (mut out, mut inside, mut derive) = (Vec::new(), false, "");
+    for line in source.lines() {
+        let l = line.trim();
+        if l.starts_with("//") {
+            continue;
+        }
+        // At the margin, so this is over at the next one that starts there
+        if line.starts_with("impl") {
+            inside = TYPES.iter().any(|t| says(line, t, |_| true));
+        }
+        let made = |t: &&str| {
+            says(l, t, |after| {
+                after.starts_with(" {") || after.starts_with('{') || after.starts_with(" as ")
+            })
+        };
+        let heads = ["pub struct ", "impl", "fn ", "pub fn "];
+        let head = heads.iter().any(|h| l.starts_with(h));
+        let own = inside && made(&"Self") && !head;
+        let promised = ["Default", "From", "Deserialize"].iter().any(|p| {
+            l.starts_with("impl") && inside && l.contains(p) || {
+                let ours = TYPES
+                    .iter()
+                    .any(|t| l.starts_with(&format!("pub struct {t}")));
+                ours && derive.contains(p)
+            }
+        });
+        let renamed = l.contains("type ") && TYPES.iter().any(|t| l.contains(&format!("= {t}")));
+        if !head && TYPES.iter().any(&made) || own || promised || renamed {
+            out.push(l.to_owned());
+        }
+        if l.starts_with("#[derive") {
+            derive = l;
+        } else if !l.starts_with("#[") {
+            derive = "";
+        }
+    }
+    out
+}
+
+/// Whether the word stands there with something after it that fits.
+fn says(line: &str, word: &str, fits: impl Fn(&str) -> bool) -> bool {
+    line.match_indices(word).any(|(at, _)| {
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        let after = &line[at + word.len()..];
+        !line[..at].ends_with(part) && !after.starts_with(part) && fits(after)
+    })
+}
+
+/// Without the lines that are only a comment.
+fn code(source: &str) -> String {
+    let lines = source.lines().filter(|l| !l.trim().starts_with("//"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// The two places that write messages, each a list of all it can say: three queries to a node; both handshakes and the
 /// request for a piece to a peer.
 const ENCODERS: [(&str, &str); 2] = [
@@ -441,9 +580,8 @@ fn only_a_question_is_ever_written() {
     for (file, encoder) in ENCODERS {
         assert_eq!(outside_encode(&read(&src.join(file)), encoder), 0, "{file}");
     }
-    let mut files = Vec::new();
-    sources(&src, &mut files);
-    files.retain(|f| !f.ends_with("tests.rs") && !f.ends_with("encode.rs"));
+    let mut files = shipped_sources(&src);
+    files.retain(|f| !f.ends_with("encode.rs"));
     let writers: BTreeSet<_> = files
         .iter()
         .filter(|f| names_the_writer(&read(f)))
@@ -663,6 +801,54 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    for bad in [
+        "impl info::Filter for Nothing {",
+        "    impl<T> Filter for T {",
+        "impl\n    Filter\n    for Nothing {",
+        "use sift_core::info::Filter as Seam;",
+        "use sift_core::info::{Refused, Filter as Seam};",
+        "use sift_core::info::{Filter as Seam};",
+    ] {
+        assert!(is_a_filter(bad), "{bad}");
+    }
+    for good in [
+        "fn filter(self, f: &mut impl Filter) {",
+        "// Filter for text",
+        "impl EnvFilter for T {",
+    ] {
+        assert!(!is_a_filter(good), "{good}");
+    }
+    for bad in [
+        "Some(Cleared { parts, hashes })",
+        "impl<'a> Cleared<'a> {\n    fn f() {\n        Self { parts, hashes }",
+        "impl<'a> Cleared<'a> {\n    fn f() {\n        Some(Self{ parts, hashes })",
+        "let r = Record { name, ..r.clone() };",
+        "let r = record::Record{",
+        "use info::Cleared as Seam;",
+        "type Seam = Record;",
+        "impl Default for Record {",
+        "impl From<Row> for Record {",
+        "#[derive(Clone, Default)]\npub struct Record {",
+    ] {
+        assert_eq!(makers(bad).len(), 1, "{bad}");
+    }
+    for good in [
+        "pub struct Cleared {\nfn f() -> Cleared<'a>",
+        "#[derive(Default)]\nstruct Other;\n#[derive(Clone)]\npub struct Record {",
+        "impl Other {\n    fn f() {\n        Self { a }",
+        "pub fn record(&self) -> Record {",
+        "let r = DnsRecord { a };",
+        "// Record { a }",
+    ] {
+        assert!(makers(good).is_empty(), "{good}");
+    }
+    assert!(only_tests_use_tests("#[cfg(test)]\nmod tests;\n"));
+    assert!(!only_tests_use_tests("mod tests;\n"));
+    assert!(!only_tests_use_tests(
+        "#[cfg(test)]\nmod tests;\npub mod tests;\n"
+    ));
+    assert!(!only_tests_use_tests("fn main() {}\n"));
 
     let printing = |s| names(s, &PRINTS_OR_WRITES);
     assert_eq!(printing("eprintln!(\"{name}\")"), Some("eprintln"));

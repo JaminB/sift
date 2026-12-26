@@ -67,12 +67,14 @@ First set, all in the study:
 | **tide** | the network's estimated size over a day | the estimate's line | how densely ids are packed near lookup targets | nodes that never answer; it is an estimate with a range |
 | **strata** | each grain a torrent, one layer a day | video (audio white, the rest grey) | the local index | when a torrent was made; only when Sift met it |
 
-Second set, once there is real data to judge them by:
+Second set, once there is real data to judge them by. **unseen** is recommended first (SPEC 21, item 12):
 
 | Plate | What you would see | Drawn from |
 | --- | --- | --- |
 | **kinship** | torrents that share files drawn together into families of reposts and repacks | duplicate groups |
-| **echo** | how many different nodes held each hash | distinct sampling nodes |
+| **unseen** | hashes heard once, hashes heard again, and the estimated rest as empty outlines, with its range. No crawler is complete; this shows by how much | the panel (SPEC 8.5) |
+| **reach** | how close each node's id is to the hashes it holds. One pile is healthy; a second, far away, is nodes holding what the protocol would not give them | shared leading bits per answer |
+| **turning** | each block of the address space by the hour it is busiest, so the daily tide splits into overlapping days | answers per /12 block and hour |
 | **species** | the client software nodes run | the `v` tag in answers, when sent |
 | **half-life** | of the nodes heard an hour, a day and a week ago, the share that still answer | the interval table |
 | **heartbeat** | each question and answer as it happens | a sample of live events |
@@ -94,9 +96,9 @@ files, neighbours are merged and the caption says so. It is made from the file l
 | Pivot | Smaller pivots | What is on it |
 | --- | --- | --- |
 | **network** (home) | one per plate | the finding on the left, the plate on the right; on a phone the plate comes first |
-| **finds** | everything, video, audio, images, software | rows: name, facts, portrait, estimated seeders. Typing in the search box brings you here |
+| **finds** | everything, video, audio, images, software | rows: name, facts, portrait, estimated seeders, and "can run code" where it applies; copies folded into one row; a line counting hidden known-bad matches, with a way to show them. Typing in the search box brings you here |
 | **watching** | | saved searches and what is new in each |
-| **status** | | the tunnel, totals as large light figures, disk, rule version, rates |
+| **status** | | the tunnel and what the operating system enforces, coverage with its range, totals as large light figures, disk, rule version, rates |
 
 A torrent has its own page: its name large, its portrait, **copy magnet link**, and what was observed. For a
 suspicious one the button is quieter and says **show the magnet link anyway**. First start asks for the way out to the

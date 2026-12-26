@@ -199,8 +199,8 @@ const D=[
 {id:'tears',k:'images',t:'Tears of Steel, full source set',s:'images · 640 files · 88 GB · seen yesterday',n:'about 19',f:rep(90,30,.2)},
 {id:'stories',k:'audio',t:'Collected Short Stories, read by volunteers',s:'audio · 24 files · 610 MB · 3 copies',n:'about 57',f:rep(24,25,.9)},
 {id:'harbour',k:'video',t:'Harbour Lights, first season',s:'video · 10 files · 7.4 GB · 6 copies',n:'about 203',f:rep(10,740,.25)},
-{id:'kiln',k:'software',t:'Kiln 4.2 for Linux',s:'software · 3 files · 96 MB · runs code',n:'about 31',f:[92,3.8,.2]},
-{id:'fake',k:'video',t:'Harbour Lights Movie 2026.mp4.exe',s:'one program · 2 MB · runs code',n:'claims 8,140',f:[2],bad:'Suspicious: a program named like a video. The same file is in 214 other torrents.'}]
+{id:'kiln',k:'software',t:'Kiln 4.2 for Linux',s:'software · 3 files · 96 MB · can run code',n:'about 31',f:[92,3.8,.2]},
+{id:'fake',k:'video',t:'Harbour Lights Movie 2026.mp4.exe',s:'one program · 2 MB · can run code',n:'claims 8,140',f:[2],bad:'Suspicious: a program named like a video. The same file is in 214 other torrents.'}]
 const art=(q,h=36)=>{const f=q.f,mx=Math.max(...f),rr=f.map(s=>Math.max(1.1,Math.sqrt(s/mx)*(f.length>60?2.2:f.length>20?5:f.length<5?14:12))),sum=rr.reduce((x,y)=>x+y*2+2,0),k=Math.min(1,316/sum),big=mx>f.reduce((x,y)=>x+y,0)/2?f.indexOf(mx):-1;let x=1;const g=rr.map((z,i)=>{const cx=x+z*k;x+=(z*2+2)*k;return`<circle cx="${cx.toFixed(1)}" cy="18" r="${(z*k).toFixed(1)}"${i==big&&!q.bad?' class="hot"':q.bad?' class="bad"':''}/>`}).join('');return`<svg class="art" viewBox="0 0 320 36" style="height:${h}px" preserveAspectRatio="xMinYMid meet" role="img" aria-label="Files of ${q.t}, by size">${g}</svg>`}
 const kinds=['everything','video','audio','images','software']
 let kind='everything'

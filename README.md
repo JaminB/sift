@@ -9,9 +9,12 @@ metadata and lets you search it on your own machine.
 
 * **Metadata only.** It reads names, file lists and sizes. It never downloads or uploads a torrent's content.
 * **Quiet.** It never announces itself, never answers other nodes and has no telemetry.
-* **Your connection, your choice.** It sends nothing until you pick a VPN interface, a proxy or a direct
-  connection, and it stops if that connection drops. It is not invisible: the nodes and peers it contacts see
-  that connection's address.
+* **One way out.** Give it the WireGuard file from your VPN and it builds the tunnel itself, so its traffic has no
+  other route. It sends nothing until you choose a connection, and stops if that connection drops. It is not
+  invisible: the nodes and peers it contacts see the address you chose. Sift does not include a VPN.
+* **Two halves.** The part that talks to strangers cannot write files, and the part that writes files cannot open a
+  connection. On Linux the system is to enforce this; elsewhere it rests
+  on the code until proven.
 * **Malware warnings.** It flags suspicious file lists and known-bad file hashes. A warning sign is not a virus
   scan, so it never calls a torrent safe.
 * **Local.** The index and the search API stay on your machine.
@@ -23,8 +26,10 @@ metadata and lets you search it on your own machine.
 * **Fewer packets.** It asks the node that reported a torrent for its peers before searching the wider network.
 * **Embedded storage and search**, with no database server to run.
 
-The targets are at least 5 torrents a second in 256 MB of memory, and searches under 20 ms across 10 million
-torrents. These are goals to be measured, not results.
+What counts is coverage: how much of what the network can show has been found after a day, and how soon each find is
+searchable. The targets are half of all finds searchable within 2 minutes, 256 MB of memory, and searches under
+20 ms across 10 million torrents. These are goals to be measured, not results. Comparisons with other crawlers will
+come only from a published benchmark anyone can repeat.
 
 ## See the network
 

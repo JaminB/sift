@@ -687,10 +687,12 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 6] = [
+const ONLY_READ: [(&str, &str); 7] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
+    // The test that the sandbox does not let the crawler do it
+    ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send
     ("sift-wire/src/krpc.rs", "announce_peer"),
     ("sift-wire/src/krpc.rs", "values"),

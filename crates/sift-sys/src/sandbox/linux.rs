@@ -8,7 +8,7 @@ use seccompiler::{
     BpfProgram, SeccompAction,
     SeccompCmpArgLen::{Dword, Qword},
     SeccompCmpOp::{Eq, MaskedEq},
-    SeccompCondition, SeccompFilter, SeccompRule, TargetArch,
+    SeccompCondition, SeccompFilter, SeccompRule as Form, TargetArch,
 };
 use std::io;
 
@@ -342,7 +342,7 @@ fn compile(
     others: SeccompAction,
 ) -> Result<BpfProgram, seccompiler::BackendError> {
     let rules = calls.into_iter().map(|(call, forms)| {
-        let forms = forms.into_iter().map(SeccompRule::new);
+        let forms = forms.into_iter().map(Form::new);
         // On some systems the numbers are 32 bits long
         #[allow(clippy::useless_conversion)]
         Ok((i64::from(call), forms.collect::<Result<_, _>>()?))

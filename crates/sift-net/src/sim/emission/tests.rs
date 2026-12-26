@@ -574,6 +574,15 @@ fn planted() -> Vec<(Rule, Tape)> {
         t.push(9, What::Connect(8));
         t.write(8, 9, &hello);
     });
+    stream(Name, &|t, hash| {
+        for n in 0..3 {
+            let mut id: [u8; 20] = t.rng.bytes();
+            id[4 * n..][..4].copy_from_slice(b"Sift");
+            let hello = t.hello_as(&hash, &id);
+            t.push(9, What::Connect(20 + n as u64));
+            t.write(20 + n as u64, 9, &hello);
+        }
+    });
     stream(PeerId, &|t, hash| {
         // Again, with another in between
         let ids: [[u8; 20]; 2] = [t.rng.bytes(), t.rng.bytes()];

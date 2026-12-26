@@ -9,3 +9,26 @@ fn an_argument_stays_one() {
         assert!(line(bad).is_err(), "{bad:?}");
     }
 }
+
+/// Each of these is a second lock behind another, so what a crawler tries does not show that it is there.
+#[test]
+fn the_token_has_no_privileges_and_its_account_counts_only_against_it() {
+    use windows_sys::Win32::{
+        Security::{TOKEN_PRIVILEGES, TokenPrivileges},
+        System::SystemServices::SE_GROUP_USE_FOR_DENY_ONLY,
+    };
+    let token = Token::of_this_process().unwrap().restricted().unwrap();
+    let privileges = token.ask(TokenPrivileges).unwrap();
+    let user = token.ask(TokenUser).unwrap();
+    // SAFETY: the system filled them with these two structures.
+    let (privileges, user) = unsafe {
+        (
+            (*privileges.as_ptr().cast::<TOKEN_PRIVILEGES>()).PrivilegeCount,
+            (*user.as_ptr().cast::<TOKEN_USER>()).User.Attributes,
+        )
+    };
+    // The one that is left lets a path pass through folders that cannot be listed
+    assert!(privileges <= 1, "{privileges}");
+    let denied = SE_GROUP_USE_FOR_DENY_ONLY as u32;
+    assert_eq!(user & denied, denied);
+}

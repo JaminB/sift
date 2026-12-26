@@ -25,7 +25,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -611,7 +611,10 @@ fn slow_keeper() {
 }
 
 fn crash() {
+    let begun = Instant::now();
     let (result, seen) = keep("crash", Start::default(), limits(), |_, _| {});
+    // Windows would look for a way to report it for a minute
+    assert!(begun.elapsed() < Duration::from_secs(40));
     assert_eq!(result, Err(Fault::Died));
     assert_eq!(seen.sizes, [1]);
 }
@@ -883,6 +886,7 @@ impl Prey {
         format!("{name}@{}|{}", self.0.display(), process::id())
     }
 
+    #[cfg(any(target_os = "linux", windows))]
     fn left(&self) -> Vec<(String, String)> {
         let files = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap());
         let text = |e: &std::fs::DirEntry| std::fs::read_to_string(e.path()).unwrap();
@@ -957,7 +961,7 @@ fn strays() {
         let _alive = listener.accept().unwrap();
         thread::sleep(Duration::from_millis(200));
         drop(writer.take());
-        let (tell, told) = mpsc::channel();
+        let (tell, told) = std::sync::mpsc::channel();
         // Would wait for good if the crawler had it
         thread::spawn(move || tell.send(reader.read(&mut [0]).unwrap()));
         let ended = told.recv_timeout(Duration::from_secs(20));

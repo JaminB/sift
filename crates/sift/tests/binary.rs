@@ -142,7 +142,10 @@ fn a_crawler_without_a_keeper_ends() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    assert!(out.stdout.is_empty());
+    // The coverage build says there that it could not write its file
+    let words = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(words.lines().find(|l| !l.starts_with("LLVM Profile")), None);
 }
 
 /// `sift run` with its crawler, asked to end in each way a system has for it. On Windows this is done by hand: a test

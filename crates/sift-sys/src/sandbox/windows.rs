@@ -30,8 +30,8 @@ use windows_sys::Win32::{
         SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
         TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenGroups,
-        TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid, WinInteractiveSid,
-        WinLocalSystemSid, WinLowLabelSid, WinRestrictedCodeSid, WinWorldSid,
+        TokenIntegrityLevel, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinUsersSid, WinLocalSystemSid,
+        WinLowLabelSid, WinRestrictedCodeSid, WinWorldSid,
     },
     System::{
         Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
@@ -41,7 +41,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
-        SystemServices::{SE_GROUP_INTEGRITY, SE_GROUP_LOGON_ID},
+        SystemServices::SE_GROUP_INTEGRITY,
         Threading::{
             CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -402,34 +402,29 @@ impl Token {
                 std::slice::from_raw_parts(first, (*groups).GroupCount as usize),
             )
         };
-        let mut wide = [
-            Sid::known(WinWorldSid)?,
-            Sid::known(WinBuiltinUsersSid)?,
-            Sid::known(WinInteractiveSid)?,
-        ];
+        let mut wide = [Sid::known(WinWorldSid)?, Sid::known(WinBuiltinUsersSid)?];
         let is =
             |group: &SID_AND_ATTRIBUTES, flag: i32| group.Attributes & flag as u32 == flag as u32;
         let entry = |sid| SID_AND_ATTRIBUTES {
             Sid: sid,
             Attributes: 0,
         };
-        // This account and every group but the wide ones: only where they are denied something
+        // This account and every group but the wide ones: only where they are denied something. The login session is one of
+        // those groups, and every program may be ended by its own session, whatever the integrity
         let mut only_denied = vec![entry(user)];
         for group in groups {
             // SAFETY: valid SIDs.
             let keep = wide
                 .iter_mut()
                 .any(|w| unsafe { EqualSid(w.get(), group.Sid) } != 0);
-            if !keep && !is(group, SE_GROUP_INTEGRITY) && !is(group, SE_GROUP_LOGON_ID) {
+            if !keep && !is(group, SE_GROUP_INTEGRITY) {
                 only_denied.push(entry(group.Sid));
             }
         }
-        // And one of these must be let in too. The session's own id opens the way to this session's part of the system
+        // And one of these must be let in too
         let mut restricted = Sid::known(WinRestrictedCodeSid)?;
-        let session = groups.iter().find(|g| is(g, SE_GROUP_LOGON_ID));
-        let mut also: Vec<_> = wide[..2].iter_mut().map(|w| entry(w.get())).collect();
+        let mut also: Vec<_> = wide.iter_mut().map(|w| entry(w.get())).collect();
         also.push(entry(restricted.get()));
-        also.extend(session.map(|g| entry(g.Sid)));
 
         let mut token = ptr::null_mut();
         // SAFETY: an open token; the two lists have the given lengths and valid SIDs.

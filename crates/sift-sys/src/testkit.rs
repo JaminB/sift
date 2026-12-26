@@ -248,6 +248,12 @@ mod system {
     }
 
     pub const TRIES: &[Try] = &[
+        // That one may be read by every account, unlike the program of the first try
+        sure("start a program of the system", |_| {
+            let mut program = Command::new(r"C:\Windows\System32\cmd.exe");
+            let program = program.args(["/d", "/c", "exit"]).spawn();
+            program.is_ok_and(|mut p| p.wait().is_ok())
+        }),
         sure("read the keeper's memory", |g| {
             hold(g.keeper, PROCESS_VM_READ)
         }),

@@ -13,17 +13,52 @@ url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 
+[[exemptions.block-buffer]]
+version = "0.10.4"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited this version, but only as safe to run."
+
 [[exemptions.bytes]]
 version = "1.12.2"
 criteria = "safe-to-deploy"
 notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+
+[[exemptions.cpufeatures]]
+version = "0.2.14"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited all of 0.2.8, but only as safe to run; Bytecode Alliance audited the changes from there to this version as safe to deploy."
+
+[[exemptions.digest]]
+version = "0.10.7"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. The imported audits end at 0.10.6 and start from a version nobody audited."
+
+[[exemptions.generic-array]]
+version = "0.14.7"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited this version, but only as safe to run."
+
+[[exemptions.libc]]
+version = "0.2.176"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because cpufeatures needs it, on ARM and on 64-bit LoongArch Linux. Google audited all of 0.2.86 and of 0.2.146, but only as safe to run; the other imported audits cover changes."
 
 [[exemptions.pin-project-lite]]
 version = "0.2.19"
 criteria = "safe-to-deploy"
 notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
 
+[[exemptions.sha2]]
+version = "0.10.8"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because it is the RustCrypto SHA-256 that SPEC 17 names. Mozilla audited the changes from 0.10.2 to this version, nobody we import the whole."
+
 [[exemptions.tokio]]
 version = "1.55.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+
+[[exemptions.typenum]]
+version = "1.20.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. It is type-level numbers; the imported audits cover only changes."

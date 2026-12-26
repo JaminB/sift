@@ -79,4 +79,6 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 What was run, where, and what never was. Do not paper over them.
 
 * No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
+* An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
+  at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

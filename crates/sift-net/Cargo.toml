@@ -18,6 +18,7 @@ tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 
 [dev-dependencies]
 sift-net = { path = ".", features = ["sim"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [lints]
 workspace = true

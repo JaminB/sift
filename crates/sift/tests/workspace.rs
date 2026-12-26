@@ -170,35 +170,101 @@ fn pure_crates_touch_nothing_outside() {
     }
 }
 
-/// Names that open a socket or ask the system resolver.
-const SOCKETS: [&str; 9] = [
+/// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
+const SOCKETS: [&str; 14] = [
     "UdpSocket",
     "TcpStream",
     "TcpListener",
     "TcpSocket",
     "UnixStream",
+    "UnixListener",
     "UnixDatagram",
     "ToSocketAddrs",
+    "to_socket_addrs",
     "lookup_host",
     "socket2",
+    "Command",
+    "include!",
+    "include_str!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 0] = [];
+const MAY_OPEN_SOCKETS: [&str; 2] = [
+    // Starts `sift` itself
+    "sift/tests/binary.rs",
+    // Holds these very names
+    "sift/tests/workspace.rs",
+];
 
-/// All traffic goes through `Transport`, so that there is one place to hold it back (SPEC 3).
+/// All traffic goes through `Transport`, so that there is one place to hold it back (SPEC 3). Build scripts and tests
+/// too: they run on the machines of people.
 #[test]
 fn sockets_are_opened_nowhere_else() {
+    let found = socket_users(&root().join("crates"));
+    assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
+}
+
+/// The files under `dir` that name a socket, in order.
+fn socket_users(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    sources(dir, &mut files);
+    let mut found: Vec<_> = files
+        .iter()
+        .filter(|f| names(&read(f), &SOCKETS).is_some())
+        .map(|f| {
+            f.strip_prefix(dir)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_planted_socket_is_found() {
+    let dir = std::env::temp_dir().join(format!("sift-planted-{}", std::process::id()));
+    let plant = |file: &str, source: &str| {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    };
+    plant("a/src/lib.rs", "pub mod deep;");
+    plant("a/src/deep/er.rs", "tokio::net::UdpSocket::bind(x)");
+    plant("a/build.rs", "(\"tracker.example\", 80).to_socket_addrs()");
+    plant("b/tests/t.rs", "use tokio::net::TcpStream as T;");
+    plant("b/src/lib.rs", "std::process::Command::new(\"curl\")");
+    plant("c/src/lib.rs", "include!(\"x.in\");");
+    plant("c/src/fine.rs", "use std::net::SocketAddrV4;");
+    let found = socket_users(&dir);
+    fs::remove_dir_all(&dir).unwrap();
+    let all = [
+        "a/build.rs",
+        "a/src/deep/er.rs",
+        "b/src/lib.rs",
+        "b/tests/t.rs",
+        "c/src/lib.rs",
+    ];
+    assert_eq!(found, all);
+}
+
+/// `tokio::select!` starts at a random branch, which no seed reaches, unless it says otherwise.
+#[test]
+fn every_select_has_a_fixed_order() {
     for (name, dir) in crates() {
         let mut files = Vec::new();
         sources(&dir.join("src"), &mut files);
         for f in files {
-            let path = f.strip_prefix(dir.parent().unwrap()).unwrap();
-            let path = path.to_str().unwrap().replace('\\', "/");
-            if !MAY_OPEN_SOCKETS.contains(&&*path) {
-                assert_eq!(names(&read(&f), &SOCKETS), None, "{name}: {path}");
-            }
+            assert_eq!(random_selects(&read(&f)), 0, "{name}: {}", f.display());
         }
     }
+}
+
+fn random_selects(source: &str) -> usize {
+    let code = source.lines().filter(|l| !l.trim().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    code.matches("select!").count() - code.matches("select!{biased;").count()
 }
 
 /// A second way to make a `Contact` would be a way around the address filter.
@@ -236,36 +302,89 @@ fn contact_makers(source: &str) -> Vec<String> {
     out
 }
 
-/// Sift asks and never answers: only the encoder of its three queries writes a message to a node.
+/// The two places that write messages, each a list of all it can say: three queries to a node; both handshakes and the
+/// request for a piece to a peer.
+const ENCODERS: [(&str, &str); 2] = [
+    (
+        "krpc.rs",
+        "pub fn encode(&self, own: &NodeId, tx: Tx) -> Vec<u8> {",
+    ),
+    ("peer/say.rs", "pub(super) fn encode(&self) -> ToSend {"),
+];
+
+/// Sift asks and never answers: nothing but its two encoders writes a message.
 #[test]
-fn only_a_query_is_ever_written() {
-    let krpc = read(&crates()["sift-wire"].join("src/krpc.rs"));
-    assert_eq!(outside_encode(&krpc), 0);
-    for (name, dir) in crates() {
-        assert!(
-            !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
-            "{name}"
-        );
+fn only_a_question_is_ever_written() {
+    let src = crates()["sift-wire"].join("src");
+    for (file, encoder) in ENCODERS {
+        assert_eq!(outside_encode(&read(&src.join(file)), encoder), 0, "{file}");
+    }
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    files.retain(|f| !f.ends_with("tests.rs") && !f.ends_with("encode.rs"));
+    let writers: BTreeSet<_> = files
+        .iter()
+        .filter(|f| names_the_writer(&read(f)))
+        .cloned()
+        .collect();
+    assert_eq!(writers, BTreeSet::from(ENCODERS.map(|(f, _)| src.join(f))));
+    for f in &files {
+        assert_eq!(hidden_sends(&read(f)), 0, "{}", f.display());
+    }
+    let mut manifests: Vec<_> = crates().values().map(|d| d.join("Cargo.toml")).collect();
+    manifests.push(root().join("Cargo.toml"));
+    for m in manifests {
+        assert!(!testkit_in_the_program(&read(&m)), "{}", m.display());
     }
 }
 
-/// How often something is written outside `Query::encode`.
-fn outside_encode(source: &str) -> usize {
-    let (before, rest) = source
-        .split_once("pub fn encode(&self, own: &NodeId, tx: Tx)")
-        .expect("the encoder");
+/// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.
+fn outside_encode(source: &str, encoder: &str) -> usize {
+    let (before, rest) = source.split_once(encoder).expect("the encoder");
     let (_, after) = rest.split_once("\n    }\n}\n").expect("its end");
-    (before.to_owned() + after).matches("Out::").count()
+    [
+        "Self(",
+        "Out::",
+        ".extend(",
+        ".extend_from_slice(",
+        ".concat()",
+        "to_be_bytes",
+    ]
+    .iter()
+    .map(|w| before.matches(w).count() + after.matches(w).count())
+    .sum()
 }
 
-/// The features that hold the simulator and let it answer may be asked for by tests, or passed on by another such feature.
+/// How often a file hands over bytes for a peer that are not the encoder's. The compiler refuses that as long as a
+/// `ToSend` is what is sent and only the encoder's file can make one. This keeps it so.
+fn hidden_sends(source: &str) -> usize {
+    const FINE: [&str; 6] = [
+        "pub struct ToSend(Vec<u8>);",
+        "ToSend(match self {",
+        "impl Deref for ToSend {",
+        "impl fmt::Debug for ToSend {",
+        "Ask(ToSend),",
+        "Some(requests) => Step::Ask(requests),",
+    ];
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && !FINE.contains(l))
+        .filter(|l| {
+            ["ToSend(", "for ToSend", "Ask(", "::Ask"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .count()
+}
+
+/// Whether a file uses the private module that writes bencode. `lib.rs` only declares it.
+fn names_the_writer(source: &str) -> bool {
+    source.contains("encode::Out") || source.contains("crate::encode") || source.contains("Out::")
+}
+
+/// The features that hold the simulator and let it answer may be asked for by tests, or passed on by one another.
 fn testkit_in_the_program(manifest: &str) -> bool {
-    ["testkit", "\"sim\""]
-        .iter()
-        .any(|w| in_the_program(manifest, w))
-}
-
-fn in_the_program(manifest: &str, word: &str) -> bool {
     let mut table = "";
     manifest
         .lines()
@@ -275,7 +394,10 @@ fn in_the_program(manifest: &str, word: &str) -> bool {
             if l.starts_with('[') {
                 table = l;
             }
-            l.contains(word) && !table.starts_with("[dev-dependencies") && table != "[features]"
+            let quoted = |w| l.split(['"', '\'', '/']).any(|part| part == w);
+            let own = table == "[features]"
+                && ["sim", "testkit"].contains(&l.split('=').next().unwrap_or_default().trim());
+            (quoted("sim") || quoted("testkit")) && !own && !table.starts_with("[dev-dependencies")
         })
 }
 
@@ -330,17 +452,49 @@ fn the_scans_see_what_they_look_for() {
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
 
-    let encoder = "pub fn encode(&self, own: &NodeId, tx: Tx) {\nOut::Int(1)\n    }\n}\n";
-    assert_eq!(outside_encode(encoder), 0);
-    assert_eq!(
-        outside_encode(&format!("{encoder}fn pong() {{ Out::Int(1) }}")),
-        1
-    );
+    let first = "fn encode() {";
+    let encoder = format!("{first}\nOut::Int(1)\n    }}\n}}\n");
+    assert_eq!(outside_encode(&encoder, first), 0);
+    for more in ["Out::Int(1)", "v.extend_from_slice(b)", "[a, b].concat()"] {
+        let source = format!("{encoder}fn pong() {{ {more} }}");
+        assert_eq!(outside_encode(&source, first), 1, "{more}");
+    }
+    for hidden in [
+        "return Ok(Step::Ask(vec![0, 0, 0, 1, 2]));",
+        "bytes.map(Step::Ask)",
+        "Ask(Vec<u8>),",
+        "let t = ToSend(vec![1]);",
+        "pub struct ToSend(pub Vec<u8>);",
+        "impl From<Vec<u8>> for ToSend {",
+    ] {
+        assert_eq!(hidden_sends(hidden), 1, "{hidden}");
+    }
+    assert_eq!(hidden_sends("Some(requests) => Step::Ask(requests),"), 0);
+    assert!(names_the_writer("use crate::{\n    encode::Out,\n};"));
+    assert!(names_the_writer("use crate::encode;"));
+    assert!(!names_the_writer("mod encode;\npub mod krpc;"));
     let on = "sift-wire = { path = \"x\", features = [\"testkit\"] }";
     assert!(testkit_in_the_program(&format!("[dependencies]\n{on}")));
     assert!(!testkit_in_the_program(&format!(
         "[dev-dependencies]\n{on}"
     )));
+    for bad in [
+        "[features]\ndefault = [\"sim\"]",
+        "[dependencies]\nsift-net = { path = 'x', features = ['sim'] }",
+        "[workspace.dependencies]\nsift-net = { features = [\"sim\"] }",
+        "[dependencies.sift-net]\nfeatures = [\"sim\"]",
+        "[features]\nfast = [\"sift-net/sim\"]",
+    ] {
+        assert!(testkit_in_the_program(bad), "{bad}");
+    }
+    let own = "[features]\nsim = [\"tokio/rt\", \"sift-wire/testkit\"]\ntestkit = []";
+    assert!(!testkit_in_the_program(own));
+
+    assert_eq!(
+        random_selects("tokio::select! {\n    biased;\n a = b => {}"),
+        0
+    );
+    assert_eq!(random_selects("tokio::select! { a = b => {} }"), 1);
 
     let contact = |s| contact_makers(s).len();
     assert_eq!(

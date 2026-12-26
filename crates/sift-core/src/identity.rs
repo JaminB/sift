@@ -1,0 +1,340 @@
+//! Which files of a torrent are the same as files of other torrents, whatever they are called (SPEC 5.1).
+//!
+//! **What equality proves.** Two torrents with the same [`Print`] name the same piece hashes, or the same root, for a
+//! file of the same length. A client that downloads this file from both and checks it, as every client does, ends up with
+//! the same bytes. Two exceptions, both open only to somebody who makes both files: two different ones with the same
+//! SHA-1 can be made (v1 rests on it), and 128 bits can be met after about 2^64 tries. A file that somebody else made
+//! cannot be imitated that way.
+//!
+//! **What it does not prove.** That there is such a file. The hashes are what the torrent says, and nobody here has
+//! the file: anyone can write the hashes of a well-known file into a torrent. What cannot be done is to have a client
+//! accept other bytes under them. Two hybrid halves need not mean the same file either. And no equality is not a proof
+//! of difference: the same file cut at another piece length, or once at the end of a torrent and once with padding behind
+//! it, has another print.
+
+use crate::{
+    code::code,
+    info::{BLOCK, Cleared, Span},
+    pipe::frame::{Reader, TooLong, Writer},
+    record::{File, Hashes},
+};
+use sha2::{Digest, Sha256};
+use std::{cmp::Reverse, fmt, hint::black_box};
+
+/// Files of a torrent that keep their identities. A file of a hybrid has one of each kind and counts once.
+pub const MAX_FILES_KNOWN: usize = 64;
+/// A smaller file keeps one only if it can run code.
+pub const LARGE: u64 = 1 << 20;
+
+/// v1, v2 and SHA-256 for each file, and SHA-1 for the one that is alone in its torrent.
+const MAX_IDENTITIES: usize = 3 * MAX_FILES_KNOWN + 1;
+/// All of them on the pipe, at most.
+pub(crate) const MAX_BYTES: usize = 1 + MAX_FILES_KNOWN * (3 * HEAD + 16 + 16 + 32) + HEAD + 20;
+/// The kind and the file.
+const HEAD: usize = 1 + 4;
+
+/// One thing by which a file is known elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// The place of the file in [`Record::files`](crate::record::Record::files).
+    pub file: u32,
+    pub print: Print,
+}
+
+/// Each kind is a case of its own, so none is ever equal to another. The digests of the first two are taken over a
+/// text that begins with their kind, so their bytes alone do not mix either.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Print {
+    /// Piece length, length and the v1 piece hashes.
+    V1([u8; 16]),
+    /// Length and the v2 root, which does not depend on the piece length.
+    V2([u8; 16]),
+    /// Of the whole file as it is, as hash sets have it: a v1 torrent of one file and one piece.
+    Sha1([u8; 20]),
+    /// The same: a v2 file of one block.
+    Sha256([u8; 32]),
+}
+
+// Of the same length and different, so nothing that begins with one can begin with the other
+const V1: &[u8; 16] = b"sift file id v1\n";
+const V2: &[u8; 16] = b"sift file id v2\n";
+
+impl Print {
+    /// `pieces` are all hashes that cover the file, 20 bytes each. Everything before them has a fixed length, so no two
+    /// inputs give the same text.
+    fn v1(piece_length: u64, length: u64, pieces: &[u8]) -> Self {
+        let of = Sha256::new()
+            .chain_update(V1)
+            .chain_update(piece_length.to_le_bytes())
+            .chain_update(length.to_le_bytes())
+            .chain_update(pieces);
+        Print::V1(first(of))
+    }
+
+    /// As it stands on the pipe.
+    fn kind(&self) -> u8 {
+        match self {
+            Print::V1(_) => 1,
+            Print::V2(_) => 2,
+            Print::Sha1(_) => 3,
+            Print::Sha256(_) => 4,
+        }
+    }
+
+    fn v2(length: u64, root: &[u8; 32]) -> Self {
+        let of = Sha256::new()
+            .chain_update(V2)
+            .chain_update(length.to_le_bytes())
+            .chain_update(root);
+        Print::V2(first(of))
+    }
+}
+
+fn first(of: Sha256) -> [u8; 16] {
+    let all: [u8; 32] = of.finalize().into();
+    *all.first_chunk().expect("16 of 32 bytes")
+}
+
+/// The identities of a torrent that the filter has passed, by file and kind. `files` are those of its record.
+pub(crate) fn of(torrent: &Cleared, files: &[File]) -> Vec<Identity> {
+    let mut hashes: Vec<Known> = torrent
+        .roots()
+        .map(|root| Known { root, pieces: None })
+        .collect();
+    if let Some(pieces) = torrent.piece_hashes() {
+        let piece = torrent.piece_length();
+        for s in own_pieces(torrent.spans(), files, piece) {
+            let from = (s.offset / piece) as usize * 20;
+            let to = (s.offset + s.length).div_ceil(piece) as usize * 20;
+            if let Some(file) = s.file {
+                hashes[file as usize].pieces = Some(&pieces[from..to]);
+            }
+        }
+    }
+    let alone = torrent.spans().len() == 1;
+    let chosen = choose(files, &hashes);
+    // At once: a vector that grows leaves copies behind that nobody wipes
+    let mut out = Vec::with_capacity(3 * chosen.len() + 1);
+    for n in chosen {
+        let length = files[n as usize].length;
+        let mut add = |print| out.push(Identity { file: n, print });
+        let Known { pieces, root } = hashes[n as usize];
+        if let Some(pieces) = pieces {
+            add(Print::v1(torrent.piece_length(), length, pieces));
+        }
+        if let Some(root) = root {
+            add(Print::v2(length, root));
+        }
+        if let Some(whole) = pieces.filter(|_| alone).and_then(|p| p.try_into().ok()) {
+            add(Print::Sha1(whole));
+        }
+        if let Some(root) = root.filter(|_| length <= BLOCK) {
+            add(Print::Sha256(*root));
+        }
+    }
+    out
+}
+
+/// What a torrent says about the bytes of one file. In this order, two files of the same length compare the same way in
+/// every torrent of the same kind.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Known<'a> {
+    root: Option<&'a [u8; 32]>,
+    /// Only if no byte of another file is in them.
+    pieces: Option<&'a [u8]>,
+}
+
+/// The files that share no v1 piece with another one: they begin a piece, and behind them comes nothing but padding, up
+/// to the end of the piece or of the torrent.
+///
+/// Padding is what the parser left out, and also what it kept because it only claims to be padding. If that is another
+/// file after all, its first bytes are in the last piece and the print is one that nothing else has: missed, not wrong.
+fn own_pieces<'s>(
+    spans: &'s [Span],
+    files: &'s [File],
+    piece: u64,
+) -> impl Iterator<Item = &'s Span> {
+    // Seen from behind: whether there is only padding from here to the end of the piece or of the torrent
+    let mut free = true;
+    spans.iter().rev().filter(move |s| {
+        let end = s.offset + s.length;
+        let own = s.length > 0 && s.offset % piece == 0 && (free || end % piece == 0);
+        let padding = s.file.is_none_or(|n| files[n as usize].attributes.padding);
+        if s.length > 0 {
+            let to_the_end = end / piece > s.offset / piece;
+            free = padding && (free || to_the_end);
+        }
+        own
+    })
+}
+
+/// Which files keep their identities, in the order of the list.
+///
+/// First the largest one, since families and campaigns go by it; then those that can run code; then the rest, the larger
+/// first each time. Files of one length go by their hashes. Neither names nor the order of the files matter, but for
+/// which of several equal copies it is. Nobody can crowd out the main file, and a file that can run code only with 63
+/// others that can and are at least as large. That stays possible, since lengths are claims and cost nothing: a file that
+/// can run code and has no print says nothing by that.
+fn choose(files: &[File], hashes: &[Known]) -> Vec<u32> {
+    let mut all: Vec<_> = (0_u32..)
+        .zip(files.iter().zip(hashes))
+        .filter(|(_, (_, h))| **h != Known::default())
+        .map(|(n, (f, h))| (code(f).is_none(), Reverse(f.length), *h, n))
+        .filter(|(other, Reverse(length), ..)| !other || *length >= LARGE)
+        .collect();
+    let main = all
+        .iter()
+        .copied()
+        .min_by_key(|(o, l, h, n)| (*l, *o, *h, *n));
+    if all.len() > MAX_FILES_KNOWN {
+        all.select_nth_unstable(MAX_FILES_KNOWN - 1);
+        // The last one of those makes room
+        if let Some(main) = main.filter(|m| !all[..MAX_FILES_KNOWN].contains(m)) {
+            all[MAX_FILES_KNOWN - 1] = main;
+        }
+        all.truncate(MAX_FILES_KNOWN);
+    }
+    let mut chosen: Vec<_> = all.into_iter().map(|(.., n)| n).collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+pub(crate) fn write(identities: &[Identity], w: &mut Writer) -> Result<(), TooLong> {
+    if identities.len() > MAX_IDENTITIES {
+        return Err(TooLong);
+    }
+    w.u8(identities.len() as u8);
+    for Identity { file, print } in identities {
+        let bytes = match print {
+            Print::V1(b) | Print::V2(b) => &b[..],
+            Print::Sha1(b) => &b[..],
+            Print::Sha256(b) => &b[..],
+        };
+        w.u8(print.kind());
+        w.u32(*file);
+        w.raw(bytes);
+    }
+    Ok(())
+}
+
+/// What a crawler says that may have been taken over. The keeper never sees the hashes these were made of, so it cannot
+/// know whether they are true, nor whether some were kept back. It holds them to what the files of the record can have.
+pub(crate) fn read(
+    r: &mut Reader,
+    hashes: Hashes,
+    files: &[File],
+    padding: u32,
+    piece: u64,
+) -> Option<Vec<Identity>> {
+    let count = usize::from(r.u8()?);
+    if count > MAX_IDENTITIES {
+        return None;
+    }
+    let mut out: Vec<Identity> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (kind, file) = (r.u8()?, r.u32()?);
+        let print = match kind {
+            1 => Print::V1(r.array()?),
+            2 => Print::V2(r.array()?),
+            3 => Print::Sha1(r.array()?),
+            4 => Print::Sha256(r.array()?),
+            _ => return None,
+        };
+        out.push(Identity { file, print });
+    }
+    let (v1, v2) = match hashes {
+        Hashes::V1(_) => (true, false),
+        Hashes::V2(_) => (false, true),
+        Hashes::Hybrid(..) => (true, true),
+    };
+    let rising = |i: &Identity| (i.file, i.print.kind());
+    if !out.is_sorted_by(|a, b| rising(a) < rising(b)) {
+        return None;
+    }
+    let (mut known, mut own) = (0, Vec::new());
+    for of_one in out.chunk_by(|a, b| a.file == b.file) {
+        let file = of_one[0].file;
+        let f = files.get(file as usize)?;
+        let has = |kind| of_one.iter().any(|i| i.print.kind() == kind);
+        let alone = files.len() == 1 && padding == 0;
+        let good = f.length > 0
+            && (f.length >= LARGE || code(f).is_some())
+            && (v1 || !has(1))
+            // Every file of a v2 torrent has a root
+            && has(2) == v2
+            && has(3) == (has(1) && alone && f.length <= piece)
+            && has(4) == (v2 && f.length <= BLOCK);
+        known += 1;
+        if !good || known > MAX_FILES_KNOWN {
+            return None;
+        }
+        if has(1) {
+            own.push(file);
+        }
+    }
+    (gaps(files, &own, piece) <= padding).then_some(out)
+}
+
+/// How many padding files there must at least have been for these files to share no piece with another. Those that were
+/// left out are only counted, so where they stood is not known. Without any it is known exactly.
+fn gaps(files: &[File], own: &[u32], piece: u64) -> u32 {
+    let mut own = own.iter().peekable();
+    let mut gaps = 0;
+    // Where in a piece the next file begins, if that is known
+    let mut at = Some(0);
+    // Behind a file of `own` only padding may come before the end of the piece. How much of it there was, kept
+    let mut only_padding = None;
+    for (n, f) in (0..).zip(files) {
+        let is_own = own.next_if_eq(&&n).is_some();
+        if f.length == 0 {
+            continue;
+        }
+        if at.is_some_and(|at| at > 0) {
+            if let Some(kept) = only_padding.filter(|_| !f.attributes.padding) {
+                gaps += 1;
+                // It may have stood before any of the padding that was kept
+                at = (kept == 0).then_some(0);
+            } else if is_own {
+                gaps += 1;
+                at = Some(0);
+            }
+        }
+        if is_own {
+            at = Some(0);
+            only_padding = Some(0);
+        } else {
+            let more = at.is_some_and(|at| at > 0 && at + f.length < piece);
+            only_padding = only_padding.filter(|_| more).map(|kept| kept + f.length);
+        }
+        at = at.map(|at| (at + f.length) % piece);
+    }
+    gaps
+}
+
+/// For a torrent that is refused after all: its files must not be known by what is left in memory (SPEC 4.1).
+pub(crate) fn wipe(mut identities: Vec<Identity>) {
+    blank(&mut identities);
+    black_box(&identities);
+}
+
+fn blank(identities: &mut [Identity]) {
+    identities.fill(Identity {
+        file: 0,
+        print: Print::Sha256([0; 32]),
+    });
+}
+
+impl fmt::Debug for Print {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a print of kind {}", self.kind())
+    }
+}
+
+impl fmt::Debug for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Identity")
+    }
+}
+
+#[cfg(test)]
+mod tests;

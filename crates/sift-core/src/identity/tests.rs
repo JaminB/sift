@@ -1,0 +1,798 @@
+use super::*;
+use crate::{
+    info::tests::{Dict, Pass, both_of, dict, list, parse_within, path, text, with},
+    record::{Attributes, Record, V2Hash},
+};
+use sha1::Sha1;
+use sift_wire::{encode::Out, id::InfoHash};
+use std::{borrow::Cow, collections::HashSet};
+
+const PIECE: usize = 1 << 15;
+const V1: u8 = 1;
+const V2: u8 = 2;
+const HYBRID: u8 = 3;
+
+/// Bytes that stand for a file, others for each seed.
+fn bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut n = seed.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (0..len)
+        .map(|_| {
+            n ^= n << 13;
+            n ^= n >> 7;
+            n ^= n << 17;
+            (n >> 32) as u8
+        })
+        .collect()
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 24) as usize % n
+    }
+}
+
+#[derive(Clone)]
+struct Source {
+    path: String,
+    bytes: Vec<u8>,
+    attr: &'static str,
+}
+
+fn file(path: &str, bytes: Vec<u8>) -> Source {
+    Source {
+        path: path.to_owned(),
+        bytes,
+        attr: "",
+    }
+}
+
+/// What fills the rest of a piece, zeros as BEP 47 has it, under a name that programs give to it or another.
+fn fill(name: &str, len: usize) -> Source {
+    Source {
+        attr: "p",
+        ..file(name, vec![0; len])
+    }
+}
+
+/// With padding behind each file, the last one included or not.
+fn padded(files: &[Source], piece: usize, last: bool) -> Vec<Source> {
+    let mut out = Vec::new();
+    for (n, f) in files.iter().enumerate() {
+        out.push(f.clone());
+        let gap = f.bytes.len().next_multiple_of(piece) - f.bytes.len();
+        if gap > 0 && (last || n + 1 < files.len()) {
+            out.push(fill(&format!(".pad/{gap}"), gap));
+        }
+    }
+    out
+}
+
+/// The root of BEP 52, from its text: blocks of 16 KiB, and zeros in the place of the blocks that are missing up to the
+/// next power of two.
+fn root(bytes: &[u8]) -> [u8; 32] {
+    let blocks = bytes.len().div_ceil(16_384).next_power_of_two();
+    let mut row = vec![[0; 32]; blocks];
+    for (leaf, block) in row.iter_mut().zip(bytes.chunks(16_384)) {
+        *leaf = Sha256::digest(block).into();
+    }
+    while row.len() > 1 {
+        row = row
+            .chunks(2)
+            .map(|two| Sha256::digest(two.concat()).into())
+            .collect();
+    }
+    row[0]
+}
+
+fn pieces(bytes: &[u8], piece: usize) -> Vec<u8> {
+    bytes.chunks(piece).flat_map(Sha1::digest).collect()
+}
+
+fn info(files: &[Source], piece: usize, kind: u8) -> Dict {
+    let mut d = dict([
+        ("name", text("Glass Road")),
+        ("piece length", Out::Int(piece as i64)),
+    ]);
+    if kind & V1 != 0 {
+        let all: Vec<_> = files.iter().flat_map(|f| f.bytes.clone()).collect();
+        d = with(d, "pieces", text(pieces(&all, piece)));
+        let one = |f: &Source| {
+            Out::Dict(dict([
+                ("length", Out::Int(f.bytes.len() as i64)),
+                ("path", path(&f.path)),
+                ("attr", text(f.attr)),
+            ]))
+        };
+        d = with(d, "files", list(files.iter().map(one)));
+    }
+    if kind & V2 != 0 {
+        let mut tree = Dict::new();
+        for f in files.iter().filter(|f| !f.path.starts_with(".pad/")) {
+            let mut one = dict([
+                ("length", Out::Int(f.bytes.len() as i64)),
+                ("attr", text(f.attr)),
+            ]);
+            if !f.bytes.is_empty() {
+                one = with(one, "pieces root", text(root(&f.bytes)));
+            }
+            let leaf = Out::Dict(dict([("", Out::Dict(one))]));
+            let key = Cow::Owned(f.path.clone().into_bytes());
+            assert!(tree.insert(key, leaf).is_none());
+        }
+        d = with(
+            with(d, "meta version", Out::Int(2)),
+            "file tree",
+            Out::Dict(tree),
+        );
+    }
+    d
+}
+
+/// Goes through the filter, and through the pipe.
+fn made(d: Dict) -> Record {
+    both_of(&Out::Dict(d).encode()).0
+}
+
+fn record(files: &[Source], piece: usize, kind: u8) -> Record {
+    made(info(files, piece, kind))
+}
+
+fn single(f: &Source, piece: usize) -> Record {
+    made(dict([
+        ("name", text(&f.path)),
+        ("piece length", Out::Int(piece as i64)),
+        ("length", Out::Int(f.bytes.len() as i64)),
+        ("pieces", text(pieces(&f.bytes, piece))),
+    ]))
+}
+
+/// What the file of this name is known by.
+fn prints(r: &Record, path: &str) -> Vec<Print> {
+    let at = r.files.iter().position(|f| f.path == path).expect("there");
+    r.identities
+        .iter()
+        .filter(|i| i.file as usize == at)
+        .map(|i| i.print)
+        .collect()
+}
+
+fn all_prints(r: &Record) -> HashSet<Print> {
+    r.identities.iter().map(|i| i.print).collect()
+}
+
+fn hash16(parts: &[&[u8]]) -> [u8; 16] {
+    Sha256::digest(parts.concat())[..16].try_into().unwrap()
+}
+
+#[test]
+fn the_same_bytes_under_another_name() {
+    let tool = bytes(1, 3 * PIECE + 5);
+    let a = [
+        file("Quill.exe", tool.clone()),
+        file("read me", bytes(2, 9)),
+    ];
+    let b = [
+        file("Amber.txt", bytes(3, 77)),
+        file("Night Harbor.scr", tool.clone()),
+        file("Orbit.txt", bytes(4, PIECE)),
+    ];
+    for kind in [V1, V2, HYBRID] {
+        let one = record(&padded(&a, PIECE, true), PIECE, kind);
+        let two = record(&padded(&b, PIECE, true), PIECE, kind);
+        let same = prints(&one, "Quill.exe");
+        assert_eq!(same, prints(&two, "Night Harbor.scr"));
+        assert_eq!(same.len(), if kind == HYBRID { 2 } else { 1 });
+        // Neither the files beside it, nor its place, nor what the torrent is called
+        assert!(one.name == two.name && one.hashes != two.hashes);
+    }
+    // Every torrent of one file has one, whatever its length
+    let renamed = single(&file("Night Harbor.scr", tool.clone()), PIECE);
+    let alone = single(&file("Quill.exe", tool), PIECE);
+    assert_eq!(all_prints(&alone), all_prints(&renamed));
+    assert_eq!(alone.identities.len(), 1);
+}
+
+/// A changed byte anywhere, one byte more, one less.
+#[test]
+fn other_bytes() {
+    let tool = bytes(1, 2 * PIECE + 100);
+    let mut others: Vec<_> = [0, PIECE, tool.len() - 1]
+        .map(|at| {
+            let mut b = tool.clone();
+            b[at] ^= 1;
+            b
+        })
+        .into();
+    others.push([&tool[..], &[0]].concat());
+    others.push(tool[..tool.len() - 1].to_vec());
+    for kind in [V1, V2] {
+        for last in [false, true] {
+            let of = |b: &Vec<u8>| {
+                let files = padded(&[file("Quill.exe", b.clone())], PIECE, last);
+                prints(&record(&files, PIECE, kind), "Quill.exe")
+            };
+            let mut seen = HashSet::from([of(&tool)]);
+            for b in &others {
+                assert_eq!(of(b).len(), 1);
+                assert!(seen.insert(of(b)));
+            }
+        }
+    }
+}
+
+/// With one zero more in the file and one less in the padding, the pieces are the same. Only the length tells.
+#[test]
+fn a_file_that_goes_on_with_zeros() {
+    let tool = bytes(1, PIECE + 100);
+    let longer = [&tool[..], &[0]].concat();
+    let [a, b] = [tool, longer].map(|b| {
+        let r = padded(&[file("Quill.exe", b)], PIECE, true);
+        let d = info(&r, PIECE, V1);
+        (
+            d[&b"pieces"[..]].clone().encode(),
+            prints(&made(d), "Quill.exe"),
+        )
+    });
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+}
+
+#[test]
+fn another_piece_length_is_missed_in_v1_only() {
+    let files = [file("Quill.exe", bytes(1, 5 * PIECE))];
+    let of = |piece, kind| prints(&record(&files, piece, kind), "Quill.exe");
+    assert_ne!(of(PIECE, V1), of(2 * PIECE, V1));
+    assert_eq!(of(PIECE, V2), of(2 * PIECE, V2));
+    let (a, b) = (of(PIECE, HYBRID), of(2 * PIECE, HYBRID));
+    assert!(a[0] != b[0] && a[1] == b[1]);
+    // A file of zeros gives the same hash for every piece, and still
+    let zeros = [file("Quill.exe", vec![0; 4 * PIECE])];
+    let of = |piece| prints(&record(&zeros, piece, V1), "Quill.exe");
+    assert_ne!(of(PIECE), of(2 * PIECE));
+}
+
+/// Padding is zeros, and they are in the hash of the last piece. So the same file at the end of a torrent, with nothing
+/// behind it, has another print: the hash of a piece with zeros in it cannot be worked out from the one without. Missed,
+/// as with another piece length. In a hybrid the root still tells.
+#[test]
+fn the_last_piece_with_padding_and_without() {
+    let tool = file("Quill.exe", bytes(1, PIECE + 100));
+    let of = |last, kind| {
+        let files = padded(&[file("A.txt", bytes(2, 9)), tool.clone()], PIECE, last);
+        prints(&record(&files, PIECE, kind), "Quill.exe")
+    };
+    let first = padded(&[tool.clone(), file("z.txt", bytes(3, 9))], PIECE, false);
+    let first = prints(&record(&first, PIECE, V1), "Quill.exe");
+    assert_ne!(of(false, V1), of(true, V1));
+    assert_eq!(first, of(true, V1));
+    assert_eq!(of(false, V1), prints(&single(&tool, PIECE), "Quill.exe"));
+    let (without, padded) = (of(false, HYBRID), of(true, HYBRID));
+    assert!(without[0] != padded[0] && without[1] == padded[1]);
+    // One that ends with a piece has no such difference
+    let whole = file("Quill.exe", bytes(1, 2 * PIECE));
+    let last = [fill("a", PIECE), whole.clone()];
+    let first = [whole.clone(), file("z.txt", bytes(3, 9))];
+    assert_eq!(
+        prints(&record(&last, PIECE, V1), "Quill.exe"),
+        prints(&record(&first, PIECE, V1), "Quill.exe")
+    );
+}
+
+#[test]
+fn a_file_that_shares_a_piece_has_none_in_v1() {
+    let tool = |len| file("Quill.exe", bytes(1, len));
+    let other = |len| file("z", bytes(2, len));
+    let empty = file("y", Vec::new());
+    let mut unmarked = fill("filler", PIECE - 9);
+    unmarked.attr = "";
+    for (n, (files, want)) in [
+        (vec![tool(9)], true),
+        (vec![other(1), tool(9)], false),
+        (vec![other(PIECE), tool(9)], true),
+        (vec![other(PIECE - 1), tool(PIECE + 1)], false),
+        (vec![tool(9), other(1)], false),
+        (vec![tool(PIECE), other(1)], true),
+        (vec![tool(2 * PIECE), other(1)], true),
+        // Padding that was left out of the record
+        (vec![tool(9), fill(".pad/1", PIECE - 9), other(1)], true),
+        // Padding that was kept, since nobody calls it so
+        (vec![tool(9), fill("filler", PIECE - 9), other(1)], true),
+        (vec![tool(9), fill("filler", 2 * PIECE - 9), other(1)], true),
+        (vec![tool(9), fill("filler", 2 * PIECE), other(1)], true),
+        (
+            vec![tool(9), fill("a", 1), fill("b", PIECE - 10), other(1)],
+            true,
+        ),
+        // Too short, unless nothing comes behind it
+        (vec![tool(9), fill("filler", PIECE - 10), other(1)], false),
+        (vec![tool(9), fill("filler", PIECE - 10)], true),
+        // Not said to be padding
+        (vec![tool(9), unmarked, other(1)], false),
+        // A file without bytes is in nobody's way
+        (vec![tool(9), empty.clone()], true),
+        (vec![empty.clone(), tool(9), empty.clone(), other(1)], false),
+        (
+            vec![tool(9), empty, fill(".pad/1", PIECE - 9), other(1)],
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let has = !prints(&record(&files, PIECE, V1), "Quill.exe").is_empty();
+        assert_eq!(has, want, "line {n}");
+        // Each file of a v2 torrent begins a piece
+        let mut names = HashSet::new();
+        let v2: Vec<_> = files
+            .into_iter()
+            .filter(|f| !f.path.starts_with(".pad") && names.insert(f.path.clone()))
+            .collect();
+        assert_ne!(prints(&record(&v2, PIECE, V2), "Quill.exe"), []);
+    }
+}
+
+/// What claims to be padding and may be something else is a file like any other.
+#[test]
+fn a_program_that_is_called_padding_has_one() {
+    let mut tool = file("Quill.exe", bytes(1, 9));
+    tool.attr = "p";
+    let kept = record(&[file("a", bytes(2, PIECE)), tool], PIECE, V1);
+    assert!(kept.files[1].attributes.padding);
+    assert_eq!(prints(&kept, "Quill.exe").len(), 1);
+}
+
+#[test]
+fn the_hash_of_a_whole_small_file() {
+    let known = |r: &Record| -> Vec<Print> {
+        let whole = |p: &Print| matches!(p, Print::Sha1(_) | Print::Sha256(_));
+        all_prints(r).into_iter().filter(whole).collect()
+    };
+    for len in [1, 9, 16_383, 16_384, PIECE] {
+        let tool = file("Quill.exe", bytes(1, len));
+        let sha1 = Print::Sha1(Sha1::digest(&tool.bytes).into());
+        let sha256 = Print::Sha256(Sha256::digest(&tool.bytes).into());
+        assert_eq!(known(&single(&tool, PIECE)), [sha1], "{len}");
+        let files = [tool.clone(), file("z", bytes(2, 9))];
+        let small = if len <= 16_384 { vec![sha256] } else { vec![] };
+        assert_eq!(known(&record(&files, PIECE, V2)), small, "{len}");
+        // Behind the first piece it could be part of a longer one, so only a torrent of one file counts
+        let files = padded(&files, PIECE, true);
+        assert_eq!(known(&record(&files, PIECE, V1)), []);
+        // Padding is in the piece
+        let files = padded(&[tool], PIECE, true);
+        let want = if len == PIECE { vec![sha1] } else { vec![] };
+        assert_eq!(known(&record(&files, PIECE, V1)), want, "{len}");
+    }
+    let longer = file("Quill.exe", bytes(1, PIECE + 1));
+    assert_eq!(known(&single(&longer, PIECE)), []);
+    // Both, and four in all
+    let r = record(&[file("Quill.exe", bytes(1, 9))], PIECE, HYBRID);
+    assert_eq!((known(&r).len(), r.identities.len()), (2, 4));
+}
+
+/// The bytes of a print, worked out from the text in the spec. They are in stores: another form is another print.
+#[test]
+fn a_print_is_made_like_this() {
+    let len = 2 * PIECE + 1;
+    let b = bytes(1, len);
+    let r = record(&[file("Quill.exe", b.clone())], PIECE, HYBRID);
+    let number = |n: usize| (n as u64).to_le_bytes();
+    let v1 = [
+        &b"sift file id v1\n"[..],
+        &number(PIECE),
+        &number(len),
+        &pieces(&b, PIECE),
+    ];
+    let v2 = [&b"sift file id v2\n"[..], &number(len), &root(&b)];
+    let want = [Print::V1(hash16(&v1)), Print::V2(hash16(&v2))];
+    assert_eq!(prints(&r, "Quill.exe"), want);
+}
+
+/// The same 32 bytes as piece hashes, root and hash of a file, and the same bytes in a print of each kind.
+#[test]
+fn kinds_never_meet() {
+    let bytes = [7; 32];
+    let (Print::V1(a), Print::V2(b)) = (Print::v1(9, 9, &bytes), Print::v2(9, &bytes)) else {
+        panic!()
+    };
+    assert_ne!(a, b);
+    // Nor when the numbers in front are moved about
+    let short = |p| match p {
+        Print::V1(b) | Print::V2(b) => b,
+        _ => panic!(),
+    };
+    let mut seen = HashSet::new();
+    for (m, n) in [(1, 2), (2, 1), (0, 0x0100), (0x0100, 0), (1 << 32, 1)] {
+        assert!(seen.insert(short(Print::v1(m, n, &bytes))));
+        let behind = [&n.to_le_bytes()[..], &bytes].concat();
+        assert!(seen.insert(short(Print::v1(n, m, &behind))));
+        let root = behind.first_chunk().unwrap();
+        assert!(seen.insert(short(Print::v2(m + 7, root))));
+    }
+    assert_ne!(Print::V1([1; 16]), Print::V2([1; 16]));
+    assert_ne!(Print::Sha1([1; 20]), Print::V1([1; 16]));
+}
+
+/// Files in every order and under every name, at three piece lengths.
+#[test]
+fn neither_order_nor_names_change_what_is_kept() {
+    let mut rng = Rng(77);
+    let (mut met, mut missed) = (0, 0);
+    for round in 0..150 {
+        let piece = [16_384, PIECE, 2 * PIECE][rng.below(3)];
+        let mut files: Vec<_> = (0..1 + rng.below(6))
+            .map(|n| {
+                let len = [1, piece - 1, piece, piece + 1, rng.below(3 * piece)][rng.below(5)];
+                let end = ["exe", "txt", "sh"][rng.below(3)];
+                file(&format!("{n}.{end}"), bytes(round * 10 + n as u64, len))
+            })
+            .collect();
+        for kind in [V1, V2, HYBRID] {
+            // The tree of a hybrid is in the order of the names
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            let one = record(&padded(&files, piece, true), piece, kind);
+            for n in (1..files.len()).rev() {
+                files.swap(n, rng.below(n + 1));
+            }
+            let mut other = files.clone();
+            for (n, f) in other.iter_mut().enumerate() {
+                let end = f.path.rsplit('.').next().unwrap().to_uppercase();
+                f.path = format!("Amber {n:03}.{end}");
+            }
+            let two = record(&padded(&other, piece, true), piece, kind);
+            assert!(all_prints(&one) == all_prints(&two), "{round}");
+            met += all_prints(&one).len();
+            // Without padding only what happens to begin and end a piece
+            if kind == V1 {
+                let bare = record(&other, piece, kind);
+                missed += usize::from(bare.identities.len() < two.identities.len());
+            }
+        }
+    }
+    assert!(met > 300 && missed > 50, "{met} {missed}");
+}
+
+fn plain(path: &str, length: u64) -> File {
+    File {
+        path: path.to_owned(),
+        length,
+        attributes: Attributes::default(),
+    }
+}
+
+/// The places chosen, where each file has a root made of `seed`.
+fn chosen(files: &[(File, u8)]) -> Vec<usize> {
+    let roots: Vec<_> = files.iter().map(|(_, seed)| [*seed; 32]).collect();
+    let known: Vec<_> = roots
+        .iter()
+        .map(|r| Known {
+            root: Some(r),
+            pieces: None,
+        })
+        .collect();
+    let files: Vec<_> = files.iter().map(|(f, _)| f.clone()).collect();
+    choose(&files, &known).iter().map(|n| *n as usize).collect()
+}
+
+#[test]
+fn large_files_and_those_that_can_run_code() {
+    let files = [
+        (plain("a.mkv", LARGE - 1), 0),
+        (plain("b.mkv", LARGE), 0),
+        (plain("c.exe", 1), 0),
+        (plain("d.txt", 1), 0),
+        (plain("e.docm", 1), 0),
+    ];
+    assert_eq!(chosen(&files), [1, 2, 4]);
+    assert_eq!(chosen(&files[..1]), []);
+    // One without any hash of its own does not take a place
+    let none = choose(&[plain("c.exe", 1)], &[Known::default()]);
+    assert_eq!(none, []);
+}
+
+#[test]
+fn no_more_than_64_files_and_which() {
+    // 70 parts of one size, a small installer behind them, and the film
+    let mut files: Vec<_> = (0..70).map(|n| (plain("part.r00", 50 << 20), n)).collect();
+    files.push((plain("setup.exe", 9), 99));
+    files.push((plain("Glass Road.mkv", 60 << 20), 98));
+    let got = chosen(&files);
+    assert_eq!(got.len(), MAX_FILES_KNOWN);
+    assert_eq!(got, (0..62).chain([70, 71]).collect::<Vec<_>>());
+
+    // Programs that somebody added to crowd out the film, or the one program that matters
+    let mut files: Vec<_> = (0..200)
+        .map(|n| (plain(&format!("{n}.bat"), 100), n))
+        .collect();
+    files.push((plain("Glass Road.mkv", 4 << 30), 98));
+    files.push((plain("Quill.exe", 101), 97));
+    let got = chosen(&files);
+    assert_eq!(got.len(), MAX_FILES_KNOWN);
+    assert!(got.contains(&200) && got.contains(&201));
+    // What the rule cannot help: enough of them that are larger
+    files[201].0.length = 99;
+    assert!(!chosen(&files).contains(&201));
+
+    // The same ones, whatever the order. The largest of one size: the one that can run code
+    let mut rng = Rng(5);
+    let mut files: Vec<_> = (0..150)
+        .map(|n| {
+            let name = ["a.exe", "b.mkv"][rng.below(2)];
+            (plain(name, LARGE + rng.below(5) as u64), n)
+        })
+        .collect();
+    let seeds = |files: &[(File, u8)]| -> HashSet<u8> {
+        chosen(files).iter().map(|n| files[*n].1).collect()
+    };
+    let first = seeds(&files);
+    for _ in 0..50 {
+        for n in (1..files.len()).rev() {
+            files.swap(n, rng.below(n + 1));
+        }
+        assert_eq!(seeds(&files), first);
+    }
+}
+
+#[test]
+fn a_torrent_with_more_goes_through_the_pipe() {
+    let files: Vec<_> = (0..80_u8)
+        .map(|n| file(&format!("{n:02}.exe"), vec![n; 100]))
+        .collect();
+    let r = record(&padded(&files, PIECE, true), PIECE, HYBRID);
+    // V1, V2 and SHA-256 of each
+    assert_eq!(r.identities.len(), 3 * MAX_FILES_KNOWN);
+}
+
+/// Every layout of up to four files in pieces of 4 bytes. The keeper, which does not see the padding that was left out,
+/// accepts what the crawler finds, and without such padding nothing else.
+#[test]
+fn both_sides_find_the_same_layouts() {
+    const LENGTHS: [u64; 6] = [0, 1, 3, 4, 5, 8];
+    let kinds = LENGTHS.len() * 3;
+    let mut with_gaps = 0;
+    for n in 1..=4_u32 {
+        for mut code in 0..kinds.pow(n) {
+            let (mut files, mut spans, mut offset, mut left_out) = (Vec::new(), Vec::new(), 0, 0);
+            for _ in 0..n {
+                let (length, what) = (LENGTHS[code % 6], code / 6 % 3);
+                code /= kinds;
+                let mut f = plain("", length);
+                f.attributes.padding = what == 1;
+                spans.push(Span {
+                    offset,
+                    length,
+                    file: Some(files.len() as u32),
+                });
+                files.push(f);
+                offset += length;
+                // Followed by padding that the parser leaves out
+                if what == 2 && offset % 4 != 0 {
+                    let length = 4 - offset % 4;
+                    spans.push(Span {
+                        offset,
+                        length,
+                        file: None,
+                    });
+                    offset += length;
+                    left_out += 1;
+                }
+            }
+            let mut own: Vec<_> = own_pieces(&spans, &files, 4)
+                .filter_map(|s| s.file)
+                .collect();
+            own.reverse();
+            assert!(gaps(&files, &own, 4) <= left_out, "{files:?} {own:?}");
+            with_gaps += u32::from(gaps(&files, &own, 4) > 0);
+            if left_out == 0 {
+                for file in 0..n {
+                    let ok = gaps(&files, &[file], 4) == 0;
+                    let has_bytes = files[file as usize].length > 0;
+                    assert_eq!(ok && has_bytes, own.contains(&file), "{files:?} {file}");
+                }
+            }
+        }
+    }
+    assert!(with_gaps > 1000);
+}
+
+/// What the keeper makes of these identities for files of these lengths.
+fn heard(hashes: Hashes, files: &[File], padding: u32, said: &[(u32, Print)]) -> bool {
+    let identities: Vec<_> = said
+        .iter()
+        .map(|(file, print)| Identity {
+            file: *file,
+            print: *print,
+        })
+        .collect();
+    let mut w = Writer::default();
+    write(&identities, &mut w).unwrap();
+    let mut r = Reader::new(&w.0);
+    let back = read(&mut r, hashes, files, padding, PIECE as u64);
+    if let Some(back) = &back {
+        assert!(*back == identities && r.left() == 0);
+    }
+    back.is_some()
+}
+
+#[test]
+fn the_keeper_refuses_what_these_files_cannot_have() {
+    let v1 = Hashes::V1(InfoHash([1; 20]));
+    let v2 = Hashes::V2(V2Hash([1; 32]));
+    let both = Hashes::Hybrid(InfoHash([1; 20]), V2Hash([1; 32]));
+    let (one, two) = (Print::V1([1; 16]), Print::V2([1; 16]));
+    let (sha1, sha256) = (Print::Sha1([1; 20]), Print::Sha256([1; 32]));
+    let long = 3 * PIECE as u64;
+    let tool = |length| plain("Quill.exe", length);
+    let alone = [tool(9)];
+    let pair = [tool(long), tool(9)];
+    let odd = [tool(long + 1), tool(9)];
+    let film = |length| [plain("a.mkv", length)];
+    for (n, (hashes, files, padding, said, good)) in [
+        (v1, &pair[..], 0, vec![], true),
+        (v1, &pair, 0, vec![(0, one), (1, one)], true),
+        // Place and order
+        (v1, &pair, 0, vec![(1, one)], true),
+        (v1, &pair, 0, vec![(2, one)], false),
+        (v1, &pair, 0, vec![(u32::MAX, one)], false),
+        (v1, &pair, 0, vec![(1, one), (0, one)], false),
+        (v1, &pair, 0, vec![(0, one), (0, one)], false),
+        (v1, &pair, 0, vec![(0, one), (0, Print::V1([2; 16]))], false),
+        // Lengths that do not allow it
+        (v1, &odd, 0, vec![(0, one)], false),
+        (v1, &odd, 0, vec![(1, one)], false),
+        (v1, &odd, 1, vec![(0, one), (1, one)], true),
+        (v1, &[tool(0)], 0, vec![(0, one)], false),
+        (v1, &film(LARGE), 0, vec![(0, one)], true),
+        (v1, &film(LARGE - 1), 0, vec![(0, one)], false),
+        // Kinds that the torrent does not have
+        (v1, &pair, 0, vec![(0, two)], false),
+        (v1, &pair, 0, vec![(0, one), (0, two)], false),
+        (v2, &pair, 0, vec![(0, two)], true),
+        (v2, &pair, 0, vec![(0, one)], false),
+        (v2, &pair, 0, vec![(0, one), (0, two)], false),
+        (both, &pair, 0, vec![(0, one), (0, two)], true),
+        (both, &pair, 0, vec![(0, two)], true),
+        (both, &pair, 0, vec![(0, one)], false),
+        (both, &pair, 0, vec![(0, two), (0, one)], false),
+        // The hash of a whole file
+        (v1, &alone, 0, vec![(0, one), (0, sha1)], true),
+        (v1, &alone, 0, vec![(0, one)], false),
+        (v1, &alone, 0, vec![(0, sha1)], false),
+        (v1, &alone, 1, vec![(0, one)], true),
+        (v1, &alone, 1, vec![(0, one), (0, sha1)], false),
+        (v1, &pair, 0, vec![(1, one), (1, sha1)], false),
+        (v1, &pair[..1], 0, vec![(0, one)], true),
+        (v1, &pair[..1], 0, vec![(0, one), (0, sha1)], false),
+        (v2, &pair, 0, vec![(1, two), (1, sha256)], true),
+        (v2, &pair, 0, vec![(1, two)], false),
+        (v2, &pair, 0, vec![(1, sha256)], false),
+        (v2, &pair, 0, vec![(0, two), (0, sha256)], false),
+        (v1, &alone, 0, vec![(0, one), (0, sha1), (0, sha256)], false),
+        (
+            both,
+            &alone,
+            0,
+            vec![(0, one), (0, two), (0, sha1), (0, sha256)],
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(heard(hashes, files, padding, &said), good, "line {n}");
+    }
+    // As many as there may be, and one more
+    let files = vec![tool(PIECE as u64); MAX_FILES_KNOWN + 1];
+    let said: Vec<_> = (0..65).map(|n| (n, one)).collect();
+    assert!(heard(v1, &files, 0, &said[..64]));
+    assert!(!heard(v1, &files, 0, &said));
+    let many = vec![
+        Identity {
+            file: 0,
+            print: one
+        };
+        MAX_IDENTITIES + 1
+    ];
+    assert_eq!(write(&many, &mut Writer::default()), Err(TooLong));
+    let unknown = [
+        1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut r = Reader::new(&unknown);
+    assert!(read(&mut r, v1, &pair, 0, PIECE as u64).is_none());
+    let mut r = Reader::new(&[MAX_IDENTITIES as u8 + 1]);
+    assert!(read(&mut r, v1, &pair, 0, PIECE as u64).is_none());
+}
+
+#[test]
+fn no_hash_in_debug_and_none_left_when_wiped() {
+    let mut all = [
+        Print::V1([0xab; 16]),
+        Print::V2([0xab; 16]),
+        Print::Sha1([0xab; 20]),
+        Print::Sha256([0xab; 32]),
+    ]
+    .map(|print| Identity { file: 3, print });
+    for i in &all {
+        let shown = format!("{i:?} {:?}", i.print);
+        assert!(!shown.contains("171") && !shown.contains("ab"), "{shown}");
+    }
+    blank(&mut all);
+    let zero = Print::Sha256([0; 32]);
+    assert!(all.iter().all(|i| i.file == 0 && i.print == zero));
+}
+
+/// By hand, for the numbers in the issue:
+/// `cargo test --release -p sift-core -- --ignored --nocapture time_of_identities`
+#[test]
+#[ignore = "prints times, checks nothing"]
+fn time_of_identities() {
+    let many = crate::info::MAX_FILES;
+    let v1 = |files: usize, length: u64, end: &str| {
+        let pieces = (files as u64 * length).div_ceil(PIECE as u64) as usize;
+        let one = |n| {
+            Out::Dict(dict([
+                ("length", Out::Int(length as i64)),
+                ("path", path(&format!("{n:06}{end}"))),
+            ]))
+        };
+        dict([
+            ("name", text("Glass Road")),
+            ("piece length", Out::Int(PIECE as i64)),
+            ("pieces", text(vec![7; pieces * 20])),
+            ("files", list((0..files).map(one))),
+        ])
+    };
+    let v2 = |end: &str| {
+        let leaf = |n: usize| {
+            let mut root = [7; 32];
+            root[..8].copy_from_slice(&n.to_le_bytes());
+            let one = dict([("length", Out::Int(9)), ("pieces root", text(root))]);
+            let key = Cow::Owned(format!("{n:06}{end}").into_bytes());
+            (key, Out::Dict(dict([("", Out::Dict(one))])))
+        };
+        dict([
+            ("name", text("Glass Road")),
+            ("piece length", Out::Int(PIECE as i64)),
+            ("meta version", Out::Int(2)),
+            ("file tree", Out::Dict((0..many).map(leaf).collect())),
+        ])
+    };
+    for (what, d) in [
+        (
+            "one file, 4 MiB of pieces",
+            v1(1, PIECE as u64 * 209_000, ""),
+        ),
+        (
+            "v1, 100,000 programs, no two alike in place",
+            v1(many, PIECE as u64, ".exe"),
+        ),
+        ("v1, 100,000 films in shared pieces", v1(many, 9, ".mkv")),
+        ("v2, 100,000 programs", v2(".exe")),
+        ("v2, 100,000 texts", v2(".txt")),
+    ] {
+        let bytes = Out::Dict(d).encode();
+        let info = parse_within(&bytes, 16 << 20).unwrap();
+        let info = info.filter(&mut Pass(0)).unwrap();
+        let record = info.record();
+        let mut best = [std::time::Duration::MAX; 2];
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            assert!(of(&info, &record.files) == record.identities);
+            best[0] = best[0].min(start.elapsed());
+            let start = std::time::Instant::now();
+            let again = info.record();
+            best[1] = best[1].min(start.elapsed());
+            drop(again);
+        }
+        let kept = record.identities.len();
+        println!(
+            "{what}: {} bytes, {kept} kept; alone, whole record: {best:?}",
+            bytes.len()
+        );
+    }
+}

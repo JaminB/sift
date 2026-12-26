@@ -4,6 +4,7 @@
 
 use crate::{
     guess::{self, Content, Guesses},
+    identity::{self, Identity},
     info::{
         MAX_COMPONENT, MAX_DEPTH, MAX_DICT, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
         v2_piece_length,
@@ -43,13 +44,17 @@ pub struct Record {
     pub dict_size: u32,
     pub oddities: Oddities,
     pub derived: Derived,
+    /// What some of the files are known by elsewhere, by file and kind (SPEC 5.1). Claims of the torrent like the rest.
+    pub identities: Vec<Identity>,
 }
 
 /// A length, attributes and the length of a path.
 const FILE_BYTES: usize = 8 + 1 + 4;
 /// Everything of a record that is not in its files, at most, and more than that.
-const HEAD_BYTES: usize =
-    256 + GROWTH * (MAX_NAME + 3 * MAX_EXTRA) + MAX_OTHER_KEYS * (4 + GROWTH * MAX_EXTRA);
+const HEAD_BYTES: usize = 256
+    + GROWTH * (MAX_NAME + 3 * MAX_EXTRA)
+    + MAX_OTHER_KEYS * (4 + GROWTH * MAX_EXTRA)
+    + identity::MAX_BYTES;
 /// The longest path written out.
 const MAX_PATH: usize = MAX_DEPTH * (GROWTH * MAX_COMPONENT + 1);
 
@@ -84,6 +89,7 @@ impl Record {
             dict_size,
             oddities: Oddities { direction, control },
             derived: _,
+            identities,
         } = self;
         let paths: usize = files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
         if paths > max || files.len() > MAX_FILES || other_keys.len() > MAX_OTHER_KEYS {
@@ -139,12 +145,12 @@ impl Record {
             w.u8(bits([executable, hidden, symlink, padding]));
             w.bytes(path.as_bytes(), MAX_PATH)?;
         }
-        Ok(())
+        identity::write(identities, w)
     }
 
     /// What the other process wrote, which may have been taken over: `None` for whatever [`crate::info`] could not have
     /// made, as far as the record itself tells. What it cannot tell is whether the filter has read it, and whether the
-    /// numbers and marks are those of that torrent.
+    /// numbers, marks and identities are those of that torrent.
     pub(crate) fn read(r: &mut Reader) -> Option<Self> {
         let hashes = match r.u8()? {
             1 => Hashes::V1(InfoHash(r.array()?)),
@@ -188,6 +194,8 @@ impl Record {
         if !numbers.fit(&files) || !related || single && !alone {
             return None;
         }
+        // After the sums, which it relies on
+        let identities = identity::read(r, hashes, &files, padding, piece_length)?;
         let derived = describe(&name, &files);
         Some(Record {
             hashes,
@@ -207,12 +215,14 @@ impl Record {
             dict_size,
             oddities: Oddities { direction, control },
             derived,
+            identities,
         })
     }
 
     /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
     /// about, out of reach.
-    pub fn wipe(self) {
+    pub fn wipe(mut self) {
+        identity::wipe(std::mem::take(&mut self.identities));
         for text in self.texts() {
             drop(Wiped::from(text.into_bytes()));
         }
@@ -256,6 +266,7 @@ impl Record {
                             languages: _,
                         },
                 },
+            identities: _,
         } = self;
         let single = [source, publisher, publisher_url, title, group];
         std::iter::once(name)

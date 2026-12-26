@@ -16,17 +16,17 @@ use std::{
 const PIECE: u64 = 16_384;
 const MAX: usize = 4 << 20;
 
-type Dict = BTreeMap<Cow<'static, [u8]>, Out<'static>>;
+pub(crate) type Dict = BTreeMap<Cow<'static, [u8]>, Out<'static>>;
 
-fn text(s: impl AsRef<[u8]>) -> Out<'static> {
+pub(crate) fn text(s: impl AsRef<[u8]>) -> Out<'static> {
     Out::Bytes(Cow::Owned(s.as_ref().to_vec()))
 }
 
-fn list(parts: impl IntoIterator<Item = Out<'static>>) -> Out<'static> {
+pub(crate) fn list(parts: impl IntoIterator<Item = Out<'static>>) -> Out<'static> {
     Out::List(parts.into_iter().collect())
 }
 
-fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
+pub(crate) fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
     entries
         .into_iter()
         .map(|(k, v)| (Cow::Borrowed(k.as_bytes()), v))
@@ -34,7 +34,7 @@ fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
 }
 
 /// The same dict with one key set to something else.
-fn with(mut d: Dict, key: &'static str, value: Out<'static>) -> Dict {
+pub(crate) fn with(mut d: Dict, key: &'static str, value: Out<'static>) -> Dict {
     d.insert(Cow::Borrowed(key.as_bytes()), value);
     d
 }
@@ -48,7 +48,7 @@ fn hashes(length: u64) -> Out<'static> {
     text(vec![7; length.div_ceil(PIECE) as usize * 20])
 }
 
-fn path(p: &str) -> Out<'static> {
+pub(crate) fn path(p: &str) -> Out<'static> {
     list(p.split('/').map(text))
 }
 
@@ -203,7 +203,7 @@ fn parse(bytes: &[u8]) -> Result<Unfiltered<'_>, Refusal> {
 }
 
 /// As if it had been found by the hash that its kind has.
-fn parse_within(bytes: &[u8], max: usize) -> Result<Unfiltered<'_>, Refusal> {
+pub(crate) fn parse_within(bytes: &[u8], max: usize) -> Result<Unfiltered<'_>, Refusal> {
     let found_by = match bencode::parse(bytes, &Limits::info(MAX_DICT)) {
         Ok(doc) if doc.root().get(b"pieces").is_none() => HashKind::V2,
         _ => HashKind::V1,
@@ -248,7 +248,7 @@ fn accepted(d: Dict) {
 
 /// The record, and what the filter saw. Every record of these tests is checked for strings the filter did not see, and
 /// has to be one the keeper takes.
-fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
+pub(crate) fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
     let mut seen = Seen(Vec::new(), true);
     let info = parse(bytes).unwrap_or_else(|e| panic!("{e}"));
     let record = info.filter(&mut seen).expect("passed").record();
@@ -292,6 +292,8 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
                 extensions,
                 guesses,
             },
+        // Hashes only
+        identities: _,
     } = r;
     let all: String = files
         .iter()
@@ -1367,7 +1369,7 @@ fn measure() {
 }
 
 /// Reads and keeps nothing.
-struct Pass(usize);
+pub(crate) struct Pass(pub(crate) usize);
 
 impl Filter for Pass {
     fn read(&mut self, _: Place, ways: [&[u8]; 5]) {

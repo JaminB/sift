@@ -64,7 +64,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Crate | Holds | May not |
 | --- | --- | --- |
-| `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
+| `sift-wire` | bencode, KRPC, peer messages, DNS, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
 | `sift-core` | records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
@@ -91,6 +91,9 @@ What was run, where, and what never was. Do not paper over them.
 * After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
+* The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
+  memory: never another implementation, a provider or a real network. Its socket after a change of this machine's address
+  was never tried either.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

@@ -11,13 +11,7 @@ publish.workspace = true
 [features]
 # The simulator, for tests of this and other crates only
 # With it boringtun reads the clock from mock_instant, which `noise.rs` sets to tokio's, so that tests can jump
-sim = [
-    "tokio/test-util",
-    "tokio/io-util",
-    "sift-wire/testkit",
-    "boringtun/mock-instant",
-    "dep:mock_instant",
-]
+sim = ["tokio/test-util", "tokio/io-util", "sift-wire/testkit", "boringtun/mock-instant", "dep:mock_instant"]
 
 [dependencies]
 sift-wire = { path = "../sift-wire" }

@@ -292,8 +292,7 @@ fn only_the_config_names_the_endpoint_and_the_resolvers() {
     files.retain(|f| !f.ends_with("tests.rs"));
     let all = |kind| -> Vec<_> { files.iter().flat_map(|f| makers(&read(f), kind)).collect() };
     assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
-    let resolver = "dns: self.dns.into_iter().map(Resolver).collect(),";
-    assert_eq!(all("Resolver"), [resolver]);
+    assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
 }
 
 /// The tunnel's socket is connected once, and never told an address again.
@@ -352,10 +351,9 @@ fn makers(source: &str, kind: &str) -> Vec<String> {
         let declared = l.starts_with(&format!("pub struct {kind}("));
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let built = !declared
-            && [format!("{kind}("), format!("({kind})")].iter().any(|w| {
-                l.match_indices(w.as_str())
-                    .any(|(at, _)| !l[..at].ends_with(word))
-            });
+            && (l.contains(&format!("({kind})"))
+                || l.match_indices(&format!("{kind}("))
+                    .any(|(at, _)| !l[..at].ends_with(word)));
         let promised = l.contains(&format!("for {kind}")) && !l.contains("fmt::Debug for");
         let derived = declared
             && ["Default", "Deserialize", "From"]

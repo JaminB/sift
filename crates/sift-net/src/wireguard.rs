@@ -179,13 +179,13 @@ impl Wireguard {
         }
         for server in self.dns.repeat(DNS_ROUNDS) {
             let asking = self.ask(server, name);
-            match timeout(DNS_TIMEOUT, asking).await {
-                Ok(answer) => match answer? {
+            // One that stays silent, or cannot say, gives way to the next
+            if let Ok(answer) = timeout(DNS_TIMEOUT, asking).await {
+                match answer? {
                     Answer::Addresses(all) => return Ok(all),
                     Answer::Nothing => return Err(io::ErrorKind::NotFound.into()),
                     Answer::Failed => {}
-                },
-                Err(_) => {}
+                }
             }
         }
         Err(io::ErrorKind::TimedOut.into())

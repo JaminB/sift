@@ -411,9 +411,10 @@ fn nothing_answers_a_stranger() {
         let pair = Pair::ready().await;
         let stream = pair.connect(ECHO).await.unwrap();
         sleep(seconds(1)).await;
-        let core = pair.sift.shared.core();
-        let (own, used) = (core.own, core.tcp.ports()[0]);
-        drop(core);
+        let (own, used) = {
+            let core = pair.sift.shared.core();
+            (core.own, core.tcp.ports()[0])
+        };
         let from: SocketAddrV4 = "8.8.8.8:4000".parse().unwrap();
         let to = |port| SocketAddrV4::new(OWN, port);
         let changed = |at: usize, value: u8, mut p: Vec<u8>| {
@@ -615,10 +616,7 @@ fn a_socket_without_room_holds_little_and_costs_datagrams() {
         let waiting = 1000 - pair.sift.counts().unsent as usize;
         let places = link::QUEUE - link::TCP_QUEUE..=link::QUEUE;
         assert!(places.contains(&waiting), "{waiting}");
-        let mut lines = pair.wire.lines();
-        lines.full = false;
-        lines.wake();
-        drop(lines);
+        pair.wire.has_room();
         let mut got = 0;
         while pair.recv().await.is_some() {
             got += 1;
@@ -642,10 +640,7 @@ fn connections_wait_for_room() {
         stream.write_all(b"marble").await.unwrap();
         sleep(seconds(3)).await;
         assert_eq!(pair.sift.counts().unsent, first);
-        let mut lines = pair.wire.lines();
-        lines.full = false;
-        lines.wake();
-        drop(lines);
+        pair.wire.has_room();
         let mut back = [0; 6];
         let read = timeout(seconds(1), stream.read_exact(&mut back)).await;
         read.expect("sent as soon as there is room").unwrap();
@@ -717,6 +712,68 @@ fn noise_from_outside_does_no_harm_and_is_no_sign_of_life() {
             sleep(seconds(1)).await;
         }
         assert_eq!(pair.state(), State::Lost);
+    });
+}
+
+/// Whoever runs the endpoint, or a peer behind it, can put any packet into the tunnel.
+#[test]
+fn hostile_packets_inside_do_no_harm() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut stream = pair.connect(ECHO).await.unwrap();
+        echo(&mut stream, b"marble").await.unwrap();
+        let used = pair.sift.shared.core().tcp.ports()[0];
+        let own = pair.sift.shared.core().own;
+        // From the last segment Sift sent
+        let word = |at: usize| {
+            let far = pair.far();
+            let last = far.inside.iter().rfind(|p| p[9] == 6).unwrap();
+            u32::from_be_bytes(last[at..at + 4].try_into().unwrap())
+        };
+        let (acked, expected) = (word(24), word(28));
+        let mut rng = Rng::new(8);
+        for _ in 0..200 {
+            let mut packets = Vec::new();
+            for _ in 0..50 {
+                // To the connection, from its peer: half of them where it waits for something, all with flags,
+                // options and bytes left to chance. No reset: one that fits is the peer's right
+                let len = 12 + rng.below(60) as usize;
+                let from = peer(ECHO).addr();
+                let mut p = packet::udp(from, SocketAddrV4::new(OWN, used), &vec![0; len]);
+                p[9] = 6;
+                p[24..].iter_mut().for_each(|b| *b = rng.number() as u8);
+                p[32] = 0x50 + 0x10 * rng.below(4) as u8;
+                p[33] &= !4;
+                if rng.below(2) == 0 {
+                    let near = expected.wrapping_add(rng.below(3000) as u32);
+                    p[24..28].copy_from_slice(&near.wrapping_sub(500).to_be_bytes());
+                    p[28..32].copy_from_slice(&acked.to_be_bytes());
+                }
+                Ipv4Packet::new_unchecked(&mut p[..]).fill_checksum();
+                let (src, dst) = ((*from.ip()).into(), OWN.into());
+                TcpPacket::new_unchecked(&mut p[20..]).fill_checksum(&src, &dst);
+                packets.push(p);
+                // Any bytes at all, and a datagram whose header has one byte wrong
+                packets.push((0..rng.below(99)).map(|_| rng.number() as u8).collect());
+                let mut p = packet::udp(peer(1).addr(), own, b"x");
+                p[rng.below(28) as usize] = rng.number() as u8;
+                // The library cannot count over a header longer than the packet: that one goes as it is
+                if usize::from(p[0] & 15) * 4 <= p.len() {
+                    Ipv4Packet::new_unchecked(&mut p[..]).fill_checksum();
+                }
+                packets.push(p);
+            }
+            pair.far().inject = packets;
+            sleep(Duration::from_millis(20)).await;
+            while timeout(Duration::from_millis(1), pair.sift.recv())
+                .await
+                .is_ok()
+            {}
+        }
+        assert_eq!(pair.state(), State::Ready);
+        drop(stream);
+        let mut stream = pair.connect(ECHO).await.unwrap();
+        echo(&mut stream, b"marble").await.unwrap();
     });
 }
 

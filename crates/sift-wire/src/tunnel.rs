@@ -276,7 +276,7 @@ struct Found {
     address: Option<Ipv4Addr>,
     any_address: bool,
     endpoint: Option<SocketAddrV4>,
-    dns: Vec<Ipv4Addr>,
+    dns: Vec<Resolver>,
     mtu: Option<u16>,
     /// `Some(0)` is "off".
     keepalive: Option<u16>,
@@ -448,7 +448,7 @@ impl Found {
                 if self.dns.len() == MAX_DNS {
                     return Err(Why::TooManyDns);
                 }
-                self.dns.push(a);
+                self.dns.push(Resolver(a));
             } else if one.parse::<Ipv6Addr>().is_ok() {
                 self.note(Note::Ipv6);
             } else if name(one) {
@@ -520,7 +520,7 @@ impl Found {
             preshared_key: self.preshared_key.flatten(),
             address,
             endpoint: Endpoint(endpoint),
-            dns: self.dns.into_iter().map(Resolver).collect(),
+            dns: self.dns,
             mtu: mtu.min(MTU),
             keepalive: self.keepalive.filter(|s| *s != 0),
         };

@@ -108,6 +108,13 @@ impl Wire {
         self.0.lock().unwrap()
     }
 
+    /// The socket takes datagrams again.
+    pub fn has_room(&self) {
+        let mut lines = self.lines();
+        lines.full = false;
+        lines.wake();
+    }
+
     /// Hands Sift's end a datagram from outside.
     pub fn deliver(&self, datagram: Vec<u8>) {
         let mut lines = self.lines();

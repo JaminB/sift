@@ -1033,7 +1033,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | KRPC timeout | 2 s | counted unanswered |
 | TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s / 3 s / 15 s | closed |
 | Info dict size | 4 MiB (configurable to 16 MiB) | refused before fetching |
-| Bencode depth | 64 | refused |
+| Bencode depth, info dict / DHT packet | 64 / 8 | refused |
+| Bencode values in an info dict, keys included | one for every 3 bytes of the size limit | refused |
 | Name | 1,024 bytes | refused |
 | Path component / depth | 255 bytes / 32 | refused |
 | Files per torrent | 100,000 | refused |

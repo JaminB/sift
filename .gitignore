@@ -4,3 +4,4 @@
 /fuzz/artifacts
 *.pem
 *.key
+__pycache__/

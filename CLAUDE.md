@@ -52,6 +52,7 @@ cargo test --locked
 cargo run -p sift -- --version
 cargo deny --locked check          # licences, advisories, sources (deny.toml)
 cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
+python scripts/normaliser_table.py FOLDER --check  # the filter's Unicode table against Unicode's files (see the script)
 scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
 

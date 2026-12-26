@@ -162,6 +162,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sift-filter"
+version = "0.0.1"
+
+[[package]]
 name = "sift-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -169,6 +173,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sift-core",
+ "sift-filter",
  "sift-wire",
 ]
 

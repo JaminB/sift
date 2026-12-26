@@ -3,16 +3,23 @@
 use std::ffi::OsString;
 
 pub const HELP: &str = "\
-Usage: sift <option>
+Usage: sift <command or option>
 
+  run         start Sift; Ctrl+C ends it. It does not crawl yet and sends nothing.
   --version   print the version
   --help      print this text
 
-Nothing else is built yet: see https://github.com/JaminB/sift/issues/73
+The rest is not built yet: see https://github.com/JaminB/sift/issues/73
 ";
+
+/// How the keeper asks for the crawler.
+pub const CRAWLER: &str = "crawler";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    Run,
+    /// The keeper starts this program again as its crawler. Not in the help: it is of no use by hand.
+    Crawler,
     Version,
     Help,
     /// Something that is not understood, and why. Exit code 2.
@@ -22,16 +29,18 @@ pub enum Action {
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Action {
     let mut args = args.into_iter();
     let Some(first) = args.next() else {
-        return Action::Usage("No option given.");
+        return Action::Usage("No command given.");
     };
     if args.next().is_some() {
-        return Action::Usage("Too many options.");
+        return Action::Usage("Too many arguments.");
     }
     match first.to_str() {
+        Some("run") => Action::Run,
+        Some(CRAWLER) => Action::Crawler,
         Some("--version" | "-V") => Action::Version,
         Some("--help" | "-h") => Action::Help,
         // The argument is not repeated: it could hold terminal control characters
-        _ => Action::Usage("Unknown option."),
+        _ => Action::Usage("Unknown command or option."),
     }
 }
 

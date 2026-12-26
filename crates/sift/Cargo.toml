@@ -8,5 +8,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+sift-crawler = { path = "../sift-crawler" }
+sift-keeper = { path = "../sift-keeper" }
+tokio = { version = "1", default-features = false, features = ["rt", "signal"] }
+
+[dev-dependencies]
+sift-core = { path = "../sift-core" }
+sift-wire = { path = "../sift-wire" }
+
 [lints]
 workspace = true
+
+# Has a main of its own: it starts itself again as the crawler
+[[test]]
+name = "processes"
+harness = false

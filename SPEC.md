@@ -116,6 +116,20 @@ which process can do what. The pipe's message types have no field that can hold 
 and the keeper writes the log from enum values, so no string from the network reaches it. Update bytes are
 fetched by the crawler and verified by the keeper.
 
+The pipe is the crawler's standard input and output. A message is a length, a kind and a body, and each kind has its
+own longest body, checked before any of it is taken in; a record is at most 16 MiB. The keeper believes nothing it
+reads there: a message that makes no sense ends the crawler, events are let through at 60 a minute and the rest
+counted, and nothing is queued between the pipe and the writer, so a crawler that floods only waits. The two sets
+arrive as copies in the start message; the crawler opens no file. Still to be added, each with its issue: the node
+cache on its way back at shutdown (8.2), and update bytes.
+
+If either process ends, so does the other. A keeper that is gone, however it went, closes the pipe, and the crawler
+then has 5 s to end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to
+stop has 10 s and is then killed. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
+error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
+abort that could leave a memory dump. A crash of another kind can still leave one, if the system is set to keep them
+(for the sandbox to rule out).
+
 What the OS enforces is per system and shown in `sift status`:
 
 * Linux: after start-up each process sets `no_new_privs`, a seccomp filter, and Landlock where the kernel has
@@ -1082,6 +1096,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | File identities kept per torrent | 64 | the largest files first; the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
+| Record on the pipe (3) | 16 MiB | refused |
 | One rule-source entry, compiled | 4,096 alternatives, 4 windows, 3 characters of fixed text at least | the rule build fails |
 
 "Refused" means refused whole and added to the do-not-fetch set (rule 2 of 4.1). Every row has a test for

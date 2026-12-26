@@ -22,7 +22,10 @@ const IMPURE: [&str; 10] = [
     "sift-keeper",
 ];
 /// Never named in the source of a pure crate. Plain data such as `Ipv4Addr` and `Duration` is fine.
-const OUTSIDE: [&str; 9] = [
+const OUTSIDE: [&str; 12] = [
+    "std::io",
+    "std::thread",
+    "tokio",
     "std::fs",
     "std::process",
     "std::env",
@@ -170,6 +173,67 @@ fn pure_crates_touch_nothing_outside() {
     }
 }
 
+/// The crates that run inside the crawler, whose standard output is the pipe to the keeper. What a stranger sent must not
+/// be printed anywhere, and a file must not be written by them (SPEC 3, 4.1).
+const IN_THE_CRAWLER: [&str; 5] = [
+    "sift-wire",
+    "sift-core",
+    "sift-filter",
+    "sift-net",
+    "sift-crawler",
+];
+const PRINTS_OR_WRITES: [&str; 9] = [
+    "println",
+    "print",
+    "eprintln",
+    "eprint",
+    "dbg",
+    "stderr",
+    "std::fs",
+    "File",
+    "OpenOptions",
+];
+
+#[test]
+fn nothing_in_the_crawler_prints_or_writes_a_file() {
+    let all = crates();
+    for name in IN_THE_CRAWLER {
+        let mut files = Vec::new();
+        sources(&all[name].join("src"), &mut files);
+        for f in files.iter().filter(|f| !f.ends_with("tests.rs")) {
+            // Prose may name them
+            let code: String = read(f)
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(|l| [l, "\n"])
+                .collect();
+            assert_eq!(names(&code, &PRINTS_OR_WRITES), None, "{}", f.display());
+        }
+    }
+}
+
+/// Bytes become a `Mark` in one place, where the keeper reads one that the crawler computed. Anywhere else it could be a
+/// hash that was never keyed (SPEC 4.4).
+#[test]
+fn a_mark_is_made_of_bytes_only_on_the_pipe() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-core"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let lines: Vec<_> = files.iter().flat_map(|f| bytes_to_mark(&read(f))).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
+/// The lines that offer or use the way from bytes to a mark, beside the computation itself.
+fn bytes_to_mark(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| l.contains("from_pipe(") || l.contains("for Mark") && !l.contains("Debug"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
 const SOCKETS: [&str; 13] = [
     "UdpSocket",
@@ -187,12 +251,16 @@ const SOCKETS: [&str; 13] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 4] = [
+const MAY_OPEN_SOCKETS: [&str; 6] = [
+    // Starts the crawler, which is `sift` itself
+    "sift-keeper/src/crawler.rs",
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
+    // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
+    "sift/tests/processes.rs",
     // Holds these very names
     "sift/tests/workspace.rs",
 ];
@@ -509,6 +577,14 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    let printing = |s| names(s, &PRINTS_OR_WRITES);
+    assert_eq!(printing("eprintln!(\"{name}\")"), Some("eprintln"));
+    assert_eq!(printing("std::fs::write(p, b)"), Some("std::fs"));
+    assert_eq!(printing("footprint, Files, profile"), None);
+
+    assert_eq!(bytes_to_mark("impl From<[u8; 32]> for Mark {").len(), 1);
+    assert_eq!(bytes_to_mark("Mark::from_pipe(b)\nMark::of(k, h)").len(), 1);
 
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));

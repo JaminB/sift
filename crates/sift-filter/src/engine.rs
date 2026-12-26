@@ -330,7 +330,9 @@ impl Search {
         self.spend(run.len() as u64 + form.len() as u64)?;
         self.sums.clear();
         room(&mut self.sums, run.len() + 1);
+        let at = self.sums.as_ptr();
         self.sums.extend(self.rules.sums(run));
+        debug_assert!(at == self.sums.as_ptr(), "moved without a wipe");
         if in_token != 0 {
             let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {

@@ -218,11 +218,29 @@ fn place(a: SocketAddrV4) -> u64 {
 /// What is known of a hash.
 #[derive(Default)]
 struct Known {
-    sampled: bool,
+    /// Who sampled it, by 32 bits that are never 0. The eight nodes nearest to a hash hold it, so there are seldom more:
+    /// those are in `Checker::samplers`. Here because one look must do: an answer names twenty hashes.
+    samplers: [u32; 8],
     asked: bool,
     /// Nodes asked that did not sample it, since `from`.
     others: u8,
     from: Duration,
+}
+
+impl Known {
+    fn sampled(&self) -> bool {
+        self.samplers[0] != 0
+    }
+
+    /// Whether there was room for one more, or it is there already.
+    fn add(&mut self, sampler: u32) -> bool {
+        let free = self.samplers.iter_mut().find(|s| [0, sampler].contains(s));
+        free.map(|s| *s = sampler).is_some()
+    }
+}
+
+fn mark(a: SocketAddrV4) -> u32 {
+    (mix(0, place(a)) >> 32) as u32 | 1
 }
 
 struct Stream {
@@ -251,7 +269,7 @@ pub struct Checker {
     asked: [Map<Option<u64>>; 2],
     turned: Duration,
     hashes: Map<Known>,
-    /// Hash and address: who sampled it, and who was named as its peer. And every such peer.
+    /// Hash and address: who sampled it beyond the first eight, and who was named as its peer. And every such peer.
     samplers: Set,
     named: Set,
     peers: Set,
@@ -426,15 +444,15 @@ impl Checker {
     }
 
     fn asks_about(&mut self, hash: u64, to: SocketAddrV4) {
-        let sampler = self.samplers.contains(&mix(hash, place(to)));
+        let more = self.samplers.contains(&mix(hash, place(to)));
         let Some(known) = self.hashes.get_mut(&hash) else {
             return self.fault(Rule::Unheard);
         };
         let first = !std::mem::replace(&mut known.asked, true);
-        if sampler {
+        if more || known.samplers.contains(&mark(to)) {
             return;
         }
-        let elsewhere = first && known.sampled;
+        let elsewhere = first && known.sampled();
         if known.others == 0 || self.at >= known.from + DAY {
             (known.others, known.from) = (0, self.at);
         }
@@ -509,10 +527,12 @@ impl Checker {
         let Some(question) = self.asked.iter().find_map(|a| a.get(&key)).copied() else {
             return;
         };
+        let sampler = mark(from);
         for hash in heard.samples() {
             let hash = short(hash);
-            self.hashes.entry(hash).or_default().sampled = true;
-            self.samplers.insert(mix(hash, place(from)));
+            if !self.hashes.entry(hash).or_default().add(sampler) {
+                self.samplers.insert(mix(hash, place(from)));
+            }
         }
         if let Some(hash) = question {
             for peer in heard.peers() {

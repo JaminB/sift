@@ -574,6 +574,15 @@ fn planted() -> Vec<(Rule, Tape)> {
         t.push(9, What::Connect(8));
         t.write(8, 9, &hello);
     });
+    stream(PeerId, &|t, hash| {
+        // Again, with another in between
+        let ids: [[u8; 20]; 2] = [t.rng.bytes(), t.rng.bytes()];
+        for (n, id) in [ids[0], ids[1], ids[0]].iter().enumerate() {
+            let hello = t.hello_as(&hash, id);
+            t.push(9, What::Connect(20 + n as u64));
+            t.write(20 + n as u64, 9, &hello);
+        }
+    });
     all
 }
 
@@ -718,6 +727,18 @@ fn a_lookup_stays_within_its_budget() {
     (30..46).for_each(|n| _ = t.get_peers(n, &hash));
     assert_eq!(rules(&t.events), []);
     t.get_peers(46, &hash);
+    assert_eq!(rules(&t.events), [Rule::Budget]);
+}
+
+#[test]
+fn everyone_who_sampled_a_hash_may_be_asked() {
+    let mut t = Tape::new(4);
+    let hash = t.sampled(1);
+    (1..=40).for_each(|n| t.sampled_as(n, &hash));
+    (1..=40).rev().for_each(|n| _ = t.get_peers(n, &hash));
+    assert_eq!(rules(&t.events), []);
+    // The others still count
+    (41..=57).for_each(|n| _ = t.get_peers(n, &hash));
     assert_eq!(rules(&t.events), [Rule::Budget]);
 }
 
@@ -1073,7 +1094,8 @@ fn no_rule_is_waived_after_the_fact() {
     run(async { small(1).await.0.waive(&[Rule::Ping]) });
 }
 
-/// Run by hand, in release: `cargo test --release -p sift-net -- --ignored --nocapture what_the_check_costs`.
+/// Run by hand, in release: `cargo test --release -p sift-net -- --ignored --nocapture what_the_check_costs`. On a busy
+/// machine compare the processor time of whole runs instead: with `SIFT_COST=off` or `on` there is one run of that kind.
 #[test]
 #[ignore = "a measurement"]
 fn what_the_check_costs() {
@@ -1120,6 +1142,11 @@ fn what_the_check_costs() {
         let events: Vec<_> = heard.into_iter().map(|e| e.1).collect();
         (took, events)
     };
+    match std::env::var("SIFT_COST").as_deref() {
+        Ok("off") => return drop(took(Rule::ALL)),
+        Ok("on") => return drop(took(&[])),
+        _ => {}
+    }
     for _ in 0..3 {
         let (without, _) = took(Rule::ALL);
         let (with, events) = took(&[]);

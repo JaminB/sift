@@ -540,7 +540,10 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 6] = [
+const ONLY_READ: [(&str, &str); 8] = [
+    // To the pipe between keeper and crawler, not to a port
+    ("sift-crawler/src/pipe.rs", "listen"),
+    ("sift-keeper/src/crawler.rs", "listen"),
     // The file with the token of the API, which only this machine sees
     ("sift-keeper/src/files.rs", "token"),
     // An error's text

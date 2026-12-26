@@ -97,7 +97,8 @@ pub(super) struct Names {
 }
 
 impl Names {
-    /// The program, its version, and what this system calls the machine and the user.
+    /// The program, its version, and the machine and the user as far as the environment names them: no crate of the crawler
+    /// may read a file, also not for this.
     pub fn of_this_machine() -> Self {
         let mut names = Names {
             names: Vec::new(),
@@ -112,9 +113,6 @@ impl Names {
             if let Ok(name) = std::env::var(var) {
                 names.add(name.as_bytes());
             }
-        }
-        if let Ok(name) = std::fs::read("/etc/hostname") {
-            names.add(name.trim_ascii());
         }
         names
     }

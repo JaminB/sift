@@ -104,7 +104,8 @@ What was run, where, and what never was. Do not paper over them.
   it. What passes there has not met a real network.
 * The emission check sees only what goes through the simulator. No way out exists yet; the packets of a tunnel, a proxy,
   the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
-  signed, and cannot show that a generator is unpredictable. Machine and user names under 4 bytes are not looked for.
+  signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
+  4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
   come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield

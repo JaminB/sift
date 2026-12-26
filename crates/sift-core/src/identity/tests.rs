@@ -518,6 +518,11 @@ fn no_more_than_64_files_and_which() {
     files[201].0.length = 99;
     assert!(!chosen(&files).contains(&201));
 
+    // Of several largest ones it is the one that can run code, so a film as large takes no place from the others
+    let mut files: Vec<_> = (100..164).map(|n| (plain("a.exe", 2 * LARGE), n)).collect();
+    files.push((plain("Glass Road.mkv", 2 * LARGE), 0));
+    assert_eq!(chosen(&files), (0..64).collect::<Vec<_>>());
+
     // The same ones, whatever the order. The largest of one size: the one that can run code
     let mut rng = Rng(5);
     let mut files: Vec<_> = (0..150)
@@ -647,6 +652,7 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
         (v1, &odd, 0, vec![(1, one)], false),
         (v1, &odd, 1, vec![(0, one), (1, one)], true),
         (v1, &[tool(0)], 0, vec![(0, one)], false),
+        (v1, &[tool(long), tool(0)], 0, vec![(1, one)], false),
         (v1, &film(LARGE), 0, vec![(0, one)], true),
         (v1, &film(LARGE - 1), 0, vec![(0, one)], false),
         // Kinds that the torrent does not have

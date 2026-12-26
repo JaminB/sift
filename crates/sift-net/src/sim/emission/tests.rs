@@ -883,6 +883,9 @@ fn names_are_found_in_either_case_and_chance_is_not_blamed() {
     let mut names = Names::of_this_machine();
     assert!((0..300_000).all(|_| !names.told(&rng.bytes())));
     assert!((0..100_000).all(|_| !plain(&rng.bytes())));
+    // Nine different bytes in an id are too few, ten can happen
+    let few = |n: usize| std::array::from_fn(|i| (i % n * 23) as u8);
+    assert!(plain(&few(9)) && !plain(&few(10)));
 }
 
 /// Everybody samples one hash, names one peer, and takes any connection.

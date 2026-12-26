@@ -598,11 +598,12 @@ fn datagrams_come_from_one_port_and_say_where_from() {
         // As the network gives it, private or not: the caller has to filter
         assert_eq!(pair.sift.recv().await, (claimed, vec![2]));
         let port = pair.sift.shared.core().own.port();
-        assert!(port >= 49152);
         // Another run, another port: one is the same by chance once in 16,384 times, four never
         let others: Vec<_> = (0..4).map(|_| Pair::new()).collect();
         let same = |p: &Pair| p.sift.shared.core().own.port() == port;
         assert!(!others.iter().all(same));
+        let free = |p: &Pair| p.sift.shared.core().own.port() >= 49152;
+        assert!(free(&pair) && others.iter().all(free));
     });
 }
 
@@ -890,6 +891,23 @@ fn a_stream_ends_as_the_other_side_ends_it() {
         assert_eq!(kind, ErrorKind::ConnectionReset);
         let kind = stream.write(b"x").await.unwrap_err().kind();
         assert_eq!(kind, ErrorKind::ConnectionReset);
+    });
+}
+
+/// The next message does not wait until the other side has confirmed the one before.
+#[test]
+fn a_short_message_leaves_at_once() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut stream = pair.connect(ECHO).await.unwrap();
+        sleep(seconds(1)).await;
+        let wire = pair.wire.clone();
+        wire.lines().sent.clear();
+        for byte in 0..3 {
+            stream.write_all(&[byte]).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(wire.lines().sent.len(), 3);
     });
 }
 

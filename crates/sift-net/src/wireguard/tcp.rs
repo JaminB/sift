@@ -226,14 +226,12 @@ impl Tcp {
         Ok(())
     }
 
-    /// Sift is done with it. In good order when there is an order to keep, else with a reset.
+    /// Sift is done with it. Closes in good order; [`Tcp::send`] resets it when something is still unread.
     pub fn leave(&mut self, id: u64, now: Instant) {
         let Ok(socket) = self.socket(id) else { return };
-        let unread = socket.can_recv();
         match socket.state() {
             // Nothing the other side would have to know
             State::SynSent | State::Closed | State::TimeWait => return self.remove(id),
-            _ if unread => socket.abort(),
             _ => socket.close(),
         }
         if let Some(conn) = self.conns.get_mut(&id) {
@@ -290,13 +288,12 @@ impl Tcp {
         }
     }
 
-    /// When [`Tcp::send`] has something to do, if nothing happens before.
+    /// When the stack has something to send, if nothing happens before. A connection that lingers is not part of it: the
+    /// tunnel's own tick comes often enough.
     pub fn next(&mut self, now: Instant) -> Option<Instant> {
         let time = self.time(now);
-        let due = self.iface.poll_at(time, &self.sockets);
-        let due = due.map(|at| self.start + Duration::from_micros(at.total_micros().max(0) as u64));
-        let left = self.conns.values().filter_map(|c| c.left).min();
-        due.into_iter().chain(left.map(|at| at + LINGER)).min()
+        let due = self.iface.poll_at(time, &self.sockets)?;
+        Some(self.start + Duration::from_micros(due.total_micros().max(0) as u64))
     }
 }
 

@@ -347,6 +347,14 @@ fn a_set_that_contradicts_itself_is_refused() {
         .unwrap();
     let bad = with(&file, chains + long * CHAIN + 16, &[IN_RUN]);
     assert_eq!(refusal(&bad), Unusable::Invalid);
+    // The first number behind the last window, in place of one that no other chain has. So as many are named as there are
+    for step in 1..MAX_CHAIN {
+        let at = chains + long * CHAIN + 4 * step;
+        if file[at..at + 4] != no_step {
+            let bad = with(&file, at, &4_u32.to_le_bytes());
+            assert_eq!(refusal(&bad), Unusable::Invalid);
+        }
+    }
     // A window no chain has: both chains of one window name the same
     let alone: Vec<usize> = (0..3).filter(|n| *n != long).collect();
     let [a, b] = [alone[0], alone[1]].map(|n| chains + n * CHAIN);
@@ -366,6 +374,20 @@ fn a_set_that_contradicts_itself_is_refused() {
             "{len}"
         );
     }
+}
+
+/// Nothing else in the file is wrong with it: there are no windows, and none has a length.
+#[test]
+fn a_chain_of_nothing_is_no_rule() {
+    let mut draft = Draft::new([3; 32], 1, NOW);
+    draft.whole("quokkel", Then::Refuse, false).unwrap();
+    let mut body = draft.finish().unwrap();
+    body.truncate(body.len() - DIGEST);
+    assert!(RuleSet::load(&sealed(body.clone()), NOW).is_ok());
+    body[HEAD - 6] = 1;
+    body.extend([0xff; 16]);
+    body.extend([0, 0]);
+    assert_eq!(refusal(&sealed(body)), Unusable::Invalid);
 }
 
 #[test]

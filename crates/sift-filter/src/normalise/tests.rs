@@ -837,6 +837,22 @@ pub(super) fn moved(from: usize, to: usize) {
 }
 
 #[test]
+fn what_is_pushed_never_moves_without_a_wipe() {
+    let mut buffer = Vec::new();
+    let mut at = buffer.as_ptr() as usize;
+    MOVED.take();
+    for n in 0..100_u64 {
+        push(&mut buffer, n);
+        for (from, to) in MOVED.take() {
+            assert_eq!(from, at);
+            at = to;
+        }
+        assert_eq!(buffer.as_ptr() as usize, at);
+    }
+    assert!(buffer.into_iter().eq(0..100));
+}
+
+#[test]
 fn dropping_wipes() {
     let mut n = Normaliser::new();
     let mut tail = Tail::NONE;

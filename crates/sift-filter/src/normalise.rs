@@ -323,12 +323,14 @@ impl Form {
                 }
             }
         }
-        room(&mut self.tokens, 1);
-        self.tokens.push(Token {
-            end: self.text.len(),
-            from,
-            plain: false,
-        });
+        push(
+            &mut self.tokens,
+            Token {
+                end: self.text.len(),
+                from,
+                plain: false,
+            },
+        );
     }
 
     /// Marks the tokens that `first` has too. Both are in the order of the name.
@@ -790,11 +792,13 @@ impl Spelt {
         if !self.text.out.is_empty() {
             self.push(' ');
         }
-        room(&mut self.text.words, 1);
-        self.text.words.push(Word {
-            start: self.text.out.len(),
-            open: Open::default(),
-        });
+        push(
+            &mut self.text.words,
+            Word {
+                start: self.text.out.len(),
+                open: Open::default(),
+            },
+        );
     }
 
     fn char(&mut self, c: char) {
@@ -1131,6 +1135,11 @@ pub(crate) fn room<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usi
     if buffer.capacity() - buffer.len() < more {
         grow(buffer, more);
     }
+}
+
+pub(crate) fn push<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, value: T) {
+    room(buffer, 1);
+    buffer.push(value);
 }
 
 fn room_for_text(s: &mut String, more: usize) {

@@ -20,7 +20,7 @@
 //! when it was given.
 
 use crate::{
-    normalise::{Form, Normaliser, Tail, room, wipe},
+    normalise::{Form, Normaliser, Tail, push, room, wipe},
     rules::{RuleSet, Then},
 };
 use sift_core::info::{Filter, Place};
@@ -436,8 +436,7 @@ impl Search {
             looked += 1;
             let (start, end) = (from + n, from + n + length);
             if let Some(window) = run.get(start..end).and_then(|w| rules.window(w)) {
-                room(hits, 1);
-                hits.push(Hit { window, start, end });
+                push(hits, Hit { window, start, end });
             }
         }
         self.spend(LOOK_UP * looked)
@@ -479,8 +478,7 @@ impl Search {
         new.clear();
         match before {
             [] => {
-                room(&mut new, 1);
-                new.push((own, run.len()));
+                push(&mut new, (own, run.len()));
             }
             // Mostly the form before is the one most like it, else the first
             [first, rest @ ..] => {
@@ -540,8 +538,7 @@ fn news(run: &[u8], other: &[u8], into: &mut Vec<(usize, usize)>) -> usize {
             .take_while(same)
             .count();
         // Where only something is missing, what stood on both sides of it is new together
-        room(into, 1);
-        into.push((head, head + run.len() - tail));
+        push(into, (head, head + run.len() - tail));
         return run.len() - tail;
     }
     let (mut all, begin) = (0, into.len());
@@ -555,8 +552,7 @@ fn news(run: &[u8], other: &[u8], into: &mut Vec<(usize, usize)>) -> usize {
         match into[begin..].last_mut() {
             Some((_, end)) if *end == at => *end = at + 1,
             _ => {
-                room(into, 1);
-                into.push((at, at + 1));
+                push(into, (at, at + 1));
             }
         }
     }

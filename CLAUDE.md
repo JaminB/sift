@@ -36,6 +36,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
 * Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
   source file as covered code.
+* A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
+  never follows from the order of a `HashMap`.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
   test that it can fail.
 * Measured numbers go in the issue. A number in the spec keeps its evidence label.
@@ -87,4 +89,6 @@ What was run, where, and what never was. Do not paper over them.
 * After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
+* The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
+  it. What passes there has not met a real network.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

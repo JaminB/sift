@@ -105,7 +105,12 @@ fn needs(lock: &str, from: &str) -> BTreeSet<String> {
 }
 
 fn outside(source: &str) -> Option<&'static str> {
-    OUTSIDE.into_iter().find(|w| {
+    names(source, &OUTSIDE)
+}
+
+/// The first of `words` that stands in `source` as a word of its own.
+fn names(source: &str, words: &[&'static str]) -> Option<&'static str> {
+    words.iter().copied().find(|w| {
         source.match_indices(w).any(|(at, _)| {
             let word = |c: char| c.is_alphanumeric() || c == '_';
             !source[..at].ends_with(word) && !source[at + w.len()..].starts_with(word)
@@ -163,6 +168,105 @@ fn pure_crates_touch_nothing_outside() {
             assert_eq!(outside(&read(&f)), None, "{}", f.display());
         }
     }
+}
+
+/// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
+const SOCKETS: [&str; 13] = [
+    "UdpSocket",
+    "TcpStream",
+    "TcpListener",
+    "TcpSocket",
+    "UnixStream",
+    "UnixListener",
+    "UnixDatagram",
+    "ToSocketAddrs",
+    "to_socket_addrs",
+    "lookup_host",
+    "socket2",
+    "Command",
+    "include!",
+];
+/// The files that may, each with its reason.
+const MAY_OPEN_SOCKETS: [&str; 4] = [
+    // Start the system's own tools for permissions and links
+    "sift-keeper/src/files/tests.rs",
+    "sift-sys/src/owner_only/tests.rs",
+    // Starts `sift` itself
+    "sift/tests/binary.rs",
+    // Holds these very names
+    "sift/tests/workspace.rs",
+];
+
+/// All traffic goes through `Transport`, so that there is one place to hold it back (SPEC 3). Build scripts and tests
+/// too: they run on the machines of people.
+#[test]
+fn sockets_are_opened_nowhere_else() {
+    let found = socket_users(&root().join("crates"));
+    assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
+}
+
+/// The files under `dir` that name a socket, in order.
+fn socket_users(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    sources(dir, &mut files);
+    let mut found: Vec<_> = files
+        .iter()
+        .filter(|f| names(&read(f), &SOCKETS).is_some())
+        .map(|f| {
+            f.strip_prefix(dir)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_planted_socket_is_found() {
+    let dir = std::env::temp_dir().join(format!("sift-planted-{}", std::process::id()));
+    let plant = |file: &str, source: &str| {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, source).unwrap();
+    };
+    plant("a/src/lib.rs", "pub mod deep;");
+    plant("a/src/deep/er.rs", "tokio::net::UdpSocket::bind(x)");
+    plant("a/build.rs", "(\"tracker.example\", 80).to_socket_addrs()");
+    plant("b/tests/t.rs", "use tokio::net::TcpStream as T;");
+    plant("b/src/lib.rs", "std::process::Command::new(\"curl\")");
+    plant("c/src/lib.rs", "include!(\"x.in\");");
+    plant("c/src/fine.rs", "use std::net::SocketAddrV4;");
+    let found = socket_users(&dir);
+    fs::remove_dir_all(&dir).unwrap();
+    let all = [
+        "a/build.rs",
+        "a/src/deep/er.rs",
+        "b/src/lib.rs",
+        "b/tests/t.rs",
+        "c/src/lib.rs",
+    ];
+    assert_eq!(found, all);
+}
+
+/// `tokio::select!` starts at a random branch, which no seed reaches, unless it says otherwise.
+#[test]
+fn every_select_has_a_fixed_order() {
+    for (name, dir) in crates() {
+        let mut files = Vec::new();
+        sources(&dir.join("src"), &mut files);
+        for f in files {
+            assert_eq!(random_selects(&read(&f)), 0, "{name}: {}", f.display());
+        }
+    }
+}
+
+fn random_selects(source: &str) -> usize {
+    let code = source.lines().filter(|l| !l.trim().starts_with("//"));
+    let code: String = code.flat_map(str::split_whitespace).collect();
+    code.matches("select!").count() - code.matches("select!{biased;").count()
 }
 
 /// A second way to make a `Contact` would be a way around the address filter.
@@ -229,11 +333,10 @@ fn only_a_question_is_ever_written() {
     for f in &files {
         assert_eq!(hidden_sends(&read(f)), 0, "{}", f.display());
     }
-    for (name, dir) in crates() {
-        assert!(
-            !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
-            "{name}"
-        );
+    let mut manifests: Vec<_> = crates().values().map(|d| d.join("Cargo.toml")).collect();
+    manifests.push(root().join("Cargo.toml"));
+    for m in manifests {
+        assert!(!testkit_in_the_program(&read(&m)), "{}", m.display());
     }
 }
 
@@ -282,7 +385,7 @@ fn names_the_writer(source: &str) -> bool {
     source.contains("encode::Out") || source.contains("crate::encode") || source.contains("Out::")
 }
 
-/// The feature that lets the simulator answer may be asked for by tests, or passed on by another such feature.
+/// The features that hold the simulator and let it answer may be asked for by tests, or passed on by one another.
 fn testkit_in_the_program(manifest: &str) -> bool {
     let mut table = "";
     manifest
@@ -293,9 +396,10 @@ fn testkit_in_the_program(manifest: &str) -> bool {
             if l.starts_with('[') {
                 table = l;
             }
-            l.contains("testkit")
-                && !table.starts_with("[dev-dependencies")
-                && table != "[features]"
+            let quoted = |w| l.split(['"', '\'', '/']).any(|part| part == w);
+            let own = table == "[features]"
+                && ["sim", "testkit"].contains(&l.split('=').next().unwrap_or_default().trim());
+            (quoted("sim") || quoted("testkit")) && !own && !table.starts_with("[dev-dependencies")
         })
 }
 
@@ -343,9 +447,9 @@ fn the_scans_see_what_they_look_for() {
     let lock = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1\"\ndependencies = [\n \"b\",\n]\n\n\
                 [[package]]\nname = \"b\"\ndependencies = [\n \"tokio 1.0.0\",\n]\n\n\
                 [[package]]\nname = \"tokio\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"c\"\n";
-    let names = |from| needs(lock, from).into_iter().collect::<Vec<_>>();
-    assert_eq!(names("a"), ["b", "tokio"]);
-    assert!(names("c").is_empty());
+    let deep = |from| needs(lock, from).into_iter().collect::<Vec<_>>();
+    assert_eq!(deep("a"), ["b", "tokio"]);
+    assert!(deep("c").is_empty());
 
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
@@ -376,6 +480,23 @@ fn the_scans_see_what_they_look_for() {
     assert!(!testkit_in_the_program(&format!(
         "[dev-dependencies]\n{on}"
     )));
+    for bad in [
+        "[features]\ndefault = [\"sim\"]",
+        "[dependencies]\nsift-net = { path = 'x', features = ['sim'] }",
+        "[workspace.dependencies]\nsift-net = { features = [\"sim\"] }",
+        "[dependencies.sift-net]\nfeatures = [\"sim\"]",
+        "[features]\nfast = [\"sift-net/sim\"]",
+    ] {
+        assert!(testkit_in_the_program(bad), "{bad}");
+    }
+    let own = "[features]\nsim = [\"tokio/rt\", \"sift-wire/testkit\"]\ntestkit = []";
+    assert!(!testkit_in_the_program(own));
+
+    assert_eq!(
+        random_selects("tokio::select! {\n    biased;\n a = b => {}"),
+        0
+    );
+    assert_eq!(random_selects("tokio::select! { a = b => {} }"), 1);
 
     let contact = |s| contact_makers(s).len();
     assert_eq!(
@@ -388,6 +509,11 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    let socket = |s| names(s, &SOCKETS);
+    assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
+    assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));
+    assert_eq!(socket("SocketAddrV4, SimStream"), None);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));

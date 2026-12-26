@@ -471,7 +471,13 @@ fn the_tunnel_config_is_owner_only_too() {
     let missing = Err(Error::Io(TUNNEL, io::ErrorKind::NotFound));
     assert_eq!(load_tunnel(&path), missing);
     save_tunnel(&path, b"plum").unwrap();
-    assert_eq!(load_tunnel(&path), Ok(b"plum".to_vec()));
+    assert_eq!(load_tunnel(&path).as_deref(), Ok(&b"plum"[..]));
+    // It has all its room from the start: moving would leave a key behind
+    let room = load_tunnel(&path).unwrap().capacity();
+    save_tunnel(&path, &[1; TUNNEL_MAX as usize]).unwrap();
+    let most = load_tunnel(&path).unwrap();
+    assert_eq!((most.len(), most.capacity()), (TUNNEL_MAX as usize, room));
+    assert!(room > TUNNEL_MAX as usize);
     save_tunnel(&path, &[0; TUNNEL_MAX as usize + 1]).unwrap();
     let large = Err(Error::Unreadable(TUNNEL));
     assert_eq!(load_tunnel(&path), large);

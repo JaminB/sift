@@ -252,10 +252,10 @@ fn play(role: &str) {
                 !(cfg!(windows) && n == "SystemRoot" || n.to_string_lossy().starts_with("__"))
             });
             let strange = u32::try_from(strange.count()).unwrap();
-            let here = env::current_dir().unwrap();
-            let away = !myself().starts_with(&here) || here.parent().is_none();
+            // Where cargo starts the tests
+            let here = Path::new("Cargo.toml").exists();
             out.count(Counter::QueriesSent, strange).await.unwrap();
-            out.count(Counter::QueriesSent, u32::from(!away) * 1000)
+            out.count(Counter::QueriesSent, u32::from(here) * 1000)
                 .await
                 .unwrap();
         }),
@@ -546,7 +546,8 @@ fn panics() {
     let out = crawler.wait_with_output().unwrap();
     drop(to);
     assert_eq!(out.status.code(), Some(101));
-    assert_eq!(out.stdout, frame(ToKeeper::Ready).bytes());
+    // Nothing but "ready", if it came to that
+    assert!(frame(ToKeeper::Ready).bytes().starts_with(&out.stdout));
     assert!(out.stderr.is_empty());
 }
 

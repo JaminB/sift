@@ -166,6 +166,11 @@ fn watched(
     let (notify, heard) = mpsc::channel();
     let (ask, asked) = mpsc::channel();
     notices.iter().for_each(|n| notify.send(*n).unwrap());
+    // So that a watch without a limit fails its test and does not hold it for ever
+    thread::spawn(move || {
+        thread::sleep(LONG / 2);
+        let _ = notify.send(Notice::Over(Err(Fault::Left)));
+    });
     let mut watch = Watch {
         notices: &heard,
         ask: &ask,

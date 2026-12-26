@@ -9,6 +9,7 @@
 //! name while somebody else sees another.
 
 use crate::{
+    identity,
     record::{Attributes, File, Hashes, Record, V2Hash, describe},
     text::{Oddities, Readings, clean},
 };
@@ -39,7 +40,7 @@ pub const MAX_PARTS: usize = 1 << 19;
 pub const MAX_VALUES: usize = 1 << 21;
 
 /// The smallest piece length of BEP 52. Every other one is a power of two above it.
-const BLOCK: u64 = 16_384;
+pub(crate) const BLOCK: u64 = 16_384;
 
 pub(crate) fn v2_piece_length(n: u64) -> bool {
     n >= BLOCK && n.is_power_of_two()
@@ -421,6 +422,7 @@ impl<'a> Cleared<'a> {
             });
         }
         let derived = describe(&name, &files);
+        let (identities, halves_differ) = identity::of(self, &files, derived.largest);
         Record {
             hashes: self.hashes,
             name,
@@ -438,6 +440,8 @@ impl<'a> Cleared<'a> {
             dict_size: p.size as u32,
             oddities,
             derived,
+            identities,
+            halves_differ,
             files,
         }
     }
@@ -828,4 +832,4 @@ fn list_length(value: Option<Value>) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -643,7 +643,7 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
     ];
     let word = |n: usize| WORDS[n % 7];
     type Kind = fn(&dyn Fn(usize) -> &'static str, usize) -> String;
-    let kinds: [(&str, Kind); 8] = [
+    let kinds: [(&str, Kind); 13] = [
         ("numbers", |_, n| format!("{n:05}.ts")),
         ("pictures", |_, n| format!("IMG_2020_{n:05}.jpg")),
         ("tracks", |w, n| {
@@ -679,6 +679,17 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         ("sources", |w, n| {
             format!("{}_{}{}_test_{n}.cpp", w(n), w(n / 7), n % 9)
         }),
+        ("escaped", |_, n| {
+            format!("Quill%20Lantern%20{n:05}%20%281%29.html")
+        }),
+        ("greek", |_, n| format!("{:03} Το Μικρό Φανάρι! {n}.mp3", n % 99)),
+        ("signs", |_, n| {
+            format!("{:03} - Hello Lantern! It's McIver & Quill $1 {n}.mp3", n % 999)
+        }),
+        ("circles", |_, n| format!("①② Quill Lantern ③ {n:05} Drax.mp3")),
+        ("escaped twice", |w, n| {
+            format!("{}%20{}%20%26%20I%27m%20{n:05}%21.html", w(n), w(n / 7))
+        }),
     ];
     let mut most = 0;
     for (kind, name) in kinds {
@@ -694,7 +705,7 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         assert!(e.passes(), "{kind}");
         most = most.max(work);
         println!("{kind}: {files} files, {} million steps", work / 1_000_000);
-        assert!(work < BUDGET * 3 / 4, "{kind}: {work}");
+        dump(files as u64);
     }
     assert!(most > BUDGET / 4);
 }

@@ -482,6 +482,83 @@ fn a_used_up_budget_refuses_and_every_step_is_counted() {
     assert_eq!(work([&name; WAYS]), same);
 }
 
+/// The largest torrents that are nothing special: file names of several kinds, as many as an info dict of 4 MiB has room
+/// for (SPEC 13), against a rule set whose windows have as many lengths as they may. None comes near the budget.
+#[test]
+fn an_ordinary_torrent_does_not_come_near_the_budget() {
+    let mut e = engine(|d| {
+        for n in 3..13 {
+            d.chain(&[&"vq".repeat(9)[..n]], START, Then::Refuse)?;
+            d.chain(&[&"wq".repeat(9)[..n]], END, Then::Refuse)?;
+        }
+        for n in 5..9 {
+            d.chain(&[&"kq".repeat(9)[..n]], ANY, Then::Refuse)?;
+        }
+        (9..14).try_for_each(|n| d.run(&"jq".repeat(9)[..n], Then::Refuse))?;
+        d.whole(&"zq".repeat(16), Then::Refuse, false)?;
+        d.whole("zorb blick quen veldro", Then::Refuse, false)
+    });
+    const WORDS: [&str; 7] = [
+        "Zorbel", "Blick", "Quen", "Veldro", "Mimble", "Tazzig", "Nuvvah",
+    ];
+    let word = |n: usize| WORDS[n % 7];
+    type Kind = fn(&dyn Fn(usize) -> &'static str, usize) -> String;
+    let kinds: [(&str, Kind); 8] = [
+        ("numbers", |_, n| format!("{n:05}.ts")),
+        ("pictures", |_, n| format!("IMG_2020_{n:05}.jpg")),
+        ("tracks", |w, n| {
+            format!("{:02} - {} {}.mp3", n % 20, w(n), w(n / 7))
+        }),
+        ("books", |w, n| {
+            format!(
+                "{}, {} - {} and the {} ({}).epub",
+                w(n),
+                w(n / 3),
+                w(n / 7),
+                w(n / 5),
+                1900 + n % 99
+            )
+        }),
+        ("releases", |w, n| {
+            format!(
+                "{}.{}.{}.S{:02}E{:02}.1080p.WEB.x264-{}.mkv",
+                w(n),
+                w(n / 7),
+                w(n / 9),
+                n % 20,
+                n % 99,
+                w(n / 2)
+            )
+        }),
+        ("cyrillic", |_, n| {
+            format!("Зелёный кот {n} и другие сказки.fb2")
+        }),
+        ("japanese", |_, n| {
+            format!("第{n}話 みどりのねこと海の音楽.mkv")
+        }),
+        ("sources", |w, n| {
+            format!("{}_{}{}_test_{n}.cpp", w(n), w(n / 7), n % 9)
+        }),
+    ];
+    let mut most = 0;
+    for (kind, name) in kinds {
+        let names: Vec<String> = (0..1000).map(|n| name(&word, n * 37)).collect();
+        e.read(Place::Name, alike("Zorbel.Blick.2020.Collection-QUEN"));
+        for n in &names {
+            e.read(Place::Component { depth: 0 }, alike(n));
+        }
+        // What bencode puts around each
+        let each = 33 + names.iter().map(String::len).sum::<usize>() / names.len();
+        let files = ((4 << 20) / each).min(100_000);
+        let work = e.search.work * files as u64 / 1000;
+        assert!(e.passes(), "{kind}");
+        most = most.max(work);
+        println!("{kind}: {files} files, {} million steps", work / 1_000_000);
+        assert!(work < BUDGET * 2 / 3, "{kind}: {work}");
+    }
+    assert!(most > BUDGET / 4);
+}
+
 #[test]
 fn one_rule_set_serves_many_threads() {
     fn shared<T: Send + Sync>(t: T) -> T {

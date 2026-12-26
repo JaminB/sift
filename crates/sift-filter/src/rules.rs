@@ -56,6 +56,9 @@ pub const MAX_SEQUENCE: usize = 8;
 pub const MAX_WINDOW: usize = 64;
 /// Characters of a window: fewer would be found in almost any name.
 pub const MIN_WINDOW: usize = 3;
+/// How many lengths of windows a set may have. Every name pays for each: one that lies at the start or at the end of a
+/// token counts once, one that may lie anywhere three times, since there are so many more places to look.
+pub const MAX_LENGTHS: u32 = 48;
 /// Windows of a chain.
 pub const MAX_CHAIN: usize = 4;
 /// Classes are numbered from 1 to this.
@@ -202,6 +205,11 @@ impl Lengths {
     fn all(self) -> [u64; 4] {
         [self.start, self.end, self.any, self.run]
     }
+
+    fn are_few(self) -> bool {
+        let [start, end, any, run] = self.all().map(u64::count_ones);
+        start + end + 3 * (any + run) <= MAX_LENGTHS
+    }
 }
 
 /// Tells most texts that no rule names from the others for a few nanoseconds instead of the sixty of a BLAKE3 hash.
@@ -277,7 +285,7 @@ impl Keys {
 
     fn window_mark(&self, text: &[u8]) -> u64 {
         let sum = self.sums.of(text).last().unwrap_or(0);
-        self.sums.mark(0, sum, text.len())
+        self.sums.mark(text.len())(0, sum)
     }
 }
 
@@ -348,12 +356,15 @@ impl Sums {
         })
     }
 
-    /// The mark of the `length` bytes between two places, given the sums there.
-    fn mark(&self, before: u64, after: u64, length: usize) -> u64 {
-        let power = self.powers.get(length).unwrap_or(&0);
-        let window = after.wrapping_sub(before.wrapping_mul(*power));
-        let wide = u128::from(window ^ self.key[0]) * u128::from(self.key[1] | 1);
-        wide as u64 ^ (wide >> 64) as u64
+    /// Gives the mark of the `length` bytes between two places, out of the sums there.
+    fn mark(&self, length: usize) -> impl Fn(u64, u64) -> u64 + use<> {
+        let power = self.powers.get(length).copied().unwrap_or(0);
+        let (key, odd) = (self.key[0], self.key[1] | 1);
+        move |before, after| {
+            let window = after.wrapping_sub(before.wrapping_mul(power));
+            let wide = u128::from(window ^ key) * u128::from(odd);
+            wide as u64 ^ (wide >> 64) as u64
+        }
     }
 }
 
@@ -485,6 +496,7 @@ impl RuleSet {
             && sequences & 1 == 0
             && (sequences == 0 || longest > 2)
             && lengths.all().iter().all(|l| l & few == 0)
+            && lengths.are_few()
             && (lengths == Lengths::default()) == windows.is_empty();
         if !sound {
             return None;
@@ -556,9 +568,18 @@ impl RuleSet {
         std::iter::once(0).chain(self.keys.sums.of(text))
     }
 
-    /// The same for a window of `length` bytes, given the sums before and after it.
-    pub(crate) fn may_hold_window(&self, before: u64, after: u64, length: usize) -> bool {
-        self.bitmap.has(self.keys.sums.mark(before, after, length))
+    /// The same for windows of `length` bytes, given the sums before each and after each: the numbers of those that are
+    /// worth it.
+    pub(crate) fn may_hold_windows(
+        &self,
+        before: &[u64],
+        after: &[u64],
+        length: usize,
+    ) -> impl Iterator<Item = usize> {
+        let mark = self.keys.sums.mark(length);
+        let sums = before.iter().zip(after).enumerate();
+        sums.filter(move |(_, (before, after))| self.bitmap.has(mark(**before, **after)))
+            .map(|(n, _)| n)
     }
 
     pub(crate) fn whole(&self, text: &[u8]) -> Option<Whole> {
@@ -635,6 +656,8 @@ pub enum BadRule {
     /// A class without a pair, or a pair of a class that no rule gives.
     Unpaired,
     TooMany,
+    /// More different lengths of windows than [`MAX_LENGTHS`] allows.
+    TooManyLengths,
     Empty,
 }
 
@@ -651,6 +674,7 @@ impl fmt::Display for BadRule {
             BadRule::Contradiction => "another rule says something else of the same text",
             BadRule::Unpaired => "a class is never used",
             BadRule::TooMany => "there are too many rules",
+            BadRule::TooManyLengths => "their fixed texts have too many different lengths",
             BadRule::Empty => "there are no rules",
         })
     }
@@ -798,6 +822,9 @@ impl Draft {
         }
         if wholes.len() + windows.len() + chains.len() > MAX_RULES {
             return Err(BadRule::TooMany);
+        }
+        if !lengths.are_few() {
+            return Err(BadRule::TooManyLengths);
         }
         let mut bitmap = Bitmap(vec![0; Bitmap::words(wholes.len() + windows.len())]);
         for (text, _) in wholes.values() {

@@ -26,8 +26,10 @@ use crate::{
 use std::{fmt, mem, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
-/// same torrent. NOT MEASURED YET: a placeholder until the costs below are.
-pub const BUDGET: u64 = 1_500_000_000;
+/// same torrent. A step is about 0.6 ns on the machine it was measured on (a desktop of 2022), whatever a name is made
+/// of, so the worst torrent there takes about 0.7 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
+/// to about half of it with a rule set that has as many lengths of windows as it may: a test counts them.
+pub const BUDGET: u64 = 1_200_000_000;
 
 /// What a string costs before any of it is read.
 const STRING: u64 = 200;
@@ -436,10 +438,7 @@ impl Search {
         let before = sums.get(from..to).unwrap_or(&[]);
         let after = sums.get(from + length..).unwrap_or(&[]);
         let mut looked = 0;
-        for (n, (before, after)) in before.iter().zip(after).enumerate() {
-            if !rules.may_hold_window(*before, *after, length) {
-                continue;
-            }
+        for n in rules.may_hold_windows(before, after, length) {
             looked += 1;
             let (start, end) = (from + n, from + n + length);
             if let Some(window) = run.get(start..end).and_then(|w| rules.window(w)) {

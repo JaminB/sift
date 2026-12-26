@@ -72,7 +72,7 @@ fn a_set_is_read_as_it_was_written() {
         "nuvvah",
     ] {
         let sum = r.sums(text.as_bytes()).last().unwrap();
-        let window = r.may_hold_window(0, sum, text.len());
+        let window = r.may_hold_windows(&[0], &[sum], text.len()).count() == 1;
         assert!(window || r.may_hold(text.as_bytes()), "{text}");
     }
     let l = r.lengths();
@@ -126,14 +126,14 @@ fn a_mark_differs_with_the_key_and_with_every_byte() {
 #[test]
 fn a_window_has_one_mark_wherever_it_stands() {
     let sums = Sums::new([3, 4]);
-    let alone = |sums: &Sums, w: &[u8]| sums.mark(0, sums.of(w).last().unwrap(), w.len());
+    let alone = |sums: &Sums, w: &[u8]| sums.mark(w.len())(0, sums.of(w).last().unwrap());
     let text: Vec<u8> = (0..90).map(|n: u8| n.wrapping_mul(n) | 1).collect();
     let all: Vec<u64> = std::iter::once(0).chain(sums.of(&text)).collect();
     assert_eq!(all.len(), text.len() + 1);
     for length in 1..=MAX_WINDOW {
         for at in 0..=text.len() - length {
             let window = &text[at..at + length];
-            let mark = sums.mark(all[at], all[at + length], length);
+            let mark = sums.mark(length)(all[at], all[at + length]);
             assert_eq!(mark, alone(&sums, window), "{at} {length}");
             assert_ne!(mark, alone(&Sums::new([12, 4]), window));
             assert_ne!(mark, alone(&Sums::new([3, 6]), window));
@@ -167,8 +167,7 @@ fn the_bitmap_lets_few_through() {
         for length in [3, 9, 40] {
             let sums: Vec<u64> = r.sums(&name).collect();
             let of = name.len() + 1 - length;
-            let may = |at: &usize| r.may_hold_window(sums[*at], sums[at + length], length);
-            let through = (0..of).filter(may).count();
+            let through = r.may_hold_windows(&sums, &sums[length..], length).count();
             assert!(
                 through < of / 64 * 3 / 2,
                 "{rules} {length}: {through} of {of}"
@@ -223,6 +222,40 @@ fn an_empty_set_is_no_set() {
     // Zeros for everything, and the one word a bitmap has at least
     body.resize(HEAD + 8, 0);
     assert_eq!(refusal(&sealed(body)), Unusable::Empty);
+}
+
+/// Every name pays for each length.
+#[test]
+fn windows_have_only_so_many_lengths() {
+    let window = |n: u32| "z".repeat(n as usize + 2);
+    let fill = |ends: u32, anywhere: u32, run: u32| {
+        let mut d = Draft::new(KEY, 1, NOW);
+        let [start, end] = [true, false].map(|start| Ends { start, end: !start });
+        for n in 1..=ends {
+            let ends = if n % 2 == 0 { start } else { end };
+            d.chain(&[&window(n)], ends, Then::Refuse).unwrap();
+        }
+        for n in 1..=anywhere {
+            d.chain(&[&window(n)], Ends::default(), Then::Refuse)
+                .unwrap();
+        }
+        (1..=run).for_each(|n| d.run(&window(n), Then::Refuse).unwrap());
+        d.finish()
+    };
+    let most = [(48, 0, 0), (0, 16, 0), (0, 0, 16), (12, 6, 6)];
+    for (ends, anywhere, run) in most {
+        let file = fill(ends, anywhere, run).unwrap();
+        assert!(RuleSet::load(&file, NOW).is_ok());
+        for (a, b, c) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let more = fill(ends + a, anywhere + b, run + c);
+            assert_eq!(more.err(), Some(BadRule::TooManyLengths));
+        }
+    }
+    // A file that says so itself
+    let file = fill(0, 0, 16).unwrap();
+    let run = 62 + 3 * 8;
+    assert_eq!(file[run..run + 3], [0xfc, 0xff, 0x03]);
+    assert_eq!(refusal(&with(&file, run + 2, &[0x07])), Unusable::Invalid);
 }
 
 #[test]
@@ -462,6 +495,7 @@ fn nothing_prints_a_rule() {
         BadRule::Contradiction,
         BadRule::Unpaired,
         BadRule::TooMany,
+        BadRule::TooManyLengths,
         BadRule::Empty,
     ];
     let said: BTreeSet<_> = all.iter().map(BadRule::to_string).collect();

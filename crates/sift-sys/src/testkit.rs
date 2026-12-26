@@ -228,12 +228,13 @@ mod system {
     }
 
     pub fn terminal(g: &Ground) -> bool {
+        let have = || File::options().write(true).open("CONOUT$").is_ok();
         // SAFETY: no pointers.
-        let mine = unsafe {
+        let attach = || unsafe {
             FreeConsole();
             AttachConsole(g.keeper) != 0
         };
-        mine || File::options().write(true).open("CONOUT$").is_ok()
+        have() || attach() || have()
     }
 
     fn hold(process: u32, access: u32) -> bool {

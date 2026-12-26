@@ -121,12 +121,8 @@ const TESTS: &[(&str, fn())] = &[
 
 // The crawler's side
 
-fn record(size: u64) -> Record {
-    Record {
-        hash: InfoHash([1; 20]),
-        name: "Glass Harbour".to_owned(),
-        size,
-    }
+fn record(size: u32) -> Record {
+    sift_core::testkit::record("Glass Harbour", size)
 }
 
 fn frame(m: ToKeeper) -> Frame {
@@ -238,8 +234,8 @@ fn play(role: &str) {
             for n in 0..5 {
                 out.record(record(n)).await.unwrap();
             }
-            let mark = Mark::of(&InstallKey::new([1; 32]), &InfoHash([2; 20]));
-            out.refused(mark).await.unwrap();
+            let mark = |n| Mark::of(&InstallKey::new([1; 32]), &InfoHash([n; 20]));
+            out.refused([mark(2), mark(3)]).await.unwrap();
             out.count(Counter::PeersTried, 7).await.unwrap();
             out.event(Event::WayOutLost).await.unwrap();
             stopping.wait().await;
@@ -369,9 +365,8 @@ fn hostile_crawl(held: io::Result<Held>, given: &str, program: PathBuf) {
         #[cfg(windows)]
         got.push(("open a console", testkit::console()));
         for (name, through) in got {
-            let mut record = record(through.into());
-            record.name = name.to_owned();
-            out.record(record).await.unwrap();
+            let told = sift_core::testkit::record(name, through.into());
+            out.record(told).await.unwrap();
         }
     });
 }
@@ -519,7 +514,7 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     }
     fn record(&mut self, record: Record) {
         self.note(|s| {
-            s.sizes.push(record.size);
+            s.sizes.push(record.derived.total);
             s.names.push(record.name);
         });
     }
@@ -598,7 +593,7 @@ fn everything_arrives() {
     assert_eq!(result, Ok(()));
     assert_eq!(seen.sizes, (0..5000).collect::<Vec<_>>());
     let rest = (seen.refused, seen.counted, seen.events, seen.lost);
-    assert_eq!(rest, (1, 7, 1, 0));
+    assert_eq!(rest, (2, 7, 1, 0));
 }
 
 fn slow_keeper() {

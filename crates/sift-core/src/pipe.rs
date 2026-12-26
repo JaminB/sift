@@ -24,13 +24,18 @@ pub mod frame;
 
 use crate::{
     mark::{InstallKey, Mark},
-    record::Record,
+    record::{self, Record},
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::wiped::Wiped;
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
+// Nothing that fits the size limit for info dicts as it is set at first can be too long. Under a higher one, up to the
+// 16 MiB it may have, a torrent can be: one with much text that is no UTF-8, which grows when it is cleaned.
+const _: () = assert!(record::longest(INFO_DICT_BYTES as usize) <= MAX_RECORD);
+/// The size limit for info dicts, unless the config says otherwise (SPEC 8.4).
+const INFO_DICT_BYTES: u64 = 4 << 20;
 /// The tunnel config is a text file of a few lines.
 pub const MAX_TUNNEL: usize = 64 << 10;
 /// Long parts of the start message go in pieces of this size.
@@ -87,6 +92,8 @@ const _: () = assert!(size_of::<Mark>() == 32);
 
 /// From the crawler. A new case needs its number and cap below, and a line in the test that asks what a stranger could
 /// put into it.
+// One is held at a time; what waits in the queue are frames
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToKeeper {
     /// The start message was read whole. Comes first.
@@ -118,7 +125,7 @@ impl ToKeeper {
         Frame::new::<Self>(kind, |w| {
             match self {
                 Self::Ready | Self::Done | Self::NoSandbox => {}
-                Self::Record(r) => r.write(w)?,
+                Self::Record(r) => r.write(w, MAX_RECORD)?,
                 Self::Refused(m) => w.raw(m.bytes()),
                 Self::Count(c, n) => {
                     w.u8(*c as u8);
@@ -177,7 +184,7 @@ impl Default for Budget {
             connections: 128,
             metadata_bytes: 64 << 20,
             lookups: 8,
-            info_dict_bytes: 4 << 20,
+            info_dict_bytes: INFO_DICT_BYTES,
         }
     }
 }

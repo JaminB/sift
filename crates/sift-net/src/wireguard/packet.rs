@@ -37,13 +37,14 @@ pub(super) fn read(packet: &[u8], own: Ipv4Addr) -> Inner<'_> {
 fn try_read(packet: &[u8], own: Ipv4Addr) -> Option<Inner<'_>> {
     let check = ChecksumCapabilities::default();
     let packet = Ipv4Packet::new_checked(packet).ok()?;
-    let ip = Ipv4Repr::parse(&packet, &check).ok()?;
-    if ip.dst_addr != own {
+    if packet.version() != 4 || packet.dst_addr() != own || !packet.verify_checksum() {
         return None;
     }
+    // Before the next line, which would call one damaged
     if packet.more_frags() || packet.frag_offset() != 0 {
         return Some(Inner::Fragment);
     }
+    let ip = Ipv4Repr::parse(&packet, &check).ok()?;
     match ip.next_header {
         IpProtocol::Udp => {
             let udp = UdpPacket::new_checked(packet.payload()).ok()?;

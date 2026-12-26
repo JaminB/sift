@@ -187,9 +187,13 @@ const SOCKETS: [&str; 13] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 4] = [
+const MAY_OPEN_SOCKETS: [&str; 6] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
+    // The one socket of the tunnel, connected to the endpoint of the owner's config
+    "sift-net/src/wireguard/outer.rs",
+    // Its tests, on 127.0.0.1
+    "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
@@ -279,8 +283,65 @@ fn a_contact_is_made_only_by_the_filter() {
     assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
 }
 
-/// The lines that make a `Contact`, or promise to.
+/// The endpoint is where every packet of the tunnel goes, and a resolver is asked for names: only the owner's config may
+/// name either.
+#[test]
+fn only_the_config_names_the_endpoint_and_the_resolvers() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-wire"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let all = |kind| -> Vec<_> { files.iter().flat_map(|f| makers(&read(f), kind)).collect() };
+    assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
+    let resolver = "dns: self.dns.into_iter().map(Resolver).collect(),";
+    assert_eq!(all("Resolver"), [resolver]);
+}
+
+/// The tunnel's socket is connected once, and never told an address again.
+#[test]
+fn the_tunnel_has_one_socket_and_one_address() {
+    let source = read(&crates()["sift-net"].join("src/wireguard/outer.rs"));
+    assert_eq!(
+        addressed(&source),
+        ["socket.connect(endpoint.addr()).await?;"]
+    );
+    assert_eq!(source.matches("::bind(").count(), 1);
+}
+
+/// The lines that tell a socket where to send.
+fn addressed(source: &str) -> Vec<&str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            ["connect(", "send_to", "SocketAddr"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect()
+}
+
+/// So that another implementation of WireGuard can take its place (SPEC 13).
+#[test]
+fn one_file_knows_boringtun() {
+    let mut files = Vec::new();
+    for dir in crates().values() {
+        sources(&dir.join("src"), &mut files);
+    }
+    files.retain(|f| names(&read(f), &["boringtun::"]).is_some());
+    let own = crates()["sift-net"].join("src/wireguard");
+    files.sort();
+    assert_eq!(
+        files,
+        [own.join("noise.rs"), own.join("tests").join("far.rs")]
+    );
+}
+
 fn contact_makers(source: &str) -> Vec<String> {
+    makers(source, "Contact")
+}
+
+/// The lines that make a `kind`, a type around one private value, or promise to.
+fn makers(source: &str, kind: &str) -> Vec<String> {
     let mut derive = "";
     let mut out = Vec::new();
     for l in source
@@ -288,9 +349,15 @@ fn contact_makers(source: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| !l.starts_with("//"))
     {
-        let built = l.contains("Contact(") && !l.starts_with("pub struct Contact(");
-        let promised = l.contains("for Contact") && !l.contains("fmt::Debug for");
-        let derived = l.starts_with("pub struct Contact(")
+        let declared = l.starts_with(&format!("pub struct {kind}("));
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let built = !declared
+            && [format!("{kind}("), format!("({kind})")].iter().any(|w| {
+                l.match_indices(w.as_str())
+                    .any(|(at, _)| !l[..at].ends_with(word))
+            });
+        let promised = l.contains(&format!("for {kind}")) && !l.contains("fmt::Debug for");
+        let derived = declared
             && ["Default", "Deserialize", "From"]
                 .iter()
                 .any(|d| derive.contains(d));
@@ -542,6 +609,10 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    assert_eq!(contact("let c = one.map(Contact);"), 1);
+    assert_eq!(makers("Note::LocalEndpoint(1)", "Endpoint").len(), 0);
+    assert_eq!(addressed("s.send_to(b, a)\n// send_to").len(), 1);
 
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));

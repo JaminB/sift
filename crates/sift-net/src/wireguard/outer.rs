@@ -47,3 +47,6 @@ impl Outer for Socket {
         self.0.poll_send_ready(cx).map(drop)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -8,8 +8,8 @@ use tokio::time::Instant;
 /// an empty packet after 10 s when it has nothing else to say, tries a new handshake at 15 s and again at 20 s.
 pub(super) const SILENT: Duration = Duration::from_secs(20);
 /// So long after the socket said it could not send or receive, with nothing heard. One such word proves nothing: anyone
-/// can make up the ICMP packet behind it.
-pub(super) const BROKEN: Duration = Duration::from_secs(3);
+/// can make up the ICMP packet behind it. So there has to be time for a handshake to begin and be answered.
+pub(super) const BROKEN: Duration = Duration::from_secs(8);
 /// The age of a session at which a new handshake begins, and at which nothing more is sent with it (WireGuard's own).
 pub(super) const REKEY: Duration = Duration::from_secs(120);
 pub(super) const EXPIRED: Duration = Duration::from_secs(180);

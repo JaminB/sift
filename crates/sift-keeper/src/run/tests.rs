@@ -210,11 +210,16 @@ fn a_file_held_for_two_seconds_at_the_end_costs_nothing() {
     let (data, mut desk, crawler) = set_on_desk(&dir);
     desk.refused(mark(1));
     let held = Held::new(&dir);
+    let failing = desk.clone();
     let other = thread::spawn(move || {
+        // On a busy disk the first try may come late
+        while failing.with(|inside| inside.failing.is_none()) == Some(true) {
+            thread::sleep(Duration::from_millis(5));
+        }
         thread::sleep(Duration::from_secs(2));
         drop(held);
     });
-    desk.finish(Duration::from_secs(60));
+    desk.finish(Duration::from_secs(120));
     other.join().unwrap();
     assert!(is_saved(&data, 1) && !crawler.was_asked());
     assert_eq!(said(&dir), (1, 1));

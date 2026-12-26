@@ -404,13 +404,17 @@ fn halves_that_contradict_each_other_within_a_torrent() {
     let v1 = [a.clone(), named(&c, "b.exe"), named(&a, "c.exe"), d.clone()];
     assert!(differ(&v1[..2], &files[..2], true));
     assert!(differ(&v1, &files, true));
+    // Also when they do not stand side by side
+    let v1 = [a.clone(), named(&d, "b.exe"), c.clone()];
+    let v2 = [a.clone(), named(&d, "b.exe"), named(&a, "c.exe")];
+    assert!(differ(&v1, &v2, true));
     // The same pieces for c and d, and other roots
     let v1 = [a, b, c.clone(), named(&c, "d.exe")];
     assert!(differ(&v1, &files, true));
     // Two lengths can have the same pieces: one goes on with a zero
     let tool = bytes(1, len);
     let longer = [&tool[..], &[0]].concat();
-    let honest = [file("a.exe", tool), file("b.exe", longer), c];
+    let honest = [file("a.exe", tool), file("b.exe", longer)];
     assert!(!differ(&honest, &honest, true));
 }
 
@@ -615,6 +619,11 @@ fn no_more_than_64_files_and_which() {
     files.push((plain("setup.exe", 9), 99));
     files.push((plain("setup.msi", 9), 98));
     assert_eq!(chosen(&files), (0..62).chain([81, 82]).collect::<Vec<_>>());
+
+    // A small script stays beside large parts
+    let mut files: Vec<_> = (0..70).map(|n| (plain("part.r00", 9 << 20), n)).collect();
+    files.push((plain("run.sh", 9), 99));
+    assert!(chosen(&files).contains(&70));
 
     // Files of one length by their hashes, the lower first
     let files: Vec<_> = (0..100).map(|n| (plain("a.exe", 9), 100 - n)).collect();

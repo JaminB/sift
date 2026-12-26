@@ -174,9 +174,10 @@ fn halves_differ(files: &[File], hashes: &[Known]) -> bool {
         .filter(|(_, h)| h.filled)
         .filter_map(|(f, h)| Some((f.length, h.root?, h.pieces?)))
         .collect();
-    both.sort_unstable();
+    // A root is of one length only
+    both.sort_unstable_by_key(|(_, root, pieces)| (*root, *pieces));
     let mut pairs = both.windows(2);
-    if pairs.any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1) && w[0].2 != w[1].2) {
+    if pairs.any(|w| w[0].1 == w[1].1 && w[0].2 != w[1].2) {
         return true;
     }
     both.sort_unstable_by_key(|(length, root, pieces)| (*length, *pieces, *root));

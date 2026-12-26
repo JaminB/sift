@@ -8,10 +8,11 @@
 
 use crate::{
     bencode::{self, Limits},
-    encode::Out,
     id::InfoHash,
     wiped::Wiped,
 };
+use say::Say;
+pub use say::ToSend;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::{collections::BTreeMap, fmt};
@@ -23,6 +24,22 @@ pub const MAX_DICT: u32 = 16 << 20;
 /// Bytes one peer may send that Sift has no use for: other messages, repeated pieces. A `bitfield` of eight million
 /// pieces fits.
 pub const MAX_UNUSED: u32 = 1 << 20;
+
+/// Requests a peer has at most before it at once. A reject ends the connection, and asking for everything at once earns
+/// one from Transmission for any dict over 1 MiB. Read in the sources of both on 2026-12-26, for the 256 pieces of a
+/// 4 MiB dict and the 15 s a fetch may take (SPEC 13):
+///
+/// * Transmission (main, `peer-msgs.cc`, `peer-mgr.cc`) holds 64 requests and rejects the next. It answers all it
+///   holds every 0.5 s. That is 256 / 32 = 8 rounds: 4 s, or 8 s when round trip and transfer take longer than 0.5 s
+///   and every other round is missed. A window of 10 would need 26 rounds, 13 to 26 s.
+/// * libtorrent (RC_2_0, `ut_metadata.cpp`) answers at once while less than 160 KiB wait to be sent, which is ten
+///   pieces, and queues the rest for a tick every second that adds up to ten. A request is queued only when ten
+///   answers are on their way, so ten pieces a round trip is the least: 26 round trips, 7.8 s at 0.3 s each. At the
+///   end at most 22 may still be queued: three ticks, 3 s.
+///
+/// Both leave room for connecting, given a peer that can send half a megabyte a second. A dict of 16 MiB, which the
+/// settings allow, takes Transmission 32 rounds, 16 s or more: too slow.
+const WINDOW: u32 = 32;
 
 const PROTOCOL: &[u8; 20] = b"\x13BitTorrent protocol";
 /// Protocol, reserved bits, info-hash, peer id.
@@ -58,42 +75,6 @@ impl fmt::Debug for PeerId {
     }
 }
 
-/// Everything Sift ever says to a peer.
-enum Say<'a> {
-    /// The handshake and the extended handshake, which holds the one name `ut_metadata` and nothing else.
-    Handshakes(&'a InfoHash, &'a PeerId),
-    /// Under the number the peer gave `ut_metadata`, the request for a piece.
-    Request(u8, u32),
-}
-
-impl Say<'_> {
-    /// Nothing else in this file may write a message (a scan in `workspace.rs` looks).
-    fn encode(&self) -> Vec<u8> {
-        let (first, id, body) = match self {
-            Say::Handshakes(want, own) => {
-                let reserved = [0, 0, 0, 0, 0, EXTENSIONS, 0, 0];
-                let names = Out::dict([(b"ut_metadata", Out::Int(OWN_ID.into()))]);
-                (
-                    [&PROTOCOL[..], &reserved, &want.0, &own.0].concat(),
-                    0,
-                    Out::dict([(b"m", names)]),
-                )
-            }
-            Say::Request(theirs, piece) => (
-                Vec::new(),
-                *theirs,
-                Out::dict([
-                    (b"msg_type", Out::Int(0)),
-                    (b"piece", Out::Int((*piece).into())),
-                ]),
-            ),
-        };
-        let body = body.encode();
-        let len = (2 + body.len() as u32).to_be_bytes();
-        [&first[..], &len, &[EXTENDED, id], &body].concat()
-    }
-}
-
 /// What the peer owes us. The caller keeps the clock: the handshake limit of SPEC 13 covers the first two together, the
 /// stall limit the third.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,8 +93,8 @@ pub enum Step {
     Wait,
     /// A handshake or a whole new piece arrived.
     Progress,
-    /// Progress, and these bytes are to be sent: every request there will be.
-    Ask(Vec<u8>),
+    /// Progress, and these bytes are to be sent: the next requests, as many as the window has room for.
+    Ask(ToSend),
     /// The dict, matching its hash.
     Done(Verified),
 }
@@ -210,6 +191,10 @@ pub struct Fetch {
     spare: u32,
     /// The peer's claim, checked against `max`. 0 until it made one.
     size: u32,
+    /// What the peer calls `ut_metadata`.
+    theirs: u8,
+    /// Every piece before this one was asked for, or came unasked.
+    asked: u32,
     pieces: BTreeMap<u32, Wiped>,
 }
 
@@ -225,7 +210,7 @@ enum Next {
 impl Fetch {
     /// A fetch, and the bytes to send as soon as the connection stands: both handshakes in one flight, which saves a
     /// round trip (SPEC 8.1). `max` is the largest info dict wanted.
-    pub fn new(want: InfoHash, own: &PeerId, max: u32) -> (Fetch, Vec<u8>) {
+    pub fn new(want: InfoHash, own: &PeerId, max: u32) -> (Fetch, ToSend) {
         let hello = Say::Handshakes(&want, own).encode();
         let fetch = Fetch {
             want,
@@ -235,6 +220,8 @@ impl Fetch {
             pass: 0,
             spare: MAX_UNUSED,
             size: 0,
+            theirs: 0,
+            asked: 0,
             pieces: BTreeMap::new(),
         };
         (fetch, hello)
@@ -275,13 +262,13 @@ impl Fetch {
         loop {
             if self.pass > 0 {
                 if input.is_empty() {
-                    return Ok(step);
+                    break;
                 }
                 self.pass -= take(&mut input, self.pass as usize).len() as u32;
                 continue;
             }
             match self.next()? {
-                Next::Need(_) if input.is_empty() => return Ok(step),
+                Next::Need(_) if input.is_empty() => break,
                 Next::Need(n) => {
                     let more = take(&mut input, n - self.unread.len());
                     self.unread.push(more);
@@ -294,12 +281,28 @@ impl Fetch {
                 }
                 Next::Whole => match self.message()? {
                     Step::Wait => {}
-                    Step::Progress if matches!(step, Step::Ask(_)) => {}
                     Step::Done(dict) => return Ok(Step::Done(dict)),
                     news => step = news,
                 },
             }
         }
+        // Once for all that came, so that no request is written over by a later one
+        Ok(match self.next_requests() {
+            Some(requests) => Step::Ask(requests),
+            None => step,
+        })
+    }
+
+    /// Fills the window again. Only a piece that came makes room in it, so this is always progress.
+    fn next_requests(&mut self) -> Option<ToSend> {
+        let answered = self.pieces.range(..self.asked).count() as u32;
+        let room = WINDOW - (self.asked - answered);
+        let next: Vec<u32> = (self.asked..self.count())
+            .filter(|n| !self.pieces.contains_key(n))
+            .take(room as usize)
+            .collect();
+        self.asked = next.last()? + 1;
+        Some(Say::Requests(self.theirs, &next).encode())
     }
 
     /// Looks at as much of a message as there is.
@@ -358,7 +361,7 @@ impl Fetch {
         let (doc, _) = bencode::parse_prefix(body, &HELLO).map_err(|_| Fault::Malformed)?;
         let int = |v: Option<bencode::Value>| v.and_then(|v| v.int());
         let names = doc.root().get(b"m");
-        let theirs = int(names.and_then(|m| m.get(b"ut_metadata")))
+        self.theirs = int(names.and_then(|m| m.get(b"ut_metadata")))
             .and_then(|n| u8::try_from(n).ok())
             // 0 is how an extension is turned off
             .filter(|n| *n != 0)
@@ -372,8 +375,7 @@ impl Fetch {
             .filter(|n| *n <= self.max)
             .ok_or(Fault::TooLarge)?;
         self.phase = Phase::Pieces;
-        let ask = (0..self.count()).flat_map(|n| Say::Request(theirs, n).encode());
-        Ok(Step::Ask(ask.collect()))
+        Ok(Step::Progress)
     }
 
     /// A `ut_metadata` message: a dictionary, and behind it the piece if it is one.
@@ -457,5 +459,6 @@ fn matching(dict: &[u8], want: &InfoHash) -> Option<HashKind> {
     }
 }
 
+mod say;
 #[cfg(test)]
 mod tests;

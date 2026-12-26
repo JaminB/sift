@@ -21,7 +21,7 @@ notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustC
 [[exemptions.cpufeatures]]
 version = "0.2.14"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. The imported audits cover only changes between its versions."
+notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited all of 0.2.8, but only as safe to run; Bytecode Alliance audited the changes from there to this version as safe to deploy."
 
 [[exemptions.digest]]
 version = "0.10.7"
@@ -36,7 +36,7 @@ notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustC
 [[exemptions.libc]]
 version = "0.2.176"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because cpufeatures needs it, on ARM only. The imported audits cover only changes."
+notes = "Not audited by us and not read; exempted because cpufeatures needs it, on ARM and on 64-bit LoongArch Linux. Google audited all of 0.2.86 and of 0.2.146, but only as safe to run; the other imported audits cover changes."
 
 [[exemptions.sha2]]
 version = "0.10.8"

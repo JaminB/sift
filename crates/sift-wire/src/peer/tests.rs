@@ -84,40 +84,201 @@ fn these_are_the_only_bytes_it_can_send() {
     let want = InfoHash(*b"mnopqrstuvwxyz123456");
     let (mut f, first) = Fetch::new(want, &OWN, 4 * MIB);
     assert_eq!(
-        first,
-        b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\0mnopqrstuvwxyz123456\x00\xffabcdefghijklmnopqr\
+        *first,
+        *b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\0mnopqrstuvwxyz123456\x00\xffabcdefghijklmnopqr\
           \x00\x00\x00\x1a\x14\x00d1:md11:ut_metadatai1eee"
     );
     f.receive(&shake(want)).unwrap();
+    let Ok(Step::Ask(asked)) = f.receive(&hello(2 * PIECE + 1)) else {
+        panic!("nothing asked");
+    };
     assert_eq!(
-        f.receive(&hello(2 * PIECE + 1)),
-        Ok(Step::Ask(
-            [
-                &b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei0ee"[..],
-                b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei1ee",
-                b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei2ee",
-            ]
-            .concat()
-        ))
+        *asked,
+        [
+            &b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei0ee"[..],
+            b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei1ee",
+            b"\x00\x00\x00\x1b\x14\x03d8:msg_typei0e5:piecei2ee",
+        ]
+        .concat()
     );
 }
 
+/// The pieces asked for, each request exactly as it must be.
+fn requests(mut bytes: &[u8]) -> Vec<u32> {
+    let mut pieces = Vec::new();
+    while !bytes.is_empty() {
+        let id = bytes[5];
+        assert_ne!(id, 0);
+        let (doc, _) = bencode::parse_prefix(&bytes[6..], &HEAD).unwrap();
+        let n = doc.root().get(b"piece").unwrap().int().unwrap() as u32;
+        let whole = ext(id, format!("d8:msg_typei0e5:piecei{n}ee").as_bytes());
+        bytes = bytes.strip_prefix(&whole[..]).expect("only requests");
+        pieces.push(n);
+    }
+    pieces
+}
+
+/// A fetch at the start of a dict of this size, and what it asked for first.
+fn opened(want: InfoHash, size: usize) -> (Fetch, Vec<u32>) {
+    let mut f = start(want);
+    f.receive(&shake(want)).unwrap();
+    match f.receive(&hello(size)) {
+        Ok(Step::Ask(first)) => (f, requests(&first)),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
-fn every_piece_is_asked_for_at_once_and_none_beyond() {
+fn a_window_of_pieces_is_asked_for_and_none_beyond_the_last() {
     let want = InfoHash([1; 20]);
     for (size, count) in [
         (1, 1),
         (PIECE, 1),
         (PIECE + 1, 2),
-        (2 * PIECE, 2),
-        (4 << 20, 256),
+        (32 * PIECE, 32),
+        (32 * PIECE + 1, 32),
+        (4 << 20, 32),
     ] {
-        let mut f = start(want);
-        f.receive(&shake(want)).unwrap();
-        let all: Vec<u8> = (0..count).flat_map(request).collect();
-        assert_eq!(f.receive(&hello(size)), Ok(Step::Ask(all)), "{size}");
+        let (f, first) = opened(want, size);
+        assert_eq!(first, (0..count).collect::<Vec<_>>(), "{size}");
         assert_eq!(f.size(), Some(size as u32));
     }
+}
+
+#[test]
+fn each_piece_that_comes_makes_room_for_one_request() {
+    let d = dict(36 * PIECE);
+    let (mut f, _) = opened(v1(&d), d.len());
+    let mut next = |bytes: &[u8]| match f.receive(bytes) {
+        Ok(Step::Ask(more)) => requests(&more),
+        Ok(Step::Wait | Step::Progress) => vec![],
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(next(&piece(&d, 9)), [32]);
+    // The same again, and one that came before it was asked for, make none
+    assert_eq!(next(&piece(&d, 9)), []);
+    assert_eq!(next(&piece(&d, 34)), []);
+    // Several at once: their requests come together, without the one that is here
+    let three = [piece(&d, 0), piece(&d, 5), piece(&d, 32)].concat();
+    assert_eq!(next(&three), [33, 35]);
+    assert_eq!(next(&piece(&d, 1)), []);
+}
+
+/// A test peer. It takes requests, and at each tick sends what a real program would by then.
+trait Peer {
+    /// What is sent at once.
+    fn ask(&mut self, pieces: &[u32]) -> Vec<Answer>;
+    /// What waited.
+    fn tick(&mut self) -> Vec<Answer>;
+}
+
+enum Answer {
+    Piece(u32),
+    Reject(u32),
+}
+
+/// Holds so many requests, rejects the next at once and answers all it holds at a tick, last first.
+struct Transmission {
+    most: usize,
+    held: Vec<u32>,
+}
+
+impl Peer for Transmission {
+    fn ask(&mut self, pieces: &[u32]) -> Vec<Answer> {
+        let room = pieces.len().min(self.most - self.held.len());
+        self.held.extend(&pieces[..room]);
+        pieces[room..].iter().map(|n| Answer::Reject(*n)).collect()
+    }
+
+    fn tick(&mut self) -> Vec<Answer> {
+        self.held.drain(..).rev().map(Answer::Piece).collect()
+    }
+}
+
+/// Answers ten at once and queues the rest; every fourth tick is the end of a second and sends ten of those.
+#[derive(Default)]
+struct Libtorrent {
+    queue: std::collections::VecDeque<u32>,
+    ticks: usize,
+}
+
+impl Peer for Libtorrent {
+    fn ask(&mut self, pieces: &[u32]) -> Vec<Answer> {
+        let now = pieces.len().min(10);
+        self.queue.extend(&pieces[now..]);
+        pieces[..now].iter().map(|n| Answer::Piece(*n)).collect()
+    }
+
+    fn tick(&mut self) -> Vec<Answer> {
+        self.ticks += 1;
+        let now = match self.ticks % 4 {
+            0 => self.queue.len().min(10),
+            _ => 0,
+        };
+        self.queue.drain(..now).map(Answer::Piece).collect()
+    }
+}
+
+/// Runs a whole fetch. Requests arrive `late` ticks after they were sent. Gives the ticks it took.
+fn against(peer: &mut dyn Peer, d: &[u8], late: usize) -> Result<usize, Fault> {
+    let (mut f, first) = opened(v1(d), d.len());
+    let mut on_the_way = std::collections::VecDeque::from(vec![vec![]; late]);
+    on_the_way.push_back(first);
+    for ticks in 1..200 {
+        let mut answers = peer.ask(&on_the_way.pop_front().unwrap());
+        answers.extend(peer.tick());
+        let bytes: Vec<u8> = answers
+            .iter()
+            .flat_map(|a| match a {
+                Answer::Piece(n) => piece(d, *n as usize),
+                Answer::Reject(n) => ext(OWN_ID, format!("d8:msg_typei2e5:piecei{n}ee").as_bytes()),
+            })
+            .collect();
+        // Cut anywhere: what is asked for must not depend on it
+        let mut more = Vec::new();
+        for part in bytes.chunks(50_000) {
+            match f.receive(part)? {
+                Step::Ask(bytes) => more.extend(requests(&bytes)),
+                Step::Done(v) => {
+                    assert_eq!(v.bytes(), d);
+                    return Ok(ticks);
+                }
+                Step::Wait | Step::Progress => {}
+            }
+        }
+        on_the_way.push_back(more);
+    }
+    panic!("it never ended");
+}
+
+/// The numbers beside [`WINDOW`], for the largest dict the settings allow at first.
+#[test]
+fn four_mebibytes_within_the_time_limit() {
+    let d = dict(4 << 20);
+    let transmission = |most, late| {
+        let held = vec![];
+        against(&mut Transmission { most, held }, &d, late)
+    };
+    // Ticks of half a second
+    assert_eq!(transmission(64, 0), Ok(8));
+    assert_eq!(transmission(64, 1), Ok(16));
+    // The test peer does reject what it cannot hold
+    assert_eq!(transmission(32, 0), Ok(8));
+    assert_eq!(transmission(31, 0), Err(Fault::Rejected));
+    // Ticks of a quarter of a second, one round trip each
+    let ticks = against(&mut Libtorrent::default(), &d, 0).unwrap();
+    assert!(ticks <= 26 + 3 * 4, "{ticks}");
+}
+
+#[test]
+fn the_65th_request_would_be_rejected() {
+    let mut peer = Transmission {
+        most: 64,
+        held: vec![],
+    };
+    let all: Vec<u32> = (0..65).collect();
+    let answers = peer.ask(&all);
+    assert!(matches!(answers[..], [Answer::Reject(64)]));
 }
 
 #[test]
@@ -148,6 +309,7 @@ fn either_kind_of_hash_will_do() {
                 .collect();
             let v = done(f.receive(&all));
             assert_eq!((v.bytes(), v.matched()), (&d[..], kind));
+            assert_eq!(v.bytes.capacity(), len);
         }
     }
 }
@@ -160,7 +322,14 @@ fn hashes_known_from_elsewhere() {
         *b"\xba\x78\x16\xbf\x8f\x01\xcf\xea\x41\x41\x40\xde\x5d\xae\x22\x23\xb0\x03\x61\xa3";
     assert_eq!(matching(b"abc", &InfoHash(sha1)), Some(HashKind::V1));
     assert_eq!(matching(b"abc", &InfoHash(sha256)), Some(HashKind::V2));
-    assert_eq!(matching(b"abd", &InfoHash(sha1)), None);
+    // Every byte counts, the last one too
+    for known in [sha1, sha256] {
+        for n in 0..20 {
+            let mut near = known;
+            near[n] ^= 1;
+            assert_eq!(matching(b"abc", &InfoHash(near)), None, "{n}");
+        }
+    }
 }
 
 #[test]
@@ -225,15 +394,18 @@ fn other_messages_are_passed_over_and_never_answered() {
         let (mut sent, mut got) = (Vec::new(), None);
         for part in all.chunks(size) {
             match f.receive(part).unwrap() {
-                Step::Ask(bytes) => sent.push(bytes),
+                Step::Ask(bytes) => sent.push(bytes.to_vec()),
                 Step::Done(v) => got = Some(v),
                 Step::Wait | Step::Progress => {}
             }
         }
         assert_eq!(got.unwrap().bytes(), d, "{size}");
-        // All in one: done before there was anything to ask
-        let asked = [[request(0), request(1)].concat()];
-        assert!(sent == asked || (size == all.len() && sent.is_empty()));
+        // Less where the short last piece came in the same portion, and nothing when all did
+        let fine: [&[Vec<u8>]; 3] = [&[[request(0), request(1)].concat()], &[request(0)], &[]];
+        assert!(
+            fine[..1 + 2 * usize::from(size > 100)].contains(&&sent[..]),
+            "{size}"
+        );
     }
 }
 
@@ -324,7 +496,10 @@ fn an_extended_handshake_without_what_is_needed() {
         assert_eq!(say(bad), Err(Fault::Malformed), "{bad:?}");
     }
     let last = say(b"d1:md11:ut_metadatai255ee13:metadata_sizei9ee");
-    assert_eq!(last, Ok(Step::Ask(ext(255, b"d8:msg_typei0e5:piecei0ee"))));
+    match last {
+        Ok(Step::Ask(last)) => assert_eq!(*last, *ext(255, b"d8:msg_typei0e5:piecei0ee")),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -407,6 +582,36 @@ fn messages_over_a_limit() {
     assert_eq!(say(&head(most + 1, OWN_ID)), Err(Fault::TooLong));
 }
 
+/// Dictionaries within each limit, and one over it.
+#[test]
+fn extended_messages_over_a_bencode_limit() {
+    let good = |r| matches!(r, Ok(Step::Ask(_) | Step::Progress));
+    let bad = |r| r == Err(Fault::Malformed);
+    let deep = |n: usize| [vec![b'l'; n], vec![b'e'; n]].concat();
+    let many = |n: usize| [&b"l"[..], &b"i1e".repeat(n), b"e"].concat();
+    let long = |n: usize| [format!("{n}:").into_bytes(), vec![b'z'; n]].concat();
+
+    let hello = |x: Vec<u8>| {
+        let m = b"d1:md11:ut_metadatai3ee13:metadata_sizei9e1:x";
+        greeted(MIB, &ext(0, &[&m[..], &x, b"e"].concat()))
+    };
+    // The dictionary itself is one level. Beside the numbers there are nine values, keys and the list included
+    assert!(good(hello(deep(7))) && bad(hello(deep(8))));
+    assert!(good(hello(many(1024 - 9))) && bad(hello(many(1024 - 8))));
+
+    let d = dict(2 * PIECE);
+    let piece = |x: Vec<u8>| {
+        let m = b"d8:msg_typei1e5:piecei0e1:x";
+        let body = [&m[..], &x, b"e", &d[..PIECE]].concat();
+        asked(v1(&d), d.len()).receive(&ext(OWN_ID, &body))
+    };
+    assert!(good(piece(deep(7))) && bad(piece(deep(8))));
+    assert!(good(piece(many(64 - 7))) && bad(piece(many(64 - 6))));
+    // 27 bytes before it, 4 for its length, one after it
+    assert!(good(piece(long(1024 - 32))));
+    assert_eq!(piece(long(1024 - 31)), Err(Fault::TooLong));
+}
+
 #[test]
 fn what_is_not_asked_for_has_one_limit_in_all() {
     let head = |len: u32| [&len.to_be_bytes()[..], &[5]].concat();
@@ -451,6 +656,11 @@ fn memory_follows_what_came_and_not_what_was_claimed() {
         assert!(f.held() <= 2 * came, "{} for {came}", f.held());
     }
     assert_eq!(f.held(), 2 * PIECE);
+    // A short last piece takes no more than it is
+    let d = dict(PIECE + 9);
+    let mut f = asked(v1(&d), d.len());
+    f.receive(&piece(&d, 1)).unwrap();
+    assert_eq!(f.held(), 9);
 }
 
 /// Whatever comes in, only the known requests go out, nothing panics and nothing unproven is given out.
@@ -483,10 +693,9 @@ fn damaged_talk_gets_no_other_answer() {
         for part in bad.chunks(1 + random(3_000)) {
             match f.receive(part) {
                 Ok(Step::Ask(bytes)) => {
-                    let id = bytes[5];
-                    let all = (0..f.count())
-                        .flat_map(|n| ext(id, format!("d8:msg_typei0e5:piecei{n}ee").as_bytes()));
-                    assert!(id != 0 && all.eq(bytes));
+                    let pieces = requests(&bytes);
+                    assert!(pieces.iter().all(|n| *n < f.count()));
+                    assert!(pieces.len() <= WINDOW as usize);
                 }
                 Ok(Step::Done(v)) => {
                     assert_eq!(v.bytes(), d);

@@ -6,7 +6,8 @@ use std::{fmt, hint::black_box, ops::Deref};
 /// Bytes that are wiped when dropped, and wiped where they were when they have to move to grow.
 ///
 /// `black_box` keeps the compiler from leaving the writes out. That is its practice, not a promise of the language, and
-/// copies the operating system made are out of reach.
+/// copies the operating system made are out of reach. So is the last block of a dict, up to 63 bytes, which each hasher
+/// leaves on the stack.
 #[derive(Default, PartialEq, Eq)]
 pub struct Wiped(Vec<u8>);
 
@@ -54,6 +55,8 @@ impl fmt::Debug for Wiped {
 
 fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
+    #[cfg(test)]
+    tests::wiped(bytes);
     black_box(bytes);
 }
 

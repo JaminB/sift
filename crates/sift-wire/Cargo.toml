@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# The 0.10 line of both, since that is the one others have audited
+# 0.10, not 0.11: others have audited all of this sha1. Of sha2 they audited only the changes since 0.9.9
 [dependencies]
 sha1 = { version = "0.10.6", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }

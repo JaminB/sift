@@ -1,4 +1,40 @@
 use super::*;
+use std::{cell::RefCell, collections::BTreeSet};
+
+thread_local! {
+    /// How long each piece of memory was that this thread wiped.
+    static WIPED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Called by `wipe`, since nobody may look at memory once it was given back.
+pub fn wiped(bytes: &[u8]) {
+    assert!(bytes.iter().all(|b| *b == 0));
+    WIPED.with_borrow_mut(|w| w.push(bytes.len()));
+}
+
+#[test]
+fn old_memory_is_wiped_when_it_moves_and_when_it_goes() {
+    let mut w = Wiped::with_capacity(4);
+    w.push(&[1; 3]);
+    w.push(&[2; 1]);
+    assert!(WIPED.take().is_empty());
+    // Has to move: the four bytes left behind
+    w.push(&[3; 2]);
+    assert_eq!(WIPED.take(), [4]);
+    drop(w);
+    assert_eq!(WIPED.take(), [6]);
+}
+
+#[test]
+fn it_moves_seldom() {
+    let mut w = Wiped::default();
+    let mut rooms = BTreeSet::new();
+    for _ in 0..5_000 {
+        w.push(&[1]);
+        rooms.insert(w.capacity());
+    }
+    assert!(rooms.len() <= 14, "{}", rooms.len());
+}
 
 #[test]
 fn it_keeps_what_was_put_in_and_little_room_beside() {

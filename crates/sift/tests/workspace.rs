@@ -207,7 +207,7 @@ const ENCODERS: [(&str, &str); 2] = [
         "krpc.rs",
         "pub fn encode(&self, own: &NodeId, tx: Tx) -> Vec<u8> {",
     ),
-    ("peer.rs", "fn encode(&self) -> Vec<u8> {"),
+    ("peer/say.rs", "pub(super) fn encode(&self) -> ToSend {"),
 ];
 
 /// Sift asks and never answers: nothing but its two encoders writes a message.
@@ -223,9 +223,12 @@ fn only_a_question_is_ever_written() {
     let writers: BTreeSet<_> = files
         .iter()
         .filter(|f| names_the_writer(&read(f)))
-        .map(|f| f.file_name().unwrap().to_str().unwrap())
+        .cloned()
         .collect();
-    assert_eq!(writers, BTreeSet::from(ENCODERS.map(|(file, _)| file)));
+    assert_eq!(writers, BTreeSet::from(ENCODERS.map(|(f, _)| src.join(f))));
+    for f in &files {
+        assert_eq!(hidden_sends(&read(f)), 0, "{}", f.display());
+    }
     for (name, dir) in crates() {
         assert!(
             !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
@@ -239,6 +242,7 @@ fn outside_encode(source: &str, encoder: &str) -> usize {
     let (before, rest) = source.split_once(encoder).expect("the encoder");
     let (_, after) = rest.split_once("\n    }\n}\n").expect("its end");
     [
+        "Self(",
         "Out::",
         ".extend(",
         ".extend_from_slice(",
@@ -248,6 +252,29 @@ fn outside_encode(source: &str, encoder: &str) -> usize {
     .iter()
     .map(|w| before.matches(w).count() + after.matches(w).count())
     .sum()
+}
+
+/// How often a file hands over bytes for a peer that are not the encoder's. The compiler refuses that as long as a
+/// `ToSend` is what is sent and only the encoder's file can make one. This keeps it so.
+fn hidden_sends(source: &str) -> usize {
+    const FINE: [&str; 6] = [
+        "pub struct ToSend(Vec<u8>);",
+        "ToSend(match self {",
+        "impl Deref for ToSend {",
+        "impl fmt::Debug for ToSend {",
+        "Ask(ToSend),",
+        "Some(requests) => Step::Ask(requests),",
+    ];
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && !FINE.contains(l))
+        .filter(|l| {
+            ["ToSend(", "for ToSend", "Ask(", "::Ask"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .count()
 }
 
 /// Whether a file uses the private module that writes bencode. `lib.rs` only declares it.
@@ -330,6 +357,17 @@ fn the_scans_see_what_they_look_for() {
         let source = format!("{encoder}fn pong() {{ {more} }}");
         assert_eq!(outside_encode(&source, first), 1, "{more}");
     }
+    for hidden in [
+        "return Ok(Step::Ask(vec![0, 0, 0, 1, 2]));",
+        "bytes.map(Step::Ask)",
+        "Ask(Vec<u8>),",
+        "let t = ToSend(vec![1]);",
+        "pub struct ToSend(pub Vec<u8>);",
+        "impl From<Vec<u8>> for ToSend {",
+    ] {
+        assert_eq!(hidden_sends(hidden), 1, "{hidden}");
+    }
+    assert_eq!(hidden_sends("Some(requests) => Step::Ask(requests),"), 0);
     assert!(names_the_writer("use crate::{\n    encode::Out,\n};"));
     assert!(names_the_writer("use crate::encode;"));
     assert!(!names_the_writer("mod encode;\npub mod krpc;"));

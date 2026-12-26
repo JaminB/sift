@@ -232,7 +232,7 @@ const IN_THE_CRAWLER: [&str; 5] = [
     "sift-net",
     "sift-crawler",
 ];
-const PRINTS_OR_WRITES: [&str; 11] = [
+const PRINTS_OR_WRITES: [&str; 10] = [
     "std::*",
     "std as",
     "println",
@@ -241,9 +241,9 @@ const PRINTS_OR_WRITES: [&str; 11] = [
     "eprint",
     "dbg",
     "stderr",
+    // Nobody gets at a file without one of these two. `File` itself is also a file in a torrent
     "std::fs",
-    "File",
-    "OpenOptions",
+    "tokio::fs",
 ];
 
 #[test]
@@ -667,7 +667,8 @@ fn the_scans_see_what_they_look_for() {
     let printing = |s| names(s, &PRINTS_OR_WRITES);
     assert_eq!(printing("eprintln!(\"{name}\")"), Some("eprintln"));
     assert_eq!(printing("std::fs::write(p, b)"), Some("std::fs"));
-    assert_eq!(printing("footprint, Files, profile"), None);
+    assert_eq!(printing("use std::{fmt, fs::File};"), Some("std::fs"));
+    assert_eq!(printing("footprint, File, profile"), None);
 
     assert_eq!(bytes_to_mark("impl From<[u8; 32]> for Mark {").len(), 1);
     assert_eq!(bytes_to_mark("Mark::from_pipe(b)\nMark::of(k, h)").len(), 1);

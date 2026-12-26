@@ -79,6 +79,12 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 What was run, where, and what never was. Do not paper over them.
 
 * No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
+* Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
+  mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
+* A data directory that was there before and that other accounts can write to is used without a word: they could swap a file.
+* Only a path written as a share is refused. A mapped drive, a link or a mount can lead to another machine, and opening it
+  then sends packets outside the egress. `egress.dns` can be this machine's own LAN address, whose resolver asks onward.
+* After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

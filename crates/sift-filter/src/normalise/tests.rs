@@ -816,7 +816,7 @@ pub(super) fn is_wiped(n: &Normaliser) -> bool {
 
 thread_local! {
     static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static MOVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MOVED: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Called at the end of `Drop`, before the buffers go: whether they are empty.
@@ -824,9 +824,9 @@ pub(super) fn dropped(wiped: bool) {
     DROPPED.set(Some(wiped));
 }
 
-/// Called when a buffer moved.
-pub(super) fn moved() {
-    MOVED.set(MOVED.get() + 1);
+/// Called when a buffer moved, with where it was and where it is.
+pub(super) fn moved(from: usize, to: usize) {
+    MOVED.with_borrow_mut(|all| all.push((from, to)));
 }
 
 #[test]
@@ -885,6 +885,23 @@ fn a_buffer_that_grows_wipes_the_one_it_was() {
     };
     // As many as there can be
     n.read(b"1a1a\xc3\x8d1 1a1 1 $1\xe2\x97\x8ba1\xce\x9d1 b$1 %41 \xcd\xe6I");
+    // Follows each buffer through all moves that were told: if it is anywhere else, it moved by itself
+    let follow = |before: &[(usize, usize)], after: &[(usize, usize)]| {
+        let moves = MOVED.take();
+        // One without room is nowhere yet
+        let some = before.iter().zip(after).filter(|((_, room), _)| *room > 0);
+        for ((from, _), (to, _)) in some {
+            let mut at = *from;
+            for (old, new) in &moves {
+                if at == *old {
+                    at = *new;
+                }
+            }
+            assert_eq!(at, *to);
+        }
+        moves.len()
+    };
+    MOVED.take();
     let mut seen = 0;
     for len in [3, 40, 9, 700, 30, 5_000, 1_000, 30_000, 2] {
         for unit in [
@@ -898,21 +915,23 @@ fn a_buffer_that_grows_wipes_the_one_it_was() {
         ] {
             let raw = [unit.repeat(len).as_bytes(), b"\xf6"].concat();
             for letters in [len, 4] {
-                let (before, forms) = (places(&n, &tail), n.forms.len());
-                MOVED.set(0);
+                let before = places(&n, &tail);
                 n.read_behind(&tail, &raw);
                 n.tail(letters, &mut tail);
-                assert_eq!(n.forms.len(), forms);
-                let after = places(&n, &tail);
-                let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
-                // One may move twice in one name, and is seen once
-                assert!(MOVED.get() >= moved, "{unit:?} {len}: {moved} moved");
-                assert_eq!(MOVED.get() == 0, moved == 0);
-                seen += moved;
+                seen += follow(&before, &places(&n, &tail));
             }
         }
     }
     assert!(seen > 20, "{seen}");
+    // Behind a tail that is longer than all it ever held
+    let mut other = Normaliser::new();
+    other.read(b"1 a%41 \xf6");
+    n.read(&b"z1rb ".repeat(9_000));
+    n.tail(usize::MAX, &mut tail);
+    MOVED.take();
+    let before = places(&other, &tail);
+    other.read_behind(&tail, b"a%41 \xf6");
+    assert!(follow(&before, &places(&other, &tail)) > 6);
     // Then all have the room they need
     let before = places(&n, &tail);
     for raw in ["quokkel", "zorb blick quen veldro mimble 1234 tazzig"] {

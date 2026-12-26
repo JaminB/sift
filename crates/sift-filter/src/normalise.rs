@@ -254,6 +254,7 @@ impl Form {
         // No reading makes a text longer
         room_for_text(&mut self.text, spelt.out.len());
         room_for_text(&mut self.run, spelt.out.len());
+        room(&mut self.tokens, spelt.words.len());
         let mut work = 40;
         for (n, word) in spelt.words.iter().enumerate() {
             if n == own {
@@ -1149,7 +1150,7 @@ fn grow<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) -> Vec<
     let mut old = mem::replace(buffer, larger);
     wipe(&mut old);
     #[cfg(test)]
-    tests::moved();
+    tests::moved(old.as_ptr() as usize, buffer.as_ptr() as usize);
     old
 }
 

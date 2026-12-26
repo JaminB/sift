@@ -1,0 +1,26 @@
+//! The normaliser on any bytes: what every result must hold to, as `check` in its unit tests has it.
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use sift_filter::normalise::{MAX_FORMS, Normaliser, is_letter};
+use std::cell::RefCell;
+
+thread_local! {
+    // Kept from input to input, so that anything left over from the one before shows
+    static BOTH: RefCell<[Normaliser; 2]> = RefCell::new([Normaliser::new(), Normaliser::new()]);
+}
+
+fuzz_target!(|raw: &[u8]| BOTH.with_borrow_mut(|[first, again]| {
+    let forms = first.read(raw);
+    assert!((1..=MAX_FORMS).contains(&forms.len()));
+    for (at, form) in forms.iter().enumerate() {
+        assert!(forms[..at].iter().all(|other| other != form));
+        assert!(form.text().len() <= raw.len() * 11);
+        assert!(form.tokens().all(|t| !t.is_empty()));
+        assert!(form.run().chars().all(is_letter));
+        assert!(form.tokens().flat_map(str::chars).eq(form.run().chars()));
+        assert_eq!(&again.read(form.text().as_bytes())[0], form);
+        assert_eq!(again.read(form.run().as_bytes())[0].run(), form.run());
+    }
+}));

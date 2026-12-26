@@ -548,18 +548,18 @@ them must treat them as text.
 | --- | --- | --- | --- |
 | info-hash as sampled (20 bytes) | DHT; must equal the info dict's SHA-1 (v1) or its SHA-256 truncated to 20 bytes (v2) | yes | key; a hybrid found under both hashes is one record |
 | info-hash v2 | SHA-256 of the info dict, computed locally | yes, for v2 and hybrid | whether v2 hashes appear on the DHT is not stated in BEP 52 [UNK] |
-| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | |
+| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path` |
 | `length` or `files[]` (`path`, `path.utf-8`, `length`) | info dict | yes, compressed | |
 | `file tree`, `meta version`, per-file `pieces root` | info dict (v2) | paths, lengths; roots only as file identities | |
 | `piece length`, piece count | info dict | yes | the `pieces` string is not kept |
 | file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, at most 64 | for families, campaigns and 4.11 |
 | `private` | info dict | yes | a private torrent met on the DHT is stored and marked |
 | `source`, `publisher`, `publisher-url` when inside the info dict | info dict | cleaned strings, capped | |
-| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of counts |
+| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of counts. A file is padding only if it is marked or named so **and** fills a gap: shorter than a piece and up to the end of one |
 | `md5sum`, `sha1`, `ed2k`, `filehash` | info dict | only whether one matched a local hash set | uploader's claims |
 | `similar`, `collections` (BEP 38) | info dict | counts only | |
-| other keys | info dict | key names only, at most 16 | never values |
-| total size, file count, largest file, depth, extension histogram | derived | yes | |
+| other keys | info dict | cleaned key names only | never values; with more than 16 the torrent is refused |
+| total size, file count, largest file, depth, extension histogram | derived | yes | the 32 most frequent extensions |
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
 | title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
@@ -569,6 +569,15 @@ them must treat them as text.
 | seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC] |
 | peers returned by `get_peers` | observed | a count only | |
 | peer and node addresses | observed | **never** stored with a torrent; peers never on disk at all | |
+
+**Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
+and line ends become spaces; characters that turn the direction of text, and invisible ones except the two joiners,
+are left out. Whether there was a direction override or a control character is kept as a flag for 5.2. Where the cleaned text differs from the
+bytes received, the filter reads both.
+
+**Refused as ambiguous**, because two programs could show two different names or lists: a key that Sift reads there
+twice; both `length` and `files`; a v2 file that is also a directory; a hybrid whose two lists differ; a number of piece
+hashes that does not fit the lengths; a `meta version` Sift does not know.
 
 **Cannot be obtained this way:** trackers, comment, creation date, "created by", web seeds, the top-level
 encoding (all live outside the info dict, which is all `ut_metadata` yields [SPEC]; Sift does not look for
@@ -1047,8 +1056,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 * **Peers:** addresses from `get_peers` are filtered the same way, so a DHT node cannot aim Sift at a LAN or
   loopback address. Slow senders hit a stall timer and a total timer. `metadata_size` is checked before any
   request; data past it ends the connection. The hash (SHA-1, or truncated SHA-256) must match before anything is parsed.
-* **Bencode:** depth, size and key-count caps; duplicate or unsorted keys are tolerated when reading only
-  because the hash is taken over the raw bytes as received.
+* **Bencode:** depth, size and key-count caps; unsorted keys are tolerated when reading only
+  because the hash is taken over the raw bytes as received. A duplicate key in an info dict refuses it (7).
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
 * **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
@@ -1072,8 +1081,10 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Bencode values in an info dict, keys included | one for every 3 bytes of the size limit | refused |
 | Name | 1,024 bytes | refused |
 | Path component / depth | 255 bytes / 32 | refused |
-| Files per torrent | 100,000 | refused |
-| Extra string fields | 512 bytes each | refused |
+| Files per torrent, padding not counted | 100,000 | refused |
+| All paths of a torrent written out | the info dict size limit (only a v2 tree, which names a directory once, can go over it) | refused |
+| Extra string fields and names of other keys | 512 bytes each | refused |
+| Other keys | 16 | refused |
 | Query string | 512 bytes, 16 clauses | `400` |
 | Results per page / depth | 100 / 10,000 | `400` |
 | Searches at once / time | 8 / 2 s | `429` / `503` |

@@ -304,6 +304,45 @@ fn contact_makers(source: &str) -> Vec<String> {
     out
 }
 
+/// A filter that lets everything pass would be the off switch that must not exist (SPEC 4.1), and a second way to make a
+/// `Cleared` a way around the filter.
+#[test]
+fn only_the_filter_clears_a_torrent() {
+    let mut cleared = Vec::new();
+    for (name, dir) in crates() {
+        let mut files = Vec::new();
+        sources(&dir, &mut files);
+        files.retain(|f| !f.ends_with("tests.rs") && !f.ends_with("tests/workspace.rs"));
+        for f in files {
+            let source = read(&f);
+            assert!(
+                name == "sift-filter" || !is_a_filter(&source),
+                "{}",
+                f.display()
+            );
+            cleared.extend(clearings(&source));
+        }
+    }
+    assert_eq!(cleared, ["true => Ok(Cleared {"]);
+}
+
+fn is_a_filter(source: &str) -> bool {
+    source
+        .lines()
+        .map(str::trim)
+        .any(|l| l.starts_with("impl") && l.contains("Filter for "))
+}
+
+/// The lines that make a `Cleared`.
+fn clearings(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("Cleared {") && !l.starts_with("pub struct "))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The two places that write messages, each a list of all it can say: three queries to a node; both handshakes and the
 /// request for a piece to a peer.
 const ENCODERS: [(&str, &str); 2] = [
@@ -510,6 +549,11 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
+    assert!(is_a_filter("impl info::Filter for Nothing {"));
+    assert!(is_a_filter("    impl<T> Filter for T {"));
+    assert!(!is_a_filter("fn filter(self, f: &mut impl Filter) {"));
+    assert_eq!(clearings("Some(Cleared { parts, hashes })").len(), 1);
+    assert!(clearings("pub struct Cleared {\nfn f() -> Cleared<'a>").is_empty());
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
     assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));

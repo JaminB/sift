@@ -74,7 +74,9 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |
 
-To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
+`fuzz/` holds the cargo-fuzz targets, a workspace of its own that CI does not run yet (#25).
+
+To come, each with its issue: `ui/` (the interface), `bench/`.
 
 ## Known gaps
 

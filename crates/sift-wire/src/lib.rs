@@ -1,3 +1,5 @@
 //! Bencode, KRPC and peer messages: bytes in, values out. No sockets and no clock (SPEC 6.2, 6.3, 12).
 
 #![forbid(unsafe_code)]
+
+pub mod addr;

@@ -144,8 +144,11 @@ the tests pins that.
 3. The filter reads the name, `name.utf-8`, every component of every path in `files` and in a v2 `file tree`,
    and every other string kept from the info dict (`source`, `publisher`, and the like). It gets each in every way
    that Sift or a common client may show it: as received; as Sift keeps it (section 7); without `/` and `\`, which
-   libtorrent takes out of a part, joining what stood around them; and the same as a screen shows it when a
-   right-to-left override turns part of it around.
+   libtorrent takes out of a part, joining what stood around them; that one as a screen shows it when marks for the
+   direction of text turn part of it around, worked out by the whole algorithm of Unicode; and that once more for a
+   client that takes out U+200E, U+200F and U+202A to U+202E before and leaves the isolates, as libtorrent does.
+   Not covered: Hebrew or Arabic written backwards under a left-to-right override (U+202D), which a screen shows the
+   right way round, and a screen whose line runs from right to left.
 4. A refused torrent leaves no name, path, info-hash, peer address or reason on disk or in the log. Its buffers
    are zeroed before release. What is kept is in 4.4.
 5. No review queue, no quarantine, no "show filtered" option, no export of refusals.
@@ -609,7 +612,7 @@ them must treat them as text.
 | file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, at most 64 | for families, campaigns and 4.11 |
 | `private` | info dict | yes | a private torrent met on the DHT is stored and marked |
 | `source`, `publisher`, `publisher-url` when inside the info dict | info dict | cleaned strings, capped | |
-| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of the list and the counts: only what fills a gap (shorter than a piece and up to the end of one) **and** has a name that programs give to padding, `.pad/<number>` or BitComet's `_____padding_file_<number>_…` without a file type at its end. Any other file marked or named so is kept and flagged, since clients that ignore the mark download it as an ordinary file |
+| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of the list and the counts: only what fills a gap (shorter than a piece and up to the end of one) **and** has a name that programs give to padding, `.pad/<number>`, BiglyBT's `.pad/<number>_<size>`, `.____padding_file/<number>` of older libtorrent, or BitComet's `_____padding_file_<number>_…` without a file type at its end. Any other file marked or named so is kept and flagged, since clients that ignore the mark download it as an ordinary file |
 | `md5sum`, `sha1`, `ed2k`, `filehash` | info dict | only whether one matched a local hash set | uploader's claims |
 | `similar`, `collections` (BEP 38) | info dict | counts only | |
 | other keys | info dict | cleaned key names only | never values; with more than 16 the torrent is refused |
@@ -1140,7 +1143,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Bencode values in an info dict, keys included | one for every 3 bytes of the size limit, at most 2,097,152 | refused |
 | Name | 1,024 bytes | refused |
 | Path component / depth | 1,024 bytes (names of 130 Cyrillic letters have more than the 255 that most file systems stop at) / 32 | refused |
-| Path components per torrent, a directory counted once for files that follow each other in it | 524,288 | refused |
+| Path components per torrent, a directory counted once for files that follow each other in it | 524,288. So a list in an unlucky order, where no file shares a directory with the one before, is refused from about 87,000 files in five directories each, or half as many with both spellings. At the default size limit that takes names of a few letters | refused |
 | Memory of one parse, beside the dict itself | at worst 53 MB while it is read (measured) and about 75 MB with the record written, which can be three times as long as the dict [EST], whatever the size limit; the rows on values, files and components bound it | nothing to refuse |
 | Files per torrent, padding not counted | 100,000 | refused |
 | All paths of a torrent written out | the info dict size limit (only a v2 tree, which names a directory once, can go over it) | refused |

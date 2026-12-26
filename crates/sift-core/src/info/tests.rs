@@ -143,7 +143,7 @@ fn sha256(b: &[u8]) -> V2Hash {
 struct Seen(Vec<(Place, Vec<u8>)>, bool);
 
 impl Filter for Seen {
-    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+    fn read(&mut self, place: Place, ways: [&[u8]; 5]) {
         for (n, way) in ways.iter().enumerate() {
             if !ways[..n].contains(way) {
                 self.0.push((place, way.to_vec()));
@@ -156,13 +156,13 @@ impl Filter for Seen {
     }
 }
 
-/// Puts whole paths together again, in each of the four ways, and refuses when one of its strings has the word in it. A
+/// Puts whole paths together again, in each of the five ways, and refuses when one of its strings has the word in it. A
 /// stand-in for what the real filter has to be able to do.
 #[derive(Default)]
 struct Joined {
     word: &'static str,
-    path: [Vec<String>; 4],
-    whole: Vec<[String; 4]>,
+    path: [Vec<String>; 5],
+    whole: Vec<[String; 5]>,
     found: bool,
 }
 
@@ -176,7 +176,7 @@ impl Joined {
 }
 
 impl Filter for Joined {
-    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+    fn read(&mut self, place: Place, ways: [&[u8]; 5]) {
         for (path, way) in self.path.iter_mut().zip(ways) {
             match place {
                 Place::Component { depth } => {
@@ -570,6 +570,9 @@ fn a_word_is_found_however_it_is_cut_up() {
         "quo\\kka",
         "\u{202e}akkouq",
         "\u{202e}ak/kouq\u{202c} salt",
+        "\u{2067}kka\u{61c}quo\u{2069}",
+        "\u{202b}kka\u{200f}quo",
+        "\u{2067}kka\u{61c}\u{202e}quo\u{202c}",
     ] {
         assert!(refused(single(name, 1)), "{name}");
         assert!(refused(with(v1(&[("a", 1)]), "name", text(name))), "{name}");
@@ -885,6 +888,8 @@ fn what_only_claims_to_be_padding_is_kept_and_says_so() {
         (".pad/0", true),
         (".pad/12345678901234567890", true),
         (".pad/123456789012345678901", false),
+        (".pad/1_16374", true),
+        (".____padding_file/0", true),
         ("_____padding_file_7_see 0.85 or later____", true),
         ("_____padding_file_7_见到0.85或以上版本____", true),
         ("d/_____padding_file_7_", true),
@@ -906,6 +911,17 @@ fn what_only_claims_to_be_padding_is_kept_and_says_so() {
         "pad/7",
         "d/.pad/7",
         ".pad/7/8",
+        ".pad/1_2_3",
+        ".pad/1_",
+        ".pad/_1",
+        ".pad/1_a",
+        ".pad/1_2.exe",
+        ".pad/1/_2",
+        ".____padding_file/setup",
+        ".____padding_file/1_2",
+        ".____padding_file/7.exe",
+        "d/.____padding_file/7",
+        "____padding_file/7",
         "7",
     ] {
         assert_eq!(kept(fill(name)), Some(false), "{name}");
@@ -1337,7 +1353,7 @@ fn measure() {
 struct Pass(usize);
 
 impl Filter for Pass {
-    fn read(&mut self, _: Place, ways: [&[u8]; 4]) {
+    fn read(&mut self, _: Place, ways: [&[u8]; 5]) {
         self.0 += ways.iter().map(|w| w.len()).sum::<usize>();
     }
 

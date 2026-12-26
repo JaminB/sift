@@ -19,7 +19,7 @@ struct Seen {
 }
 
 impl Filter for Seen {
-    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+    fn read(&mut self, place: Place, ways: [&[u8]; 5]) {
         let kept = ways[1].to_vec();
         self.all.insert(match place {
             Place::Component { depth } => {

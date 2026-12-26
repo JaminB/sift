@@ -90,7 +90,7 @@ fn what_nobody_sees_is_left_out() {
     }
 }
 
-fn ways(raw: &str) -> [String; 4] {
+fn ways(raw: &str) -> [String; 5] {
     let r = Readings::of(raw.as_bytes());
     r.all(raw.as_bytes())
         .map(|w| String::from_utf8_lossy(w).into_owned())
@@ -98,18 +98,22 @@ fn ways(raw: &str) -> [String; 4] {
 
 #[test]
 fn a_string_is_given_in_all_the_ways_it_may_be_met() {
-    assert_eq!(ways("Glass Road"), ["Glass Road"; 4]);
-    assert_eq!(ways("a\\b/c"), ["a\\b/c", "a\\b\u{fffd}c", "abc", "abc"]);
+    assert_eq!(ways("Glass Road"), ["Glass Road"; 5]);
+    assert_eq!(
+        ways("a\\b/c"),
+        ["a\\b/c", "a\\b\u{fffd}c", "abc", "abc", "abc"]
+    );
     assert_eq!(
         ways("x/\u{202e}lm/k.exe"),
         [
             "x/\u{202e}lm/k.exe",
             "x\u{fffd}lm\u{fffd}k.exe",
             "x\u{202e}lmk.exe",
-            "xexe.kml"
+            "xexe.kml",
+            "xlmk.exe"
         ]
     );
-    assert_eq!(ways("ä\0"), ["ä\0", "ä\u{fffd}", "ä\0", "ä\0"]);
+    assert_eq!(ways("ä\0"), ["ä\0", "ä\u{fffd}", "ä\0", "ä\0", "ä\0"]);
 }
 
 #[test]
@@ -119,6 +123,9 @@ fn turned_text_reads_as_on_a_screen() {
         ("\u{202e}akkouq", "quokka"),
         ("a \u{202e}cba\u{202c} d", "a abc d"),
         ("\u{202e}äöü", "üöä"),
+        // Words change places
+        ("\u{2067}kka\u{61c}quo\u{2069}", "quokka"),
+        ("\u{202b}kka\u{200f}quo", "quokka"),
         // Upright again inside, twice, and two that touch are one
         ("\u{202e}c\u{202d}12\u{202c}a", "a12c"),
         ("\u{202e}c\u{202d}12\u{202c}\u{202d}34\u{202c}a", "a1234c"),
@@ -149,10 +156,29 @@ fn turned_text_reads_as_on_a_screen() {
         "\u{2069}".repeat(150)
     );
     assert_eq!(shown(&isolates), "ab");
+    // For a program that leaves only the isolates in
+    let raw = "\u{2067}kka\u{61c}\u{202e}quo\u{202c}";
+    assert_eq!(ways(raw)[3..], ["ouqkka", "quokka"]);
     // Bytes that are no text keep their place
     let raw = [&b"a\xff"[..], "\u{202e}".as_bytes(), b"c\xfeb"].concat();
     assert_eq!(
         Readings::of(&raw).all(&raw)[3],
         "a\u{fffd}b\u{fffd}c".as_bytes()
     );
+}
+
+#[test]
+fn every_mark_is_seen() {
+    let all = ['\u{61c}', '\u{200e}', '\u{200f}'].into_iter();
+    for c in all
+        .chain('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}')
+    {
+        assert!(is_mark(c) && has_marks(format!("ab{c}c").as_bytes()));
+    }
+    let others = "aä\u{61b}\u{61d}\u{200d}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a}\u{34f}";
+    assert!(!has_marks(others.as_bytes()) && !others.chars().any(is_mark));
+    // A slash inside a mark hides it until it is taken out
+    let hidden = b"\xe2/\x80\\\xaeakkouq";
+    assert_eq!(Readings::of(hidden).all(hidden)[3], b"quokka");
 }

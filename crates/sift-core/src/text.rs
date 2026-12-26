@@ -62,12 +62,14 @@ fn unseen(c: char) -> bool {
         | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// One string in the four ways in which it may be met. Everything but the received bytes is wiped when it is dropped: what
+/// One string in the five ways in which it may be met. Everything but the received bytes is wiped when it is dropped: what
 /// the filter refuses must not linger in memory that was given back (SPEC 4.1).
+#[derive(Default)]
 pub(crate) struct Readings {
     kept: Option<Wiped>,
     unslashed: Option<Wiped>,
     shown: Option<Wiped>,
+    fewer_marks: Option<Wiped>,
 }
 
 impl Readings {
@@ -77,11 +79,7 @@ impl Readings {
             .iter()
             .all(|b| (b' '..=b'~').contains(b) && !SLASHES.contains(b))
         {
-            return Readings {
-                kept: None,
-                unslashed: None,
-                shown: None,
-            };
+            return Readings::default();
         }
         let mut kept = Wiped::with_capacity(raw.len() * GROWTH);
         clean(raw, |c| push(&mut kept, c));
@@ -93,22 +91,33 @@ impl Readings {
             }
             out
         });
-        let shown = turned(unslashed.as_deref().unwrap_or(raw));
+        let (mut shown, mut fewer_marks) = (None, None);
+        if has_marks(raw) {
+            let whole = readable(unslashed.as_deref().unwrap_or(raw), |_| true);
+            let fewer = readable(&whole, |c| !stripped(c));
+            shown = Some(turned(&whole));
+            if fewer != whole {
+                fewer_marks = Some(turned(&fewer));
+            }
+        }
         Readings {
             kept: Some(kept),
             unslashed,
             shown,
+            fewer_marks,
         }
     }
 
-    /// All four, `raw` first. One that is no different is the one before it again.
-    pub fn all<'s>(&'s self, raw: &'s [u8]) -> [&'s [u8]; 4] {
+    /// All five, `raw` first. One that is no different is the one before it again.
+    pub fn all<'s>(&'s self, raw: &'s [u8]) -> [&'s [u8]; 5] {
         let unslashed = self.unslashed.as_deref().unwrap_or(raw);
+        let shown = self.shown.as_deref().unwrap_or(unslashed);
         [
             raw,
             self.kept.as_deref().unwrap_or(raw),
             unslashed,
-            self.shown.as_deref().unwrap_or(unslashed),
+            shown,
+            self.fewer_marks.as_deref().unwrap_or(shown),
         ]
     }
 }
@@ -120,30 +129,58 @@ fn push(out: &mut Wiped, c: char) {
     out.push(c.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
-/// The text as a screen shows it when it holds a right-to-left override: what stands under one is reversed. `None` when
-/// there is none.
+/// Whether there is a mark that can turn text around: an override, embedding or isolate, or a letter nobody sees that has
+/// a direction. Looks at bytes, since most strings have none, and past slashes, since one that stands inside a mark is
+/// gone when a program takes it out.
+fn has_marks(raw: &[u8]) -> bool {
+    if raw.is_ascii() {
+        return false;
+    }
+    let (mut before, mut last) = (0, 0);
+    raw.iter().filter(|b| !SLASHES.contains(b)).any(|b| {
+        let found = matches!(
+            (before, last, *b),
+            (0xe2, 0x80, 0x8e | 0x8f | 0xaa..=0xae) | (0xe2, 0x81, 0xa6..=0xa9) | (_, 0xd8, 0x9c)
+        );
+        (before, last) = (last, *b);
+        found
+    })
+}
+
+/// The marks that libtorrent takes out of a name. The others it leaves, and those may then turn something else around.
+fn stripped(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}')
+}
+
+fn is_mark(c: char) -> bool {
+    stripped(c) || matches!(c, '\u{61c}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The characters that are wanted, and U+FFFD for bytes that are no UTF-8.
+fn readable(raw: &[u8], wanted: impl Fn(char) -> bool) -> Wiped {
+    let mut out = Wiped::with_capacity(raw.len() * GROWTH);
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars().filter(|c| wanted(*c)) {
+            push(&mut out, c);
+        }
+        if !chunk.invalid().is_empty() {
+            push(&mut out, char::REPLACEMENT_CHARACTER);
+        }
+    }
+    out
+}
+
+/// The text as a screen shows it when it holds marks for direction, in a line that runs from left to right.
 ///
 /// A mark in the right place decides what is turned around, so the levels come from the whole algorithm of Unicode
 /// (UAX 9). From them on this works on where the characters are: no copy of them is left anywhere but in the result.
-fn turned(raw: &[u8]) -> Option<Wiped> {
-    const RLO: &[u8] = "\u{202e}".as_bytes();
-    if !raw.windows(RLO.len()).any(|w| w == RLO) {
-        return None;
-    }
-    let mut whole = Wiped::with_capacity(raw.len() * GROWTH);
-    for chunk in raw.utf8_chunks() {
-        whole.push(chunk.valid().as_bytes());
-        if !chunk.invalid().is_empty() {
-            push(&mut whole, char::REPLACEMENT_CHARACTER);
-        }
-    }
-    let text = str::from_utf8(&whole).ok()?;
+fn turned(whole: &[u8]) -> Wiped {
+    let text = str::from_utf8(whole).expect("made of characters");
     let levels = ParagraphBidiInfo::new(text, Some(Level::ltr())).reordered_levels(0..text.len());
     // Where each character is, its length and its level. The marks themselves are left out, by a length of 0
     let mut chars = Vec::with_capacity(text.len());
     for (at, c) in text.char_indices() {
-        let mark = matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        let len = if mark { 0 } else { c.len_utf8() };
+        let len = if is_mark(c) { 0 } else { c.len_utf8() };
         chars.push((at, len, levels[at].number()));
     }
     // Every run is reversed once for each level it is deep. Only an odd number of times shows
@@ -161,7 +198,7 @@ fn turned(raw: &[u8]) -> Option<Wiped> {
     for (at, len, _) in chars {
         out.push(&whole[at..at + len]);
     }
-    Some(out)
+    out
 }
 
 #[cfg(test)]

@@ -96,16 +96,17 @@ impl std::error::Error for Refusal {}
 /// The content filter, as a parse needs it. Only `sift-filter` may implement it (a scan in `workspace.rs` looks): one
 /// that lets everything pass would be the off switch that must not exist (SPEC 4.1).
 pub trait Filter {
-    /// One string of the torrent at hand, in the four ways another program or Sift itself may show it:
+    /// One string of the torrent at hand, in the five ways another program or Sift itself may show it:
     ///
     /// 0. as it was received: bytes, since a name need not be UTF-8;
     /// 1. as Sift keeps it;
     /// 2. without `/` and `\\`, which some programs take out, joining what stood around them;
-    /// 3. the same, as a screen shows it when a right-to-left override turns part of it around.
+    /// 3. the same, as a screen shows it when marks for direction turn part of it around;
+    /// 4. the same once more, for a program that takes out some of those marks before, as libtorrent does.
     ///
-    /// Mostly all four are the same bytes. A program reads a whole path in one way, so a rule that spans the parts of a
+    /// Mostly all five are the same bytes. A program reads a whole path in one way, so a rule that spans the parts of a
     /// path compares them way by way.
-    fn read(&mut self, place: Place, ways: [&[u8]; 4]);
+    fn read(&mut self, place: Place, ways: [&[u8]; 5]);
 
     /// Whether all that was read may be kept, now that it was all of it. Rules can span several strings.
     fn passes(&mut self) -> bool;
@@ -302,9 +303,13 @@ fn length_of(length: Option<Value>, attributes: Attributes) -> Result<u64, Refus
     }
 }
 
-/// Whether a path is one that programs give to padding: `.pad` and a number, or the name BitComet uses, which goes on
-/// with a sentence. That sentence has a dot in it, and must then end as BitComet ends it: anything else after a dot
-/// could be what a system runs the file by, once a program has taken out of it what it does not like in names.
+/// Whether a path is one that programs give to padding:
+///
+/// * `.pad/<number>`, and `.pad/<number>_<size>` from BiglyBT;
+/// * `.____padding_file/<number>` from older versions of libtorrent;
+/// * the name BitComet uses, which goes on with a sentence. That sentence has a dot in it, and must then end as BitComet
+///   ends it: anything else after a dot could be what a system runs the file by, once a program has taken out of it
+///   what it does not like in names.
 fn is_padding_name<'a>(mut up: impl Iterator<Item = &'a [u8]>) -> bool {
     let digits = |b: &[u8]| (1..=20).contains(&b.len()) && b.iter().all(u8::is_ascii_digit);
     let last = up.next().unwrap_or_default();
@@ -312,7 +317,13 @@ fn is_padding_name<'a>(mut up: impl Iterator<Item = &'a [u8]>) -> bool {
         let number = rest.split(|b| *b == b'_').next().unwrap_or_default();
         return digits(number) && (!rest.contains(&b'.') || rest.ends_with(b"____"));
     }
-    digits(last) && up.next() == Some(b".pad") && up.next().is_none()
+    let mut numbers = last.split(|b| *b == b'_');
+    let known = match up.next() {
+        Some(b".pad") => numbers.by_ref().take(2).all(digits) && numbers.next().is_none(),
+        Some(b".____padding_file") => digits(last),
+        _ => false,
+    };
+    known && up.next().is_none()
 }
 
 /// Both hashes that these bytes can be found under, whatever is in them. **Whoever refuses a torrent marks both**

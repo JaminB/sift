@@ -1,5 +1,5 @@
 # cargo-fuzz's own workspace: nothing here is built with Sift or ships with it.
-# Run: cargo +nightly fuzz run info (or normaliser, or pipe)
+# Run: cargo +nightly fuzz run info (or engine, normaliser, pipe, rules)
 [package]
 name = "sift-fuzz"
 version = "0.0.0"
@@ -18,6 +18,13 @@ sift-filter = { path = "../crates/sift-filter" }
 sift-wire = { path = "../crates/sift-wire" }
 
 [[bin]]
+name = "engine"
+path = "fuzz_targets/engine.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "info"
 path = "fuzz_targets/info.rs"
 test = false
@@ -34,6 +41,13 @@ bench = false
 [[bin]]
 name = "pipe"
 path = "fuzz_targets/pipe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
 test = false
 doc = false
 bench = false

@@ -23,13 +23,14 @@ use crate::{
     normalise::{Form, Normaliser, Tail, room, wipe},
     rules::{RuleSet, Then},
 };
+use sift_core::info::{Filter, Place};
 use std::{fmt, mem, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
-/// same torrent. A step is about 0.6 ns on the machine it was measured on (a desktop of 2022), whatever a name is made
-/// of, so the worst torrent there takes about 0.7 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
-/// to about half of it with a rule set that has as many lengths of windows as it may: a test counts them.
-pub const BUDGET: u64 = 1_200_000_000;
+/// same torrent. A step is about 0.6 ns on the machine it was measured on (a Ryzen 7 7800X3D), whatever a name is made
+/// of, so the worst torrent there takes about 0.6 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
+/// to about 0.7 of it with a rule set that has as many lengths of windows as it may: a test counts them.
+pub const BUDGET: u64 = 1_000_000_000;
 
 /// What a string costs before any of it is read.
 const STRING: u64 = 200;
@@ -46,20 +47,8 @@ const LOOK_UP: u64 = 200;
 const MAX_DEPTH: usize = 64;
 /// `name` and `name.utf-8`.
 const MAX_NAMES: usize = 2;
-/// In how many ways a program may show a string, as the parser finds them.
-pub const WAYS: usize = 5;
-
-/// Where a string stood. As `sift_core::info::Place` has it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Place {
-    /// The torrent's name. It comes before any part of a path, since it is the directory they are in.
-    Name,
-    /// One part of a path. The parts read last before it at depth 0, 1, 2 and so on are the ones before it.
-    Component {
-        depth: usize,
-    },
-    Other,
-}
+/// In how many ways a program may show a string.
+const WAYS: usize = 5;
 
 /// Reads one torrent after the other. Keeps its buffers, so it is worth keeping; each thread needs one of its own, and
 /// all can share a rule set.
@@ -111,33 +100,6 @@ impl Engine {
             unreadable: false,
             unreadable_torrents: 0,
         }
-    }
-
-    /// Reads one string in all the ways that a program may show it: way by way, a whole path is read as one.
-    pub fn read(&mut self, place: Place, ways: [&[u8]; WAYS]) {
-        self.begun = true;
-        if self.refused || mem::replace(&mut self.reading, true) {
-            self.refused = true;
-            return;
-        }
-        // From here on `None` is the one refusal there is
-        self.refused = self.look(place, ways).is_none();
-        self.reading = false;
-    }
-
-    /// Whether the torrent may be kept, now that all of it was read. The next string begins another torrent.
-    pub fn passes(&mut self) -> bool {
-        let passes = self.begun && !self.refused && !self.reading;
-        if !passes {
-            self.wipe();
-        }
-        self.unreadable_torrents += u64::from(self.unreadable);
-        self.search.work = 0;
-        self.search.classes = 0;
-        (self.roots, self.depth) = (0, 0);
-        (self.refused, self.begun) = (false, false);
-        (self.reading, self.unreadable) = (false, false);
-        passes
     }
 
     /// How many torrents had a name that is not UTF-8 and were refused for it. A number for the whole run, so that it
@@ -250,6 +212,34 @@ impl Engine {
             search.form(&names.forms[..=n])?;
         }
         Some(())
+    }
+}
+
+impl Filter for Engine {
+    fn read(&mut self, place: Place, ways: [&[u8]; WAYS]) {
+        self.begun = true;
+        if self.refused || mem::replace(&mut self.reading, true) {
+            self.refused = true;
+            return;
+        }
+        // From here on `None` is the one refusal there is
+        self.refused = self.look(place, ways).is_none();
+        self.reading = false;
+    }
+
+    /// The next string begins another torrent.
+    fn passes(&mut self) -> bool {
+        let passes = self.begun && !self.refused && !self.reading;
+        if !passes {
+            self.wipe();
+        }
+        self.unreadable_torrents += u64::from(self.unreadable);
+        self.search.work = 0;
+        self.search.classes = 0;
+        (self.roots, self.depth) = (0, 0);
+        (self.refused, self.begun) = (false, false);
+        (self.reading, self.unreadable) = (false, false);
+        passes
     }
 }
 

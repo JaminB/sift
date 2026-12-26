@@ -199,6 +199,8 @@ name = "sift-filter"
 version = "0.0.1"
 dependencies = [
  "sha2",
+ "sift-core",
+ "sift-wire",
 ]
 
 [[package]]

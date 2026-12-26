@@ -4,6 +4,7 @@ use super::*;
 use crate::rules::{BadRule, Draft, Ends};
 
 mod reference;
+mod through_the_parser;
 
 const ANY: Ends = Ends {
     start: false,
@@ -554,7 +555,7 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         assert!(e.passes(), "{kind}");
         most = most.max(work);
         println!("{kind}: {files} files, {} million steps", work / 1_000_000);
-        assert!(work < BUDGET * 2 / 3, "{kind}: {work}");
+        assert!(work < BUDGET * 3 / 4, "{kind}: {work}");
     }
     assert!(most > BUDGET / 4);
 }

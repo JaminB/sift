@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod sample;
+
 fn forms(raw: impl AsRef<[u8]>) -> Vec<Form> {
     Normaliser::new().read(raw.as_ref()).forms.to_vec()
 }
@@ -23,7 +25,7 @@ fn same(cases: &[(&str, &str)]) {
 
 /// What the engine is to look up (SPEC 4.2), and no more: tokens and sequences, and as one token every two neighbours
 /// and every piece of a stretch of single letters. Windows are not in here.
-fn found(rule: &str, raw: &str) -> bool {
+fn found(rule: &str, raw: impl AsRef<[u8]>) -> bool {
     let rule = &forms(rule)[0];
     assert!(!rule.is_empty());
     forms(raw).iter().any(|f| {
@@ -46,6 +48,14 @@ fn reads(raw: &str, text: &str) -> bool {
 
 #[test]
 fn separators_collapse_and_case_goes() {
+    // Control characters, and what shows as empty space
+    for c in (0..0x20).chain(0x7f..0xa0).chain([0x2800, 0x3164, 0xffa0]) {
+        let c = char::from_u32(c).unwrap();
+        assert_eq!(plain(format!("zorb{c}quokkel")), "zorb quokkel", "{c:?}");
+        assert!(found("quokkel", format!("zorb{c}qu0kkel")), "{c:?}");
+        assert!(found("quokkel", format!("quo{c}kkel")), "{c:?}");
+    }
+    assert_eq!(plain("zorb&#0;quokkel%0b"), "zorb quokkel");
     same(&[
         ("", ""),
         (" ._-[]() ", ""),
@@ -142,17 +152,9 @@ fn invisible_characters_leave_nothing() {
         '\u{fe0f}',
         '\u{e0101}',
         '\u{e0061}',
-        '\u{3164}',
         '\u{180e}',
         '\u{640}',
         '\u{fffa}',
-        '\0',
-        '\u{8}',
-        '\u{1b}',
-        '\u{7f}',
-        '\u{85}',
-        '\u{9f}',
-        '\u{2800}',
     ] {
         let raw = format!("{c}z{c}{c}or{c}b{c} {c}blick");
         assert_eq!(plain(&raw), "zorb blick", "{:x}", c as u32);
@@ -261,7 +263,7 @@ fn digits_are_undone_in_the_other_forms() {
     assert_eq!(texts("20"), ["20", "zo"]);
     assert_eq!(
         texts("0123456789"),
-        ["0123456789", "oizeasgtbg", "olzeasbtbq"]
+        ["0123456789", "oizeasgtbg", "olzeasgtbg"]
     );
     // Without a 1 there is no second reading for the sake of 6 and 9
     assert_eq!(texts("69"), ["69", "gg"]);
@@ -290,6 +292,56 @@ fn signs_separate_in_some_forms_and_are_letters_in_others() {
         "20€|qu0kkel20|",
     ] {
         assert!(found("quokkel", raw) || reads(raw, "20 quokkel20"), "{raw}");
+    }
+}
+
+/// Every look is there with every other that one name may need at the same time.
+#[test]
+fn one_look_does_not_shut_out_another() {
+    for (word, raws) in [
+        ("goldle", &["9o1d1e", "6old1e", "6o!d|e", "9oIdle"][..]),
+        ("zorgel", &["zor9e1", "z0r6e1", "zoR9|el"]),
+        ("zorglel", &["zor61e1"]),
+        // What only looks like a capital "I" is an "i" beside a "1", a sign or an "I" that is an "l"
+        (
+            "golzib",
+            &["go1zІb", "go|zІb", "goIzІb", "goIzÍb", "goIzib", "goɫzІb"],
+        ),
+        ("gillob", &["ɡIl1ob", "gІ1lob", "gΊ!lob"]),
+        // The small letter of a capital with two looks, and that of an old "s"
+        ("zorvel", &["z0rΝ3l", "ZΟRΝΕ1"]),
+        ("zornel", &["z0rΝ3l", "ZΟRΝΕ1"]),
+        ("scora", &["ſc0ra", "ſcor4"]),
+        // An ornament beside a word that holds a sign, and in it
+        ("yrnst", &["yrn$t○", "●yrn$t", "○yrn5t●"]),
+        (
+            "zorb",
+            &["z○rb", "2○rb", "zorb𐌠", "yrn$t⍵zorb", "yrn$t⍹zorb"],
+        ),
+    ] {
+        for raw in raws {
+            assert!(found(word, raw), "{word} {raw}");
+        }
+    }
+}
+
+#[test]
+fn a_name_with_escapes_is_also_read_as_it_was_written() {
+    assert!(found("scora", "%5cora") && found("tazzig", "100%7azzig"));
+    assert!(found("scora", b"%5c0ra \xff") && found("scora", "%5c○ra|%5cora●"));
+    assert_eq!(texts("zorb%7a"), ["zorbz", "zorb 7a", "zorb ta"]);
+    // Its tokens lie elsewhere, so none of them counts as looked up
+    assert!(!forms("zorb%7a")[1].is_plain(0));
+    // Nothing undone, nothing read twice
+    assert_eq!(texts("50% &zorb;"), ["50 zorb", "so zorb"]);
+}
+
+/// 120 names that random disguises of invented words gave, all found by the first version of this code. The second lost
+/// the last 60 of them. A change that loses one is to be explained, not accepted.
+#[test]
+fn what_was_found_once_is_found_still() {
+    for (word, raw) in sample::SAMPLE {
+        assert!(found(word, raw), "{word} {}", raw.escape_ascii());
     }
 }
 
@@ -390,7 +442,8 @@ fn a_disguised_word_is_found() {
         "1 Z 0 R B 3 L 2020",
         "zor-bel",
         "zor💚bel",
-        "zor\u{0}b\u{2800}el",
+        "zor\0bel",
+        "zorb\u{2800}el",
         "zorb%65l",
         "[zorbeΙ]@quen",
     ] {
@@ -689,10 +742,29 @@ fn the_number_of_forms_is_bounded() {
     assert_eq!(count("Zorb.Blick.2020.720p.x264-QUEN"), 4);
     assert_eq!(count("Zorb.Blick.S01E02.1080p.WEB.x264-QUEN"), 7);
     assert_eq!(count("Zorb.Blick.2020.S01E02.1080p.WEB.x264-QUEN"), 9);
-    let most = "1a1a1 1a1 1 $1a1a1 b$";
-    assert_eq!(count(most), 17);
-    let bad = [most.as_bytes(), b" \xe6"].concat();
-    assert_eq!(forms(bad).len(), MAX_FORMS);
+    // Every way to differ in one name: signs, circles, "1", a capital that looks like "I", and one with two looks
+    let most = "1a1aÍ1 1a1 1 $1○a1Ν1 b$1 ●";
+    assert_eq!(count(most), 49);
+    let bad = [most.as_bytes(), b" 5%20x \xe6 aI1$1a1\xcd\xcd"].concat();
+    let n = forms(&bad).len();
+    assert!((100..=MAX_FORMS).contains(&n), "{n}");
+    // The number the documentation gives
+    let every = Open {
+        digit: true,
+        sign: true,
+        ornament: true,
+        one: true,
+        alike: true,
+        drawn: true,
+    };
+    let [undone, written, page] = [
+        Source::Undone,
+        Source::Written,
+        Source::Page(Page::Windows1252),
+    ]
+    .map(|source| Reading::all(every, source).count());
+    assert_eq!((undone, written, page), (49, 25, 25));
+    assert_eq!(undone + written + 2 * page, MAX_FORMS);
 }
 
 #[test]
@@ -810,7 +882,8 @@ fn a_change_of_the_results_is_a_new_version() {
     for raw in [
         "z0rb3 20 b!1ck| $1 7z0",
         "veIdro ZΝΗΥ 0123456789",
-        "zorb%20blick &#122;",
+        "zorb%20blick &#122; %5cora",
+        "aÍ1$○xΝ2 yrn$t𐌠",
         "가각夭竹zorb",
         // Two marks each: with a class, in both orders, and without
         "ཀ\u{f71}\u{f72} ཀ\u{f72}\u{f71}\u{f72} ཀ\u{f74}\u{f72}\u{f80}",
@@ -823,7 +896,7 @@ fn a_change_of_the_results_is_a_new_version() {
     add_name(&page);
     assert_eq!(
         (VERSION, UNICODE, digest),
-        (1, "18.0.0", 6_290_282_196_787_922_177)
+        (1, "18.0.0", 3_400_134_761_747_401_649)
     );
 }
 

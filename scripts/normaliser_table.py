@@ -13,8 +13,8 @@ needs the rule set built again.
 What a character becomes, in this order:
 
 1. Compatibility decomposition (NFKD), full case folding, NFKD again.
-2. Zero-width characters, bidirectional controls, control characters and everything else that shows nothing go. Tab
-   and the ends of lines separate words.
+2. Zero-width characters, bidirectional controls and everything else that shows nothing go. Control characters, and
+   what shows as empty space, separate words.
 3. A decimal digit of any script becomes the ASCII digit of its value.
 4. A combining mark goes, unless it is a vowel or the like in a script that spells with marks.
 5. A letter becomes the ASCII letter it looks like (UTS 39 confusables, by its small form first, then by its capital),
@@ -50,12 +50,17 @@ CIRCLES = [
     0x2299, 0x25C9, 0x25CB, 0x25CE, 0x25CF, 0x25E6, 0x25EF, 0x26AA, 0x26AB, 0x26AC, 0x2B24, 0x2B55, 0x1F534, 0x1F535,
     *range(0x1F7E0, 0x1F7E5),
 ]
-SIGNS.update((c, "O") for c in CIRCLES)
+# Ornament or letter: a circle is as often beside a word as it is an "o" in it. The letter follows from its place
+# behind this private character.
+ORNAMENT = 0xE100
+SIGNS.update((c, chr(ORNAMENT + ord("o"))) for c in CIRCLES)
+SIGNS.update((c, chr(ORNAMENT + ord("w"))) for c in (0x2375, 0x2379))  # APL's omegas
 # Missing in Unicode's list, or there with a target that is less like it: kra, schwa, omega, and the barred c, which
 # stands for the Greek epsilon and its like
 LOOKS_LIKE = {0x138: "k", 0x259: "e", 0x3C9: "w", 0xA793: "e"}
-# Shows as empty space
-BLANK = 0x2800
+# These show as empty space, whatever else Unicode says of them: Braille without a dot, and the Hangul fillers of the
+# width of a letter
+BLANK = {0x2800, 0x3164, 0xFFA0}
 CAPITALS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
 DIGITS = frozenset("0123456789")
@@ -164,8 +169,10 @@ class Table:
         self.spelt = {u.script[c] for c, category in u.category.items() if category[0] == "M" and self.keeps_mark(c)}
 
     def of(self, c):
-        """What `c` becomes. A space stands for a separator, a capital or "!" for a sign."""
+        """What `c` becomes. A space stands for a separator, a capital, "!" or one of `ORNAMENT` for a sign."""
         u = self.u
+        if c in BLANK:
+            return " "
         if c in TRADE:
             return TRADE[c]
         if m := APART.match(u.name.get(c, "")):
@@ -177,7 +184,7 @@ class Table:
         plain = "".join(self.one(ord(ch)) for ch in u.folded(chr(c)))
         if plain == "i" and c in u.uppercase:
             return "I"  # may be an "l"
-        if look and len(plain) == 1 and plain not in DIGITS and plain not in CAPITALS and look != plain != " ":
+        if look and len(plain) == 1 and u.category.get(ord(plain), "Cn") in ("Ll", "Lo") and look != plain:
             pair = (plain, look)
             if pair not in self.pairs:
                 self.pairs.append(pair)
@@ -211,9 +218,7 @@ class Table:
             return SIGNS[c]
         if c in LOOKS_LIKE:
             return LOOKS_LIKE[c]
-        if c in u.ignorable or category == "Cf" or c in (STRETCH, BLANK):
-            return ""
-        if category == "Cc" and ch not in "\t\n\r":
+        if c in u.ignorable or category == "Cf" or c in (STRETCH,):
             return ""
         if c < 128 or category[0] in "CZ":
             return " "
@@ -229,7 +234,7 @@ class Table:
         if category[0] == "S" and len(looks) == 1 and (looks in CAPITALS or looks == "!"):
             return looks
         if category == "No" and len(looks) == 1 and looks in LETTERS:
-            return looks
+            return chr(ORNAMENT + ord(looks))
         if category[0] in "SP" or category == "No":
             return " "
         if category == "Lm" and (looks == " " or 0x2B0 <= c < 0x300):
@@ -277,7 +282,7 @@ def build(u):
     # Closed: what comes out of the table comes out of it unchanged
     for c, s in out.items():
         for ch in s:
-            is_open = ch in " !" or ch in CAPITALS or PAIRS <= ord(ch) < PAIRS + len(table.pairs)
+            is_open = ch in " !" or ORNAMENT < ord(ch) < ORNAMENT + 128 or ch in CAPITALS or PAIRS <= ord(ch) < PAIRS + len(table.pairs)
             assert is_open or out[ord(ch)] == ch, f"{c:04X} gives {ord(ch):04X}, which changes"
     for a, b in table.pairs:
         assert out[ord(a)] == a and b in LETTERS

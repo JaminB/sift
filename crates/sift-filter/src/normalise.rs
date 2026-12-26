@@ -12,9 +12,9 @@
 //!   brought into this form**, and no other.
 //! * The others follow only when they differ from those before. Digits in them are letters: those inside a word (its
 //!   numbers at either end stay), all but a number at its start, all of a word that holds a letter, or simply all.
-//!   Signs separate, or are the letters they resemble. What has two looks is read in both: `1`, `!`, `|` and a capital
-//!   `I` behind a small letter as an `i` and as an `l`; in a name with one of these, `6` also as a `b` and `9` as a `q`.
-//!   A Greek capital that looks like another letter than its small form (`Ν`, `Η`, `Υ`) is here what it looks like.
+//!   Signs separate, or are the letters they resemble; circles may separate where other signs are letters. What has two
+//!   looks is read in both: `1`, `!`, `|` and a capital `I` behind a small letter as an `i` and as an `l`, and a Greek
+//!   capital that looks like another letter than its small form (`Ν`, `Η`, `Υ`) as either.
 //!
 //! A rule matches a name when it matches any one of its forms. Release names with numbers mostly have 4 to 9;
 //! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::is_plain`] says which need
@@ -30,7 +30,8 @@
 //! signs, is a token of its own, and a word is a sequence of adjacent tokens. A word that was pulled apart is in no
 //! token: [`Form::joined`] gives adjacent tokens as one, and SPEC 4.2 says which are to be looked up so.
 //!
-//! **Bytes.** Percent escapes and numeric character references are undone first. A name that is no UTF-8 is read as if
+//! **Bytes.** Percent escapes and numeric character references are undone first, and a name that had any is also read
+//! as it was written. A name that is no UTF-8 is read as if
 //! its bad bytes were separators, and again as Windows-1252 (Latin-1) and as Windows-1251 (Cyrillic). In any other old
 //! encoding (GBK, Big5, Shift-JIS, EUC-KR) its words are lost, so [`Names::utf8`] says that this may have happened.
 //!
@@ -41,7 +42,13 @@
 //! * a word turned upside down or written backwards;
 //! * look-alikes that Unicode does not list: `+` and `†` for `t`, `п` for `n`, `Я` for `r`, `Λ` for `a`;
 //! * a capital `I` for an `l` at the start of a word or among capitals;
-//! * both looks of `1` within one form, in a word or in neighbouring words of a sequence;
+//! * both looks of `1` within one form, in a word or in neighbouring words of a sequence; nor may
+//!   `1` be the one and a capital `I` in the same name the other;
+//! * `6` for `b` and `9` for `q`: both are read as `g`, and other readings for them would double the forms of every
+//!   name with a `x264` in it;
+//! * bytes escaped one by one that are not UTF-8 (`%F6`), named references (`&ouml;`), escaped references
+//!   (`&amp;#111;`) and those written with full-width signs;
+//! * a circle as an `o` in a word where another sign separates (`zorb|qu○kkel`), and the Cyrillic `Є` for a `c`;
 //! * letters used as digits (`1O` for `10`), and a digit used as a letter before a number that is meant (`5cora2`);
 //! * a number glued to a word (`quokkel20` is one token): that takes a window;
 //! * hiragana for katakana, and traditional for simplified Chinese.
@@ -62,8 +69,10 @@ pub const VERSION: u32 = 1;
 /// The ASCII characters a form can hold: they are what they are in the plain form.
 pub const ASCII: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// The plain form and the 16 others, for each of three encodings. A name in UTF-8 has only the first 17.
-pub const MAX_FORMS: usize = 51;
+/// The plain form and 48 others; and for a name with escapes that is no UTF-8, 25 as it was written and 25 in each of
+/// two encodings. A name with neither has only the first 49, and that takes a circle, a sign, `1`, a Greek or
+/// accented capital `I` behind a small letter and a letter with two looks all in one.
+pub const MAX_FORMS: usize = 124;
 
 /// Room kept from the start in each buffer. A name of the longest length allowed (1,024 bytes, SPEC 13) fits whatever
 /// it holds, so its text is never moved, and [`Normaliser::wipe`] reaches every copy.
@@ -114,9 +123,9 @@ impl Kind {
     }
 }
 
-/// The capital of the letter a sign resembles, or `!`. A capital `I` is no sign.
+/// The capital of the letter a sign resembles, `!` or an [`ornament`]. A capital `I` is no sign.
 fn is_sign(c: char) -> bool {
-    c == '!' || (c.is_ascii_uppercase() && c != AMBIGUOUS)
+    c == '!' || ornament(c).is_some() || (c.is_ascii_uppercase() && c != AMBIGUOUS)
 }
 
 /// The two looks of a letter, for the private characters by which the table names them.
@@ -127,7 +136,7 @@ fn looks(c: char) -> Option<(char, char)> {
 
 /// Whether what `c` is depends on the reading.
 fn is_open(c: char) -> bool {
-    c == '!' || c.is_ascii_uppercase() || c.is_ascii_digit() || looks(c).is_some()
+    matches!(c, AMBIGUOUS | ALIKE) || is_sign(c) || c.is_ascii_digit() || looks(c).is_some()
 }
 
 /// The script a letter or mark spells in, for the scripts whose vowels are marks.
@@ -232,11 +241,8 @@ impl Form {
         self.text.clear();
         self.run.clear();
         self.tokens.clear();
-        let mut next = 0;
-        for word in spelt.split(|c| c == ' ' || (!reading.signs && is_sign(c))) {
-            let from = next;
-            // Signs are ASCII, so whatever ended the word is one byte
-            next += word.len() + 1;
+        for word in spelt.split(|c| c == ' ' || reading.signs.separate(c)) {
+            let from = word.as_ptr() as usize - spelt.as_ptr() as usize;
             // At the end of a word these are what they look like
             let word = word.trim_end_matches(['!', 'L']);
             if word.is_empty() {
@@ -284,12 +290,30 @@ impl fmt::Debug for Form {
 #[derive(Clone, Copy)]
 struct Reading {
     digits: Digits,
-    /// Signs are letters.
-    signs: bool,
+    signs: Signs,
     /// Letters with two looks are what they look like as they stand.
     drawn: bool,
-    /// What may be an `i` or an `l` is an `l`, and the like.
-    second: bool,
+    /// What `1` and [`AMBIGUOUS`] are, and what [`ALIKE`] is.
+    ones: (char, char),
+}
+
+/// Which signs are letters. The others separate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Signs {
+    None,
+    /// All but ornaments, whatever a word beside one is written with.
+    Most,
+    All,
+}
+
+impl Signs {
+    fn separate(self, c: char) -> bool {
+        match self {
+            Signs::None => is_sign(c),
+            Signs::Most => ornament(c).is_some(),
+            Signs::All => false,
+        }
+    }
 }
 
 /// Which digits are letters.
@@ -320,73 +344,122 @@ impl Digits {
     }
 }
 
+/// What a name is read from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// With its escapes undone.
+    Undone,
+    /// As it stands, when that is something else: `%5cora` holds no backslash.
+    Written,
+    /// In an encoding it may be in.
+    Page(Page),
+}
+
 impl Reading {
     const PLAIN: Reading = Reading {
         digits: Digits::None,
-        signs: false,
+        signs: Signs::None,
         drawn: false,
-        second: false,
+        ones: ('i', 'i'),
     };
 
     /// The readings that can differ for what [`Spelt`] found, plain first.
-    fn all(open: Open) -> impl Iterator<Item = Reading> {
-        const DIGITS: [Digits; 4] = [
-            Digits::Inner,
-            Digits::BehindNumber,
-            Digits::InWords,
-            Digits::All,
-        ];
-        let others = if open == Open::default() { 0 } else { 1 };
-        let digits = &DIGITS[..if open.digit { 4 } else { others }];
-        let signs = &[false, true][..if open.sign { 2 } else { 1 }];
-        let seconds = &[false, true][..if open.one { 2 } else { 1 }];
+    ///
+    /// Not every combination: the number of forms is what matching costs. The looks of small letters go only with most
+    /// signs as letters, and what is less often needed has fewer readings.
+    fn all(open: Open, source: Source) -> impl Iterator<Item = Reading> {
+        let digits: &[_] = match open.digit {
+            true => &[
+                Digits::Inner,
+                Digits::BehindNumber,
+                Digits::InWords,
+                Digits::All,
+            ],
+            false if open == Open::default() => &[],
+            false => &[Digits::Inner],
+        };
+        let signs: &[_] = match (open.sign, open.ornament) {
+            (_, true) => &[Signs::None, Signs::Most, Signs::All],
+            (true, false) => &[Signs::None, Signs::Most],
+            (false, false) => &[Signs::Most],
+        };
+        let ones: &[_] = match (open.one, open.alike) {
+            (true, true) => &[('i', 'i'), ('l', 'l'), ('l', 'i')],
+            (false, false) => &[('i', 'i')],
+            _ => &[('i', 'i'), ('l', 'l')],
+        };
+        let drawn: &[_] = if open.drawn { &[true, false] } else { &[true] };
         let rest = signs.iter().flat_map(move |signs| {
-            digits.iter().flat_map(move |digits| {
-                seconds.iter().map(move |second| Reading {
-                    digits: *digits,
-                    signs: *signs,
-                    drawn: true,
-                    second: *second,
+            drawn.iter().flat_map(move |drawn| {
+                digits.iter().flat_map(move |digits| {
+                    ones.iter().map(move |ones| Reading {
+                        digits: *digits,
+                        signs: *signs,
+                        drawn: *drawn,
+                        ones: *ones,
+                    })
                 })
             })
         });
-        std::iter::once(Reading::PLAIN).chain(rest)
+        let wanted = move |r: &Reading| match source {
+            Source::Undone => r.drawn || r.signs == Signs::Most,
+            Source::Written => r.signs == Signs::Most,
+            Source::Page(_) => r.drawn && r.signs != Signs::All,
+        };
+        std::iter::once(Reading::PLAIN).chain(rest.filter(wanted))
     }
 
     /// What `c` is in this reading. Signs come here only when they are letters.
     fn letter(self, c: char, digit_is_letter: bool) -> char {
-        let either = |first, second| if self.second { second } else { first };
         match c {
-            AMBIGUOUS | '!' | 'L' => either('i', 'l'),
+            '!' | 'L' | AMBIGUOUS => self.ones.0,
+            ALIKE => self.ones.1,
             'A'..='Z' => c.to_ascii_lowercase(),
             '0'..='9' if digit_is_letter => match c {
                 '0' => 'o',
-                '1' => either('i', 'l'),
+                '1' => self.ones.0,
                 '2' => 'z',
                 '3' => 'e',
                 '4' => 'a',
                 '5' => 's',
-                '6' => either('g', 'b'),
                 '7' => 't',
                 '8' => 'b',
-                _ => either('g', 'q'),
+                _ => 'g',
             },
-            _ => looks(c).map_or(c, |(plain, drawn)| if self.drawn { drawn } else { plain }),
+            _ => match looks(c) {
+                Some((_, drawn)) if self.drawn => drawn,
+                Some((plain, _)) => plain,
+                None => ornament(c).unwrap_or(c),
+            },
         }
     }
+}
+
+/// The letter that something looks like which is as often an ornament beside a word, or a number: circles, for one. The
+/// table names them by private characters.
+fn ornament(c: char) -> Option<char> {
+    let c = u8::try_from((c as u32).checked_sub(0xE100)?).ok()?;
+    c.is_ascii_lowercase().then_some(char::from(c))
 }
 
 /// Stands in [`Spelt`] for a capital `I`, or what looks like one, behind a small letter, where a name has no reason for
 /// one: it is an `i` or an `l`. The table gives it for every capital `I`.
 const AMBIGUOUS: char = 'I';
 
+/// The same where one of the two is no plain ASCII letter. Apart from the other, since beside a `1` or an `I` that is an
+/// `l` it may well be the `i` it is.
+const ALIKE: char = '+';
+
 /// What [`Spelt`] holds that can be read in more than one way.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Open {
     digit: bool,
     sign: bool,
-    /// Something that may be an `i` or an `l`.
+    ornament: bool,
+    /// `1` or the like, which may be an `i` or an `l`.
     one: bool,
+    /// An [`ALIKE`].
+    alike: bool,
     /// A letter with two looks.
     drawn: bool,
 }
@@ -402,25 +475,25 @@ struct Spelt {
     alone: bool,
     /// The script of the last letter, as [`spelling`] gives it.
     script: Option<u8>,
-    /// The last character read was a small letter.
-    small: bool,
+    /// The last character read, if it was a small letter.
+    small: Option<char>,
     open: Open,
 }
 
 impl Spelt {
-    fn read(&mut self, raw: &[u8], encoding: Encoding) {
+    fn read(&mut self, raw: &[u8], source: Source) {
         self.out.clear();
         *self = Spelt {
             out: mem::take(&mut self.out),
             ..Spelt::default()
         };
-        if let Encoding::Page(page) = encoding {
+        if let Source::Page(page) = source {
             return raw.iter().for_each(|b| self.char(page.char(*b)));
         }
         for chunk in raw.utf8_chunks() {
             chunk.valid().chars().for_each(|c| self.char(c));
             if !chunk.invalid().is_empty() {
-                self.small = false;
+                self.small = None;
                 self.apart = true;
             }
         }
@@ -431,9 +504,16 @@ impl Spelt {
         if let Kind::Gone = kind {
             return;
         }
-        let after_small = mem::replace(&mut self.small, value(c) & SMALL != 0);
+        let after_small = mem::replace(&mut self.small, (value(c) & SMALL != 0).then_some(c));
         match kind {
-            Kind::Text("I") => self.letter(if after_small { AMBIGUOUS } else { 'i' }, false),
+            Kind::Text("I") => self.letter(
+                match (after_small, c) {
+                    (None, _) => 'i',
+                    (Some('a'..='z'), 'I') => AMBIGUOUS,
+                    _ => ALIKE,
+                },
+                false,
+            ),
             Kind::Text(text) => text.chars().for_each(|c| {
                 if is_open(c) {
                     self.letter(c, false)
@@ -467,6 +547,8 @@ impl Spelt {
         self.open.digit |= c.is_ascii_digit();
         self.open.sign |= is_sign(c);
         self.open.one |= matches!(c, '1' | '!' | 'L' | AMBIGUOUS);
+        self.open.alike |= c == ALIKE;
+        self.open.ornament |= ornament(c).is_some();
         self.open.drawn |= looks(c).is_some();
     }
 
@@ -491,15 +573,8 @@ impl Spelt {
     }
 }
 
-/// How bytes become characters.
-#[derive(Clone, Copy)]
-enum Encoding {
-    Utf8,
-    Page(Page),
-}
-
 /// The two old one-byte encodings that names are most often found in.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     /// Western European. Latin-1 is the same but for its 32 control characters, which no name has.
     Windows1252,
@@ -574,19 +649,27 @@ impl Normaliser {
     }
 
     pub fn read(&mut self, raw: &[u8]) -> Names<'_> {
-        const ENCODINGS: [Encoding; 3] = [
-            Encoding::Utf8,
-            Encoding::Page(Page::Windows1252),
-            Encoding::Page(Page::Windows1251),
-        ];
         let utf8 = std::str::from_utf8(raw).is_ok();
         self.bytes.clear();
         self.bytes.extend_from_slice(raw);
         unescape(&mut self.bytes);
+        // Each escape undone is shorter than it was
+        let escaped = self.bytes.len() < raw.len();
+        let sources = [
+            (Source::Undone, true),
+            (Source::Written, escaped),
+            (Source::Page(Page::Windows1252), !utf8),
+            (Source::Page(Page::Windows1251), !utf8),
+        ];
         let mut used = 0;
-        for (n, encoding) in ENCODINGS[..if utf8 { 1 } else { 3 }].iter().enumerate() {
-            self.spelt.read(&self.bytes, *encoding);
-            for reading in Reading::all(self.spelt.open) {
+        for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
+            let bytes = if source == Source::Written {
+                raw
+            } else {
+                &self.bytes
+            };
+            self.spelt.read(bytes, source);
+            for reading in Reading::all(self.spelt.open, source) {
                 if self.forms.len() == used {
                     self.forms.push(Form::roomy());
                 }
@@ -598,7 +681,7 @@ impl Normaliser {
                 match before.first() {
                     None => rest[0].tokens.iter_mut().for_each(|t| t.plain = true),
                     // The places in the name are the same only where its bytes were read the same way
-                    Some(first) if n == 0 => rest[0].compare(first),
+                    Some(first) if source == Source::Undone => rest[0].compare(first),
                     Some(_) => {}
                 }
                 used += 1;

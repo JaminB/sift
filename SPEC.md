@@ -153,18 +153,20 @@ the tests pins that.
 A deterministic rule engine, not a learned model. Stages:
 
 1. **Normalise.** Undo percent escapes and numeric character references, decode, compatibility decomposition, case
-   fold, drop accents, map Unicode confusables to a skeleton, drop zero-width, bidirectional and control characters,
-   collapse separators. (dhtcrawler3's PR describes the same normalisation steps [SELF].) Vowel signs stay where a
-   script spells with them. The skeleton of an ASCII letter is that letter: Unicode's own table takes `m` apart into
-   `rn`.
+   fold, drop accents, map Unicode confusables to a skeleton, drop zero-width and bidirectional characters,
+   collapse separators, control characters among them. (dhtcrawler3's PR describes the same normalisation steps
+   [SELF].) Vowel signs stay where a script spells with them. The skeleton of an ASCII letter is that letter: Unicode's
+   own table takes `m` apart into `rn`.
    * Each reading gives tokens and a separator-free run. In scripts written without spaces every letter, with its
      vowel signs, is a token, so a word there is a sequence of adjacent tokens.
    * **Several readings.** A digit may be a number or a disguised letter. So a name has a plain reading, where digits
      are digits and signs separate words, and others only when they differ from it. In those, digits are letters
      inside a word, everywhere but in a number at its start, in every word that holds a letter, or everywhere; signs
-     separate or are letters; and `1` is an `i` or an `l`. A rule matches when any reading does. A rule's own text is
-     always brought into the plain reading. Release names with numbers mostly have 4 to 9 readings; the most is 17,
-     or 51 for a name that is not UTF-8.
+     separate or are letters, but circles may separate where other signs are letters; `1` is an `i` or an `l`; and a
+     capital that looks like another letter than its small form is either. A rule matches when any reading does. A
+     rule's own text is always brought into the plain reading. Release names with numbers mostly have 4 to 9 readings.
+     The most is 49, for a name that has all of that at once, and 124 when it also has escapes and is not UTF-8.
+   * **Escapes** (`%7A`, `&#122;`) are undone, and a name that had any is also read as it was written.
    * **Words pulled apart.** The engine also looks up as one token every two adjacent tokens, and every piece of a
      stretch of one-character tokens up to the length of the longest token rule. A word in three pieces or more
      that are not single letters is found only by a window over the run.
@@ -176,12 +178,13 @@ A deterministic rule engine, not a learned model. Stages:
      `scripts/normaliser_table.py` from the files of one Unicode version (18.0.0). The crawler, the search and the
      rule compiler use the same code; its version goes up with every change of any result, and is part of the
      rule-set file.
-   * **Costs.** Many Cyrillic and Greek letters become ASCII letters, so a word of another script can fall together
-     with a different one in Latin letters. A plain number can read as a word (`8411` as `ball`). Not undone: `rn`
-     for `m`; look-alikes Unicode does not list (`+` for `t`, `Я` for `r`); letters turned upside down, reversed,
-     doubled, left out or masked (`qu*kkel`); a capital `I` for `l` at the start of a word or among capitals; both
-     looks of `1` in one word or in neighbouring words of a sequence; letters used as digits; hiragana for katakana;
-     traditional for simplified Chinese. A number glued to a word (`quokkel20`) takes a window.
+   * **Costs.** Many Cyrillic and Greek letters become ASCII letters, so a word of another script can fall together with
+     a different one in Latin letters. A plain number can read as a word (`8411` as `ball`), and two words as the one
+     they make together (`car pet` as `carpet`). Not undone: `rn` for `m`; look-alikes Unicode does not list (`+` for
+     `t`, `Я` for `r`); letters turned upside down, reversed, doubled, left out or masked (`qu*kkel`); `6` for `b` and
+     `9` for `q`; a capital `I` for `l` at the start of a word or among capitals; both looks of `1` in one word or in
+     neighbouring words of a sequence; letters used as digits; hiragana for katakana; traditional for simplified
+     Chinese. A number glued to a word (`quokkel20`) takes a window.
 2. **Match.** Rules are of five kinds: a token; a sequence of adjacent tokens; a combination (a token
    or a sequence of one class together with one of another class anywhere in the same torrent: in scripts written
    without spaces every word is a sequence); a window (a fixed-length piece

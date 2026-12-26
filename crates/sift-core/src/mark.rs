@@ -47,6 +47,10 @@ impl InstallKey {
         sealing.add(label.as_bytes());
         sealing
     }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl fmt::Debug for InstallKey {
@@ -64,6 +68,11 @@ impl Mark {
         let mut hmac = Sealing::new(&key.0);
         hmac.add(&hash.0);
         Self(hmac.done())
+    }
+
+    /// As the other process computed it.
+    pub(crate) fn from_pipe(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 
     /// For the do-not-fetch set.

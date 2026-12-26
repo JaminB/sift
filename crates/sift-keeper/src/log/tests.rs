@@ -48,6 +48,10 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::DenyCrowded,
         Event::DenyTooFast,
         Event::DenyFull,
+        Event::Crawler(pipe::Event::WayOutReady),
+        Event::Crawler(pipe::Event::WayOutLost),
+        Event::CrawlerCutShort(u64::MAX),
+        Event::CrawlerEnded(Fault::Died),
         Event::Lost(u64::MAX),
     ] {
         let said = event.to_string();
@@ -72,7 +76,7 @@ fn odd_field(source: &str) -> Option<&str> {
                 Some((_, fields)) => !fields
                     .trim_end_matches(')')
                     .split(", ")
-                    .all(|f| ["Kept", "io::ErrorKind", "u64"].contains(&f)),
+                    .all(|f| ["Kept", "io::ErrorKind", "u64", "pipe::Event", "Fault"].contains(&f)),
                 None => !l.chars().all(char::is_alphanumeric),
             }
         })

@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod crawler;
 pub mod deny;
 pub mod files;
 pub mod log;
 pub mod places;
+pub mod run;
 pub mod setup;

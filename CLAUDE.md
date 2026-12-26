@@ -66,7 +66,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | Crate | Holds | May not |
 | --- | --- | --- |
 | `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
-| `sift-core` | records, derived fields, file identity, malware signals, families | the same |
+| `sift-core` | the messages between the two processes, records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
 | `sift-sys` | socket options, permissions, sandbox | grow: it is the only crate with `unsafe` |
@@ -83,8 +83,12 @@ To come, each with its issue: `ui/` (the interface), `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet. `sift` itself only prints its version and imports a WireGuard config (`sift setup`); the
-  crates hold parts that nothing runs yet.
+* No Sift has ever sent a packet. `sift run` starts keeper and crawler, which wait for Ctrl+C: nothing is crawled or
+  stored yet.
+* On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
+  closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
+* Until there is a sandbox (issue #16), a crawler that was taken over can write to the terminal Sift was started from: it
+  can attach to the keeper's console on Windows and open `/dev/tty` elsewhere.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
@@ -99,4 +103,8 @@ What was run, where, and what never was. Do not paper over them.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
+* The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
+  come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
+  never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield
+  measured there says how two crawlers compare, not what a real one gets.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

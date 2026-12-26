@@ -28,11 +28,11 @@ const LAST_HOUR: u32 = (1 << 14) - 1;
 struct Failed(u32);
 
 impl Failed {
-    fn new(print: u32, hour: u32, rounds: u32) -> Self {
-        Self(print << 16 | hour << 2 | rounds)
+    fn new(tag: u32, hour: u32, rounds: u32) -> Self {
+        Self(tag << 16 | hour << 2 | rounds)
     }
 
-    fn print(self) -> u32 {
+    fn tag(self) -> u32 {
         self.0 >> 16
     }
 
@@ -61,8 +61,8 @@ impl Failed {
         self.rounds() == 0 || hour >= self.hour() + FORGET_HOURS
     }
 
-    fn is(self, print: u32, hour: u32) -> bool {
-        !self.free(hour) && self.print() == print
+    fn is(self, tag: u32, hour: u32) -> bool {
+        !self.free(hour) && self.tag() == tag
     }
 }
 
@@ -110,25 +110,25 @@ impl Retry {
         (0..3).for_each(|_| self.failed(mark, now));
     }
 
-    fn may(&self, (rows, print): Place, now: Duration) -> bool {
+    fn may(&self, (rows, tag): Place, now: Duration) -> bool {
         let Some(hour) = self.hour(now) else {
             return true;
         };
         !rows
             .iter()
             .flat_map(|r| &self.rows[*r])
-            .any(|f| f.is(print, hour) && hour < f.until())
+            .any(|f| f.is(tag, hour) && hour < f.until())
     }
 
-    fn count(&mut self, (rows, print): Place, now: Duration) {
+    fn count(&mut self, (rows, tag): Place, now: Duration) {
         let hour = self.hour(now).unwrap_or_else(|| {
             self.rows.fill([Failed(0); ROW]);
             self.from = hours(now);
             0
         });
         for row in rows {
-            if let Some(f) = self.rows[row].iter_mut().find(|f| f.is(print, hour)) {
-                *f = Failed::new(print, hour, (f.rounds() + 1).min(3));
+            if let Some(f) = self.rows[row].iter_mut().find(|f| f.is(tag, hour)) {
+                *f = Failed::new(tag, hour, (f.rounds() + 1).min(3));
                 return;
             }
         }
@@ -145,7 +145,7 @@ impl Retry {
             .iter_mut()
             .min_by_key(|f| (!f.free(hour), f.until()));
         if let Some(f) = place {
-            *f = Failed::new(print, hour, 1);
+            *f = Failed::new(tag, hour, 1);
         }
     }
 
@@ -156,7 +156,7 @@ impl Retry {
     }
 }
 
-/// The two rows and the print.
+/// The two rows and the tag.
 type Place = ([usize; 2], u32);
 
 /// From a part of the mark that the do-not-fetch set does not use, so that being wrong there says nothing here.

@@ -52,8 +52,8 @@ fn a_full_row_lets_go_of_the_wait_that_ends_first() {
     let mut r = Retry::default();
     let now = at(10, 0);
     // Seven that wait, and one that does not
-    for print in 0..7 {
-        (0..2).for_each(|_| r.count(([3, 3], print), now));
+    for tag in 0..7 {
+        (0..2).for_each(|_| r.count(([3, 3], tag), now));
     }
     r.count(([3, 3], 7), now);
     r.count(([3, 3], 8), now);
@@ -122,8 +122,8 @@ fn a_refused_torrent_waits_a_week() {
 fn the_place_comes_from_the_end_of_the_mark() {
     let m = mark(1);
     let b = &m.bytes()[24..];
-    let ([one, two], print) = place(&m);
-    assert_eq!(print, u32::from(b[0]) | u32::from(b[1]) << 8);
+    let ([one, two], tag) = place(&m);
+    assert_eq!(tag, u32::from(b[0]) | u32::from(b[1]) << 8);
     let row = |at: usize| {
         (usize::from(b[at]) | usize::from(b[at + 1]) << 8 | usize::from(b[at + 2]) << 16) % ROWS
     };

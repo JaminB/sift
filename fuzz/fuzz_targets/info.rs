@@ -1,4 +1,4 @@
-//! An info dict to a record: no panic, and no string in the record that the filter was not shown.
+//! An info dict to a record: no panic, and no string in the record that the filter was not shown, whole paths included.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -11,11 +11,25 @@ use sift_wire::{
 };
 use std::collections::HashSet;
 
-struct Seen(HashSet<Vec<u8>>);
+/// What it was shown, as Sift would keep it. Paths are put together again from their parts.
+#[derive(Default)]
+struct Seen {
+    path: Vec<Vec<u8>>,
+    all: HashSet<Vec<u8>>,
+}
 
 impl Filter for Seen {
-    fn read(&mut self, _: Place, text: &[u8]) {
-        self.0.insert(text.to_vec());
+    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+        let kept = ways[1].to_vec();
+        self.all.insert(match place {
+            Place::Component { depth } => {
+                assert!(depth <= self.path.len());
+                self.path.truncate(depth);
+                self.path.push(kept);
+                self.path.join(&b'/')
+            }
+            _ => kept,
+        });
     }
 
     fn passes(&mut self) -> bool {
@@ -63,17 +77,17 @@ fuzz_target!(|data: &[u8]| {
     let Some(info) = both.iter().find_map(|d| Unfiltered::parse(d, 1 << 20).ok()) else {
         return;
     };
-    let mut seen = Seen(HashSet::new());
+    let mut seen = Seen::default();
     let record = info.filter(&mut seen).unwrap().record();
     let others = [&record.source, &record.publisher, &record.publisher_url];
     let kept = record
         .files
         .iter()
-        .flat_map(|f| f.path.split('/'))
+        .map(|f| f.path.as_str())
         .chain(others.into_iter().flatten().map(String::as_str))
         .chain(record.other_keys.iter().map(String::as_str))
         .chain([record.name.as_str()]);
     for s in kept {
-        assert!(seen.0.contains(s.as_bytes()));
+        assert!(seen.all.contains(s.as_bytes()));
     }
 });

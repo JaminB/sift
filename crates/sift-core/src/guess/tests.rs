@@ -26,6 +26,7 @@ fn titles() {
         ("Orbit.2049.2017.2160p", "Orbit 2049"),
         ("1923 S01E02 720p", "1923"),
         ("1923", "1923"),
+        ("Orbit 2077 1080p", "Orbit 2077"),
         ("Dr. Harbor vs. the Sea 1999", "Dr. Harbor vs. the Sea"),
         ("[Tidal] Glass Road - 03 [720p].mkv", "Glass Road - 03"),
         ("Salt_Roads_[1080p]", "Salt Roads"),
@@ -80,12 +81,46 @@ fn seasons_and_episodes() {
     }
 }
 
+/// "S24" is a model, "2x64" a kind of computer.
+#[test]
+fn only_videos_have_seasons() {
+    for name in [
+        "Glass.Tool.1.2x64.exe",
+        "Glass Phone S24 Manual",
+        "Glass Road S02E05",
+    ] {
+        for kind in [Kind::Software, Kind::Book, Kind::Audio, Kind::Other] {
+            let g = read(name, kind);
+            assert_eq!((g.season, g.episode), (None, None), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_year_between_singer_and_album_does_not_end_the_title() {
+    let of = |name| {
+        let g = read(name, Kind::Audio);
+        (g.title.unwrap_or_default(), g.year)
+    };
+    let want = |t: &str, y| (t.to_owned(), Some(y));
+    assert_eq!(
+        of("Mara Vell - 1999 - Salt Roads [FLAC]"),
+        want("Mara Vell - 1999 - Salt Roads", 1999)
+    );
+    assert_eq!(
+        of("Mara Vell - Salt Roads 1999 FLAC"),
+        want("Mara Vell - Salt Roads", 1999)
+    );
+    assert_eq!(title_of("Glass Road 1999 - Extras"), "Glass Road");
+}
+
 #[test]
 fn years() {
     for (name, want) in [
         ("Salt (1899)", None),
         ("Salt (1900)", Some(1900)),
-        ("Salt 2100", None),
+        ("Salt 2035", Some(2035)),
+        ("Salt 2036", None),
         ("Salt 20190", None),
         ("2012 Salt", None),
         ("Salt 1990-1995", Some(1995)),

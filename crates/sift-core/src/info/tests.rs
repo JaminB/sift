@@ -143,12 +143,57 @@ fn sha256(b: &[u8]) -> V2Hash {
 struct Seen(Vec<(Place, Vec<u8>)>, bool);
 
 impl Filter for Seen {
-    fn read(&mut self, place: Place, text: &[u8]) {
-        self.0.push((place, text.to_vec()));
+    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+        for (n, way) in ways.iter().enumerate() {
+            if !ways[..n].contains(way) {
+                self.0.push((place, way.to_vec()));
+            }
+        }
     }
 
     fn passes(&mut self) -> bool {
         self.1
+    }
+}
+
+/// Puts whole paths together again, in each of the four ways, and refuses when one of its strings has the word in it. A
+/// stand-in for what the real filter has to be able to do.
+#[derive(Default)]
+struct Joined {
+    word: &'static str,
+    path: [Vec<String>; 4],
+    whole: Vec<[String; 4]>,
+    found: bool,
+}
+
+impl Joined {
+    fn of(word: &'static str) -> Joined {
+        Joined {
+            word,
+            ..Joined::default()
+        }
+    }
+}
+
+impl Filter for Joined {
+    fn read(&mut self, place: Place, ways: [&[u8]; 4]) {
+        for (path, way) in self.path.iter_mut().zip(ways) {
+            match place {
+                Place::Component { depth } => {
+                    assert!(depth <= path.len());
+                    path.truncate(depth);
+                }
+                _ => path.clear(),
+            }
+            path.push(String::from_utf8_lossy(way).into_owned());
+        }
+        self.whole.push(self.path.each_ref().map(|p| p.join("/")));
+        let bare = |p: &Vec<String>| p.concat().contains(self.word);
+        self.found |= !self.word.is_empty() && self.path.iter().any(bare);
+    }
+
+    fn passes(&mut self) -> bool {
+        !self.found
     }
 }
 
@@ -264,11 +309,16 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
     }
     let mut out = vec![(Place::Name, name.clone())];
     for f in files {
-        out.extend(f.path.split('/').map(|p| (Place::Component, p.to_owned())));
+        out.extend(parts(&f.path).map(|(place, p)| (place, p.to_owned())));
     }
     let others = [source, publisher, publisher_url].into_iter().flatten();
     out.extend(others.chain(other_keys).map(|s| (Place::Other, s.clone())));
     out
+}
+
+fn parts(path: &str) -> impl Iterator<Item = (Place, &str)> {
+    let place = |depth| Place::Component { depth };
+    path.split('/').enumerate().map(move |(n, p)| (place(n), p))
 }
 
 fn paths(r: &Record) -> Vec<(&str, u64)> {
@@ -417,7 +467,7 @@ fn the_filter_reads_every_spelling() {
         ("path.utf-8", list([text("ディ"), text("港\u{202e}\x07")])),
         ("made up", text("not kept")),
     ]);
-    let pad = with(v1_file("pads/fill", PIECE - 9), "attr", text("p"));
+    let pad = with(v1_file(".pad/7", PIECE - 9), "attr", text("p"));
     let d = with(d, "files", list([Out::Dict(file), Out::Dict(pad)]));
     let d = with(d, "pieces", hashes(PIECE));
     let d = with(d, "source", text("tidal\0"));
@@ -427,23 +477,23 @@ fn the_filter_reads_every_spelling() {
     let d = with(d, "md5sum", text("a claim"));
     let (r, seen) = both_of(&Out::Dict(d).encode());
 
-    let want = |place, raw: &[&[u8]]| {
+    let want = |place: fn(Place) -> bool, raw: &[&[u8]]| {
         let mut got: Vec<_> = seen
             .iter()
-            .filter(|s| s.0 == place)
+            .filter(|s| place(s.0))
             .map(|s| s.1.clone())
             .collect();
         got.sort();
         let mut raw: Vec<_> = raw.iter().map(|r| r.to_vec()).collect();
         raw.sort();
-        assert_eq!(got, raw, "{place:?}");
+        assert_eq!(got, raw);
     };
     want(
-        Place::Name,
+        |p| p == Place::Name,
         &[b"\x96\xe9", "\u{fffd}\u{fffd}".as_bytes(), "夜".as_bytes()],
     );
     want(
-        Place::Component,
+        |p| matches!(p, Place::Component { .. }),
         &[
             b"d",
             b"\x8d`",
@@ -451,12 +501,13 @@ fn the_filter_reads_every_spelling() {
             "ディ".as_bytes(),
             "港\u{202e}\x07".as_bytes(),
             "港\u{fffd}".as_bytes(),
-            b"pads",
-            b"fill",
+            "港\x07".as_bytes(),
+            b".pad",
+            b"7",
         ],
     );
     want(
-        Place::Other,
+        |p| p == Place::Other,
         &[
             b"tidal\0",
             "tidal\u{fffd}".as_bytes(),
@@ -482,11 +533,100 @@ fn one_name_for_the_file_and_the_torrent_is_read_in_both_spellings() {
     let d = with(single("plain", 9), "name.utf-8", text("schön"));
     let (r, seen) = both_of(&Out::Dict(d).encode());
     assert_eq!((r.name.as_str(), paths(&r)), ("schön", vec![("schön", 9)]));
-    for place in [Place::Name, Place::Component] {
+    for place in [Place::Name, Place::Component { depth: 0 }] {
         for s in ["plain", "schön"] {
             assert!(seen.contains(&(place, s.into())));
         }
     }
+}
+
+/// Asked too early, this filter would say yes: the word stands in the string shown last.
+#[test]
+fn the_filter_is_asked_when_it_has_read_everything() {
+    let d = with(single("a", 1), "x-key", Out::Int(1));
+    let last = Out::Dict(with(d, "x-quokka", Out::Int(1))).encode();
+    let mut filter = Joined::of("quokka");
+    let answer = parse(&last).unwrap().filter(&mut filter).err();
+    assert_eq!(answer, Some(Refused));
+    assert_eq!(filter.whole.last().unwrap()[0], "x-quokka");
+    assert!(
+        parse(&last)
+            .unwrap()
+            .filter(&mut Joined::of("marmot"))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_word_is_found_however_it_is_cut_up() {
+    let refused = |d: Dict| {
+        let bytes = Out::Dict(d).encode();
+        let info = parse(&bytes).unwrap();
+        info.filter(&mut Joined::of("quokka")).is_err()
+    };
+    for name in [
+        "a quokka",
+        "quo/kka",
+        "quo\\kka",
+        "\u{202e}akkouq",
+        "\u{202e}ak/kouq\u{202c} salt",
+    ] {
+        assert!(refused(single(name, 1)), "{name}");
+        assert!(refused(with(v1(&[("a", 1)]), "name", text(name))), "{name}");
+        let one = with(v1_file("a", 1), "path", list([text("d"), text(name)]));
+        assert!(refused(v1_of(vec![one])), "{name}");
+    }
+    // Over the parts of a path, and also when other files come in between
+    assert!(refused(v1(&[("quo/kka", 1)])));
+    assert!(refused(v2(&[("quo/aaa", 1), ("quo/kka", 1)])));
+    let between = with(v1_file("x/y", 1), "path.utf-8", path("quo/kka"));
+    assert!(refused(v1_of(vec![v1_file("quo/aaa", 1), between])));
+    for good in ["akkouq", "quo kka"] {
+        assert!(!refused(single(good, 1)), "{good}");
+    }
+    // Parts of two paths make no word
+    assert!(!refused(v1(&[("quo/aaa", 1), ("kka", 1)])));
+}
+
+/// Every whole path of both spellings can be put together from what the filter is shown.
+#[test]
+fn paths_can_be_put_together_again() {
+    let files = [
+        ("a/b/1", "a/b/1"),
+        ("a/b/2", "a/ä/2"),
+        ("a/b/3", "a/ä/3"),
+        ("c", "a/ä/4/5"),
+        ("a/b/3", "a"),
+        ("a/b/3/4", "a/ä/3"),
+    ];
+    let d = v1_of(
+        files
+            .iter()
+            .map(|(a, b)| with(v1_file(a, 1), "path.utf-8", path(b)))
+            .collect(),
+    );
+    let bytes = Out::Dict(d).encode();
+    let mut filter = Joined::of("");
+    drop(parse(&bytes).unwrap().filter(&mut filter).unwrap());
+    let whole: HashSet<_> = filter.whole.iter().map(|w| w[0].as_str()).collect();
+    for p in files.iter().flat_map(|(a, b)| [a, b]) {
+        assert!(whole.contains(p), "{p}");
+    }
+    // Nothing is made up from parts that do not belong together
+    for w in &whole {
+        let real = |p: &&str| *p == *w || p.starts_with(&format!("{w}/"));
+        assert!(*w == "Glass Road" || files.iter().flat_map(|(a, b)| [a, b]).any(real));
+    }
+}
+
+#[test]
+fn both_hashes_are_known_before_anything_is_read() {
+    let bytes = Out::Dict(hybrid(v1(&[("a", 1)]), &[("a", 1)])).encode();
+    let dict = fetched(&bytes, sha1(&bytes));
+    let hashes = Unfiltered::parse(&dict, MAX).unwrap().hashes;
+    let both = both_hashes(&dict);
+    assert_eq!(both, [sha1(&bytes), sha256(&bytes).short()]);
+    assert_eq!((hashes.key(), hashes.other()), (both[0], Some(both[1])));
 }
 
 #[test]
@@ -526,10 +666,21 @@ fn a_repeated_key_is_refused_wherever_sift_reads() {
     }
     let tree = v2(&[("b", 1)]);
     assert_eq!(twice(tree.clone(), "6:lengthi1e"), Err(Refusal::Repeated));
-    // A file that is there twice as a whole hides nothing: both are read and kept
     let whole = Out::Dict(dict([("b", leaf(1, 0))])).encode();
     let whole = String::from_utf8(whole[1..whole.len() - 1].to_vec()).unwrap();
-    assert_eq!(twice(tree, &whole), Ok(()));
+    assert_eq!(twice(tree.clone(), &whole), Err(Refusal::Repeated));
+    // A file and a directory of one name, and what keys out of order could hide
+    let of = |inside: &str| {
+        let bytes = Out::Dict(tree.clone()).encode();
+        let new = String::from_utf8_lossy(&bytes).replace(&whole, inside);
+        parse(new.as_bytes()).map(drop)
+    };
+    let file = "d0:d6:lengthi0eee";
+    assert_eq!(of(&format!("1:a{file}1:bd1:a{file}e")), Ok(()));
+    let both = format!("1:a{file}1:ad1:a{file}e");
+    assert_eq!(of(&both), Err(Refusal::Repeated));
+    let hidden = format!("1:a{file}1:b{file}1:ad1:a{file}e");
+    assert_eq!(of(&hidden), Err(Refusal::Malformed));
 }
 
 #[test]
@@ -683,34 +834,135 @@ fn sizes_that_do_not_go_together() {
 
 #[test]
 fn padding_fills_a_gap_or_is_an_ordinary_file() {
-    let marked = |p: &str, n| with(v1_file(p, n), "attr", text("xp"));
+    let marked = |p: &str, n| with(v1_file(p, n), "attr", text("p"));
     let named = "_____padding_file_0_if you see this";
+    let x = ".pad/16374";
     let of = |files: Vec<Dict>| {
         let r = record(v1_of(files));
         (r.files.len(), r.padding)
     };
     let first = || v1_file("a", 10);
-    assert_eq!(of(vec![first(), marked("x", PIECE - 10)]), (1, 1));
+    assert_eq!(of(vec![first(), marked(x, PIECE - 10)]), (1, 1));
+    assert_eq!(of(vec![first(), v1_file(x, PIECE - 10)]), (1, 1));
     assert_eq!(of(vec![first(), v1_file(named, PIECE - 10)]), (1, 1));
     assert_eq!(
         of(vec![first(), v1_file(&format!("d/{named}"), PIECE - 10)]),
         (1, 1)
     );
     // Not up to the end of a piece, longer than one can be, empty: anything could be hidden this way
-    assert_eq!(of(vec![first(), marked("x", 5)]), (2, 0));
-    assert_eq!(of(vec![first(), marked("x", 2 * PIECE - 10)]), (2, 0));
-    assert_eq!(of(vec![v1_file("a", PIECE), marked("x", PIECE)]), (2, 0));
-    assert_eq!(of(vec![v1_file("a", PIECE), marked("x", 0)]), (2, 0));
+    assert_eq!(of(vec![first(), marked(x, 5)]), (2, 0));
+    assert_eq!(of(vec![first(), marked(x, 2 * PIECE - 10)]), (2, 0));
+    assert_eq!(of(vec![v1_file("a", PIECE), marked(x, PIECE)]), (2, 0));
+    assert_eq!(of(vec![v1_file("a", PIECE), marked(x, 0)]), (2, 0));
     assert_eq!(
         of(vec![first(), v1_file("x_____padding_file_", PIECE - 10)]),
         (2, 0)
     );
     // Nothing but padding is no torrent
-    let gap = |n| with(marked("x", n), "length", Out::Int(n as i64));
+    let gap = |n| with(marked(x, n), "length", Out::Int(n as i64));
     let r = v1_of(vec![gap(PIECE - 1)]);
     assert_eq!(record(r).files.len(), 1);
     let half = with(v1_of(vec![gap(1)]), "piece length", Out::Int(2));
     assert_eq!(record(half).files.len(), 1);
+}
+
+/// The mark and the name of padding keep nothing out of the record that a system could run or that a program shows.
+#[test]
+fn what_only_claims_to_be_padding_is_kept_and_says_so() {
+    let kept = |file: Dict| {
+        let r = record(v1_of(vec![v1_file("glass.mkv", 10), file]));
+        assert_eq!((r.files.len() as u32) + r.padding, 2);
+        r.files.get(1).map(|f| f.attributes.padding)
+    };
+    let fill = |p: &str| v1_file(p, PIECE - 10);
+    let marked = |p: &str| with(fill(p), "attr", text("p"));
+    assert_eq!(kept(marked("setup.exe")), Some(true));
+    assert_eq!(kept(marked("setup")), Some(true));
+    assert_eq!(kept(fill("setup")), Some(false));
+    // Named so and too short to fill anything
+    assert_eq!(kept(v1_file(".pad/7", 5)), Some(true));
+    for (name, left_out) in [
+        (".pad/0", true),
+        (".pad/12345678901234567890", true),
+        (".pad/123456789012345678901", false),
+        ("_____padding_file_7_see 0.85 or later____", true),
+        ("_____padding_file_7_见到0.85或以上版本____", true),
+        ("d/_____padding_file_7_", true),
+        ("_____padding_file_7", true),
+        ("_____padding_file_7_a.exe", false),
+        ("_____padding_file_7_a.exe ", false),
+        ("_____padding_file_7_a.exe.", false),
+        ("_____padding_file_7_a.e\\xe \\", false),
+        ("_____padding_file_7_a.exe\u{202e}", false),
+        ("_____padding_file_x_a", false),
+        ("_____padding_file__a", false),
+    ] {
+        assert_eq!(kept(marked(name)), (!left_out).then_some(true), "{name}");
+    }
+    for name in [
+        ".pad/setup",
+        ".pad/7.exe",
+        ".pad/",
+        "pad/7",
+        "d/.pad/7",
+        ".pad/7/8",
+        "7",
+    ] {
+        assert_eq!(kept(fill(name)), Some(false), "{name}");
+    }
+    // One that is said to be a program, and one with a second name that is no padding's
+    assert_eq!(kept(with(fill(".pad/7"), "attr", text("px"))), Some(true));
+    let two = with(marked(".pad/7"), "path.utf-8", path("setup.exe"));
+    assert_eq!(kept(two), Some(true));
+    let two = with(marked("setup.exe"), "path.utf-8", path(".pad/7"));
+    assert_eq!(kept(two), Some(true));
+    let two = with(marked(".pad/7"), "path.utf-8", path(".pad/8"));
+    assert_eq!(kept(two), None);
+
+    // Its place in the torrent is known
+    let d = v1_of(vec![v1_file("a", 10), marked("setup.exe")]);
+    let bytes = Out::Dict(d).encode();
+    let info = parse(&bytes).unwrap().filter(&mut Joined::of("")).unwrap();
+    assert_eq!(info.spans()[1].file, Some(1));
+}
+
+/// BEP 47 lets a symlink go without a length and padding without a path.
+#[test]
+fn symlinks_and_padding_may_say_less() {
+    let link = with(without(v1_file("b", 0), "length"), "attr", text("l"));
+    let r = record(v1_of(vec![v1_file("a", 9), link]));
+    assert_eq!(paths(&r), [("a", 9), ("b", 0)]);
+    let link = dict([("", Out::Dict(dict([("attr", text("l"))])))]);
+    let d = with(
+        v2(&[]),
+        "file tree",
+        Out::Dict(dict([("b", Out::Dict(link))])),
+    );
+    assert_eq!(paths(&record(d)), [("b", 0)]);
+
+    let nameless = |n| without(v1_file("", n), "path");
+    let marked = |n| with(nameless(n), "attr", text("p"));
+    let of = |f| v1_of(vec![v1_file("a", 9), f]);
+    let r = record(of(marked(PIECE - 9)));
+    assert_eq!((r.files.len(), r.padding), (1, 1));
+    // Nobody could say what this is
+    assert_eq!(refusal(of(marked(5))), Refusal::Malformed);
+    assert_eq!(refusal(of(nameless(PIECE - 9))), Refusal::Malformed);
+}
+
+#[test]
+fn private_is_any_number_but_zero() {
+    for (n, want) in [(0, false), (1, true), (2, true), (-1, true)] {
+        let r = record(with(single("a", 1), "private", Out::Int(n)));
+        assert_eq!(r.private, want, "{n}");
+    }
+}
+
+/// For a hybrid the v1 half says it, whatever the tree looks like.
+#[test]
+fn a_hybrid_with_a_list_of_one_file_is_not_a_single_one() {
+    let d = with(v1(&[("one", 9)]), "name", text("one"));
+    assert!(!record(hybrid(d, &[("one", 9)])).single);
 }
 
 #[test]
@@ -775,11 +1027,53 @@ fn files_share_directories_only_where_they_are_the_same() {
     let info = parse(&bytes).unwrap().filter(&mut seen).unwrap();
     assert_eq!(paths(&info.record()), files);
     // a b 1, 2, c b 1, b b 1, (b), b 1, -, 1 2: a directory still open is not shown again
-    let shown = seen.0.iter().filter(|s| s.0 == Place::Component).count();
+    let shown = seen.0.iter().filter(|s| s.0 != Place::Name).count();
     assert_eq!(shown, 14);
 }
 
 // Every limit of SPEC 13 that applies here: what just fits, and one more
+
+#[test]
+fn the_limits_are_those_of_the_spec() {
+    assert_eq!((MAX_DICT, MAX_VALUES), (16_777_216, 2_097_152));
+    assert_eq!((MAX_NAME, MAX_COMPONENT, MAX_DEPTH), (1024, 1024, 32));
+    assert_eq!((MAX_FILES, MAX_PARTS), (100_000, 524_288));
+    assert_eq!((MAX_EXTRA, MAX_OTHER_KEYS), (512, 16));
+}
+
+#[test]
+fn limit_on_parts_of_paths() {
+    // 32 parts each, none shared
+    let of = |parts: usize| {
+        let file = |n: usize, deep: usize| {
+            let first = if n.is_multiple_of(2) { "a" } else { "b" };
+            let all = std::iter::once(first).chain(vec!["c"; deep - 1]);
+            let p = list(all.map(text));
+            Out::Dict(dict([("length", Out::Int(0)), ("path", p)]))
+        };
+        let mut files: Vec<_> = (0..parts / 32).map(|n| file(n, 32)).collect();
+        if !parts.is_multiple_of(32) {
+            files.push(file(parts / 32, parts % 32));
+        }
+        Out::Dict(with(v1(&[]), "files", list(files))).encode()
+    };
+    let read = |parts| parse_within(&of(parts), MAX_DICT).map(drop);
+    assert_eq!(read(MAX_PARTS), Ok(()));
+    assert_eq!(read(MAX_PARTS + 1), Err(Refusal::TooManyParts));
+}
+
+#[test]
+fn limit_on_values() {
+    let read = |n| {
+        let d = with(single("a", 1), "x", list((0..n).map(|_| Out::Int(1))));
+        parse_within(&Out::Dict(d).encode(), MAX_DICT).map(drop)
+    };
+    // The dict itself, and five keys with their values
+    let most = MAX_VALUES - 11;
+    assert_eq!(read(most), Ok(()));
+    let too_many = Refusal::Bencode(bencode::Error::TooManyItems);
+    assert_eq!(read(most + 1), Err(too_many));
+}
 
 #[test]
 fn limit_on_the_dict() {
@@ -861,7 +1155,7 @@ fn limit_on_files() {
     let mut padded = Vec::new();
     for n in &names[1..] {
         padded.push(v1_file(n, 1));
-        padded.push(with(v1_file("p", 1), "attr", text("p")));
+        padded.push(with(v1_file(".pad/1", 1), "attr", text("p")));
     }
     let d = with(v1(&[]), "piece length", Out::Int(2));
     let d = with(d, "pieces", text(vec![0; MAX_FILES * 20]));
@@ -904,6 +1198,9 @@ fn nothing_of_a_torrent_shows_in_debug_or_errors() {
         r.hashes, r.derived.extensions, r.derived.guesses
     );
     shown += &format!("{:?}", V2Hash(*b"TessalyTessalyTessalyTessaly1234"));
+    // In hex too
+    let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+    assert!(!shown.to_lowercase().contains(&hex), "{shown}");
     assert!(
         !shown.contains(secret) && !shown.contains("84") && !shown.contains("mkv"),
         "{shown}"
@@ -926,6 +1223,7 @@ fn every_refusal_says_something_of_its_own() {
         TooDeep,
         TooManyFiles,
         LongPaths,
+        TooManyParts,
         LongExtra,
         TooManyKeys,
     ];
@@ -939,7 +1237,7 @@ fn damaged_dicts_do_no_harm() {
     let files = [("a/one.mkv", 20_000), ("a/two", 5), ("b", 1)];
     let list = v1_of(vec![
         v1_file("a/one.mkv", 20_000),
-        with(v1_file("p", 2 * PIECE - 20_000), "attr", text("p")),
+        with(v1_file(".pad/12768", 2 * PIECE - 20_000), "attr", text("p")),
         with(v1_file("a/two", 5), "path.utf-8", path("a/two")),
         v1_file("b", 1),
     ]);
@@ -1001,9 +1299,9 @@ fn measure() {
     // Pieces as large as that many bytes need, or the hashes alone would fill the dict
     let large = |d| with(d, "piece length", Out::Int(16 << 20));
     let list = large(with(v1(&files), "pieces", text(vec![7; 6250 * 20])));
-    // One path of nearly 8 KB with as many small files as the limit on paths lets through
+    // One path of nearly 32 KB with as many small files as the limit on paths lets through
     let deep = vec!["a".repeat(MAX_COMPONENT); MAX_DEPTH - 1].join("/");
-    let deep: Vec<_> = (0..2000).map(|n| format!("{deep}/{n}")).collect();
+    let deep: Vec<_> = (0..500).map(|n| format!("{deep}/{n}")).collect();
     let deep = v2(&deep.iter().map(|n| (n.as_str(), 0)).collect::<Vec<_>>());
     // Nothing but the smallest values
     let small = with(single("a", 1), "x", list_of_empty(1_300_000));
@@ -1039,8 +1337,8 @@ fn measure() {
 struct Pass(usize);
 
 impl Filter for Pass {
-    fn read(&mut self, _: Place, text: &[u8]) {
-        self.0 += text.len();
+    fn read(&mut self, _: Place, ways: [&[u8]; 4]) {
+        self.0 += ways.iter().map(|w| w.len()).sum::<usize>();
     }
 
     fn passes(&mut self) -> bool {

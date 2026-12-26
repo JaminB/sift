@@ -142,7 +142,10 @@ the tests pins that.
    bytes are dropped and never filtered or kept. Nothing a filter did not read is stored: an info dict that
    exceeds a parse cap (section 13) is refused whole, never truncated and kept.
 3. The filter reads the name, `name.utf-8`, every component of every path in `files` and in a v2 `file tree`,
-   and every other string kept from the info dict (`source`, `publisher`, and the like).
+   and every other string kept from the info dict (`source`, `publisher`, and the like). It gets each in every way
+   that Sift or a common client may show it: as received; as Sift keeps it (section 7); without `/` and `\`, which
+   libtorrent takes out of a part, joining what stood around them; and the same as a screen shows it when a
+   right-to-left override turns part of it around.
 4. A refused torrent leaves no name, path, info-hash, peer address or reason on disk or in the log. Its buffers
    are zeroed before release. What is kept is in 4.4.
 5. No review queue, no quarantine, no "show filtered" option, no export of refusals.
@@ -160,7 +163,9 @@ A deterministic rule engine, not a learned model. Stages:
    class together with a token of another class anywhere in the same torrent); a window (a fixed-length piece
    of a token or of the run form, anchored at its start, at its end, or anywhere); and a chain (up to four
    windows in order within one string, with anything between them). Rule classes and their contents are not
-   described further in this document or anywhere in the public repository.
+   described further in this document or anywhere in the public repository. A rule may also span the parts of one
+   path, since a word can be cut in two by a `/`. So the filter is told how deep each part stands, and can put every
+   whole path together again.
 3. **Decide.** Any always-on match refuses the torrent. There is no score and no threshold to tune.
 4. **Optional refuse-list.** A file of info-hashes supplied by an operator who has lawful access to such a
    list from a vetted organisation. Sift does not ship, fetch or generate one. The file is read into the keyed
@@ -209,6 +214,9 @@ Decision: one **do-not-fetch set** for every reason a torrent is not stored (alw
 over a cap once fetched and verified, malformed, operator refuse-list, user report). It is a Bloom filter over
 `HMAC(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
 
+* **Both hashes are marked**, the SHA-1 of the info dict and its SHA-256 truncated to 20 bytes, whatever kind of
+  torrent it is and whatever it was refused for. A hybrid is found under either, and would otherwise come back under the
+  other one; a dict that could not be parsed does not say whether it is a hybrid.
 * It cannot be listed, and no entry records a reason. Someone holding the file, the key and a candidate hash
   can learn only "this install declined that hash for some reason".
 * Sized at 14 bits per entry: about 0.1% false positives in one full generation, so up to about 0.5% with four
@@ -568,13 +576,13 @@ them must treat them as text.
 | file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, at most 64 | for families, campaigns and 4.11 |
 | `private` | info dict | yes | a private torrent met on the DHT is stored and marked |
 | `source`, `publisher`, `publisher-url` when inside the info dict | info dict | cleaned strings, capped | |
-| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of counts. A file is padding only if it is marked or named so **and** fills a gap: shorter than a piece and up to the end of one |
+| per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of the list and the counts: only what fills a gap (shorter than a piece and up to the end of one) **and** has a name that programs give to padding, `.pad/<number>` or BitComet's `_____padding_file_<number>_…` without a file type at its end. Any other file marked or named so is kept and flagged, since clients that ignore the mark download it as an ordinary file |
 | `md5sum`, `sha1`, `ed2k`, `filehash` | info dict | only whether one matched a local hash set | uploader's claims |
 | `similar`, `collections` (BEP 38) | info dict | counts only | |
 | other keys | info dict | cleaned key names only | never values; with more than 16 the torrent is refused |
 | total size, file count, largest file, depth, extension histogram | derived | yes | the 32 most frequent extensions |
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
-| title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API |
+| title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API. Seasons only for video. Years from 1900 to 2035, since a later number is mostly part of a title ("Orbit 2077 1080p") |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
 | risk score, signals, "can run code" | derived (5) | yes | |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
@@ -585,11 +593,15 @@ them must treat them as text.
 
 **Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
 and line ends become spaces; characters that turn the direction of text, and invisible ones except the two joiners,
-are left out. Whether there was a direction override or a control character is kept as a flag for 5.2. Where the cleaned text differs from the
-bytes received, the filter reads both.
+are left out (fillers, variation selectors and tags among them). Whether there was a direction override or a control character is kept as a flag for 5.2. Where the cleaned text differs from the
+bytes received, the filter reads both (4.1).
+
+**Allowed**, as BEP 47 has it: a symlink without `length`, which counts as 0, and a padding file without `path`, if it is
+marked and fills a gap.
 
 **Refused as ambiguous**, because two programs could show two different names or lists: a key that Sift reads there
-twice; both `length` and `files`; a v2 file that is also a directory; a hybrid whose two lists differ; a number of piece
+twice; a name that is in one directory of a v2 tree twice, as a file and as a directory for instance, or out of the
+order BEP 52 demands; both `length` and `files`; a v2 file that is also a directory; a hybrid whose two lists differ, padding that is kept included; a number of piece
 hashes that does not fit the lengths; a `meta version` Sift does not know.
 
 **Cannot be obtained this way:** trackers, comment, creation date, "created by", web seeds, the top-level
@@ -1092,9 +1104,11 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Info dict size | 4 MiB (configurable to 16 MiB) | connection closed before anything is asked; the size is the peer's claim, so it counts as a failed round (retry filter, 4.4) and not for the do-not-fetch set |
 | One peer: its extended handshake / bytes nobody asked for (other messages, repeated pieces) | 16 KiB / 1 MiB in all | closed |
 | Bencode depth, info dict / DHT packet | 64 / 8 | refused |
-| Bencode values in an info dict, keys included | one for every 3 bytes of the size limit | refused |
+| Bencode values in an info dict, keys included | one for every 3 bytes of the size limit, at most 2,097,152 | refused |
 | Name | 1,024 bytes | refused |
-| Path component / depth | 255 bytes / 32 | refused |
+| Path component / depth | 1,024 bytes (names of 130 Cyrillic letters have more than the 255 that most file systems stop at) / 32 | refused |
+| Path components per torrent, a directory counted once for files that follow each other in it | 524,288 | refused |
+| Memory of one parse, beside the dict itself | at worst 53 MB while it is read (measured) and about 75 MB with the record written, which can be three times as long as the dict [EST], whatever the size limit; the rows on values, files and components bound it | nothing to refuse |
 | Files per torrent, padding not counted | 100,000 | refused |
 | All paths of a torrent written out | the info dict size limit (only a v2 tree, which names a directory once, can go over it) | refused |
 | Extra string fields and names of other keys | 512 bytes each | refused |

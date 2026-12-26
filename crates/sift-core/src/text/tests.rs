@@ -2,7 +2,7 @@ use super::*;
 
 fn cleaned(raw: &[u8]) -> (String, bool, bool) {
     let mut out = String::new();
-    let odd = clean(raw, &mut out);
+    let odd = clean(raw, |c| out.push(c));
     (out, odd.direction, odd.control)
 }
 
@@ -53,14 +53,106 @@ fn what_could_do_harm_is_replaced_or_left_out() {
 }
 
 #[test]
-fn the_scratch_never_grows_and_is_wiped() {
-    let mut s = Scratch::new(100);
-    let (at, room) = (s.0.as_ptr(), s.0.capacity());
-    // The worst there is: every byte becomes three
-    for raw in [[1u8; 100], [0xff; 100], [b'a'; 100]] {
-        assert_eq!(s.clean(&raw).len(), if raw[0] == b'a' { 100 } else { 300 });
-        assert_eq!((s.0.as_ptr(), s.0.capacity()), (at, room));
+fn what_nobody_sees_is_left_out() {
+    for c in [
+        '\u{34f}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{180e}',
+        '\u{200b}',
+        '\u{2064}',
+        '\u{3164}',
+        '\u{fe0f}',
+        '\u{ffa0}',
+        '\u{fff9}',
+        '\u{fffa}',
+        '\u{fffb}',
+        '\u{1bca0}',
+        '\u{1d173}',
+        '\u{e0001}',
+        '\u{e0100}',
+        '\u{e01ef}',
+    ] {
+        let got = cleaned(format!("a{c}b").as_bytes());
+        assert_eq!(got, ("ab".into(), false, false), "{:x}", c as u32);
     }
-    s.wipe();
-    assert_eq!(s.0.capacity(), 0);
+    for c in ('\u{202a}'..='\u{202e}').chain('\u{2066}'..='\u{2069}') {
+        let got = cleaned(format!("a{c}b").as_bytes());
+        assert_eq!(got, ("ab".into(), true, false), "{:x}", c as u32);
+    }
+    // Their neighbours are letters or marks that show
+    for c in [
+        '\u{350}', '\u{1161}', '\u{180a}', '\u{2010}', '\u{3165}', '\u{fe10}', '\u{fffc}',
+    ] {
+        assert_eq!(cleaned(format!("a{c}b").as_bytes()).0, format!("a{c}b"));
+    }
+}
+
+fn ways(raw: &str) -> [String; 4] {
+    let r = Readings::of(raw.as_bytes());
+    r.all(raw.as_bytes())
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+}
+
+#[test]
+fn a_string_is_given_in_all_the_ways_it_may_be_met() {
+    assert_eq!(ways("Glass Road"), ["Glass Road"; 4]);
+    assert_eq!(ways("a\\b/c"), ["a\\b/c", "a\\b\u{fffd}c", "abc", "abc"]);
+    assert_eq!(
+        ways("x/\u{202e}lm/k.exe"),
+        [
+            "x/\u{202e}lm/k.exe",
+            "x\u{fffd}lm\u{fffd}k.exe",
+            "x\u{202e}lmk.exe",
+            "xexe.kml"
+        ]
+    );
+    assert_eq!(ways("ä\0"), ["ä\0", "ä\u{fffd}", "ä\0", "ä\0"]);
+}
+
+#[test]
+fn turned_text_reads_as_on_a_screen() {
+    let shown = |s: &str| ways(s)[3].clone();
+    for (raw, want) in [
+        ("\u{202e}akkouq", "quokka"),
+        ("a \u{202e}cba\u{202c} d", "a abc d"),
+        ("\u{202e}äöü", "üöä"),
+        // Upright again inside, twice, and two that touch are one
+        ("\u{202e}c\u{202d}12\u{202c}a", "a12c"),
+        ("\u{202e}c\u{202d}12\u{202c}\u{202d}34\u{202c}a", "a1234c"),
+        ("\u{202e}c\u{202e}b\u{202c}a", "abc"),
+        // Isolates stay apart
+        ("\u{202e}c\u{2066}12\u{2069}\u{2066}34\u{2069}a", "a3412c"),
+        // Letters keep their direction where nothing overrides it
+        ("\u{202b}ab\u{202e}dc", "abcd"),
+        // These close nothing
+        ("\u{202e}akk\u{2069}ouq", "quokka"),
+        ("\u{2069}\u{202c}\u{202e}akkouq", "quokka"),
+        ("\u{2067}\u{202e}kka\u{2069}ouq", "akkouq"),
+        ("\u{202e}\u{2068}ab\u{202c}cd\u{2069}e", "eabcd"),
+    ] {
+        assert_eq!(shown(raw), want, "{raw:?}");
+    }
+    // Marks past the deepest level change nothing, and neither do their ends
+    let deep = |n: usize| {
+        let marks = "\u{202e}".repeat(n);
+        shown(&format!("{marks}cb{}a", "\u{202c}".repeat(n - 1)))
+    };
+    for n in [1, 2, 62, 63, 64, 65, 150] {
+        assert_eq!(deep(n), "abc", "{n}");
+    }
+    let isolates = format!(
+        "\u{202e}{}b{}a",
+        "\u{2067}".repeat(150),
+        "\u{2069}".repeat(150)
+    );
+    assert_eq!(shown(&isolates), "ab");
+    // Bytes that are no text keep their place
+    let raw = [&b"a\xff"[..], "\u{202e}".as_bytes(), b"c\xfeb"].concat();
+    assert_eq!(
+        Readings::of(&raw).all(&raw)[3],
+        "a\u{fffd}b\u{fffd}c".as_bytes()
+    );
 }

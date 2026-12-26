@@ -223,8 +223,12 @@ fn number(s: &str, min: usize, max: usize) -> Option<u16> {
     digits.then(|| s.parse().ok()).flatten()
 }
 
+/// Later numbers belong to titles far more often than to releases: "Orbit 2077 1080p" is called "Orbit 2077" and has no
+/// year. Nobody tells this code what year it is, so this has to be raised by hand before it comes.
+const LAST_YEAR: u16 = 2035;
+
 fn year(w: &str) -> Option<u16> {
-    number(w, 4, 4).filter(|y| (1900..=2099).contains(y))
+    number(w, 4, 4).filter(|y| (1900..=LAST_YEAR).contains(y))
 }
 
 /// `s02e05`, `s02e05e06`, `2x05`, `s02`: the season, the first episode, the last one.
@@ -365,9 +369,14 @@ fn read(name: &str, kind: Kind) -> Guesses {
     g.year = dated.and_then(|n| year(&words[n].low));
     // Where the title ends
     let mut cut = dated.unwrap_or(words.len());
+    // "Singer - 1999 - Album": there the year stands in the middle of the title
+    if kind != Kind::Video && words.get(cut + 1).is_some_and(|w| w.gap.contains(" - ")) {
+        cut = words.len();
+    }
     for (n, w) in words.iter().enumerate() {
         let after = |k: usize| words.get(n + k).map_or("", |w| &w.low);
         let mut plain = false;
+        // Elsewhere "S24" is a model and "2x64" a kind of computer
         let found = match w.low.as_str() {
             "season" | "staffel" | "saison" | "temporada" => number(after(1), 1, 2).map(|s| {
                 let e = matches!(after(2), "episode" | "ep").then(|| number(after(3), 1, 3));
@@ -379,7 +388,7 @@ fn read(name: &str, kind: Kind) -> Guesses {
                 (found, _) => found,
             },
         };
-        if let (Some(found), None) = (found, g.season) {
+        if let (Some(found), None, Kind::Video) = (found, g.season, kind) {
             (g.season, g.episode, g.last_episode) = (Some(found.0), found.1, found.2);
             plain = true;
         }

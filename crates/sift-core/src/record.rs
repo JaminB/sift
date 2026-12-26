@@ -93,6 +93,9 @@ pub struct Attributes {
     pub executable: bool,
     pub hidden: bool,
     pub symlink: bool,
+    /// Said to be padding, by its mark or its name, and kept all the same because it may be something else. Programs
+    /// that do not know the mark download it like any file.
+    pub padding: bool,
 }
 
 /// What follows from the names and lengths.

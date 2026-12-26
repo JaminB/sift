@@ -10,7 +10,7 @@
 
 use crate::{
     record::{Attributes, File, Hashes, Record, V2Hash, describe},
-    text::{Oddities, Scratch, clean},
+    text::{Oddities, Readings, clean},
 };
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -19,24 +19,31 @@ use sift_wire::{
     id::InfoHash,
     peer::{HashKind, Verified},
 };
-use std::fmt;
+use std::{cmp::Ordering, fmt};
 
 // SPEC 13, each refused whole
 pub const MAX_DICT: usize = 16 << 20;
 pub const MAX_NAME: usize = 1024;
-pub const MAX_COMPONENT: usize = 255;
+/// Of a path. File systems stop at 255, but some count characters, and 130 Cyrillic letters are 260 bytes.
+pub const MAX_COMPONENT: usize = 1024;
 pub const MAX_DEPTH: usize = 32;
 /// Padding files are not counted. There is never more than one of them for each file.
 pub const MAX_FILES: usize = 100_000;
 pub const MAX_EXTRA: usize = 512;
 pub const MAX_OTHER_KEYS: usize = 16;
 
+/// Parts of all paths, a directory counted once for the files that follow each other in it. Five for each file there may
+/// be. With the next one it bounds the memory of a parse, whatever the size limit is set to.
+pub const MAX_PARTS: usize = 1 << 19;
+/// Bencode values: twenty for each file there may be.
+pub const MAX_VALUES: usize = 1 << 21;
+
 /// The smallest piece length of BEP 52. Every other one is a power of two above it.
 const BLOCK: u64 = 16_384;
 /// How older programs name the files they fill gaps with (BEP 47 marks them with `attr` instead).
 const PADDING: &[u8] = b"_____padding_file_";
 
-/// Why an info dict gives no record. None of them says what was in it.
+/// Why an info dict gives no record. None of them says what was in it. The caller marks [`both_hashes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// Found under SHA-1 but only v2, or the other way round. No program would look for it there.
@@ -57,6 +64,7 @@ pub enum Refusal {
     TooDeep,
     TooManyFiles,
     LongPaths,
+    TooManyParts,
     LongExtra,
     TooManyKeys,
 }
@@ -76,6 +84,7 @@ impl fmt::Display for Refusal {
             Refusal::TooDeep => "a path of too many parts",
             Refusal::TooManyFiles => "too many files",
             Refusal::LongPaths => "too much text in paths",
+            Refusal::TooManyParts => "too many parts of paths",
             Refusal::LongExtra => "another string is too long",
             Refusal::TooManyKeys => "too many other keys",
         })
@@ -87,8 +96,16 @@ impl std::error::Error for Refusal {}
 /// The content filter, as a parse needs it. Only `sift-filter` may implement it (a scan in `workspace.rs` looks): one
 /// that lets everything pass would be the off switch that must not exist (SPEC 4.1).
 pub trait Filter {
-    /// One string of the torrent at hand. Bytes, since a name need not be UTF-8.
-    fn read(&mut self, place: Place, text: &[u8]);
+    /// One string of the torrent at hand, in the four ways another program or Sift itself may show it:
+    ///
+    /// 0. as it was received: bytes, since a name need not be UTF-8;
+    /// 1. as Sift keeps it;
+    /// 2. without `/` and `\\`, which some programs take out, joining what stood around them;
+    /// 3. the same, as a screen shows it when a right-to-left override turns part of it around.
+    ///
+    /// Mostly all four are the same bytes. A program reads a whole path in one way, so a rule that spans the parts of a
+    /// path compares them way by way.
+    fn read(&mut self, place: Place, ways: [&[u8]; 4]);
 
     /// Whether all that was read may be kept, now that it was all of it. Rules can span several strings.
     fn passes(&mut self) -> bool;
@@ -98,13 +115,17 @@ pub trait Filter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Name,
-    /// One part of a file's path. A directory comes once for all the files in it that follow each other.
-    Component,
+    /// One part of a path, and how many parts stand before it (SPEC 4.2: a rule may span them). The parts read last
+    /// before it at depth 0, 1, 2 and so on are the ones before it in its path. A directory comes once for the files
+    /// that follow each other in it, and again when others came in between.
+    Component {
+        depth: usize,
+    },
     /// `source` and the like, and the names of keys Sift does not know.
     Other,
 }
 
-/// The content filter said no. That is all there is to know about it.
+/// The content filter said no. That is all there is to know about it. The caller marks [`both_hashes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refused;
 
@@ -157,7 +178,8 @@ struct Entry<'a> {
 pub struct Span {
     pub offset: u64,
     pub length: u64,
-    /// Its place in [`Record::files`], or `None` for padding.
+    /// Its place in [`Record::files`], or `None` for padding that was left out there. What only claims to be padding has
+    /// a place and `padding` in its attributes.
     pub file: Option<u32>,
 }
 
@@ -172,10 +194,12 @@ struct Paths<'a> {
 }
 
 impl<'a> Paths<'a> {
-    fn push(&mut self, parent: Option<u32>, part: &'a [u8]) -> u32 {
+    fn push(&mut self, parent: Option<u32>, part: &'a [u8]) -> Result<u32, Refusal> {
+        if self.parts.len() == MAX_PARTS {
+            return Err(Refusal::TooManyParts);
+        }
         self.parts.push((parent, part));
-        // There are fewer than bytes in the dict
-        self.parts.len() as u32 - 1
+        Ok(self.parts.len() as u32 - 1)
     }
 
     fn write_out(&mut self, bytes: usize) -> Result<(), Refusal> {
@@ -194,12 +218,16 @@ impl<'a> Paths<'a> {
             let known = trail.get(depth).map(|i| self.parts[*i as usize].1);
             if known != Some(part) {
                 trail.truncate(depth);
-                trail.push(self.push(trail.last().copied(), part));
+                trail.push(self.push(trail.last().copied(), part)?);
             }
             depth += 1;
         }
         trail.truncate(depth);
         trail.last().copied().ok_or(Refusal::Malformed)
+    }
+
+    fn depth(&self, part: u32) -> usize {
+        self.up(part).count() - 1
     }
 
     /// The parts of a path from the last to the first.
@@ -256,14 +284,42 @@ fn add(sum: u64, length: u64) -> Result<u64, Refusal> {
         .ok_or(Refusal::Sizes)
 }
 
-fn attributes(attr: Option<Value>) -> (Attributes, bool) {
+fn attributes(attr: Option<Value>) -> Attributes {
     let has = |c| attr.and_then(|v| v.bytes()).is_some_and(|b| b.contains(&c));
-    let kept = Attributes {
+    Attributes {
         executable: has(b'x'),
         hidden: has(b'h'),
         symlink: has(b'l'),
-    };
-    (kept, has(b'p'))
+        padding: has(b'p'),
+    }
+}
+
+/// The length of a file in a list or a tree. A symlink need not have one (BEP 47).
+fn length_of(length: Option<Value>, attributes: Attributes) -> Result<u64, Refusal> {
+    match length {
+        None if attributes.symlink => Ok(0),
+        length => size(length),
+    }
+}
+
+/// Whether a path is one that programs give to padding: `.pad` and a number, or the name BitComet uses, which goes on
+/// with a sentence. That sentence has a dot in it, and must then end as BitComet ends it: anything else after a dot
+/// could be what a system runs the file by, once a program has taken out of it what it does not like in names.
+fn is_padding_name<'a>(mut up: impl Iterator<Item = &'a [u8]>) -> bool {
+    let digits = |b: &[u8]| (1..=20).contains(&b.len()) && b.iter().all(u8::is_ascii_digit);
+    let last = up.next().unwrap_or_default();
+    if let Some(rest) = last.strip_prefix(PADDING) {
+        let number = rest.split(|b| *b == b'_').next().unwrap_or_default();
+        return digits(number) && (!rest.contains(&b'.') || rest.ends_with(b"____"));
+    }
+    digits(last) && up.next() == Some(b".pad") && up.next().is_none()
+}
+
+/// Both hashes that these bytes can be found under, whatever is in them. **Whoever refuses a torrent marks both**
+/// (SPEC 4.4): a hybrid has both, and a dict that could not be read does not say what it is.
+pub fn both_hashes(dict: &Verified) -> [InfoHash; 2] {
+    let long = V2Hash(Sha256::digest(dict.bytes()).into());
+    [InfoHash(Sha1::digest(dict.bytes()).into()), long.short()]
 }
 
 impl<'a> Unfiltered<'a> {
@@ -277,7 +333,9 @@ impl<'a> Unfiltered<'a> {
 
     fn read(dict: &'a [u8], found_by: HashKind, max: usize) -> Result<Self, Refusal> {
         let max = max.min(MAX_DICT);
-        let doc = bencode::parse(dict, &Limits::info(max)).map_err(Refusal::Bencode)?;
+        let mut limits = Limits::info(max);
+        limits.items = limits.items.min(MAX_VALUES);
+        let doc = bencode::parse(dict, &limits).map_err(Refusal::Bencode)?;
         let (parts, is_v2) = Parts::read(doc.root(), dict.len(), max)?;
         let v1 = || InfoHash(Sha1::digest(dict).into());
         let v2 = || V2Hash(Sha256::digest(dict).into());
@@ -292,12 +350,10 @@ impl<'a> Unfiltered<'a> {
 
     /// Has the filter read every string that would be kept, and gives them back only if it passes them.
     ///
-    /// Each is read as it was received. Where the text that would be kept is another, that is read too. Also read are
-    /// the other spellings of a name (`name` beside `name.utf-8`, both paths of a file) and the names of padding: they
-    /// are not kept, but another program may show them.
+    /// Also read are the other spellings of a name (`name` beside `name.utf-8`, both paths of a file) and the names of
+    /// padding: they are not kept, but another program may show them.
     pub fn filter(self, filter: &mut impl Filter) -> Result<Cleared<'a>, Refused> {
-        // Dropped, and so wiped, before anything is answered
-        self.parts.show(&mut Scratch::new(MAX_NAME), filter);
+        self.parts.show(filter);
         match filter.passes() {
             true => Ok(Cleared {
                 parts: self.parts,
@@ -321,7 +377,7 @@ impl<'a> Cleared<'a> {
         let mut oddities = Oddities::default();
         let mut keep = |raw: &[u8]| {
             let mut out = String::with_capacity(raw.len());
-            oddities.add(clean(raw, &mut out));
+            oddities.add(clean(raw, |c| out.push(c)));
             out
         };
         let name = keep(p.name);
@@ -340,7 +396,7 @@ impl<'a> Cleared<'a> {
                 if n > 0 {
                     path.push('/');
                 }
-                oddities.add(clean(part, &mut path));
+                oddities.add(clean(part, |c| path.push(c)));
             }
             files.push(File {
                 path,
@@ -506,10 +562,13 @@ impl<'a> Parts<'a> {
             (Some(length), None, Some(_)) => {
                 // The torrent and its one file have the same name, so the limit for names is the one that holds
                 let entry = Entry {
-                    leaf: parts.paths.push(None, name),
-                    beside: parts.name_beside.map(|n| parts.paths.push(None, n)),
+                    leaf: parts.paths.push(None, name)?,
+                    beside: match parts.name_beside {
+                        Some(n) => Some(parts.paths.push(None, n)?),
+                        None => None,
+                    },
                     length: size(Some(length))?,
-                    attributes: attributes(attr).0,
+                    attributes: attributes(attr),
                     root: None,
                 };
                 parts.spans.push(Span {
@@ -543,33 +602,43 @@ impl<'a> Parts<'a> {
         for file in files.list().ok_or(Refusal::Malformed)? {
             let keys = ["length", "path", "path.utf-8", "attr"];
             let [length, path, utf8, attr] = pick(file, keys, |_| Ok(()))?;
-            let length = size(length)?;
+            let mut attributes = attributes(attr);
+            let length = length_of(length, attributes)?;
             let plain = path
                 .map(|p| self.paths.list(p, &mut trail_beside))
                 .transpose()?;
             let utf8 = utf8.map(|p| self.paths.list(p, &mut trail)).transpose()?;
-            let leaf = utf8.or(plain).ok_or(Refusal::Malformed)?;
             let end = add(offset, length)?;
-            let (attributes, marked) = attributes(attr);
-            // Anyone can write the mark on anything. Only what fills a gap is taken for padding: shorter than a piece
-            // and up to its end. So one follows another file, and there are never more of them than files.
-            let named = self.paths.parts[leaf as usize].1.starts_with(PADDING);
+            // Left out is only what fills a gap, shorter than a piece and up to its end, and in every spelling is called
+            // what padding is called. The mark alone is no reason: most programs download such a file like any other, so
+            // a program could be kept from the record that way. One follows another file, so there are never more of
+            // them than files.
             let fills = length > 0 && length < self.piece_length && end % self.piece_length == 0;
-            let padding = (marked || named) && fills;
-            self.spans.push(Span {
-                offset,
-                length,
-                file: (!padding).then_some(self.files.len() as u32),
-            });
-            if !padding {
+            let mut named = [plain, utf8].into_iter().flatten();
+            let called = named.all(|leaf| is_padding_name(self.paths.up(leaf)));
+            // BEP 47 lets padding go without a name
+            let nameless = plain.or(utf8).is_none();
+            if nameless && !attributes.padding {
+                return Err(Refusal::Malformed);
+            }
+            let file = if fills && called && !attributes.executable {
+                None
+            } else {
+                attributes.padding |= called;
                 self.keep(Entry {
-                    leaf,
+                    leaf: utf8.or(plain).ok_or(Refusal::Malformed)?,
                     beside: utf8.and(plain),
                     length,
                     attributes,
                     root: None,
                 })?;
-            }
+                Some(self.files.len() as u32 - 1)
+            };
+            self.spans.push(Span {
+                offset,
+                length,
+                file,
+            });
             offset = end;
         }
         Ok(())
@@ -597,6 +666,7 @@ impl<'a> Parts<'a> {
     fn tree(&mut self, tree: Value<'_, 'a>) -> Result<(), Refusal> {
         struct Open<'d, 'a> {
             rest: Entries<'d, 'a>,
+            last: Option<&'a [u8]>,
             part: Option<u32>,
             /// The length of its path written out.
             bytes: usize,
@@ -604,6 +674,7 @@ impl<'a> Parts<'a> {
         let mut total = 0;
         let mut open = vec![Open {
             rest: tree.dict().ok_or(Refusal::Malformed)?,
+            last: None,
             part: None,
             bytes: 0,
         }];
@@ -616,8 +687,14 @@ impl<'a> Parts<'a> {
                 // A directory that is a file as well, or no name at all
                 return Err(Refusal::Malformed);
             }
+            // BEP 52 wants them in order. Held to that, none can be there twice, as a file and as a directory
+            match dir.last.cmp(&Some(name)) {
+                Ordering::Less => dir.last = Some(name),
+                Ordering::Equal => return Err(Refusal::Repeated),
+                Ordering::Greater => return Err(Refusal::Malformed),
+            }
             let bytes = dir.bytes + component(name)?.len() + 1;
-            let part = self.paths.push(dir.part, name);
+            let part = self.paths.push(dir.part, name)?;
             let mut inside = value.dict().ok_or(Refusal::Malformed)?;
             let file = value.dict().and_then(|mut d| d.next());
             if let Some((b"", file)) = file {
@@ -627,7 +704,8 @@ impl<'a> Parts<'a> {
                 self.paths.write_out(bytes)?;
                 let [length, root, attr] =
                     pick(file, ["length", "pieces root", "attr"], |_| Ok(()))?;
-                let length = size(length)?;
+                let attributes = attributes(attr);
+                let length = length_of(length, attributes)?;
                 total = add(total, length)?;
                 let root = match length {
                     0 => None,
@@ -641,7 +719,7 @@ impl<'a> Parts<'a> {
                     leaf: part,
                     beside: None,
                     length,
-                    attributes: attributes(attr).0,
+                    attributes,
                     root,
                 })?;
             } else if open.len() == MAX_DEPTH {
@@ -649,6 +727,7 @@ impl<'a> Parts<'a> {
             } else {
                 open.push(Open {
                     rest: inside,
+                    last: None,
                     part: Some(part),
                     bytes,
                 });
@@ -684,19 +763,39 @@ impl<'a> Parts<'a> {
     }
 
     /// Shows the filter every string there is.
-    fn show(&self, scratch: &mut Scratch, filter: &mut impl Filter) {
-        let names = [Some(self.name), self.name_beside];
-        let others = [self.source, self.publisher, self.publisher_url];
-        let all = (names.into_iter().flatten().map(|s| (Place::Name, s)))
-            .chain(self.paths.parts.iter().map(|p| (Place::Component, p.1)))
-            .chain(others.into_iter().flatten().map(|s| (Place::Other, s)))
-            .chain(self.other_keys.iter().map(|s| (Place::Other, *s)));
-        for (place, raw) in all {
-            filter.read(place, raw);
-            let kept = scratch.clean(raw);
-            if kept.as_bytes() != raw {
-                filter.read(place, kept.as_bytes());
+    fn show(&self, filter: &mut impl Filter) {
+        let mut show = |place, raw: &[u8]| filter.read(place, Readings::of(raw).all(raw));
+        for name in [Some(self.name), self.name_beside].into_iter().flatten() {
+            show(Place::Name, name);
+        }
+        // The parts shown last, one for each depth
+        let (mut path, mut missing) = (Vec::new(), Vec::new());
+        for n in 0..self.paths.parts.len() as u32 {
+            // Back to the directory it stands in, and from there on what another path has replaced since
+            let mut at = Some(n);
+            let mut depth = self.paths.depth(n);
+            while let Some(part) = at.filter(|part| path.get(depth) != Some(part)) {
+                missing.push(part);
+                at = self.paths.parts[part as usize].0;
+                depth = depth.saturating_sub(1);
             }
+            while let Some(part) = missing.pop() {
+                let depth = self.paths.depth(part);
+                path.truncate(depth);
+                path.push(part);
+                show(
+                    Place::Component { depth },
+                    self.paths.parts[part as usize].1,
+                );
+            }
+        }
+        let others = [self.source, self.publisher, self.publisher_url];
+        for other in others
+            .into_iter()
+            .flatten()
+            .chain(self.other_keys.iter().copied())
+        {
+            show(Place::Other, other);
         }
     }
 }

@@ -1103,7 +1103,7 @@ loopback, so an accidental public send fails the build.
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
 
-Coverage is a gate (lines 90, branches 80 to start; raised, never lowered). "Known gaps" are written down as
+Coverage is a gate (90% of lines to start; raised, never lowered; branches are not measured, which needs a nightly compiler). "Known gaps" are written down as
 Mote does: what was run, where, and what never was.
 
 ## 16. CI/CD
@@ -1230,7 +1230,7 @@ Still open (13 to 16 are new in draft 4):
    (`sift-index` or similar), and check trademarks before the first release.
 9. **Passive harvesting of incoming queries (6.8).** Recommendation: keep, as decided; drop it if the
    owner sees it differently.
-10. **Coverage thresholds** (90 / 80). Recommendation: start there and raise.
+10. **Coverage threshold.** Settled: 90% of lines to start, then raised. Branches need a nightly compiler, so not yet.
 11. **The look:** decided 2026-12-25: Mote's sister app, in orange (DESIGN.md).
 12. **Which of the later plates comes first?** Recommendation: the unseen, since it shows the one thing every
     crawler hides, how much it has not found.

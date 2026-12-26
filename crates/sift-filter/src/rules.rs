@@ -242,6 +242,7 @@ struct Keys {
     whole: Sha256,
     window: Sha256,
     mark: [u64; 2],
+    sums: Sums,
 }
 
 impl Keys {
@@ -253,10 +254,12 @@ impl Keys {
             Sha256::new().chain_update(block)
         };
         let marks = begin(3).finalize();
+        let mark = [word(&marks[..8]), word(&marks[8..16])];
         Keys {
             whole: begin(1),
             window: begin(2),
-            mark: [word(&marks[..8]), word(&marks[8..16])],
+            mark,
+            sums: Sums::new([word(&marks[16..24]), word(&marks[24..])]),
         }
     }
 
@@ -273,9 +276,8 @@ impl Keys {
     }
 
     fn window_mark(&self, text: &[u8]) -> u64 {
-        window_marks(self.mark, text, text.len())
-            .next()
-            .unwrap_or(0)
+        let sum = self.sums.of(text).last().unwrap_or(0);
+        self.sums.mark(0, sum, text.len())
     }
 }
 
@@ -317,24 +319,42 @@ fn mark(key: [u64; 2], text: &[u8]) -> u64 {
     mix(mix(state ^ last, odd) ^ key[0], odd.rotate_left(32) | 1)
 }
 
-/// The same for windows, all those of one length in a text. Each is made out of the one before, since there are many: a
-/// long one costs no more than a short one. None if `length` is 0 or the text is shorter.
-fn window_marks(key: [u64; 2], text: &[u8], length: usize) -> impl Iterator<Item = u64> {
-    let base = key[0] & !7 | 5;
-    let first = u32::try_from(length).map_or(0, |n| base.wrapping_pow(n.saturating_sub(1)));
-    let head = text.get(..length.saturating_sub(1)).unwrap_or(&[]);
-    let add = move |sum: u64, byte: u8| sum.wrapping_mul(base).wrapping_add(byte.into());
-    let mut sum = head.iter().fold(0, |sum, byte| add(sum, *byte));
-    let ends = (length > 0).then(|| text.get(length - 1..)).flatten();
-    ends.unwrap_or(&[])
-        .iter()
-        .zip(text)
-        .map(move |(end, begin)| {
-            let whole = add(sum, *end);
-            sum = whole.wrapping_sub(first.wrapping_mul(u64::from(*begin)));
-            let wide = u128::from(whole ^ key[0]) * u128::from(key[1] | 1);
-            wide as u64 ^ (wide >> 64) as u64
+/// The same for windows. A name has many, one at each place for each length, so none is read by itself: with a sum over
+/// the text up to each place, a window is the difference of two of them, however long it is.
+#[derive(Clone)]
+struct Sums {
+    /// What a byte is worth so many places before the end of a window.
+    powers: [u64; MAX_WINDOW + 1],
+    key: [u64; 2],
+}
+
+impl Sums {
+    fn new(key: [u64; 2]) -> Sums {
+        let (base, mut power) = (key[0] & !7 | 5, 1_u64);
+        let powers = std::array::from_fn(|_| {
+            let this = power;
+            power = power.wrapping_mul(base);
+            this
+        });
+        Sums { powers, key }
+    }
+
+    /// The sum after each byte.
+    fn of(&self, text: &[u8]) -> impl Iterator<Item = u64> {
+        let base = self.powers[1];
+        text.iter().scan(0, move |sum: &mut u64, byte| {
+            *sum = sum.wrapping_mul(base).wrapping_add(u64::from(*byte));
+            Some(*sum)
         })
+    }
+
+    /// The mark of the `length` bytes between two places, given the sums there.
+    fn mark(&self, before: u64, after: u64, length: usize) -> u64 {
+        let power = self.powers.get(length).unwrap_or(&0);
+        let window = after.wrapping_sub(before.wrapping_mul(*power));
+        let wide = u128::from(window ^ self.key[0]) * u128::from(self.key[1] | 1);
+        wide as u64 ^ (wide >> 64) as u64
+    }
 }
 
 /// A rule set that was checked whole. It never changes, so any number of threads can share one.
@@ -531,13 +551,14 @@ impl RuleSet {
         self.bitmap.has(self.keys.mark(text))
     }
 
-    /// The same for each window of so many bytes.
-    pub(crate) fn may_hold_windows(
-        &self,
-        text: &[u8],
-        length: usize,
-    ) -> impl Iterator<Item = bool> {
-        window_marks(self.keys.mark, text, length).map(|mark| self.bitmap.has(mark))
+    /// The sums that [`may_hold_window`](Self::may_hold_window) takes: one before the first byte, and one after each.
+    pub(crate) fn sums(&self, text: &[u8]) -> impl Iterator<Item = u64> {
+        std::iter::once(0).chain(self.keys.sums.of(text))
+    }
+
+    /// The same for a window of `length` bytes, given the sums before and after it.
+    pub(crate) fn may_hold_window(&self, before: u64, after: u64, length: usize) -> bool {
+        self.bitmap.has(self.keys.sums.mark(before, after, length))
     }
 
     pub(crate) fn whole(&self, text: &[u8]) -> Option<Whole> {

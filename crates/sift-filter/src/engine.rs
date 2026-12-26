@@ -33,7 +33,9 @@ pub const BUDGET: u64 = 1_500_000_000;
 const STRING: u64 = 200;
 /// To ask the bitmap about one text.
 const ASK: u64 = 8;
-/// To ask about one window, of the many of one length.
+/// To begin with the windows of one length in one stretch.
+const WINDOWS: u64 = 4;
+/// To ask about one of them.
 const WINDOW: u64 = 2;
 /// To hash one in earnest and look it up.
 const LOOK_UP: u64 = 200;
@@ -95,6 +97,7 @@ impl Engine {
                 work: 0,
                 classes: 0,
                 hits: Vec::new(),
+                sums: Vec::new(),
                 news: Vec::new(),
             },
             roots: 0,
@@ -148,6 +151,7 @@ impl Engine {
         tails.for_each(Tail::wipe);
         // These would say which rules it was, and where
         wipe(&mut self.search.hits);
+        wipe(&mut self.search.sums);
         wipe(&mut self.search.news);
     }
 
@@ -283,6 +287,9 @@ struct Search {
     /// A bit for each class that was found.
     classes: u64,
     hits: Vec<Hit>,
+    /// Those of the run at hand, before each of its bytes and after the last.
+    sums: Vec<u64>,
+    /// The stretches of it that the first form has not.
     news: Vec<(usize, usize)>,
 }
 
@@ -314,18 +321,35 @@ impl Search {
         for last in form.before()..form.len() {
             self.ending(form, last, first)?;
         }
+        self.windows_of(form, first)
+    }
+
+    fn windows_of(&mut self, form: &Form, first: bool) -> Option<()> {
         let lengths = self.rules.lengths();
-        if lengths.start | lengths.end | lengths.any != 0 {
+        let in_token = lengths.start | lengths.end | lengths.any;
+        // A form is there because something in it is new, but that may be in the tail
+        if in_token | lengths.run == 0 {
+            return Some(());
+        }
+        let run = form.run().as_bytes();
+        self.spend(run.len() as u64 + form.len() as u64)?;
+        self.sums.clear();
+        room(&mut self.sums, run.len() + 1);
+        self.sums.extend(self.rules.sums(run));
+        if in_token != 0 {
+            let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {
+                let end = start + form.sequence(n, 1)?.len();
                 if first || !form.is_plain(n) {
-                    self.token(form.sequence(n, 1)?.as_bytes())?;
+                    self.token(run, start, end)?;
                 }
+                start = end;
             }
         }
-        if lengths.run != 0 {
-            self.run(form, first, lengths.run)?;
+        match lengths.run {
+            0 => Some(()),
+            lengths => self.run(form, first, lengths),
         }
-        Some(())
     }
 
     /// Every token, sequence and joined piece that ends with the token `last`.
@@ -370,26 +394,26 @@ impl Search {
         }
     }
 
-    /// The windows of one token, and the chains they make.
-    fn token(&mut self, token: &[u8]) -> Option<()> {
+    /// The windows of the token that lies there in the run, and the chains they make.
+    fn token(&mut self, run: &[u8], start: usize, end: usize) -> Option<()> {
         self.hits.clear();
         let lengths = self.rules.lengths();
-        let fit = match token.len() {
+        let fit = match end - start {
             n @ ..64 => (1 << n) - 1,
             _ => u64::MAX,
         };
         for length in bits((lengths.start | lengths.end | lengths.any) & fit) {
-            let last = token.len() - length;
+            let last = end - length;
             let bit = 1 << (length - 1);
             if lengths.any & bit != 0 {
-                self.windows(token, length, 0, last + 1)?;
+                self.windows(run, length, start, last + 1)?;
                 continue;
             }
             if lengths.start & bit != 0 {
-                self.windows(token, length, 0, 1)?;
+                self.windows(run, length, start, start + 1)?;
             }
-            if lengths.end & bit != 0 && (last > 0 || lengths.start & bit == 0) {
-                self.windows(token, length, last, last + 1)?;
+            if lengths.end & bit != 0 && (last > start || lengths.start & bit == 0) {
+                self.windows(run, length, last, last + 1)?;
             }
         }
         if self.hits.is_empty() {
@@ -397,37 +421,36 @@ impl Search {
         }
         let mut hits = mem::take(&mut self.hits);
         hits.sort_unstable();
-        let found = self.chains(&hits, token.len());
+        let found = self.chains(&hits, start, end);
         self.hits = hits;
         found
     }
 
     /// Looks up the windows of `length` bytes that begin at `from` and up to before `to`.
-    fn windows(&mut self, text: &[u8], length: usize, from: usize, to: usize) -> Option<()> {
-        self.spend(ASK + WINDOW * to.saturating_sub(from) as u64)?;
-        let all = text.get(from..to + length - 1).unwrap_or(&[]);
-        let Search { rules, hits, .. } = self;
+    fn windows(&mut self, run: &[u8], length: usize, from: usize, to: usize) -> Option<()> {
+        self.spend(WINDOWS + WINDOW * to.saturating_sub(from) as u64)?;
+        let Search {
+            rules, hits, sums, ..
+        } = self;
+        let before = sums.get(from..to).unwrap_or(&[]);
+        let after = sums.get(from + length..).unwrap_or(&[]);
         let mut looked = 0;
-        for (n, may) in rules.may_hold_windows(all, length).enumerate() {
-            if !may {
+        for (n, (before, after)) in before.iter().zip(after).enumerate() {
+            if !rules.may_hold_window(*before, *after, length) {
                 continue;
             }
             looked += 1;
-            if let Some(window) = all.get(n..n + length).and_then(|w| rules.window(w)) {
-                let start = from + n;
+            let (start, end) = (from + n, from + n + length);
+            if let Some(window) = run.get(start..end).and_then(|w| rules.window(w)) {
                 room(hits, 1);
-                hits.push(Hit {
-                    window,
-                    start,
-                    end: start + length,
-                });
+                hits.push(Hit { window, start, end });
             }
         }
         self.spend(LOOK_UP * looked)
     }
 
-    /// The chains in a token of so many bytes, given all its windows in order.
-    fn chains(&mut self, hits: &[Hit], token: usize) -> Option<()> {
+    /// The chains in the token that lies there, given all its windows in order.
+    fn chains(&mut self, hits: &[Hit], start: usize, end: usize) -> Option<()> {
         let rules = Arc::clone(&self.rules);
         self.spend(ASK * hits.len() as u64)?;
         for of_one in hits.chunk_by(|a, b| a.window == b.window) {
@@ -441,7 +464,7 @@ impl Search {
                     chain.steps(),
                     (chain.at_start(), chain.at_end()),
                     hits,
-                    token,
+                    (start, end),
                     &mut seen,
                 );
                 // Many rules may ask for one window that a name repeats without end
@@ -459,14 +482,12 @@ impl Search {
         let run = form.run().as_bytes();
         // Only what reaches into the string itself: the rest was looked at with the string before
         let own = form.joined(0, form.before()).map_or(0, str::len);
-        // The stretches of the run that the first form has not
         let mut news = mem::take(&mut self.news);
         news.clear();
         if first {
             room(&mut news, 1);
             news.push((own, run.len()));
         } else {
-            self.spend(form.len() as u64)?;
             // A tail read in another way changes what a word behind it makes with it
             let mut to = 0;
             for n in 0..form.len() {
@@ -518,17 +539,17 @@ fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Whether these windows lie one behind the other in a token of so many bytes. The leftmost place for each leaves the
+/// Whether these windows lie one behind the other in the token from `start` to `last`. The leftmost place for each leaves the
 /// most room for the next, and the last one of all must be at the end if it has to be. Adds to `seen` for each place it
 /// looked at.
 fn lies(
     steps: impl Iterator<Item = u32>,
     (at_start, at_end): (bool, bool),
     hits: &[Hit],
-    token: usize,
+    (start, last): (usize, usize),
     seen: &mut u64,
 ) -> bool {
-    let mut end = 0;
+    let mut end = start;
     let mut steps = steps.enumerate().peekable();
     while let Some((n, window)) = steps.next() {
         let of_one = &hits[hits.partition_point(|h| h.window < window)..];
@@ -537,8 +558,8 @@ fn lies(
         let found = of_one.find(|h| {
             *seen += 1;
             h.start >= end
-                && (n > 0 || !at_start || h.start == 0)
-                && (!is_last || !at_end || h.end == token)
+                && (n > 0 || !at_start || h.start == start)
+                && (!is_last || !at_end || h.end == last)
         });
         match found {
             Some(hit) => end = hit.end,

@@ -71,9 +71,8 @@ fn a_set_is_read_as_it_was_written() {
         "fissyr",
         "nuvvah",
     ] {
-        let window = r
-            .may_hold_windows(text.as_bytes(), text.len())
-            .all(|may| may);
+        let sum = r.sums(text.as_bytes()).last().unwrap();
+        let window = r.may_hold_window(0, sum, text.len());
         assert!(window || r.may_hold(text.as_bytes()), "{text}");
     }
     let l = r.lengths();
@@ -104,7 +103,7 @@ fn the_format_stays_what_it_is() {
     let file = draft().finish().unwrap();
     assert_eq!(&file[..10], b"SIFTRULE\x01\x00");
     let digest = word(&Sha256::digest(&file)[..8]);
-    assert_eq!(digest, 0x2ed2_9065_bb58_ffaf, "{} bytes", file.len());
+    assert_eq!(digest, 0x3c82_ace1_28f3_dec2, "{} bytes", file.len());
 }
 
 #[test]
@@ -125,28 +124,24 @@ fn a_mark_differs_with_the_key_and_with_every_byte() {
 }
 
 #[test]
-fn the_marks_of_windows_are_those_each_has_alone() {
-    let key = [3, 4];
+fn a_window_has_one_mark_wherever_it_stands() {
+    let sums = Sums::new([3, 4]);
+    let alone = |sums: &Sums, w: &[u8]| sums.mark(0, sums.of(w).last().unwrap(), w.len());
     let text: Vec<u8> = (0..90).map(|n: u8| n.wrapping_mul(n) | 1).collect();
-    for length in 1..=text.len() {
-        let all: Vec<u64> = window_marks(key, &text, length).collect();
-        assert_eq!(all.len(), text.len() + 1 - length);
-        for (at, mark) in all.iter().enumerate() {
+    let all: Vec<u64> = std::iter::once(0).chain(sums.of(&text)).collect();
+    assert_eq!(all.len(), text.len() + 1);
+    for length in 1..=MAX_WINDOW {
+        for at in 0..=text.len() - length {
             let window = &text[at..at + length];
-            assert!(
-                window_marks(key, window, length).eq([*mark]),
-                "{at} {length}"
-            );
-            assert!(!window_marks([12, 4], window, length).eq([*mark]));
-            assert!(!window_marks([3, 6], window, length).eq([*mark]));
+            let mark = sums.mark(all[at], all[at + length], length);
+            assert_eq!(mark, alone(&sums, window), "{at} {length}");
+            assert_ne!(mark, alone(&Sums::new([12, 4]), window));
+            assert_ne!(mark, alone(&Sums::new([3, 6]), window));
             let mut other = window.to_vec();
             other[at % length] ^= 0x10;
-            assert!(!window_marks(key, &other, length).eq([*mark]));
+            assert_ne!(mark, alone(&sums, &other));
         }
     }
-    assert_eq!(window_marks(key, &text, 0).count(), 0);
-    assert_eq!(window_marks(key, &text, 91).count(), 0);
-    assert_eq!(window_marks(key, &[], 1).count(), 0);
 }
 
 /// At most one in 64 texts that no rule names gets as far as a real hash.
@@ -162,14 +157,18 @@ fn the_bitmap_lets_few_through() {
         let through = through.count();
         assert!(through < 100_000 / 64 * 5 / 4, "{rules}: {through}");
         // Windows as well
-        let name: String = (0..20_000).map(|n| format!("{n}quok")).collect();
+        let mut row = 1_u64;
+        let name: Vec<u8> = (0..150_000)
+            .map(|_| {
+                row = row.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                b'a' + (row >> 40) as u8 % 26
+            })
+            .collect();
         for length in [3, 9, 40] {
-            let all = r.may_hold_windows(name.as_bytes(), length);
-            let (mut through, mut of) = (0, 0);
-            all.for_each(|may| {
-                through += usize::from(may);
-                of += 1;
-            });
+            let sums: Vec<u64> = r.sums(&name).collect();
+            let of = name.len() + 1 - length;
+            let may = |at: &usize| r.may_hold_window(sums[*at], sums[at + length], length);
+            let through = (0..of).filter(may).count();
             assert!(
                 through < of / 64 * 3 / 2,
                 "{rules} {length}: {through} of {of}"

@@ -1,0 +1,12 @@
+[package]
+name = "sift-net"
+description = "The ways out for Sift, and the simulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

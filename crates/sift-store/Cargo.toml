@@ -1,0 +1,12 @@
+[package]
+name = "sift-store"
+description = "Store, search index and do-not-fetch set of Sift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+//! System calls: socket options, file permissions and the sandbox (SPEC 3, 16.1).
+//!
+//! The only crate where `unsafe` is allowed. Keep it small: every block says why it is sound, and is reviewed
+//! line by line.
+
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]

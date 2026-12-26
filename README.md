@@ -3,7 +3,8 @@
 A fast, safe, self-hosted BitTorrent DHT indexer. One small Rust daemon that finds public torrents, reads their
 metadata and lets you search it on your own machine.
 
-**Status: specification only. Nothing is implemented yet.** Read [SPEC.md](SPEC.md).
+**Status: just started. Nothing works yet.** The design is in [SPEC.md](SPEC.md), and the work is in
+[the issues](https://github.com/JaminB/sift/issues/73).
 
 ## Safe
 

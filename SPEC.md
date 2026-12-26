@@ -1,6 +1,6 @@
 # Sift: project specification (draft 4, 2026-12-25)
 
-Status: a specification. Nothing is implemented. Licence: MIT, Copyright (c) 2026 Jamin Becker, the same as
+Status: a specification; the code has only been started. Licence: MIT, Copyright (c) 2026 Jamin Becker, the same as
 [Mote](https://github.com/JaminB/mote), whose bridge this project takes its working rules from.
 
 Evidence labels used throughout: **[SPEC]** read in a BEP or RFC. **[SELF]** a number a project's author

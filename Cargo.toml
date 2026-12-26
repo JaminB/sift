@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# cargo-fuzz needs a workspace of its own
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+repository = "https://github.com/JaminB/sift"
+# Nothing here goes to crates.io: the name is taken there (issue #62)
+publish = false
+
+# Holds for every target: build scripts, tests and further programs too. sift-sys alone does not take it.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

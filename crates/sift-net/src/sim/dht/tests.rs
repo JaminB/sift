@@ -45,17 +45,7 @@ fn only(node: NodeKind, peer: PeerKind) -> Config {
     }
 }
 
-/// A question as it goes out, for peers without `scrape`: a libtorrent node gives no peers with it.
-fn packet(q: &Query, tx: Tx) -> Vec<u8> {
-    let whole = q.encode(&OWN, tx);
-    let scrape = b"6:scrapei1e";
-    match whole.windows(scrape.len()).position(|w| w == scrape) {
-        Some(i) => [&whole[..i], &whole[i + scrape.len()..]].concat(),
-        None => whole,
-    }
-}
-
-/// The same question for the filters.
+/// The question for the filters of BEP 33, which Sift does not ask.
 fn scrape(hash: InfoHash) -> Vec<u8> {
     let id = b"d1:ad2:id20:\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09";
     let rest = b"6:scrapei1ee1:q9:get_peers2:roi1e1:t4:aaaa1:y1:qe";
@@ -68,7 +58,7 @@ async fn ask(sim: &Sim, questions: &[(Contact, Query)]) -> Vec<(usize, Response)
     let start = sim.now();
     for (n, (to, q)) in questions.iter().enumerate() {
         let tx = Tx((n as u32).to_be_bytes());
-        sim.send(*to, &packet(q, tx)).unwrap();
+        sim.send(*to, &q.encode(&OWN, tx)).unwrap();
     }
     let mut answers = Vec::new();
     while let Some(left) = (start + 2 * SEC).checked_sub(sim.now())
@@ -542,7 +532,7 @@ fn both_ways(dht: &Dht) -> Vec<(u32, InfoHash, Vec<u8>, Vec<u8>)> {
             let hash = InfoHash(m.hashes[*place as usize].0);
             let at = m.node_addr(n);
             let with = raw(&sim, at, &scrape(hash)).await.remove(0).1;
-            let q = packet(&Query::GetPeers { info_hash: hash }, Tx([1; 4]));
+            let q = Query::GetPeers { info_hash: hash }.encode(&OWN, Tx([1; 4]));
             let without = raw(&sim, at, &q).await.remove(0).1;
             all.push((n, hash, with, without));
         }
@@ -629,7 +619,7 @@ fn a_node_without_bep_51_answers_everything_else() {
         for n in 0..60 {
             let at = dht.map.node_addr(n);
             let sample = Query::SampleInfohashes { target: OWN };
-            let answers = raw(&sim, at, &packet(&sample, Tx([0; 4]))).await;
+            let answers = raw(&sim, at, &sample.encode(&OWN, Tx([0; 4]))).await;
             let way = match answers
                 .first()
                 .map(|a| krpc::parse(&a.1, &filter()).message)
@@ -759,7 +749,7 @@ fn one_sweep_meets_every_way_to_be_wrong() {
 #[test]
 fn a_giant_that_does_not_fit_names_decoys() {
     let mut dht = Dht::new(only(NodeKind::Giant, PeerKind::Plain));
-    let q = packet(&Query::FindNode { target: OWN }, Tx([0; 4]));
+    let q = Query::FindNode { target: OWN }.encode(&OWN, Tx([0; 4]));
     let mut big = 0;
     for n in 0..100 {
         let at = dht.map.node_addr(n);
@@ -1072,7 +1062,7 @@ fn a_very_small_world_and_endless_times_work() {
         ..dht.map.c.clone()
     });
     let at = dht.map.node_addr(0);
-    let q = packet(&Query::SampleInfohashes { target: OWN }, Tx([0; 4]));
+    let q = Query::SampleInfohashes { target: OWN }.encode(&OWN, Tx([0; 4]));
     for (second, answers) in [(1, 1), (2, 0), (u32::MAX, 0)] {
         let got = dht.datagram(at, &q, second * SEC);
         assert_eq!(got.len(), answers, "{second}");
@@ -1083,7 +1073,7 @@ fn a_very_small_world_and_endless_times_work() {
 fn a_question_while_it_is_silent_makes_the_silence_longer() {
     let mut dht = Dht::new(only(NodeKind::Strict, PeerKind::Plain));
     let at = dht.map.node_addr(0);
-    let q = packet(&Query::FindNode { target: OWN }, Tx([0; 4]));
+    let q = Query::FindNode { target: OWN }.encode(&OWN, Tx([0; 4]));
     let mut asks = |second: u32| dht.datagram(at, &q, second * SEC).len();
     // Silent until 601 s, by the question at 500 until 1,100, by the one at 1,000 until 1,600
     let times = [0, 1, 500, 1000, 1599, 2198, 2799];
@@ -1193,7 +1183,7 @@ fn meet(kind: NodeKind) -> (Dht, Vec<Response>, usize) {
                 },
             };
             let tx = Tx([n; 4]);
-            for (from, data) in raw(&sim, at, &packet(&q, tx)).await {
+            for (from, data) in raw(&sim, at, &q.encode(&OWN, tx)).await {
                 packets += 1;
                 if let Ok(Message::Response(t, r)) = krpc::parse(&data, &filter()).message
                     && (t, from) == (tx, at)

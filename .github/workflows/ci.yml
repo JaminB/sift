@@ -54,28 +54,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # TEMPORARY, issue 98
-      - if: matrix.os == 'macos-latest'
-        run: |
-          build() {
-            cargo test --locked -p sift-keeper --lib --no-run 2>&1 | tee out.txt
-            cp "$(sed -n 's/.*(\(target.*\)).*/\1/p' out.txt)" "$1"
-          }
-          build with
-          cp crates/sift-keeper/src/files.rs good
-          sed -i '' '/^impl Drop for Data/,/^}/d' crates/sift-keeper/src/files.rs
-          build without
-          mv good crates/sift-keeper/src/files.rs
-          sw_vers
-          for which in without with; do
-            echo "== $which the fix"
-            ./$which --ignored --nocapture temporary_count | grep busy
-            for lane in 1 2 3 4 5 6; do
-              (for n in $(seq 100); do
-                ./$which what_the_crawler_says >log-$lane 2>&1 && echo passed || { echo failed; grep -h "already running" log-$lane; }
-              done) &
-            done | sort | uniq -c
-          done
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 

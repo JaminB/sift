@@ -166,7 +166,8 @@ fn a_new_file_can_be_renamed_and_opened_while_it_is_open() {
     assert_eq!(fs::read(&to).unwrap(), b"plum");
 }
 
-/// Windows gives such a file nothing from its folder either way, unless a program asks it to; the mark says no to that too.
+/// What counts is the mark on the file. NTFS sets it for any list given at creation, so this does not notice when the `P` in
+/// the rule is left out.
 #[cfg(windows)]
 #[test]
 fn a_new_file_is_marked_to_inherit_nothing() {

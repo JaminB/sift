@@ -79,7 +79,7 @@ impl Held {
     #[cfg(unix)]
     fn new(path: &Path) -> Held {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
         Held { path: path.into() }
     }
 }

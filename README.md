@@ -1,19 +1,32 @@
 # Sift
 
-A small self-hosted Rust daemon that indexes public BitTorrent metadata from the DHT and answers searches on your
-own machine.
+A fast, safe, self-hosted BitTorrent DHT indexer. One small Rust daemon that finds public torrents, reads their
+metadata and lets you search it on your own machine.
 
 **Status: specification only. Nothing is implemented yet.** Read [SPEC.md](SPEC.md).
 
-What it is designed to do, in order of priority:
+## Safe
 
-1. **Filter.** Child sexual abuse material is refused before anything is stored, indexed or logged, with no
-   switch to turn that off. Adult content is always dropped. Filtering by name misses things; the spec says how much.
-2. **Reveal little.** It never announces, never answers other nodes, and sends nothing until you choose which
-   connection it uses. It is not invisible: every node and peer it contacts sees an address.
-3. **Be fast**, within fixed limits.
+* **Metadata only.** It reads names, file lists and sizes. It never downloads or uploads a torrent's content.
+* **Quiet.** It never announces itself, never answers other nodes and has no telemetry.
+* **Your connection, your choice.** It sends nothing until you pick a VPN interface, a proxy or a direct
+  connection, and it stops if that connection drops. It is not invisible: the nodes and peers it contacts see
+  that connection's address.
+* **Malware warnings.** It flags suspicious file lists and known-bad file hashes. A warning sign is not a virus
+  scan, so it never calls a torrent safe.
+* **Local.** The index and the search API stay on your machine.
 
-It reads metadata only (names, file lists, sizes). It never downloads or uploads the content of a torrent.
+## Fast
+
+* **Fewer wasted connections.** Most crawlers lose their time on peers that never answer. Sift ranks peers before
+  connecting to them.
+* **Fewer packets.** It asks the node that reported a torrent for its peers before searching the wider network.
+* **Embedded storage and search**, with no database server to run.
+
+The targets are at least 5 torrents a second in 256 MB of memory, and searches under 20 ms across 10 million
+torrents. These are goals to be measured, not results.
+
+## Related
 
 Sift is a separate project that takes its working rules from the bridge of
 [Mote](https://github.com/JaminB/mote), a web page that streams magnet links.

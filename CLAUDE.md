@@ -91,4 +91,7 @@ What was run, where, and what never was. Do not paper over them.
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
+* The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
+  come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
+  never compared with the programs. A yield measured there says how two crawlers compare, not what a real one gets.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

@@ -6,6 +6,7 @@
 //! The seed does not reach everything. `tokio::select!` starts at a random branch unless it says `biased;` (a scan looks),
 //! and the order of a `HashMap` differs in every run: what Sift sends must never follow from it.
 
+pub mod dht;
 mod pipe;
 mod rng;
 

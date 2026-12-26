@@ -458,12 +458,12 @@ fn a_used_up_budget_refuses_and_every_step_is_counted() {
     let one = e.search.work;
     assert!(one > STRING);
     e.search.work = BUDGET - one;
-    e.read(Place::Other, alike("vel"));
+    e.read(Place::Name, alike("vel"));
     assert!(e.passes());
     assert_eq!(e.search.work, 0);
     for before in [BUDGET - one + 1, u64::MAX] {
         e.search.work = before;
-        e.read(Place::Other, alike("vel"));
+        e.read(Place::Name, alike("vel"));
         assert!(!e.passes());
     }
     // Ways that are alike cost little more than one, and others each their own
@@ -504,15 +504,26 @@ fn one_rule_set_serves_many_threads() {
 
 #[test]
 fn a_refused_torrent_leaves_nothing_behind() {
-    let mut e = engine(|d| d.whole("quokkel", Then::Refuse, false));
-    let tails = |e: &Engine| {
+    let mut e = engine(|d| {
+        d.whole("quokkel", Then::Refuse, false)?;
+        d.run("zorb", Then::Class(1))?;
+        d.whole("mimble", Then::Class(2), false)?;
+        d.pair(1, 2)
+    });
+    let left = |e: &Engine| {
         let tails = e.path.iter().flat_map(|l| &l.tails);
-        tails.filter(|t| **t != Tail::NONE).count()
+        tails.filter(|t| **t != Tail::NONE).count() + e.search.hits.len() + e.search.news.len()
     };
-    assert!(passes(&mut e, "zorb", &["blick/quen"]));
-    assert!(tails(&e) > 0);
-    assert!(!passes(&mut e, "a", &["b", "c/d", "e/quokkel"]));
-    assert_eq!(tails(&e), 0);
+    assert!(passes(&mut e, "a", &["b", "c/d", "e/z0rb"]));
+    assert!(left(&e) > 4 && !e.search.hits.is_empty() && !e.search.news.is_empty());
+    for refused in ["quokkel", "z0rb quokkel"] {
+        assert!(!passes(
+            &mut e,
+            "a",
+            &["b", "c/d", "e/z0rb", &format!("f/{refused}")]
+        ));
+        assert_eq!(left(&e), 0);
+    }
     assert_eq!(format!("{e:?}"), "Engine");
 }
 

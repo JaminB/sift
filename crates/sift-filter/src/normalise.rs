@@ -1126,7 +1126,7 @@ fn hex(b: u8) -> Option<u8> {
 
 /// Makes room for `more` in a buffer. Whatever puts something into one asks here before, since a buffer that grows by
 /// itself moves, and what was in the old one stays in memory that nobody can reach.
-fn room<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) {
+pub(crate) fn room<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) {
     if buffer.capacity() - buffer.len() < more {
         grow(buffer, more);
     }
@@ -1154,7 +1154,7 @@ fn grow<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) -> Vec<
 }
 
 /// Empties a buffer, zeroes all of it and keeps its room.
-fn wipe<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>) {
+pub(crate) fn wipe<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>) {
     *buffer = zeroed(mem::take(buffer));
     // Once it is empty no test can see this
     debug_assert!(buffer.len() == buffer.capacity() && buffer.iter().all(|x| *x == T::default()));

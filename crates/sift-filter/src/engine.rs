@@ -20,7 +20,7 @@
 //! when it was given.
 
 use crate::{
-    normalise::{Form, Normaliser, Tail},
+    normalise::{Form, Normaliser, Tail, room, wipe},
     rules::{RuleSet, Then},
 };
 use std::{fmt, mem, sync::Arc};
@@ -146,6 +146,9 @@ impl Engine {
         self.names.wipe();
         let tails = self.path.iter_mut().flat_map(|l| &mut l.tails);
         tails.for_each(Tail::wipe);
+        // These would say which rules it was, and where
+        wipe(&mut self.search.hits);
+        wipe(&mut self.search.news);
     }
 
     fn look(&mut self, place: Place, ways: [&[u8]; WAYS]) -> Option<()> {
@@ -205,7 +208,8 @@ impl Engine {
                     Some((_, _, tail)) => *tail,
                     None => {
                         self.behind(depth, before, ways[way])?;
-                        let tail = level.add(&self.names, self.search.rules.reach());
+                        let (tail, work) = level.add(&self.names, self.search.rules.reach());
+                        self.search.spend(work)?;
                         done[reads] = (before, same[way], tail);
                         reads += 1;
                         tail
@@ -235,7 +239,7 @@ impl Engine {
 
     fn search(names: &mut Normaliser, search: &mut Search, tail: &Tail, text: &[u8]) -> Option<()> {
         let names = names.read_behind(tail, text);
-        search.spend(names.work as u64)?;
+        search.spend(names.work)?;
         for (n, form) in names.forms.iter().enumerate() {
             search.form(form, n == 0)?;
         }
@@ -256,20 +260,19 @@ impl fmt::Debug for Engine {
 }
 
 impl Level {
-    /// Keeps the tail of what was read last and gives its number.
-    fn add(&mut self, names: &Normaliser, letters: usize) -> usize {
+    /// Keeps the tail of what was read last. Gives its number, and the steps it took.
+    fn add(&mut self, names: &Normaliser, letters: usize) -> (usize, u64) {
         if self.tails.len() == self.count {
             self.tails.push(Tail::NONE);
         }
         let (before, rest) = self.tails.split_at_mut(self.count);
-        names.tail(letters, &mut rest[0]);
-        before
-            .iter()
-            .position(|t| *t == rest[0])
-            .unwrap_or_else(|| {
-                self.count += 1;
-                self.count - 1
-            })
+        let work = names.tail(letters, &mut rest[0]);
+        let known = before.iter().position(|t| *t == rest[0]);
+        let tail = known.unwrap_or_else(|| {
+            self.count += 1;
+            self.count - 1
+        });
+        (tail, work)
     }
 }
 
@@ -284,7 +287,7 @@ struct Search {
 }
 
 /// A window that was found in the token or run at hand.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Hit {
     window: u32,
     start: usize,
@@ -412,6 +415,7 @@ impl Search {
             looked += 1;
             if let Some(window) = all.get(n..n + length).and_then(|w| rules.window(w)) {
                 let start = from + n;
+                room(hits, 1);
                 hits.push(Hit {
                     window,
                     start,
@@ -453,21 +457,28 @@ impl Search {
     /// The windows of the run that reach into the string itself.
     fn run(&mut self, form: &Form, first: bool, lengths: u64) -> Option<()> {
         let run = form.run().as_bytes();
-        // The stretches of the run that were not looked at with another form
+        // Only what reaches into the string itself: the rest was looked at with the string before
+        let own = form.joined(0, form.before()).map_or(0, str::len);
+        // The stretches of the run that the first form has not
         let mut news = mem::take(&mut self.news);
         news.clear();
-        let mut to = form.joined(0, form.before()).map_or(0, str::len);
         if first {
-            news.push((to, run.len()));
+            room(&mut news, 1);
+            news.push((own, run.len()));
         } else {
             self.spend(form.len() as u64)?;
-            for n in form.before()..form.len() {
+            // A tail read in another way changes what a word behind it makes with it
+            let mut to = 0;
+            for n in 0..form.len() {
                 let from = to;
                 to += form.sequence(n, 1)?.len();
                 match news.last_mut() {
                     _ if form.is_plain(n) => {}
                     Some((_, end)) if *end == from => *end = to,
-                    _ => news.push((from, to)),
+                    _ => {
+                        room(&mut news, 1);
+                        news.push((from, to));
+                    }
                 }
             }
         }
@@ -477,7 +488,7 @@ impl Search {
                 break;
             };
             // Up to where the windows of this length were looked at
-            let mut done = 0;
+            let mut done = (own + 1).saturating_sub(length);
             for (from, to) in &news {
                 let from = done.max((from + 1).saturating_sub(length));
                 done = from.max(end.min(*to));

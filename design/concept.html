@@ -1,91 +1,94 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <title>Sift visual study</title>
-<meta name="claude:search" content="An interactive visual study for Sift, a BitTorrent DHT indexer. Thousands of simulated grains rearrange into six pictures of the network: a sieve, the keyspace, distance rings, the IPv4 address map, a load dune, a daily tide and layers of finds. Black grains on a sand yellow ground, with a search results mock-up below.">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..700&display=swap">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d0f10">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230d0f10'/%3E%3Cg fill='%237d888e'%3E%3Ccircle cx='9' cy='9' r='2'/%3E%3Ccircle cx='16' cy='9' r='2'/%3E%3Ccircle cx='23' cy='9' r='2'/%3E%3Ccircle cx='9' cy='16' r='2'/%3E%3Ccircle cx='23' cy='16' r='2'/%3E%3C/g%3E%3Ccircle cx='16' cy='22' r='4' fill='%23ff8c32'/%3E%3C/svg%3E">
 <style>
-:root{color-scheme:light dark;--sand:light-dark(#f6c934,#26132c);--ink:light-dark(#1c1420,#f3e6c8);--blue:light-dark(#1f3fd6,#6d8cf5);--red:light-dark(#b8124a,#e8557f);--page:light-dark(#ffffff,#170b1b);--soft:light-dark(#5a4d60,#b9a9b4);--rule:light-dark(#1c142026,#f3e6c833)}
-:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
-*{box-sizing:border-box;min-width:0}
-body{margin:0;background:var(--page);color:var(--ink);font:16px/1.5 Archivo,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
-h1,h2,h3{font-stretch:125%;font-weight:650;line-height:1.08;margin:0;text-wrap:balance}
-p{margin:0;max-width:62ch}
-button,input{font:inherit;color:inherit}
-:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
-.stage{background:var(--sand);display:grid;grid-template-columns:minmax(300px,31%) 1fr;min-height:min(100svh,860px)}
-.side{padding:28px 8px 28px max(3vw,20px);display:flex;flex-direction:column;gap:20px}
-.mark{display:flex;align-items:center;gap:12px;font-stretch:125%;font-weight:650;font-size:20px}
-.mark svg{width:30px;height:36px;fill:currentColor}
-nav{display:flex;flex-direction:column;align-items:flex-start}
-nav button{background:none;border:0;padding:8px 0;min-height:44px;font-size:19px;cursor:pointer;display:flex;align-items:center;gap:10px;text-align:left}
-nav button::before{content:"";width:9px;height:9px;border-radius:50%;border:1.5px solid currentColor;flex:none}
-nav button[aria-selected=true]{font-weight:700}
-nav button[aria-selected=true]::before{background:currentColor}
-.say{margin-top:auto;display:grid;gap:12px}
-.say h1{font-size:clamp(26px,2.7vw,38px)}
-.say p{font-size:15.5px}
-.src{font-size:14px;border-top:1px solid var(--rule);padding-top:10px}
-.plate{position:relative;min-height:420px;touch-action:pan-y}
-.plate canvas{position:absolute;inset:0;width:100%;height:100%}
-#tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--sand);padding:6px 10px;font-size:14px;max-width:240px;display:none}
-.sim{position:absolute;left:16px;bottom:22px;font-size:14px}
-.find input{width:100%;min-height:46px;font-size:17px;padding:0 14px;background:var(--page);border:1.5px solid var(--ink);border-radius:0}
-.find input::placeholder{color:var(--soft);opacity:1}
-.ctl{position:absolute;right:16px;bottom:14px;display:flex;gap:8px}
-.ctl button{background:var(--sand);border:1.5px solid currentColor;min-height:44px;padding:0 16px;cursor:pointer}
-.ctl button:hover{background:var(--ink);color:var(--sand)}
-.band{padding-block:clamp(36px,5vw,72px);padding-inline:max(3vw,20px)}
-.in{max-width:1240px;margin:auto;display:grid;gap:28px}
-h2{font-size:clamp(26px,3vw,38px)}
-.hit{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1.4fr) 130px;gap:8px 28px;align-items:center;border-top:1px solid var(--rule);padding:14px 0}
-.hit h3{font-size:18px;font-stretch:100%}
-.hit small{font-size:14px;color:var(--soft)}.hit small.warn{color:var(--red)}
-.hit svg{width:100%;height:56px;display:block;fill:var(--ink)}
-.hit .n{text-align:right;font-variant-numeric:tabular-nums}
-.warn{color:var(--red);font-weight:650}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:clamp(20px,4vw,56px)}
-.tile{height:220px;position:relative;overflow:hidden}
-dl{margin:0}dl div{display:grid;grid-template-columns:110px 1fr;gap:12px;border-top:1px solid var(--rule);padding:9px 0}dt{color:var(--soft)}dd{margin:0}
-.more{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:28px}
-.more h3{font-size:19px;margin-bottom:6px}
-.yel{background:var(--sand)}
-@media(max-width:760px){.stage{grid-template-columns:1fr;min-height:0}.side{display:contents}.mark{padding:18px 20px 0;order:0}.find{order:0;padding:12px 20px 0}nav{order:1;flex-direction:row;overflow-x:auto;gap:20px;padding:0 20px}nav button{flex:none;font-size:17px}.plate{order:2;height:min(108vw,62svh);min-height:340px}.say{order:3;padding:16px 20px 28px;margin:0}.two{grid-template-columns:1fr}.hit{grid-template-columns:1fr auto}.hit svg{grid-row:2;grid-column:1/-1}}
+/* Mote's tokens (style.css in JaminB/mote), with orange in place of teal */
+:root{--bg:#0d0f10;--surface:#15181a;--raised:#1c2023;--line:#2a3034;--ctl:#6b767c;--text:#eceff0;--dim:#a7b0b5;--faint:#7d888e;
+--accent:#ff8c32;--accent-hi:#ffab66;--accent-lo:#e8731a;--ink:#241000;--wash:#33200f;
+--font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Roboto,"Noto Sans",sans-serif;
+--font-display:"Segoe UI Variable Display","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Roboto,"Noto Sans",sans-serif;
+--t-small:13px;--t-body:15px;--t-lead:17px;--t-title:22px;--t-pivot:clamp(22px,3.2vw,30px);--t-display:clamp(36px,6vw,56px);
+--gutter:48px;--maxw:1440px;--dur:240ms;--ease-out:cubic-bezier(.1,.9,.2,1);color-scheme:dark;accent-color:var(--accent);caret-color:var(--accent)}
+*{box-sizing:border-box}[hidden]{display:none!important}
+html{background:var(--bg);scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+body{margin:0;color:var(--text);background:var(--bg);font:400 var(--t-body)/1.5 var(--font);min-height:100vh;-webkit-font-smoothing:antialiased}
+::selection{background:var(--wash)}a{color:inherit;text-decoration:none}p{margin:0}
+:focus-visible{outline:2px solid var(--accent-hi);outline-offset:2px}
+.top{position:sticky;top:0;z-index:20;background:var(--bg);border-bottom:1px solid var(--line);padding:16px var(--gutter) 0}
+.bar1,.pivots,.subpivots{max-width:var(--maxw);margin:0 auto}
+.bar1{display:flex;align-items:center;gap:16px;font-size:var(--t-small);min-height:30px}
+.brand{font-weight:600;color:var(--dim);letter-spacing:.02em}.brand:hover{color:var(--text)}.spacer{flex:1}
+.qbox input{width:240px;height:30px;padding:0 12px;border:1px solid var(--line);border-radius:2px;background:var(--surface);color:var(--text);font:inherit}
+.qbox input:focus{border-color:var(--ctl)}.qbox input::placeholder{color:var(--faint);opacity:1}
+.mode{color:var(--dim);display:inline-flex;align-items:center;gap:8px;white-space:nowrap}.mode::before{content:"";width:6px;height:6px;background:var(--accent)}
+.textbtn{color:var(--dim)}.textbtn:hover{color:var(--text)}
+.pivots,.subpivots{display:flex;overflow-x:auto;scrollbar-width:none}
+.pivots{gap:32px;padding:12px 0}.subpivots{gap:24px;padding:0 0 12px}
+.pivots a,.subpivots a{position:relative;flex:none;color:var(--faint);transition:color var(--dur) var(--ease-out)}
+.pivots a{font:300 var(--t-pivot)/1.2 var(--font-display);letter-spacing:-.01em;padding-bottom:8px}.subpivots a{font-size:var(--t-lead);line-height:1.3;padding-bottom:4px}
+.pivots a:hover,.subpivots a:hover{color:var(--dim)}.top [aria-current]{color:var(--text)!important}
+.pivots a::after,.subpivots a::after{content:"";position:absolute;inset:auto 0 0;height:2px;background:var(--accent);transform:scaleX(0);transform-origin:left;transition:transform var(--dur) var(--ease-out)}
+.top [aria-current]::after{transform:scaleX(1)}
+main{max-width:calc(var(--maxw) + 2*var(--gutter));margin:0 auto;padding:32px var(--gutter) 72px}
+.display{font:300 var(--t-display)/1.05 var(--font-display);letter-spacing:-.01em;margin:0 0 8px;text-wrap:balance;overflow-wrap:anywhere}
+.lead{color:var(--dim);font-size:var(--t-lead)}.small{color:var(--dim);font-size:var(--t-small);line-height:1.4}
+h2{font:300 var(--t-title)/1.3 var(--font-display);margin:0 0 8px;text-transform:lowercase}
+#v-network{display:grid;grid-template-columns:minmax(260px,340px) minmax(0,1fr);gap:48px;min-height:min(660px,calc(100svh - 230px))}
+.say{display:flex;flex-direction:column;gap:16px}.say .display{font-size:clamp(32px,3.6vw,46px)}.say p{color:var(--dim)}
+.say .small{border-top:1px solid var(--line);padding-top:12px}
+.acts{display:flex;gap:8px;margin-top:auto;align-items:center}
+.plate{position:relative;min-height:420px;touch-action:pan-y}.plate canvas{position:absolute;inset:0;width:100%;height:100%}
+#tip{position:absolute;pointer-events:none;background:var(--raised);border:1px solid var(--line);padding:8px 12px;font-size:var(--t-small);max-width:240px;display:none}
+.btn{height:36px;padding:0 16px;border:1px solid var(--accent);border-radius:2px;background:var(--accent);color:var(--ink);font:600 var(--t-body) var(--font);cursor:pointer}
+.btn:hover{background:var(--accent-hi);border-color:var(--accent-hi)}.btn.sec{background:none;border-color:var(--ctl);color:var(--text);font-weight:400}.btn.sec:hover{border-color:var(--text)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,320px) 96px;gap:4px 24px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line);position:relative;transition:background-color 120ms}
+.row:hover{background:var(--surface);box-shadow:-8px 0 0 var(--surface),8px 0 0 var(--surface)}
+.rt{display:block;font-weight:600;line-height:1.35;overflow-wrap:anywhere}.rt::after{content:"";position:absolute;inset:0}
+.rs{display:block;color:var(--dim);font-size:var(--t-small);line-height:1.4}.why{color:var(--text)}.sus .rt{color:var(--dim)}
+.num{text-align:right;font-variant-numeric:tabular-nums}.num i{font-style:normal;color:var(--faint);font-size:var(--t-small)}
+.art{display:block;width:100%;fill:var(--ctl)}.art .hot{fill:var(--accent)}.art .bad{fill:none;stroke:var(--text);stroke-width:1.5}
+.foot{display:flex;gap:16px;align-items:center;padding:16px 0;color:var(--dim);font-size:var(--t-small);flex-wrap:wrap}
+.link{background:none;border:0;padding:0;color:var(--text);font:inherit;text-decoration:underline;text-underline-offset:3px;cursor:pointer}.link:disabled{color:var(--faint);text-decoration:none}
+.empty{color:var(--dim);padding:24px 0}.back{color:var(--dim);display:inline-block;margin-bottom:16px}.back::before{content:"\2190\00a0"}.back:hover{color:var(--text)}
+#item{max-width:900px}#item>p{margin-top:8px}.bigart{margin:32px 0 24px}
+.facts{margin:32px 0 0}.facts div{display:grid;grid-template-columns:120px 1fr;gap:16px;padding:12px 0;border-top:1px solid var(--line)}dt{color:var(--faint)}dd{margin:0}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:32px 48px;margin-bottom:48px}.figs b{display:block;font:300 var(--t-display)/1.1 var(--font-display);letter-spacing:-.01em;font-variant-numeric:tabular-nums}.figs span{color:var(--dim)}.figs .on b{color:var(--accent)}
+.sim{color:var(--faint);font-size:var(--t-small);max-width:var(--maxw);margin:0 auto;padding:0 var(--gutter) 32px}
+@keyframes enter{from{opacity:0;transform:translateX(16px)}}.enter{animation:enter var(--dur) var(--ease-out)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(max-width:900px){:root{--gutter:24px}#v-network{grid-template-columns:1fr;gap:24px}.plate{order:-1;height:min(100vw,56svh);min-height:330px}}
+@media(max-width:640px){:root{--gutter:16px}.pivots{gap:24px}main{padding-top:16px}.bar1{gap:12px}.bar1 .spacer{display:none}.qbox{flex:1}.qbox input{width:100%;height:44px;font-size:16px}.mode span,.bar1 .textbtn{display:none}.pivots a,.subpivots a{padding-top:6px}.btn{height:44px}.row{grid-template-columns:minmax(0,1fr) auto}.row .art{grid-row:2;grid-column:1/-1}.facts div{grid-template-columns:90px 1fr}}
 </style></head><body>
+<header class="top">
+ <div class="bar1"><a class="brand" href="#/network">sift</a><div class="spacer"></div>
+  <form class="qbox" id="find" role="search"><input id="q" type="search" placeholder="search  /" aria-label="Search the sample index" autocomplete="off" spellcheck="false"></form>
+  <span class="mode" title="All traffic goes through the tunnel"><span>tunnel on</span></span><a class="textbtn" href="#/status">settings</a><a class="textbtn" href="#/status">help</a></div>
+ <nav class="pivots" id="nav" aria-label="Sections"></nav>
+ <nav class="subpivots" id="sub" aria-label="Plates"></nav><nav class="subpivots" id="sub2" aria-label="Kinds" hidden></nav>
+</header>
 <main>
-<section class="stage" aria-label="Network plates">
- <div class="side">
-  <div class="mark"><svg viewBox="0 0 30 36" aria-hidden="true" id="logo"></svg>Sift</div>
-  <form class="find" id="find" role="search"><input id="q" type="search" autocomplete="off" placeholder="Search your index" aria-label="Search the sample index"></form>
-  <nav role="tablist" aria-label="Plates" id="nav"></nav>
-  <div class="say" aria-live="polite"><h1 id="h">Most of what Sift hears falls away</h1><p id="p"></p><p class="src" id="s"></p></div>
- </div>
- <div class="plate" id="plate"><canvas id="gl" aria-hidden="true"></canvas><canvas id="ov" role="img" aria-label="Simulated picture of the network"></canvas><div id="tip"></div><span class="sim">Simulated data</span>
-  <div class="ctl"><button id="again" hidden>New target</button><button id="pause">Pause</button></div></div>
+<section id="v-network">
+ <div class="say" id="say"><h1 class="display" id="h"></h1><p id="p"></p><p class="small" id="s"></p>
+  <div class="acts"><button class="btn sec" id="pause" type="button">pause</button><button class="btn sec" id="again" type="button" hidden>new target</button></div></div>
+ <div class="plate" id="plate"><canvas id="gl" aria-hidden="true"></canvas><canvas id="ov" role="img" aria-label="Simulated picture of the network"></canvas><div id="tip"></div></div>
 </section>
-<section class="band"><div class="in">
- <div><h2>Every torrent gets a portrait</h2><p style="margin-top:12px">Each file is a grain, sized by its bytes, in file order. A film is one boulder with some gravel. An album is a row of equals. You can tell them apart before reading a word.</p></div>
- <div id="hits"></div><p id="none" hidden>Nothing in the sample index matches that.</p>
- <p style="font-size:14px;color:var(--soft)">Sample results. File sizes and counts are invented for this study.</p>
-</div></section>
-<section class="band yel"><div class="in">
- <h2>Next to Mote, not a copy of it</h2>
- <div class="two">
-  <div><div class="tile" style="background:#0d0f10"><svg viewBox="0 0 400 220" width="100%" height="100%" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><circle cx="200" cy="110" r="44" fill="#2dd4bf"/></svg></div>
-   <dl><div><dt>Mote</dt><dd>One speck in the dark</dd></div><div><dt>Job</dt><dd>Play one thing</dd></div><div><dt>Colour</dt><dd>Near-black with teal</dd></div><div><dt>Type</dt><dd>System font, light lowercase words</dd></div><div><dt>Motion</dt><dd>Panels slide and settle</dd></div></dl></div>
-  <div><div class="tile" style="background:#1c1420"><svg viewBox="0 0 400 220" width="100%" height="100%" preserveAspectRatio="xMidYMid slice" id="big" fill="#f6c934" aria-hidden="true"></svg></div>
-   <dl><div><dt>Sift</dt><dd>A mesh of grains, one falling through</dd></div><div><dt>Job</dt><dd>See everything, find one thing</dd></div><div><dt>Colour</dt><dd>Sand with black grains; plum at night</dd></div><div><dt>Type</dt><dd>Archivo, wide for findings</dd></div><div><dt>Motion</dt><dd>Grains fall, sort and pile up</dd></div></dl></div>
- </div></div></section>
-<section class="band"><div class="in"><h2>More plates the same data can draw</h2><div class="more" id="more"></div>
-<p style="font-size:14px;color:var(--soft)">Everything on this page is simulated, and the headings are what a plate might say. Real ones will be written by real data, which may disagree. Sift has not been built and has never contacted the network. The 15 to 27 million range is from Wang and Kangasharju, 2013.</p></div></section>
+<section id="v-finds" hidden><div id="list"></div><div class="foot"><span id="count"></span><span>1 match with known malware is hidden</span><button class="link" id="shown" type="button">show</button></div></section>
+<section id="v-item" hidden><div id="item"></div></section>
+<section id="v-watching" hidden><h1 class="display">Tell me when it turns up</h1><p class="lead">Saved searches run here, on this computer, as new torrents arrive.</p><div style="margin-top:32px">
+ <div class="row"><div><a class="rt" href="#/finds/video">harbour lights second season</a><span class="rs">2 new since yesterday</span></div><span></span><span class="num" style="color:var(--accent)">2 new</span></div>
+ <div class="row"><div><a class="rt" href="#/finds/audio">short stories read by volunteers</a><span class="rs">nothing new for 6 days</span></div><span></span><span class="num"></span></div></div></section>
+<section id="v-status" hidden><div class="figs"><div class="on"><b>on</b><span>tunnel; nothing leaves any other way</span></div><div><b>1.84 M</b><span>torrents you can search</span></div><div><b>9.2</b><span>new ones a second, this hour</span></div><div><b>6.1 GB</b><span>on disk, of the 20 GB you allowed</span></div></div>
+ <h2>what falls away</h2><dl class="facts" style="margin:0"><div><dt>not kept</dt><dd>38,204 today, all reasons together</dd></div><div><dt>filter rules</dt><dd>version 41, updated this morning</dd></div><div><dt>questions</dt><dd>180 a second, under the limit you set</dd></div></dl></section>
 </main>
+<p class="sim">A design study. Every number, name and grain here is simulated; the headings are what a plate might say. Sift has not been built.</p>
 <script>
 {
 const $=i=>document.getElementById(i),N=36000,TAU=Math.PI*2
 let seed=7;const R=()=>{seed=seed+0x6D2B79F5|0;let t=Math.imul(seed^seed>>>15,1|seed);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}
 const G=()=>Math.sqrt(-2*Math.log(R()+1e-9))*Math.cos(TAU*R())
-const dots=(cx,cy,g,r)=>{let o='';for(let y=0;y<3;y++)for(let x=0;x<3;x++){const f=x==1&&y==2;o+=`<circle cx="${cx+(x-1)*g}" cy="${cy+(y-1)*g+(f?g*.75:0)}" r="${r}"/>`}return o}
-$('logo').innerHTML=dots(15,14,10,3.4);$('big').innerHTML=dots(200,88,44,15)
 // nodes: 16+16 bits of id as a Morton square, an address block, a load
 const kx=new Uint16Array(N),ky=new Uint16Array(N),ip=new Uint16Array(N),load=new Float32Array(N),syb=new Uint8Array(N),a=new Float32Array(N),b=new Float32Array(N),c=new Float32Array(N)
 const w8=[...Array(256)].map((_,i)=>i==0||i==10||i==127||i>=224?0:(R()<.35?.12:1)*Math.exp(G()*.9)),cum=[];w8.reduce((s,v,i)=>cum[i]=s+v,0)
@@ -101,29 +104,29 @@ const days=30,vol=[...Array(days)].map((_,i)=>.6+.5*R()+(i>8&&i<13?1.1:0)),vs=vo
 const size=h=>21+5.4*Math.sin((h-13)/24*TAU)+1.1*Math.sin(h/12*TAU)
 for(let i=0;i<N;i++){let h;do h=R()*24;while(R()*28>size(h));hr[i]=h}
 const V=[
-{n:'The sieve',h:'Most of what Sift hears falls away',p:'Hashes pour in at the top. Each mesh stops the ones it cannot use: already known, no peers, nobody answers. The few that pass all four are verified, checked and kept.',s:'Drawn from Sift’s own counters. Everything that is not kept looks the same, whatever the reason.'},
-{n:'Keyspace',h:'The network should look like noise',p:'Every node picks a 160-bit id, and honest ids are random, so they spread evenly. Shared prefixes share a square. A dense square means someone chose their ids, often to watch or capture part of the network.',s:'Drawn from the node ids in every DHT answer. Position says nothing about where a node is.'},
-{n:'The well',h:'Half the network is always one step away',p:'The same nodes, by distance from one target. The outer ring holds half of them, the next a quarter, then an eighth. A lookup falls inward, ring by ring, which is why it finds anything in a few hops.',s:'Drawn from node ids. The path is a lookup Sift had to make anyway.'},
-{n:'Addresses',h:'The internet’s neighbourhoods are uneven',p:'The same nodes, by IPv4 address, folded so that neighbours stay neighbours. Home providers are crowded, whole blocks are empty, and some were never handed out at all.',s:'Drawn from node addresses, grouped into blocks of 65,536. Never a single address, and never peers.'},
-{n:'Load dune',h:'A few nodes remember for everyone',p:'The same nodes, piled by how many hashes each one says it holds. Most sit in the middle of the dune. The thin right-hand slope carries a large share of the network’s memory.',s:'Drawn from the count each node reports with its samples. Nodes can lie about it.'},
-{n:'The tide',h:'The network breathes once a day',p:'Estimated size, hour by hour. It swells as evenings move round the planet and drains as people switch off. The first weeks of data would show your own version of this curve.',s:'Drawn from how closely node ids are packed. An estimate, always shown with its range.'},
-{n:'Strata',h:'Your index settles in layers',p:'Now each grain is a torrent. One layer a day, newest on top, thicker when more arrived. In each layer blue is video, red is audio and black is everything else.',s:'Drawn from the local index. No new requests are made for any picture.'}]
+{n:'sieve',h:'Most of what Sift hears falls away',p:'Hashes pour in at the top. Each mesh stops the ones it cannot use: already known, no peers, nobody answers. The few that pass all four are verified, checked and kept.',s:'Drawn from Sift’s own counters. Everything that is not kept looks the same, whatever the reason.'},
+{n:'keyspace',h:'The network should look like noise',p:'Every node picks a 160-bit id, and honest ids are random, so they spread evenly. Shared prefixes share a square. A dense square means someone chose their ids, often to watch or capture part of the network.',s:'Drawn from the node ids in every DHT answer. Position says nothing about where a node is.'},
+{n:'well',h:'Half the network is always one step away',p:'The same nodes, by distance from one target. The outer ring holds half of them, the next a quarter, then an eighth. A lookup falls inward, ring by ring, which is why it finds anything in a few hops.',s:'Drawn from node ids. The path is a lookup Sift had to make anyway.'},
+{n:'addresses',h:'The internet’s neighbourhoods are uneven',p:'The same nodes, by IPv4 address, folded so that neighbours stay neighbours. Home providers are crowded, whole blocks are empty, and some were never handed out at all.',s:'Drawn from node addresses, grouped into blocks of 65,536. Never a single address, and never peers.'},
+{n:'dune',h:'A few nodes remember for everyone',p:'The same nodes, piled by how many hashes each one says it holds. Most sit in the middle of the dune. The thin slope in orange carries a large share of the network’s memory.',s:'Drawn from the count each node reports with its samples. Nodes can lie about it.'},
+{n:'tide',h:'The network breathes once a day',p:'Estimated size, hour by hour. It swells as evenings move round the planet and drains as people switch off. The first weeks of data would show your own version of this curve.',s:'Drawn from how closely node ids are packed. An estimate, always shown with its range.'},
+{n:'strata',h:'Your index settles in layers',p:'Now each grain is a torrent. One layer a day, newest on top, thicker when more arrived. In each layer orange is video, white is audio and grey is everything else.',s:'Drawn from the local index. No new requests are made for any picture.'}]
 const px=new Float32Array(N),py=new Float32Array(N),tx=new Float32Array(N),ty=new Float32Array(N),fx=new Float32Array(N),fy=new Float32Array(N),buf=new Float32Array(N*4),col=new Uint8Array(N),base=new Float32Array(N)
 let v=0,W=1,H=1,B={x:0,y:0,s:1,w:1,h:1},t0=-9,paused=false,clock=0,last=0,near=[],hover=null,dpr=1,drain=false
 const still=matchMedia('(prefers-reduced-motion:reduce)').matches
 const pass=[.62,.5,.36,.5],stop=new Uint8Array(N);for(let i=0;i<N;i++){let s=0;while(s<4&&R()<pass[s])s++;stop[i]=s}
 let bins=[],top=1;const dune=l=>{const q=Math.max(0,Math.min(12.999,l-.5)),k=q|0,f=q-k,e=f*f*(3-2*f);return(bins[k]*(1-e)+bins[k+1]*e)/top}
 function layout(){
- const m=W<600?26:44,sq=Math.min(W-m*2,H-m*2-(W<600?56:26));B={x:(W-sq)/2,y:W<600?m-6:(H-sq)/2-8,s:sq,w:W-m*2,h:H-m*2-(W<600?84:40),m}
+ const m=W<600?22:32,sq=Math.min(W-m*2,H-m*2-(W<600?56:26));B={x:(W-sq)/2,y:W<600?m-6:(H-sq)/2-8,s:sq,w:W-m*2,h:H-m*2-(W<600?84:40),m}
  near=[];if(v==4){bins=Array(14).fill(0);for(let i=0;i<N;i++)bins[load[i]|0]++;top=Math.max(...bins)}
  if(v==2){let k=[];for(let i=0;i<N;i++)k.push([lg(i),i]);k.sort((p,q)=>p[0]-q[0]);near=k.slice(0,8).map(q=>q[1])}
  for(let i=0;i<N;i++){col[i]=0;base[i]=1
   if(v==1){tx[i]=B.x+kx[i]/65536*B.s;ty[i]=B.y+ky[i]/65536*B.s;if(syb[i])col[i]=2}
   else if(v==2){const r=ring(lg(i)),q=a[i]*TAU;tx[i]=B.x+B.s/2+Math.cos(q)*r;ty[i]=B.y+B.s/2+Math.sin(q)*r}
   else if(v==3){const[p,q]=hil(ip[i]);tx[i]=B.x+(p+a[i])/256*B.s;ty[i]=B.y+(q+b[i])/256*B.s}
-  else if(v==4){tx[i]=B.m+load[i]/14*B.w;ty[i]=B.m+B.h-c[i]*dune(load[i])*B.h*.9}
+  else if(v==4){tx[i]=B.m+load[i]/14*B.w;ty[i]=B.m+B.h-c[i]*dune(load[i])*B.h*.9;if(load[i]>=9.5)col[i]=2}
   else if(v==5){const h=hr[i];tx[i]=B.m+h/24*B.w;ty[i]=B.m+B.h-c[i]*size(h)/28*B.h}
-  else if(v==6){let d=0;while(d<days-1&&dcum[d]<a[i])d++;const y0=d?dcum[d-1]:0,wv=Math.sin(b[i]*5+1)*B.h*.022+Math.sin(b[i]*12)*B.h*.006;tx[i]=B.m+b[i]*B.w;ty[i]=B.m+(y0+c[i]*(dcum[d]-y0)*.82)*B.h+wv;col[i]=c[i]>.62?1:c[i]>.42?2:0;base[i]=1.25}
+  else if(v==6){let d=0;while(d<days-1&&dcum[d]<a[i])d++;const y0=d?dcum[d-1]:0,wv=Math.sin(b[i]*5+1)*B.h*.022+Math.sin(b[i]*12)*B.h*.006;tx[i]=B.m+b[i]*B.w;ty[i]=B.m+(y0+c[i]*(dcum[d]-y0)*.82)*B.h+wv;col[i]=c[i]>.62?2:c[i]>.42?1:0;base[i]=1.2}
  }
  for(const i of near){col[i]=2;base[i]=3}
 }
@@ -144,20 +147,19 @@ if(gl){const sh=(t,s)=>{const q=gl.createShader(t);gl.shaderSource(q,s);gl.compi
  gl.attachShader(pr,sh(gl.VERTEX_SHADER,'attribute vec4 g;uniform vec2 r;uniform vec3 c[3];varying vec3 k;varying float z;void main(){gl_Position=vec4(g.x/r.x*2.-1.,1.-g.y/r.y*2.,0,1);gl_PointSize=g.z;z=g.z;k=g.w<.5?c[0]:g.w<1.5?c[1]:c[2];}'))
  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,'precision mediump float;varying vec3 k;varying float z;void main(){if(z<.3)discard;float d=length(gl_PointCoord-.5)*z;float a=clamp(z*.5-d+.5,0.,1.)*.9;gl_FragColor=vec4(k*a,a);}'))
  gl.linkProgram(pr);gl.useProgram(pr);vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);const g=gl.getAttribLocation(pr,'g');gl.enableVertexAttribArray(g);gl.vertexAttribPointer(g,4,gl.FLOAT,false,0,0);uR=gl.getUniformLocation(pr,'r');uC=gl.getUniformLocation(pr,'c');gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA)}
-let ink='#000',blue='#00f',red='#f00',sand='#ff0'
-const css=n=>{const e=document.createElement('i');e.style.color=`var(${n})`;document.body.append(e);const q=getComputedStyle(e).color.match(/[\d.]+/g).slice(0,3).map(Number);e.remove();return q}
-function theme(){const c3=[css('--ink'),css('--blue'),css('--red')];[ink,blue,red]=c3.map(q=>`rgb(${q})`);sand=`rgb(${css('--sand')})`;if(gl)gl.uniform3fv(uC,c3.flat().map(q=>q/255))}
-function txt(s,x,y,al='left',f=ink,sz=14,wt=500){o.font=`${wt} ${sz}px Archivo,Arial,sans-serif`;o.textAlign=al;const w=o.measureText(s).width,l=al=='left'?x:al=='right'?x-w:x-w/2;o.fillStyle=sand;o.globalAlpha=.86;o.fillRect(l-4,y-sz,w+8,sz+6);o.globalAlpha=1;o.fillStyle=f;o.fillText(s,x,y)}
+const ink='#a7b0b5',strong='#eceff0',hot='#ff8c32',ground='#0d0f10',F='"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,"Helvetica Neue",Roboto,sans-serif'
+if(gl)gl.uniform3fv(uC,[125,136,142,236,239,240,255,140,50].map(q=>q/255))
+function txt(s,x,y,al='left',f=ink,sz=13,wt=400){o.font=`${wt} ${sz}px ${F}`;o.textAlign=al;const w=o.measureText(s).width,l=al=='left'?x:al=='right'?x-w:x-w/2;o.fillStyle=ground;o.globalAlpha=.86;o.fillRect(l-4,y-sz,w+8,sz+6);o.globalAlpha=1;o.fillStyle=f;o.fillText(s,x,y)}
 const line=(x,y,x2,y2)=>{o.beginPath();o.moveTo(x,y);o.lineTo(x2,y2);o.stroke()}
 function over(now){o.setTransform(dpr,0,0,dpr,0,0);o.clearRect(0,0,W,H);o.strokeStyle=ink;o.lineWidth=1;const cx=B.x+B.s/2,cy=B.y+B.s/2,sm=W<600
- if(v==0){const hw=Math.min(B.w/2,B.s*.72),nm=['Already known','No peers','Nobody answers','Not kept'];for(let l=0;l<4;l++){const y=meshY(l);o.lineWidth=2;o.setLineDash([7,5]);line(W/2-hw-10,y+3,W/2+hw+10,y+3);o.setLineDash([]);txt(nm[l],W/2-hw-6,y+22)}txt('Heard from the network',W/2,B.m-2,'center');txt('Kept',W/2+hw*.62+12,B.m+B.h-4,'left',red,15,700)}
- if(v==1){o.globalAlpha=.35;for(let k=1;k<4;k++){line(B.x+k*B.s/4,B.y,B.x+k*B.s/4,B.y+B.s);line(B.x,B.y+k*B.s/4,B.x+B.s,B.y+k*B.s/4)}o.globalAlpha=1;o.strokeRect(B.x,B.y,B.s,B.s);txt('chosen ids, not random',B.x+clump[0][0]/64*B.s+B.s/128,B.y+clump[0][1]/64*B.s-8,'center',red,14,700);txt('ids starting 00',B.x+6,B.y+18);txt('ids starting 11',B.x+B.s-6,B.y+B.s-8,'right')}
- if(v==2){const hop=[32,28.6,25.4,22.1,18.9,near.length?lg(near[0]):16],ang=[-.5,.35,-.2,.6,.1,near.length?a[near[0]]*TAU:0],pts=hop.map((l,i)=>[cx+Math.cos(ang[i])*ring(l),cy+Math.sin(ang[i])*ring(l)]);const go=still?5:Math.min(5,(clock*.8)%7);o.strokeStyle=blue;o.fillStyle=blue;o.lineWidth=2.5;o.beginPath();pts.forEach((q,i)=>{if(i>Math.ceil(go))return;let[x,y]=q;if(i>go){const f=go-(i-1);x=pts[i-1][0]+(x-pts[i-1][0])*f;y=pts[i-1][1]+(y-pts[i-1][1])*f}i?o.lineTo(x,y):o.moveTo(x,y)});o.stroke();pts.forEach(([x,y],i)=>{if(i<=go){o.beginPath();o.arc(x,y,5,0,TAU);o.fill()}});o.strokeStyle=red;o.lineWidth=2;line(cx-9,cy,cx+9,cy);line(cx,cy-9,cx,cy+9);txt('target',cx+13,cy+5,'left',red,14,700);txt('half',cx,cy-ring(31.4)+5,'center');if(!sm)txt('a quarter',cx,cy-ring(30.4)+5,'center');if(!sm)txt('an eighth',cx,cy-ring(29.4)+5,'center')}
+ if(v==0){const hw=Math.min(B.w/2,B.s*.72),nm=['Already known','No peers','Nobody answers','Not kept'];for(let l=0;l<4;l++){const y=meshY(l);o.lineWidth=2;o.setLineDash([7,5]);line(W/2-hw-10,y+3,W/2+hw+10,y+3);o.setLineDash([]);txt(nm[l],W/2-hw-6,y+22)}txt('Heard from the network',W/2,B.m-2,'center');txt('Kept',W/2+hw*.62+12,B.m+B.h-4,'left',hot,15,600)}
+ if(v==1){o.globalAlpha=.35;for(let k=1;k<4;k++){line(B.x+k*B.s/4,B.y,B.x+k*B.s/4,B.y+B.s);line(B.x,B.y+k*B.s/4,B.x+B.s,B.y+k*B.s/4)}o.globalAlpha=1;o.strokeRect(B.x,B.y,B.s,B.s);txt('chosen ids, not random',B.x+clump[0][0]/64*B.s+B.s/128,B.y+clump[0][1]/64*B.s-8,'center',hot,13,600);txt('ids starting 00',B.x+6,B.y+18);txt('ids starting 11',B.x+B.s-6,B.y+B.s-8,'right')}
+ if(v==2){const hop=[32,28.6,25.4,22.1,18.9,near.length?lg(near[0]):16],ang=[-.5,.35,-.2,.6,.1,near.length?a[near[0]]*TAU:0],pts=hop.map((l,i)=>[cx+Math.cos(ang[i])*ring(l),cy+Math.sin(ang[i])*ring(l)]);const go=still?5:Math.min(5,(clock*.8)%7);o.strokeStyle=strong;o.fillStyle=strong;o.lineWidth=2;o.beginPath();pts.forEach((q,i)=>{if(i>Math.ceil(go))return;let[x,y]=q;if(i>go){const f=go-(i-1);x=pts[i-1][0]+(x-pts[i-1][0])*f;y=pts[i-1][1]+(y-pts[i-1][1])*f}i?o.lineTo(x,y):o.moveTo(x,y)});o.stroke();pts.forEach(([x,y],i)=>{if(i<=go){o.beginPath();o.arc(x,y,5,0,TAU);o.fill()}});o.strokeStyle=hot;o.lineWidth=2;line(cx-9,cy,cx+9,cy);line(cx,cy-9,cx,cy+9);txt('target',cx+13,cy+5,'left',hot,13,600);txt('half',cx,cy-ring(31.4)+5,'center');if(!sm)txt('a quarter',cx,cy-ring(30.4)+5,'center');if(!sm)txt('an eighth',cx,cy-ring(29.4)+5,'center')}
  if(v==3){o.strokeRect(B.x,B.y,B.s,B.s);const u=B.s/16,cell=(d,n)=>{const[p,q]=hil16(d);txt(n,B.x+(p+.5)*u,B.y+(q+.5)*u+5,'center',ink,sm?13:14)};cell(10,'10');cell(127,'127');const[p,q]=hil16(232);txt('multicast and reserved',B.x+(p<8?.02:.98)*B.s,B.y+(q+.5)*u,p<8?'left':'right');}
  if(v==4){const bw=B.w/14,y=B.m+B.h;line(B.m,y+2,B.m+B.w,y+2);for(let k=0;k<14;k+=sm?4:2)txt((2**k).toLocaleString(),B.m+(k+.5)*bw,y+20,'center');txt('hashes held by one node',B.m+B.w/2,y+40,'center')}
- if(v==5){const y=B.m+B.h;line(B.m,y+2,B.m+B.w,y+2);for(let h=0;h<=24;h+=6)txt(String(h).padStart(2,'0')+':00',B.m+h/24*B.w,y+20,h?h==24?'right':'center':'left');o.strokeStyle=ink;o.lineWidth=2.5;o.beginPath();for(let h=0;h<=24;h+=.25){const Y=y-size(h)/28*B.h;h?o.lineTo(B.m+h/24*B.w,Y):o.moveTo(B.m,Y)}o.stroke();const mk=(h,al)=>txt(size(h).toFixed(0)+' million nodes',B.m+h/24*B.w,y-size(h)/28*B.h-12,al,ink,15,700);let hi=0,lo=0;for(let h=0;h<24;h+=.25){if(size(h)>size(hi))hi=h;if(size(h)<size(lo))lo=h}mk(hi,hi>18?'right':'center');mk(lo,lo<5?'left':'center');txt('time, UTC',B.m+B.w/2,y+40,'center')}
- if(v==6){txt('today',B.m,B.m-8);txt('30 days ago',B.m,B.m+B.h+30);txt('something big was released',B.m+B.w-4,B.m+(dcum[9]+dcum[11])/2*B.h,'right',ink,14,700)}
- if(hover&&hover.r){o.strokeStyle=blue;o.lineWidth=3;const q=hover.r;if(q.c){o.beginPath();o.arc(cx,cy,q.c,0,TAU);o.stroke()}else o.strokeRect(q.x,q.y,q.w,q.h)}}
+ if(v==5){const y=B.m+B.h;line(B.m,y+2,B.m+B.w,y+2);for(let h=0;h<=24;h+=6)txt(String(h).padStart(2,'0')+':00',B.m+h/24*B.w,y+20,h?h==24?'right':'center':'left');o.strokeStyle=hot;o.lineWidth=2;o.beginPath();for(let h=0;h<=24;h+=.25){const Y=y-size(h)/28*B.h;h?o.lineTo(B.m+h/24*B.w,Y):o.moveTo(B.m,Y)}o.stroke();const mk=(h,al)=>txt(size(h).toFixed(0)+' million nodes',B.m+h/24*B.w,y-size(h)/28*B.h-12,al,strong,15,600);let hi=0,lo=0;for(let h=0;h<24;h+=.25){if(size(h)>size(hi))hi=h;if(size(h)<size(lo))lo=h}mk(hi,hi>18?'right':'center');mk(lo,lo<5?'left':'center');txt('time, UTC',B.m+B.w/2,y+40,'center')}
+ if(v==6){txt('today',B.m,B.m-8);txt('30 days ago',B.m,B.m+B.h+30);txt('something big was released',B.m+B.w-4,B.m+(dcum[9]+dcum[11])/2*B.h,'right',strong,13,600)}
+ if(hover&&hover.r){o.strokeStyle=strong;o.lineWidth=2;const q=hover.r;if(q.c){o.beginPath();o.arc(cx,cy,q.c,0,TAU);o.stroke()}else o.strokeRect(q.x,q.y,q.w,q.h)}}
 const hil16=d=>{let x=0,y=0;for(let s=1;s<16;s*=2){const rx=1&d>>1,ry=1&(d^rx);if(!ry){if(rx){x=s-1-x;y=s-1-y}[x,y]=[y,x]}x+=s*rx;y+=s*ry;d>>=2}return[x,y]}
 const cnt=f=>{let n=0;for(let i=0;i<N;i++)if(f(i))n++;return n.toLocaleString()+' grains'}
 function probe(x,y){const u=(x-B.x)/B.s,w=(y-B.y)/B.s,inn=u>=0&&u<1&&w>=0&&w<1,bx=(x-B.m)/B.w,ok=bx>=0&&bx<1
@@ -169,7 +171,7 @@ function probe(x,y){const u=(x-B.x)/B.s,w=(y-B.y)/B.s,inn=u>=0&&u<1&&w>=0&&w<1,b
  if(v==5&&ok){const h=bx*24|0;return{t:`${String(h).padStart(2,'0')}:00: about ${size(h).toFixed(1)} million`,r:{x:B.m+h*B.w/24,y:B.m,w:B.w/24,h:B.h}}}
  if(v==6&&ok){const f=(y-B.m)/B.h;if(f<0||f>1)return null;let d=0;while(d<days-1&&dcum[d]<f)d++;const y0=d?dcum[d-1]:0;return{t:`${d?d+(d>1?' days ago':' day ago'):'Today'}: ${cnt(i=>a[i]>y0&&a[i]<=dcum[d])}`}}
  return null}
-function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;if(!paused&&!still)clock+=dt
+function frame(now){if(!W||!H){requestAnimationFrame(frame);return}const dt=Math.min(.05,(now-last)/1000);last=now;if(!paused&&!still)clock+=dt
  const el=(now-t0)/1000
  if(v==0&&el>1.1){sieve()}
  else{if(v==0){const sx=px.slice(),sy=py.slice();sieve();for(let i=0;i<N;i++){tx[i]=px[i];ty[i]=py[i];px[i]=sx[i];py[i]=sy[i]}}
@@ -177,32 +179,54 @@ function frame(now){const dt=Math.min(.05,(now-last)/1000);last=now;if(!paused&&
  const sz=Math.max(1.5,Math.min(2.7,Math.sqrt(W*H/N)*.42))*dpr
  for(let i=0;i<N;i++){const j=i*4;buf[j]=px[i];buf[j+1]=py[i];buf[j+2]=sz*base[i];buf[j+3]=col[i]}
  if(gl){gl.uniform2f(uR,W,H);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.bufferData(gl.ARRAY_BUFFER,buf,gl.DYNAMIC_DRAW);gl.drawArrays(gl.POINTS,0,N)}
- over(now);requestAnimationFrame(frame)}
+ over(now);txt('simulated',W-4,H-6,'right','#7d888e');requestAnimationFrame(frame)}
 function show(n,first){const wasT=v==6,isT=n==6;v=n;hover=null;$('tip').style.display='none'
- ;[...$('nav').children].forEach((e,i)=>{e.setAttribute('aria-selected',i==n);e.tabIndex=i==n?0:-1})
+ ;[...$('sub').children].forEach((e,i)=>i==n?e.setAttribute('aria-current','page'):e.removeAttribute('aria-current'))
  $('h').textContent=V[n].h;$('p').textContent=V[n].p;$('s').textContent=V[n].s;$('ov').setAttribute('aria-label',V[n].n+', simulated: '+V[n].p);$('again').hidden=n!=2
  layout();drain=wasT!=isT&&!first
  for(let i=0;i<N;i++){if(drain){fx[i]=tx[i]+(a[i]-.5)*30;fy[i]=-20-b[i]*H*.7}else{fx[i]=px[i];fy[i]=py[i]}}
  t0=performance.now()}
-function resize(){const r=$('plate').getBoundingClientRect();W=r.width;H=r.height;dpr=Math.min(2,devicePixelRatio||1);for(const e of[$('gl'),$('ov')]){e.width=W*dpr;e.height=H*dpr}if(gl)gl.viewport(0,0,W*dpr,H*dpr);layout();fx.set(tx);fy.set(ty);px.set(tx);py.set(ty);t0=-9999}
-$('nav').innerHTML=V.map(q=>`<button role="tab">${q.n}</button>`).join('')
-$('nav').onclick=e=>{const i=[...$('nav').children].indexOf(e.target.closest('button'));if(i>=0)show(i)}
-$('nav').onkeydown=e=>{const d={ArrowDown:1,ArrowRight:1,ArrowUp:-1,ArrowLeft:-1}[e.key];if(d){e.preventDefault();show((v+d+V.length)%V.length);$('nav').children[v].focus()}}
-$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Play':'Pause'};if(still)$('pause').hidden=true
-$('again').onclick=()=>{T=[Math.random()*65536|0,Math.random()*65536|0];clock=0;show(2)}
+function resize(){const r=$('plate').getBoundingClientRect();W=r.width;H=r.height;if(!W||!H)return;dpr=Math.min(2,devicePixelRatio||1);for(const e of[$('gl'),$('ov')]){e.width=W*dpr;e.height=H*dpr}if(gl)gl.viewport(0,0,W*dpr,H*dpr);layout();fx.set(tx);fy.set(ty);px.set(tx);py.set(ty);t0=-9999}
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'play':'pause'};if(still)$('pause').hidden=true
+$('again').onclick=()=>{T=[Math.random()*65536|0,Math.random()*65536|0];clock=0;show(2);slide($('say'))}
 const move=e=>{const r=$('plate').getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;hover=probe(x,y);const t=$('tip');if(!hover){t.style.display='none';return}t.textContent=hover.t;t.style.display='block';t.style.left=Math.min(W-t.offsetWidth-8,x+14)+'px';t.style.top=Math.max(4,Math.min(H-t.offsetHeight-8,y+14))+'px'}
 $('ov').onpointermove=move;$('ov').onpointerdown=move;$('ov').onpointerleave=()=>{hover=null;$('tip').style.display='none'}
 const roPlate=new ResizeObserver(resize);roPlate.observe($('plate'))
-const moTheme=new MutationObserver(theme);moTheme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});matchMedia('(prefers-color-scheme:dark)').onchange=theme
-// portraits
+
 const rep=(n,m,j)=>[...Array(n)].map(()=>m*(1+(R()-.5)*j))
-const hits=[['Sintel (2010)','Video, 11 files, 129 MB','412 seeders',[...rep(1,118,0),...rep(9,.06,1),.2]],['Tears of Steel, full source set','Images, 640 files, 88 GB','19 seeders',rep(90,30,.2)],['Collected Short Stories, read by volunteers','Audio, 24 files, 610 MB','57 seeders',rep(24,25,.9)],['Harbour Lights, first season','Video, 10 files, 7.4 GB','203 seeders',rep(10,740,.25)],['Harbour Lights Movie 2026.mp4.exe','One program named like a video, 2 MB','8,140 seeders claimed',[2,.01],1]]
-$('hits').innerHTML=hits.map(q=>{const f=q[3],mx=Math.max(...f),r=f.map(s=>Math.max(1.3,Math.sqrt(s/mx)*(f.length>60?3.4:f.length>20?8:f.length<3?20:18))),sum=r.reduce((x,y)=>x+y*2+2,0),k=Math.min(1,476/sum);let x=2;const g=r.map(z=>{const cx=x+z*k;x+=(z*2+2)*k;return`<circle cx="${cx.toFixed(1)}" cy="28" r="${(z*k).toFixed(1)}"${q[4]?' style="fill:var(--red)"':''}/>`}).join('');return`<div class="hit"><div><h3>${q[0]}</h3><small>${q[1]}</small>${q[4]?'<br><small class="warn">Suspicious: double extension</small>':''}</div><svg viewBox="0 0 480 56" preserveAspectRatio="xMinYMid meet" role="img" aria-label="File sizes of ${q[0]}">${g}</svg><div class="n">${q[2]}</div></div>`}).join('')
-$('more').innerHTML=[['Kinship','Torrents that share the same files drift together, so reposts and repacks form families.'],['Echo','How many different nodes hold the same hash. Loud ones are everywhere, faint ones are nearly gone.'],['Species','Which client software the nodes run, from the version tag many of them send.'],['Half-life','Of the nodes heard an hour ago, a day ago or a week ago, how many still answer.'],['Time-lapse','Any plate replayed over weeks from small daily snapshots.'],['Heartbeat','Each question and answer as it happens, one ripple per packet.']].map(q=>`<div><h3>${q[0]}</h3><p>${q[1]}</p></div>`).join('')
-const look=()=>{const k=$('q').value.toLowerCase().split(/\s+/).filter(Boolean);let n=0;for(const e of $('hits').children){const ok=k.every(w=>e.textContent.toLowerCase().includes(w));e.style.display=ok?'':'none';n+=ok}$('none').hidden=n>0}
-$('q').oninput=look;$('find').onsubmit=e=>{e.preventDefault();look();$('hits').scrollIntoView({behavior:still?'auto':'smooth',block:'center'})}
-theme();resize();show(0,true);t0=-9999;requestAnimationFrame(frame)
-document.fonts&&document.fonts.ready.then(theme)
-self.siftShow=show
+const D=[
+{id:'sintel',k:'video',t:'Sintel (2010)',s:'video · 11 files · 129 MB · seen today',n:'about 412',f:[...rep(1,118,0),...rep(9,.06,1),.2]},
+{id:'tears',k:'images',t:'Tears of Steel, full source set',s:'images · 640 files · 88 GB · seen yesterday',n:'about 19',f:rep(90,30,.2)},
+{id:'stories',k:'audio',t:'Collected Short Stories, read by volunteers',s:'audio · 24 files · 610 MB · 3 copies',n:'about 57',f:rep(24,25,.9)},
+{id:'harbour',k:'video',t:'Harbour Lights, first season',s:'video · 10 files · 7.4 GB · 6 copies',n:'about 203',f:rep(10,740,.25)},
+{id:'kiln',k:'software',t:'Kiln 4.2 for Linux',s:'software · 3 files · 96 MB · can run code',n:'about 31',f:[92,3.8,.2]},
+{id:'fake',k:'video',t:'Harbour Lights Movie 2026.mp4.exe',s:'one program · 2 MB · can run code',n:'claims 8,140',f:[2],bad:'Suspicious: a program named like a video. The same file is in 214 other torrents.'}]
+const art=(q,h=36)=>{const f=q.f,mx=Math.max(...f),rr=f.map(s=>Math.max(1.1,Math.sqrt(s/mx)*(f.length>60?2.2:f.length>20?5:f.length<5?14:12))),sum=rr.reduce((x,y)=>x+y*2+2,0),k=Math.min(1,316/sum),big=mx>f.reduce((x,y)=>x+y,0)/2?f.indexOf(mx):-1;let x=1;const g=rr.map((z,i)=>{const cx=x+z*k;x+=(z*2+2)*k;return`<circle cx="${cx.toFixed(1)}" cy="18" r="${(z*k).toFixed(1)}"${i==big&&!q.bad?' class="hot"':q.bad?' class="bad"':''}/>`}).join('');return`<svg class="art" viewBox="0 0 320 36" style="height:${h}px" preserveAspectRatio="xMinYMid meet" role="img" aria-label="Files of ${q.t}, by size">${g}</svg>`}
+const kinds=['everything','video','audio','images','software']
+let kind='everything'
+const slide=e=>{if(still||!e)return;e.classList.remove('enter');void e.offsetWidth;e.classList.add('enter')}
+function list(){const k=$('q').value.toLowerCase().split(/\s+/).filter(Boolean),h=D.filter(q=>(kind=='everything'||q.k==kind)&&k.every(w=>(q.t+' '+q.s).toLowerCase().includes(w)))
+ $('list').innerHTML=h.map(q=>`<div class="row${q.bad?' sus':''}"><div class="rmain"><a class="rt" href="#/t/${q.id}">${q.t}</a><span class="rs">${q.s}</span>${q.bad?`<span class="rs why">${q.bad}</span>`:''}</div>${art(q)}<span class="num">${q.n}<br><i>seeders</i></span></div>`).join('')||'<p class="empty">Nothing in the sample index matches that.</p>'
+ $('count').textContent=h.length+(h.length==1?' torrent':' torrents')}
+function item(id){const q=D.find(q=>q.id==id)||D[0]
+ $('item').innerHTML=`<a class="back" href="#/finds">finds</a><h1 class="display">${q.t}</h1><p class="lead">${q.s}</p>${q.bad?`<p class="why">${q.bad}</p>`:''}<div class="bigart">${art(q,96)}</div><p><button class="btn${q.bad?' sec':''}" type="button">${q.bad?'show the magnet link anyway':'copy magnet link'}</button></p>
+ <dl class="facts"><div><dt>seeders</dt><dd>${q.bad?q.n+'; such numbers are easy to fake':q.n+', an estimate'}</dd></div><div><dt>first seen</dt><dd>24 December 2026</dd></div><div><dt>held by</dt><dd>${q.bad?2:14} different nodes that Sift asked</dd></div><div><dt>checked</dt><dd>names and sizes only; the contents were never downloaded</dd></div></dl>`}
+const pages=['network','finds','watching','status']
+function route(){const[p,x]=(location.hash.replace(/^#\/?/,'')||'network').split('/'),pg=p=='t'?'item':pages.includes(p)?p:'network'
+ for(const e of document.querySelectorAll('main>section'))e.hidden=e.id!='v-'+pg
+ for(const a of $('nav').children){const on=a.hash=='#/'+(pg=='item'?'finds':pg);on?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current')}
+ $('sub').hidden=pg!='network';$('sub2').hidden=pg!='finds'
+ if(pg=='network'){const n=Math.max(0,V.findIndex(q=>q.n==x));if(!W)resize();show(n);slide($('say'))}
+ else{if(pg=='finds'){kind=kinds.includes(x)?x:'everything';[...$('sub2').children].forEach((e,i)=>kinds[i]==kind?e.setAttribute('aria-current','page'):e.removeAttribute('aria-current'));list()}if(pg=='item')item(x);slide($('v-'+pg));scrollTo(0,0)}}
+$('nav').innerHTML=pages.map(q=>`<a href="#/${q}">${q}</a>`).join('')
+$('sub').innerHTML=V.map(q=>`<a href="#/network/${q.n}">${q.n}</a>`).join('')
+$('sub2').innerHTML=kinds.map(q=>`<a href="#/finds/${q}">${q}</a>`).join('')
+$('q').oninput=()=>{if(!/^#\/finds/.test(location.hash)){location.hash='#/finds'}else list()}
+$('find').onsubmit=e=>e.preventDefault()
+addEventListener('keydown',e=>{if(e.key=='/'&&document.activeElement!=$('q')){e.preventDefault();$('q').focus()}})
+$('shown').onclick=e=>{e.target.disabled=true;e.target.textContent='not part of this study'}
+addEventListener('hashchange',route)
+resize();show(0,true);t0=-9999;route();requestAnimationFrame(frame)
+self.siftShow=n=>{location.hash='#/network/'+V[n].n}
 }
 </script></body></html>

@@ -36,6 +36,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
 * Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
   source file as covered code.
+* Every run in the simulator ends with the emission check (`sim/emission.rs`), which fails on any byte SPEC 6.2 does not
+  list. Do not waive a rule in a test of Sift. A new kind of packet changes 6.2 and the checker in the same PR.
 * A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
   never follows from the order of a `HashMap`.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
@@ -96,6 +98,9 @@ What was run, where, and what never was. Do not paper over them.
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
+* The emission check sees only what goes through the simulator. No way out exists yet; the packets of a tunnel, a proxy,
+  the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+  signed, and cannot show that a generator is unpredictable. Machine and user names under 4 bytes are not looked for.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
   come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield

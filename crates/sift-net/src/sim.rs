@@ -1,5 +1,6 @@
 //! A network that exists only in memory (SPEC 15). No sockets, a clock that jumps to the next event, and everything
-//! decided by one seed, so a run can be repeated exactly. Everything Sift sends into it is recorded.
+//! decided by one seed, so a run can be repeated exactly. Everything Sift sends into it is recorded, and [`run`] fails when
+//! anything of it is not in SPEC 6.2 ([`emission`]).
 //!
 //! What the other side does is a [`World`]. This module carries bytes to it and back, late, or not at all.
 //!
@@ -7,6 +8,7 @@
 //! and the order of a `HashMap` differs in every run: what Sift sends must never follow from it.
 
 pub mod dht;
+pub mod emission;
 mod pipe;
 mod rng;
 
@@ -17,9 +19,11 @@ use crate::{
     gate::{Gate, Lost, State},
     transport::{MAX_DATAGRAM, MAX_SENT, Transport},
 };
-use pipe::Pipe;
+use emission::{Checker, Rule};
+use pipe::{Pipe, Wrote};
 use sift_wire::addr::Contact;
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::BinaryHeap,
     future::Future,
@@ -137,6 +141,9 @@ struct Inner {
     link: Link,
     rng: Rng,
     sent: Vec<Sent>,
+    emission: Checker,
+    /// The run is over and what it sent was judged.
+    over: bool,
     moving: BinaryHeap<Reverse<Moving>>,
     streams: Vec<Weak<Pipe>>,
     /// How often the way out was lost. Nothing that began before a loss goes on after it.
@@ -146,21 +153,77 @@ struct Inner {
     window: (u64, u32),
 }
 
-/// Runs a test on one thread with a clock that never waits: when nothing is left to do, it jumps to the next timer.
+thread_local! {
+    /// The simulators of the run on this thread. They are kept to its end, whoever drops or forgets them: a panic in a
+    /// task that drops the last one would be lost.
+    static RUNNING: RefCell<Option<Vec<Sim>>> = const { RefCell::new(None) };
+}
+
+/// Ends a run, also one that panicked.
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        let before = RUNNING.replace(Some(Vec::new()));
+        assert!(before.is_none(), "one run at a time");
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let sims = RUNNING.take().unwrap_or_default();
+        if !std::thread::panicking() {
+            judge(&sims);
+        }
+    }
+}
+
+/// Fails the test when a simulated peer panicked, or Sift sent what it must not.
+fn judge(sims: &[Sim]) {
+    let mut ids = Vec::new();
+    for sim in sims {
+        let mut inner = sim.inner();
+        inner.over = true;
+        let result = inner.emission.finish();
+        ids.extend(inner.emission.node_id());
+        drop(inner);
+        if let Err(broken) = result {
+            panic!("{broken}");
+        }
+    }
+    // Two simulators in one test are two runs of Sift
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert!(ids.len() == count, "Sift sent {}", Rule::NodeIdReused);
+}
+
+/// Runs a test on one thread with a clock that never waits: when nothing is left to do, it jumps to the next timer. Fails
+/// if a simulator in it recorded anything that SPEC 6.2 does not list.
 pub fn run<T>(test: impl Future<Output = T>) -> T {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
         .build();
-    rt.expect("a runtime").block_on(test)
+    run_on(rt.expect("a runtime"), test)
+}
+
+fn run_on<T>(rt: tokio::runtime::Runtime, test: impl Future<Output = T>) -> T {
+    // Dropped last: what tasks send while they are dropped with the runtime is judged too
+    let running = Running::start();
+    let result = rt.block_on(test);
+    drop(rt);
+    drop(running);
+    result
 }
 
 impl Sim {
-    /// Ready at once. Call it inside [`run`].
+    /// Ready at once. Only inside [`run`], which judges what was sent.
     pub fn new(seed: u64, link: Link, world: impl World) -> Self {
         let gate = Gate::default();
         gate.set(State::Ready);
-        Self(Arc::new(Shared {
+        let sim = Self(Arc::new(Shared {
             start: Instant::now(),
             gate,
             arrived: Notify::new(),
@@ -170,13 +233,31 @@ impl Sim {
                 link,
                 rng: Rng::new(seed),
                 sent: Vec::new(),
+                emission: Checker::new(),
+                over: false,
                 moving: BinaryHeap::new(),
                 streams: Vec::new(),
                 losses: 0,
                 count: 0,
                 window: (0, 0),
             }),
-        }))
+        }));
+        RUNNING.with_borrow_mut(|sims| {
+            let sims = sims.as_mut().expect("a simulator belongs inside `run`");
+            sims.push(sim.clone());
+        });
+        sim
+    }
+
+    /// Leaves rules of the emission check out, for a test that breaks them on purpose. A scan in `workspace.rs` lists every
+    /// use: only tests of the simulator itself have a reason.
+    pub fn waive(&self, rules: &[Rule]) {
+        self.inner().emission.waive(rules);
+    }
+
+    /// One more thing that may never be sent, such as a name the test gave this machine. 4 bytes or more.
+    pub fn never_sends(&self, name: &[u8]) {
+        self.inner().emission.never(name);
     }
 
     /// Takes the way out away or gives it back. Taking it away breaks every open stream.
@@ -215,11 +296,11 @@ impl Sim {
     }
 
     fn record(&self, inner: &mut Inner, to: SocketAddrV4, what: What) {
-        inner.sent.push(Sent {
-            at: self.now(),
-            to,
-            what,
-        });
+        assert!(!inner.over, "sent after the end of the run");
+        let at = self.now();
+        let sent = Sent { at, to, what };
+        inner.emission.sent(&sent);
+        inner.sent.push(sent);
     }
 }
 
@@ -318,6 +399,7 @@ impl Transport for Sim {
             let due = {
                 let mut inner = self.inner();
                 if let Some(m) = inner.settle(self.0.start) {
+                    inner.emission.heard(m.other, &m.data);
                     return (m.other, m.data);
                 }
                 inner.moving.peek().map(|Reverse(m)| m.at)
@@ -366,15 +448,22 @@ impl Transport for Sim {
             return Err(io::ErrorKind::ConnectionRefused.into());
         };
         let shared = Arc::downgrade(&self.0);
-        let recorder = move |bytes: &[u8]| {
+        let recorder = move |wrote: Wrote| {
             // Without the simulator there is nobody left to look
             let Some(sim) = shared.upgrade().map(Sim) else {
                 return Ok(());
             };
             let mut inner = sim.inner();
-            inner.still(losses)?;
-            sim.record(&mut inner, to, What::Bytes(id, bytes.to_vec()));
-            Ok(())
+            match wrote {
+                Wrote::Bytes(bytes) if inner.still(losses).is_ok() => {
+                    sim.record(&mut inner, to, What::Bytes(id, bytes.to_vec()));
+                    Ok(())
+                }
+                _ => {
+                    inner.emission.failed(id);
+                    Err(Lost)
+                }
+            }
         };
         let rng = Rng::new(inner.rng.number());
         let (near, far, pipes) = pipe::pair(there, back, Box::new(recorder), rng);
@@ -428,15 +517,11 @@ impl Drop for Watch {
     }
 }
 
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let failed = self.failed.load(SeqCst) && !std::thread::panicking();
-        assert!(!failed, "a simulated peer panicked");
-    }
-}
-
-/// Waits until `at` after the start of the run.
+/// Waits until `at` after the start of the run. Fails at once if anything sent before was not allowed, so that a long run
+/// does not go on for nothing.
 pub async fn until(sim: &Sim, at: Duration) {
+    let so_far = sim.inner().emission.so_far();
+    so_far.unwrap_or_else(|broken| panic!("{broken}"));
     sleep_until(sim.0.start + at).await;
 }
 

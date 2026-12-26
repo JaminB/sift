@@ -135,6 +135,11 @@ fn kind_of(ending: &str) -> Kind {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn is_software(ending: &str) -> bool {
+    kind_of(ending) == Kind::Software
+}
+
 /// Endings that belong to no kind but are no part of a title either.
 fn is_ending(ending: &str) -> bool {
     kind_of(ending) != Kind::Other

@@ -19,6 +19,8 @@ use std::{
 /// How long marks wait to be written together. Each write costs the disk a few pages and a sync, however few marks there
 /// are. A crash loses the marks of this time, and those torrents are fetched, and refused, once more.
 const TOGETHER: Duration = Duration::from_secs(10);
+/// How long after a failed try the next one comes. Each may write the whole file.
+const AGAIN: Duration = Duration::from_secs(5);
 
 /// The time of day, which may be wrong, and the time since the keeper started, which only goes on.
 #[derive(Debug, Clone, Copy)]
@@ -58,11 +60,13 @@ pub struct Deny {
     set: Set,
     /// Where the next marks go. Without it the file has to be written anew, and may hold less than `set` until it is.
     slots: Option<Slots>,
-    /// In `set` and not yet in the file. Empty while there are no `slots`.
+    /// In `set` and not yet in the file. Empty while there are no `slots`, so marks that wait for a disk that does not work
+    /// take no memory but that of the set, which has an end.
     pending: Vec<Entry>,
     clock: Clock,
-    /// Running time of the last commit that went well.
-    written: Duration,
+    /// Running time of the last commit, and whether it went wrong.
+    tried: Duration,
+    failed: bool,
     hour: Quota,
     day: Quota,
     /// Marks of the keeper's own went past what this generation was made for, and the log was told.
@@ -96,7 +100,11 @@ impl Deny {
         let (set, slots) = match loaded {
             Ok(Loaded::Fine(found)) => {
                 // Better known now than at the first refusal
-                drop(data.reopen(Kept::Deny)?);
+                let file = data.reopen(Kept::Deny)?;
+                // A keeper that was killed may have left marks that the disk does not have yet, and the next count will say
+                // that they are safe
+                file.sync_data()
+                    .map_err(|e| Error::Io(Kept::Deny.name(), e.kind()))?;
                 events.extend(found.torn.then_some(Event::DenyCutOff));
                 events.extend(found.lost.then_some(Event::DenyLost));
                 (found.set, events.is_empty().then_some(found.slots))
@@ -117,7 +125,8 @@ impl Deny {
             slots,
             pending: Vec::new(),
             clock: Clock::default(),
-            written: now.running,
+            tried: now.running,
+            failed: false,
             hour: Quota::new(an_hour, 3600),
             day: Quota::new(many_a_day(an_hour), 86_400),
             crowded: false,
@@ -175,19 +184,26 @@ impl Deny {
         self.set.holds(mark.into())
     }
 
-    /// To be called every second or so: a [`commit`](Deny::commit) when the last one is 10 s old or did not go well.
-    pub fn tick(&mut self, now: Now) -> Result<(), Error> {
-        if self.slots.is_some() && now.running.saturating_sub(self.written) < TOGETHER {
-            return Ok(());
+    /// To be called every second or so: a [`commit`](Deny::commit) when the last one is 10 s old, or 5 s if it went wrong.
+    /// `false` if it is not time yet.
+    pub fn tick(&mut self, now: Now) -> Result<bool, Error> {
+        let wait = match (self.failed, &self.slots) {
+            (true, _) => AGAIN,
+            (false, Some(_)) => TOGETHER,
+            (false, None) => Duration::ZERO,
+        };
+        if now.running.saturating_sub(self.tried) < wait {
+            return Ok(false);
         }
-        self.commit(now)
+        self.commit(now).map(|()| true)
     }
 
     /// Makes what was added durable, and begins a new generation when it is time. For the end of a run, and after a report.
     ///
     /// After an error the marks are still held here and the next call tries again, but a restart would forget them, so
-    /// the caller has to stop the crawl until it works. On a full disk marks still go into the slots.
+    /// the caller has to stop the crawl when it goes on. On a full disk marks still go into the slots.
     pub fn commit(&mut self, now: Now) -> Result<(), Error> {
+        (self.tried, self.failed) = (now.running, true);
         let wall = secs(now.wall);
         let aged = self.clock.steady(wall, now.running.as_secs()) && self.set.age(wall);
         self.crowded &= !aged;
@@ -203,7 +219,7 @@ impl Deny {
             })?;
             self.slots = slots;
         }
-        self.written = now.running;
+        self.failed = false;
         Ok(())
     }
 

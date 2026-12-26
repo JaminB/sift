@@ -89,7 +89,7 @@ pub enum Loaded<T> {
 }
 
 /// What went wrong, with the name of a file of Sift's own and never a path or what was in it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Another Sift uses this data directory.
     Busy,

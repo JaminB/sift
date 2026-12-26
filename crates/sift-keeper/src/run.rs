@@ -29,6 +29,10 @@ use std::{
 
 /// How often what waits to be saved is looked at.
 const LOOK: Duration = Duration::from_secs(1);
+/// How long refusals may go unsaved before the crawler has to stop. A backup or a virus scanner holds a file for less.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// Between two tries of the last commit.
+const PAUSE: Duration = Duration::from_millis(250);
 
 /// Runs until the crawler has ended. `program` with `argument` is the crawler.
 pub fn run(
@@ -116,7 +120,9 @@ struct Inside {
     deny: Option<Deny>,
     began: Instant,
     stopper: Stopper,
-    /// Why refusals could not be saved.
+    /// Running time of the first save that failed since the last one that did not.
+    failing: Option<Duration>,
+    /// Why Sift ends: refusals could not be saved for too long.
     failed: Option<files::Error>,
 }
 
@@ -127,6 +133,7 @@ impl Desk {
             deny: None,
             began: Instant::now(),
             stopper,
+            failing: None,
             failed: None,
         })))
     }
@@ -151,29 +158,78 @@ impl Desk {
     /// Saves what waits, until the other end of `over` is gone.
     fn save_until(&self, over: &Receiver<()>, every: Duration) {
         while over.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
-            self.save(Deny::tick);
+            self.save(self.now(), Deny::tick);
         }
     }
 
-    /// What is refused has to be remembered. If it cannot be, the crawler stops, and Sift with it (SPEC 4.9).
-    fn save(&self, how: impl FnOnce(&mut Deny, Now) -> Result<(), files::Error>) {
-        let now = self.now();
-        self.with(|inside| {
-            let Some(Err(e)) = inside.deny.as_mut().map(|deny| how(deny, now)) else {
-                return;
-            };
-            if inside.failed.is_none() {
-                let kind = match e {
-                    files::Error::Io(_, kind) => kind,
-                    _ => io::ErrorKind::Other,
-                };
-                inside
-                    .log
-                    .write(Event::NotSaved(Kept::Deny, kind), now.wall);
-                inside.failed = Some(e);
-                inside.stopper.stop();
-            }
-        });
+    /// What is refused has to be remembered. If it cannot be for a minute, the crawler stops, and Sift with it (SPEC 4.9).
+    /// Until then the marks are held in memory, here and by the crawler. `how` says whether it saved anything.
+    fn save(&self, now: Now, how: impl FnOnce(&mut Deny, Now) -> Result<bool, files::Error>) {
+        self.with(
+            |inside| match inside.deny.as_mut().map(|deny| how(deny, now)) {
+                None | Some(Ok(false)) => {}
+                Some(Ok(true)) => {
+                    if inside.failing.take().is_some() {
+                        inside.log.write(Event::SavedAgain(Kept::Deny), now.wall);
+                    }
+                }
+                Some(Err(e)) => {
+                    let since = *inside.failing.get_or_insert_with(|| {
+                        let kind = match e {
+                            files::Error::Io(_, kind) => kind,
+                            _ => io::ErrorKind::Other,
+                        };
+                        let event = Event::NotSaved(Kept::Deny, kind);
+                        inside.log.write(event, now.wall);
+                        now.running
+                    });
+                    if inside.failed.is_none() && now.running.saturating_sub(since) >= PATIENCE {
+                        inside.failed = Some(e);
+                        inside.stopper.stop();
+                    }
+                }
+            },
+        );
+    }
+
+    /// The last commit. What it cannot save within `limit` is lost, and that is an error.
+    fn save_all(&self, limit: Duration, began: Instant) {
+        let mut why = None;
+        let saved = keep_trying(
+            limit,
+            || began.elapsed(),
+            thread::sleep,
+            || {
+                why = None;
+                self.save(self.now(), |deny, now| {
+                    let done = deny.commit(now);
+                    why = done.clone().err();
+                    done.map(|()| true)
+                });
+                why.is_none()
+            },
+        );
+        if !saved {
+            self.with(|inside| inside.failed = why);
+        }
+    }
+}
+
+/// Tries until it works or the time is up, and at least once.
+fn keep_trying(
+    limit: Duration,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if attempt() {
+            return true;
+        }
+        if elapsed() + PAUSE > limit {
+            return false;
+        }
+        sleep(PAUSE);
     }
 }
 
@@ -195,8 +251,8 @@ impl Sink for Desk {
     fn events_lost(&mut self, number: u64) {
         self.write(Event::CrawlerCutShort(number));
     }
-    fn finish(&mut self) {
-        self.save(Deny::commit);
+    fn finish(&mut self, limit: Duration) {
+        self.save_all(limit, Instant::now());
     }
 }
 

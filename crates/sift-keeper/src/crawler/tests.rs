@@ -28,7 +28,7 @@ impl Sink for Calls {
     fn events_lost(&mut self, number: u64) {
         self.note(format!("lost {number}"));
     }
-    fn finish(&mut self) {
+    fn finish(&mut self, _: Duration) {
         self.note("finish");
     }
 }
@@ -43,7 +43,7 @@ fn heard(messages: &[ToKeeper]) -> (Result<(), Fault>, Vec<String>) {
     let (notify, notices) = mpsc::channel();
     let desk = Desk::new(calls.clone());
     read(&bytes[..], &desk, Over(notify, Err(Fault::Died)));
-    desk.finish();
+    desk.finish(Duration::ZERO);
     let over = notices.iter().find_map(|n| match n {
         Notice::Over(result) => Some(result),
         _ => None,
@@ -121,7 +121,7 @@ fn a_sink_that_panics_still_ends_the_reader() {
     let at = desk.clone();
     let reader = thread::spawn(move || read(&bytes[..], &at, over));
     assert!(reader.join().is_err());
-    desk.finish();
+    desk.finish(Duration::ZERO);
     assert!(matches!(notices.recv(), Ok(Notice::Ready)));
     assert!(matches!(notices.recv(), Ok(Notice::Over(Err(Fault::Died)))));
 }
@@ -146,8 +146,8 @@ fn a_finished_sink_gets_nothing_more() {
     let calls = Calls::default();
     let desk = Desk::new(calls.clone());
     assert!(desk.take(COUNT, 1, Duration::ZERO));
-    desk.finish();
-    desk.finish();
+    desk.finish(Duration::ZERO);
+    desk.finish(Duration::ZERO);
     assert!(!desk.take(COUNT, 1, Duration::ZERO));
     assert_eq!(*calls.0.lock().unwrap(), ["count", "finish"]);
 }

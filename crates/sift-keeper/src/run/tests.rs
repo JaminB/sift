@@ -48,7 +48,7 @@ fn what_the_crawler_refuses_is_saved_and_a_flood_is_told() {
     desk.refused(mark(0));
     desk.with(|inside| inside.deny = deny);
     (0..92).for_each(|n| desk.refused(mark(n)));
-    desk.finish();
+    desk.finish(Duration::ZERO);
     let (_, deny, events) = start(&config, &data, now()).unwrap();
     let deny = deny.unwrap();
     assert!((0..90).all(|n| deny.holds(&mark(n))) && !deny.holds(&mark(90)));
@@ -88,29 +88,166 @@ fn marks_are_saved_while_the_crawler_is_silent() {
     looks.join().unwrap();
 }
 
-/// SPEC 4.9: fetching goes on only while refusals are remembered.
-#[test]
-fn refusals_that_cannot_be_saved_end_the_crawler() {
-    let dir = Dir::new("run-not-saved");
+/// Holds `deny.bin` as a backup does that copies it and lets others only read. Elsewhere than on Windows that stops nobody,
+/// so there a folder stands in its place.
+struct Held {
+    path: PathBuf,
+    #[cfg(windows)]
+    file: Option<fs::File>,
+}
+
+impl Held {
+    fn new(dir: &Dir) -> Held {
+        let path = dir.0.join("deny.bin");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            let mut open = fs::OpenOptions::new();
+            let file = open.read(true).share_mode(FILE_SHARE_READ).open(&path);
+            let file = Some(file.unwrap());
+            Held { path, file }
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            Held { path }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.file.take());
+        if self.path.is_dir() {
+            fs::remove_dir(&self.path).unwrap();
+        }
+    }
+}
+
+/// A set that is open, on a desk, and the crawler that would be stopped.
+fn set_on_desk(dir: &Dir) -> (Arc<Data>, Desk, Crawler) {
     let data = Arc::new(Data::open(&dir.0).unwrap());
-    secret(&dir, "install.key", &[7; 32]);
+    secret(dir, "install.key", &[7; 32]);
     let (_, deny, _) = start(&Config::default(), &data, now()).unwrap();
     let crawler = Crawler::default();
-    let mut desk = Desk::new(Log::open(&data).unwrap(), crawler.stopper());
+    let desk = Desk::new(Log::open(&data).unwrap(), crawler.stopper());
     desk.with(|inside| inside.deny = deny);
-    fs::remove_file(dir.0.join("deny.bin")).unwrap();
-    fs::create_dir(dir.0.join("deny.bin")).unwrap();
+    (data, desk, crawler)
+}
+
+fn after(seconds: u64) -> Now {
+    Now {
+        running: Duration::from_secs(seconds),
+        ..now()
+    }
+}
+
+/// What the log says about saving: failures and recoveries.
+fn said(dir: &Dir) -> (usize, usize) {
+    let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    let count = |what| text.matches(what).count();
+    (
+        count("deny.bin could not be saved"),
+        count("deny.bin is saved again"),
+    )
+}
+
+fn is_saved(data: &Arc<Data>, n: u32) -> bool {
+    let (_, deny, _) = start(&Config::default(), data, now()).unwrap();
+    deny.unwrap().holds(&mark(n))
+}
+
+/// SPEC 4.9: fetching goes on only while refusals are remembered, but a file that others hold for a moment is no reason
+/// to stop.
+#[test]
+fn only_a_minute_of_failures_ends_the_crawler() {
+    let dir = Dir::new("run-not-saved");
+    let (data, mut desk, crawler) = set_on_desk(&dir);
+    let held = Held::new(&dir);
     desk.refused(mark(1));
     // Not yet 10 s old
-    desk.save(Deny::tick);
+    desk.save(after(9), Deny::tick);
+    assert_eq!(said(&dir), (0, 0));
+    for running in [10, 15, 40, 69] {
+        desk.save(after(running), Deny::tick);
+    }
     assert!(!crawler.was_asked());
-    desk.finish();
-    desk.finish();
+    assert_eq!(said(&dir), (1, 0));
+    drop(held);
+    // Not at once, and nothing that waits counts as saved
+    desk.save(after(73), Deny::tick);
+    assert_eq!(said(&dir), (1, 0));
+    desk.save(after(74), Deny::tick);
+    assert_eq!(said(&dir), (1, 1));
+    assert!(is_saved(&data, 1));
+
+    // The minute begins anew
+    let held = Held::new(&dir);
+    desk.refused(mark(2));
+    desk.save(after(100), Deny::tick);
+    desk.save(after(159), Deny::tick);
+    assert!(!crawler.was_asked());
+    desk.save(after(164), Deny::tick);
     assert!(crawler.was_asked());
+    desk.save(after(170), Deny::tick);
+    assert!(!crawler.was_asked());
+    assert_eq!(said(&dir), (2, 1));
+    let failed = || desk.with(|inside| inside.failed.clone()).flatten();
+    assert!(matches!(failed(), Some(files::Error::Io("deny.bin", _))));
+    drop(held);
+    // The last commit still saves them, and Sift says why it ended
+    desk.clone().finish(Duration::ZERO);
+    assert!(is_saved(&data, 2) && failed().is_some());
+}
+
+/// In real time.
+#[test]
+fn a_file_held_for_two_seconds_at_the_end_costs_nothing() {
+    let dir = Dir::new("run-held-at-end");
+    let (data, mut desk, crawler) = set_on_desk(&dir);
+    desk.refused(mark(1));
+    let held = Held::new(&dir);
+    let other = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        drop(held);
+    });
+    desk.finish(Duration::from_secs(60));
+    other.join().unwrap();
+    assert!(is_saved(&data, 1) && !crawler.was_asked());
+    assert_eq!(said(&dir), (1, 1));
+    assert_eq!(desk.with(|inside| inside.failed.clone()), Some(None));
+
+    desk.refused(mark(2));
+    let held = Held::new(&dir);
+    desk.finish(Duration::ZERO);
+    drop(held);
     let failed = desk.with(|inside| inside.failed.take()).flatten();
     assert!(matches!(failed, Some(files::Error::Io("deny.bin", _))));
-    let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
-    assert_eq!(text.matches("deny.bin could not be saved").count(), 1);
+}
+
+#[test]
+fn the_last_commit_is_tried_until_the_time_is_up() {
+    let tries = |limit: u64, works_at: u32| {
+        let slept = std::cell::Cell::new(Duration::ZERO);
+        let mut n = 0;
+        let saved = keep_trying(
+            Duration::from_millis(limit),
+            || slept.get(),
+            |wait| slept.set(slept.get() + wait),
+            || {
+                n += 1;
+                n == works_at
+            },
+        );
+        (saved, n)
+    };
+    assert_eq!(tries(0, 1), (true, 1));
+    assert_eq!(tries(0, 2), (false, 1));
+    assert_eq!(tries(1000, 5), (true, 5));
+    assert_eq!(tries(1000, 6), (false, 5));
 }
 
 #[test]
@@ -185,7 +322,7 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
     let mut log = desk(&data);
     log.event(pipe::Event::WayOutLost);
     log.events_lost(4);
-    log.finish();
+    log.finish(Duration::ZERO);
     let text = fs::read_to_string(places.data.join("sift.log")).unwrap();
     let said: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
     assert_eq!(

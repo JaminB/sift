@@ -35,6 +35,8 @@ pub enum Event {
     /// The file holds a secret and others can open it.
     Loose(Kept),
     NotSaved(Kept, io::ErrorKind),
+    /// After that.
+    SavedAgain(Kept),
     /// There was a key and no `deny.bin`.
     DenyMissing,
     /// The last write to `deny.bin` was cut off.
@@ -74,6 +76,7 @@ impl fmt::Display for Event {
             }
             Event::Loose(k) => write!(f, "{} can be opened by other accounts", k.name()),
             Event::NotSaved(k, kind) => write!(f, "{} could not be saved: {kind}", k.name()),
+            Event::SavedAgain(k) => write!(f, "{} is saved again", k.name()),
             Event::DenyMissing => f.write_str(
                 "there was no deny.bin beside install.key: what was declined before may be fetched again",
             ),

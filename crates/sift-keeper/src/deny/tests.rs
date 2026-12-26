@@ -268,6 +268,9 @@ fn a_list_that_cannot_be_written_stops_the_start() {
 fn marks_are_synced() {
     let source = include_str!("../deny.rs");
     assert!(source.contains("&self.pending, &mut file, File::sync_data)"));
+    // What a killed keeper wrote, before anything counts it as safe
+    let open = source.find("file.sync_data()").unwrap();
+    assert!(open < source.find("deny.commit(now)?").unwrap());
 }
 
 /// SPEC 4.9: every one of these stops the crawler, changes nothing on the disk and never counts as an empty list.
@@ -406,6 +409,26 @@ fn marks_that_could_not_be_saved_are_kept_and_tried_again() {
     fs::remove_dir(list(&dir)).unwrap();
     deny.commit(at(0, 0)).unwrap();
     assert!(all_there(&start(&data).unwrap(), 1..3));
+}
+
+/// However long the disk does not work, what waits is in the set and nowhere else, and that has an end.
+#[test]
+fn marks_that_wait_for_the_disk_take_no_more_memory() {
+    let dir = Dir::new("deny-waiting");
+    let data = data(&dir);
+    let mut deny = start(&data).unwrap();
+    fs::remove_file(list(&dir)).unwrap();
+    fs::create_dir(list(&dir)).unwrap();
+    add(&mut deny, 0);
+    assert!(deny.commit(at(0, 0)).is_err());
+    let marks = 2 * SLOTS as u32;
+    (0..marks).for_each(|n| add(&mut deny, n));
+    assert_eq!(deny.pending.len(), 0);
+    assert!(all_there(&deny, 0..marks));
+    fs::remove_dir(list(&dir)).unwrap();
+    assert_eq!(deny.tick(at(0, 4)), Ok(false));
+    assert_eq!(deny.tick(at(0, 5)), Ok(true));
+    assert!(all_there(&start(&data).unwrap(), 0..marks));
 }
 
 /// A list that others hold for a moment, on Windows, and what is left of a write that was cut off.

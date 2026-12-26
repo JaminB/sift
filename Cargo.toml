@@ -17,6 +17,10 @@ publish = false
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Tests hash many megabytes, which takes far too long unoptimised
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = true

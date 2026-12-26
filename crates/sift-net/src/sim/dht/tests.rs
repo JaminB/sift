@@ -1,6 +1,6 @@
 use super::{node::Program, *};
 use crate::{
-    sim::{Link, Sent, Sim, What, run, until},
+    sim::{Link, Sent, Sim, What, emission::Rule, run, until},
     transport::Transport,
 };
 use sift_wire::{
@@ -16,7 +16,11 @@ use tokio::{
 
 const MS: Duration = Duration::from_millis(1);
 const SEC: Duration = Duration::from_secs(1);
-const OWN: NodeId = NodeId([9; 20]);
+/// Drawn once. Sift draws one for each run.
+const OWN: NodeId = NodeId([
+    0x5c, 0xe1, 0x07, 0x9a, 0x33, 0xd8, 0x4f, 0xb2, 0x16, 0x8d, 0xf4, 0x60, 0x2b, 0xc9, 0x7e, 0xa5,
+    0x11, 0x98, 0xda, 0x43,
+]);
 const LIMIT: u32 = 4 << 20;
 
 fn filter() -> Filter {
@@ -27,8 +31,48 @@ fn contact(a: SocketAddrV4) -> Contact {
     filter().allow(a).unwrap()
 }
 
+/// A simulator for tests that know hashes and peers from the world, and ask with fixed ids. Each message must still
+/// have its form.
 fn sim(dht: &Dht) -> Sim {
-    Sim::new(1, Link::default(), dht.clone())
+    linked(dht, Link::default())
+}
+
+fn linked(dht: &Dht, link: Link) -> Sim {
+    const KNOWN: &[Rule] = &[
+        Rule::Unheard,
+        Rule::NotTheSampler,
+        Rule::Budget,
+        Rule::Stranger,
+        Rule::HashAsTarget,
+        Rule::Target,
+        Rule::Transaction,
+        Rule::PeerId,
+    ];
+    let sim = Sim::new(1, link, dht.clone());
+    sim.waive(KNOWN);
+    sim
+}
+
+/// A simulator for the plain crawler. It asks every node there is, and aims at nodes' own ids: few, the same again,
+/// and a hostile node can give one as a hash too. Sift aims anywhere.
+fn crawled(dht: &Dht) -> Sim {
+    const CARELESS: &[Rule] = &[Rule::Budget, Rule::HashAsTarget, Rule::Target];
+    let sim = Sim::new(1, Link::default(), dht.clone());
+    sim.waive(CARELESS);
+    sim
+}
+
+/// A simulator for questions Sift would never ask.
+fn free(dht: &Dht) -> Sim {
+    let sim = Sim::new(1, Link::default(), dht.clone());
+    sim.waive(Rule::ALL);
+    sim
+}
+
+/// Numbers for one moment and one address, the same in each run.
+fn drawn(sim: &Sim, to: SocketAddrV4) -> Rng {
+    let place = u64::from(to.ip().to_bits()) << 16 | u64::from(to.port());
+    Rng::new(Rng::new(place).number() ^ sim.now().as_nanos() as u64)
 }
 
 /// A world with nodes and peers of one kind.
@@ -47,17 +91,25 @@ fn only(node: NodeKind, peer: PeerKind) -> Config {
 
 /// The question for the filters of BEP 33, which Sift does not ask.
 fn scrape(hash: InfoHash) -> Vec<u8> {
-    let id = b"d1:ad2:id20:\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09";
     let rest = b"6:scrapei1ee1:q9:get_peers2:roi1e1:t4:aaaa1:y1:qe";
-    [&id[..], b"9:info_hash20:", &hash.0, rest].concat()
+    [
+        b"d1:ad2:id20:",
+        &OWN.0[..],
+        b"9:info_hash20:",
+        &hash.0,
+        rest,
+    ]
+    .concat()
 }
 
 /// Sends every question at once and gives the answers that came in time from the address asked, with the transaction id
 /// it was asked with. No address twice in one call.
 async fn ask(sim: &Sim, questions: &[(Contact, Query)]) -> Vec<(usize, Response)> {
     let start = sim.now();
+    let mut asked = BTreeMap::new();
     for (n, (to, q)) in questions.iter().enumerate() {
-        let tx = Tx((n as u32).to_be_bytes());
+        let tx = Tx(drawn(sim, to.addr()).bytes());
+        asked.insert((to.addr(), tx.0), n);
         sim.send(*to, &q.encode(&OWN, tx)).unwrap();
     }
     let mut answers = Vec::new();
@@ -67,9 +119,8 @@ async fn ask(sim: &Sim, questions: &[(Contact, Query)]) -> Vec<(usize, Response)
         let Ok(Message::Response(tx, r)) = krpc::parse(&data, &filter()).message else {
             continue;
         };
-        let n = u32::from_be_bytes(tx.0) as usize;
-        if questions.get(n).is_some_and(|q| q.0.addr() == from) {
-            answers.push((n, r));
+        if let Some(n) = asked.get(&(from, tx.0)) {
+            answers.push((*n, r));
         }
     }
     answers
@@ -87,9 +138,12 @@ async fn raw(sim: &Sim, to: SocketAddrV4, packet: &[u8]) -> Vec<(SocketAddrV4, V
 
 async fn fetch(sim: &Sim, to: SocketAddrV4, want: InfoHash) -> Result<Vec<u8>, Option<Fault>> {
     let whole = timeout(19 * SEC, async {
+        // Two fetches from one peer may start at the same moment
+        let salt = u64::from_le_bytes(*want.0.first_chunk().unwrap());
+        let own = &PeerId(Rng::new(drawn(sim, to).number() ^ salt).bytes());
         let connect = timeout(4 * SEC, sim.connect(contact(to))).await;
         let mut s = connect.map_err(|_| None)?.map_err(|_| None)?;
-        let (mut fetch, hello) = Fetch::new(want, &PeerId([7; 20]), LIMIT);
+        let (mut fetch, hello) = Fetch::new(want, own, LIMIT);
         s.write_all(&hello).await.map_err(|_| None)?;
         let mut buf = vec![0; 1 << 16];
         loop {
@@ -249,7 +303,7 @@ fn a_patient_crawler_finds_exactly_what_the_world_says_there_is() {
         ..small()
     });
     let truth = dht.truth(LIMIT);
-    let found = run(async { crawl(&sim(&dht), &dht, 40, true).await });
+    let found = run(async { crawl(&crawled(&dht), &dht, 40, true).await });
     let set = |h: &[InfoHash]| h.iter().copied().collect::<BTreeSet<_>>();
     assert!(found.hashes == set(&truth.findable));
     let all: BTreeSet<_> = found.dicts.union(&found.late).copied().collect();
@@ -283,7 +337,7 @@ fn big(seed: u64) -> (Vec<Sent>, Found, Vec<Asked>) {
         ..Config::default()
     });
     run(async {
-        let sim = sim(&dht);
+        let sim = crawled(&dht);
         let found = crawl(&sim, &dht, 1, false).await;
         (sim.sent(), found, dht.asked())
     })
@@ -309,7 +363,7 @@ fn a_run_with_fetches_repeats_too() {
             ..small()
         });
         run(async {
-            let sim = sim(&dht);
+            let sim = crawled(&dht);
             let found = crawl(&sim, &dht, 2, true).await;
             (sim.sent(), found, dht.dials())
         })
@@ -518,7 +572,7 @@ fn an_honest_node_answers_by_the_book() {
 fn both_ways(dht: &Dht) -> Vec<(u32, InfoHash, Vec<u8>, Vec<u8>)> {
     let m = &dht.map;
     run(async {
-        let sim = sim(dht);
+        let sim = free(dht);
         let mut all = Vec::new();
         for n in 0..m.c.nodes.min(40) {
             let told = |p: &&u32| {
@@ -941,7 +995,7 @@ fn some_peers_take_long_to_connect() {
             latency: 10 * MS..=10 * MS,
             ..Link::default()
         };
-        let sim = Sim::new(1, link, dht.clone());
+        let sim = linked(&dht, link);
         let mut slow = 0;
         for h in 150..250 {
             let (at, delay) = (dht.map.host_addr(h), dht.map.connect_delay(h));
@@ -1135,7 +1189,7 @@ fn a_node_says_what_is_wrong_with_a_question() {
             other => panic!("{other:?}"),
         };
     run(async {
-        let sim = sim(&dht);
+        let sim = free(&dht);
         let id = "2:id20:abcdefghij0123456789";
         let ping = format!("d1:ad{id}e1:q4:ping1:t4:aaaa1:y1:qe");
         assert_eq!(code(&raw(&sim, at, ping.as_bytes()).await), Some(204));
@@ -1295,7 +1349,7 @@ fn who_asks_too_often_is_ignored() {
             ..Link::default()
         };
         run(async {
-            let sim = Sim::new(1, one_way, dht.clone());
+            let sim = linked(&dht, one_way);
             let q = Query::FindNode { target: OWN }.encode(&OWN, Tx([0; 4]));
             for _ in 0..30 {
                 sim.send(contact(at), &q).unwrap();
@@ -1323,7 +1377,7 @@ fn who_asks_too_often_is_ignored() {
 fn a_node_forgives_after_its_silence() {
     let dht = Dht::new(only(NodeKind::Strict, PeerKind::Plain));
     run(async {
-        let sim = sim(&dht);
+        let sim = free(&dht);
         let q = [(
             contact(dht.map.node_addr(0)),
             Query::FindNode { target: OWN },
@@ -1437,7 +1491,7 @@ fn huge(kind: PeerKind, answered: usize) -> ([Duration; 2], Dial) {
     assert!((2_000_000..LIMIT as usize).contains(&size), "{size}");
     let at = dht.swarm(&hash)[0];
     let took = run(async {
-        let sim = sim(&dht);
+        let sim = free(&dht);
         let start = sim.now();
         assert!(fetch(&sim, at, hash).await.is_ok(), "{kind:?}");
         let took = sim.now() - start;
@@ -1486,7 +1540,7 @@ fn transmission_answers_twice_a_second() {
             ..Link::default()
         };
         run(async {
-            let sim = Sim::new(1, link, dht.clone());
+            let sim = linked(&dht, link);
             fetch(&sim, dht.swarm(&hash)[0], hash).await.unwrap();
             sim.now().as_millis()
         })
@@ -1520,7 +1574,7 @@ fn a_peer_hangs_up_on_nonsense() {
         (with(b"\0\0\0\x01\x02\0\0\0\0"), 1),
     ];
     run(async {
-        let sim = sim(&dht);
+        let sim = free(&dht);
         for (n, (bytes, strange)) in cases.iter().enumerate() {
             let mut s = sim.connect(contact(at)).await.unwrap();
             s.write_all(bytes).await.unwrap();
@@ -1643,7 +1697,7 @@ fn a_million_hashes() {
     let lists = (m.ids.len() + m.stores.len() + m.hashes.len()) * 24 + m.sizes.len() * 4;
     println!("lists: {} MB", lists / 1_000_000);
     let clock = std::time::Instant::now();
-    let found = run(async { crawl(&sim(&dht), &dht, 1, false).await });
+    let found = run(async { crawl(&crawled(&dht), &dht, 1, false).await });
     println!("{} questions in {:?}", dht.asked().len(), clock.elapsed());
     println!("{} nodes, {} hashes", found.nodes.len(), found.hashes.len());
     let clock = std::time::Instant::now();

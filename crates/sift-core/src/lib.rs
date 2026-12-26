@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod code;
 pub mod guess;
+pub mod identity;
 pub mod info;
 pub mod mark;
 pub mod pipe;

@@ -248,8 +248,8 @@ fn play(role: &str) {
         "surroundings" => real(async |_, out: Outbox, _| {
             let names = env::vars_os().map(|(name, _)| name);
             let strange = names.filter(|n| {
-                // macOS adds the last one to every process by itself
-                !(cfg!(windows) && n == "SystemRoot" || n == "__CF_USER_TEXT_ENCODING")
+                // macOS and the coverage build each put one of their own there, in every process
+                !(cfg!(windows) && n == "SystemRoot" || n.to_string_lossy().starts_with("__"))
             });
             let strange = u32::try_from(strange.count()).unwrap();
             let here = env::current_dir().unwrap();

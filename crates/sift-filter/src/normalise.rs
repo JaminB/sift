@@ -74,8 +74,9 @@ pub const ASCII: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 /// accented capital `I` behind a small letter and a letter with two looks all in one.
 pub const MAX_FORMS: usize = 124;
 
-/// Room kept from the start in each buffer. A name of the longest length allowed (1,024 bytes, SPEC 13) fits whatever
-/// it holds, so its text is never moved, and [`Normaliser::wipe`] reaches every copy.
+/// Room kept from the start in each buffer for text. A name of the longest length allowed (1,024 bytes, SPEC 13) fits
+/// whatever it holds, so its text is not moved. Where more is needed, behind a long [`Tail`] or in a buffer that began
+/// without room, [`room`] wipes the old buffer. So [`Normaliser::wipe`] and [`Tail::wipe`] reach every copy there is.
 const ROOM: usize = 16 * 1024;
 
 /// Whether `c` can stand in a form. The space between tokens is no letter.
@@ -245,22 +246,22 @@ impl Form {
     }
 
     /// Reads the words of [`Spelt`] in one way. `own` is where those of the name itself begin.
-    fn fill(&mut self, spelt: &Spelling, reading: Reading, own: usize) -> usize {
+    fn fill(&mut self, spelt: &Spelling, reading: Reading, own: usize) -> u64 {
         self.text.clear();
         self.run.clear();
         self.tokens.clear();
         self.before = 0;
+        // No reading makes a text longer
+        room_for_text(&mut self.text, spelt.out.len());
+        room_for_text(&mut self.run, spelt.out.len());
         let mut work = 40;
         for (n, word) in spelt.words.iter().enumerate() {
             if n == own {
                 self.before = self.tokens.len();
             }
             let text = spelt.word(n);
-            work += 10
-                + match word.open == Open::default() {
-                    true => text.len(),
-                    false => 8 * text.len(),
-                };
+            let each = if word.open == Open::default() { 1 } else { 8 };
+            work += 10 + each * text.len() as u64;
             if !(word.open.sign || word.open.ornament) {
                 self.word(text, word.start, word.open, reading);
                 continue;
@@ -277,6 +278,7 @@ impl Form {
         if own >= spelt.words.len() {
             self.before = self.tokens.len();
         }
+        debug_assert!(self.text.len() <= spelt.out.len());
         work
     }
 
@@ -320,6 +322,7 @@ impl Form {
                 }
             }
         }
+        room(&mut self.tokens, 1);
         self.tokens.push(Token {
             end: self.text.len(),
             from,
@@ -613,8 +616,9 @@ impl Spelling {
         self.words.iter().fold(Open::default(), |a, w| a.or(w.open))
     }
 
-    /// Makes this the last words of `whole`: so many that they hold `letters` letters in every reading, or all.
-    fn end_of(&mut self, whole: &Spelling, letters: usize) {
+    /// Makes this the last words of `whole`: so many that they hold `letters` letters in every reading, or all. Gives
+    /// the steps it took, as [`Names::work`] counts them.
+    fn end_of(&mut self, whole: &Spelling, letters: usize) -> u64 {
         self.clear();
         let (mut first, mut held) = (whole.words.len(), 0);
         while first > 0 && held < letters {
@@ -623,13 +627,17 @@ impl Spelling {
             held += whole.word(first).chars().filter(|c| !is_sign(*c)).count();
         }
         let Some(start) = whole.words.get(first).map(|w| w.start) else {
-            return;
+            return 20;
         };
-        self.out.push_str(&whole.out[start..]);
-        self.words.extend(whole.words[first..].iter().map(|w| Word {
+        let (text, words) = (&whole.out[start..], &whole.words[first..]);
+        room_for_text(&mut self.out, text.len());
+        self.out.push_str(text);
+        room(&mut self.words, words.len());
+        self.words.extend(words.iter().map(|w| Word {
             start: w.start - start,
             open: w.open,
         }));
+        20 + 10 * words.len() as u64 + 4 * text.len() as u64
     }
 
     fn clear(&mut self) {
@@ -639,7 +647,9 @@ impl Spelling {
 
     fn copy(&mut self, other: &Spelling) {
         self.clear();
+        room_for_text(&mut self.out, other.out.len());
         self.out.push_str(&other.out);
+        room(&mut self.words, other.words.len());
         self.words.extend_from_slice(&other.words);
     }
 
@@ -650,6 +660,10 @@ impl Spelling {
 }
 
 /// The end of a name that another one follows: the directory a file stands in. See [`Normaliser::read_behind`].
+///
+/// It holds the name as UTF-8 only, with bad bytes as separators, and never as one of the old encodings: a word that
+/// begins with a letter in one of those and is cut by the separator is not found behind it. So whoever reads names
+/// behind others must not pass one for which [`Names::utf8`] is false; the engine refuses it.
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct Tail {
     undone: Spelling,
@@ -680,6 +694,12 @@ impl Tail {
 impl Drop for Tail {
     fn drop(&mut self) {
         self.wipe();
+        #[cfg(test)]
+        tests::dropped(
+            [&self.undone, &self.written]
+                .iter()
+                .all(|s| **s == Spelling::default()),
+        );
     }
 }
 
@@ -754,16 +774,22 @@ impl Spelt {
         if mem::take(&mut self.apart) {
             self.begin();
         }
-        self.text.out.push(c);
+        self.push(c);
         self.script = None;
         self.small = Some(c);
+    }
+
+    fn push(&mut self, c: char) {
+        room_for_text(&mut self.text.out, c.len_utf8());
+        self.text.out.push(c);
     }
 
     /// Begins a word.
     fn begin(&mut self) {
         if !self.text.out.is_empty() {
-            self.text.out.push(' ');
+            self.push(' ');
         }
+        room(&mut self.text.words, 1);
         self.text.words.push(Word {
             start: self.text.out.len(),
             open: Open::default(),
@@ -811,7 +837,7 @@ impl Spelt {
         if mem::take(&mut self.apart) || self.alone || alone {
             self.begin();
         }
-        self.text.out.push(c);
+        self.push(c);
         self.alone = alone;
         self.script = spelling(c);
         if let Some(word) = self.text.words.last_mut() {
@@ -836,6 +862,7 @@ impl Spelt {
                 }
             }
         }
+        room_for_text(&mut self.text.out, c.len_utf8());
         self.text.out.insert(at, c);
     }
 }
@@ -887,7 +914,7 @@ pub struct Names<'a> {
     pub utf8: bool,
     /// What it cost to read, in steps that every machine counts the same. About one for a byte that is copied, eight for
     /// one that is looked at, and what comes with each form and each of its tokens.
-    pub work: usize,
+    pub work: u64,
 }
 
 /// Reads names one after the other into the same buffers: a torrent may have 100,000 of them.
@@ -931,10 +958,12 @@ impl Normaliser {
 
     /// Reads a name that stands behind another with a separator between them, as the parts of a path do: a word can be
     /// cut in two there. The forms begin with the tail of the one before ([`Form::before`]), each read in one way
-    /// throughout, and what follows it has all the forms that [`read`](Self::read) gives.
+    /// throughout, and what follows it has all the forms that [`read`](Self::read) gives. The tail itself is read as
+    /// UTF-8 whatever the name is: see [`Tail`].
     pub fn read_behind(&mut self, tail: &Tail, raw: &[u8]) -> Names<'_> {
         let utf8 = std::str::from_utf8(raw).is_ok();
         self.bytes.clear();
+        room(&mut self.bytes, raw.len());
         self.bytes.extend_from_slice(raw);
         unescape(&mut self.bytes);
         // Each escape undone is shorter than it was
@@ -945,6 +974,8 @@ impl Normaliser {
             (Source::Page(Page::Windows1252), !utf8),
             (Source::Page(Page::Windows1251), !utf8),
         ];
+        // Bad bytes take longer, one by one
+        let each = if utf8 { 8 } else { 24 };
         let (mut used, mut work) = (0, 0);
         for (source, _) in sources.into_iter().filter(|(_, wanted)| *wanted) {
             let (bytes, behind, spelt) = match source {
@@ -956,13 +987,18 @@ impl Normaliser {
             let spelt = &mut self.spelt[spelt];
             spelt.read(behind, bytes, source);
             let spelt = &spelt.text;
-            work += 8 * bytes.len() + spelt.out.len();
+            // One character can become eighteen, and each of them is looked at
+            let more = spelt
+                .out
+                .len()
+                .saturating_sub(behind.out.len() + bytes.len());
+            work += each * bytes.len() as u64 + spelt.out.len() as u64 + 8 * more as u64;
             for reading in Reading::all(spelt.open(), source) {
                 if self.forms.len() == used {
                     self.forms.push(Form::roomy());
                 }
                 let (before, rest) = self.forms.split_at_mut(used);
-                work += rest[0].fill(spelt, reading, own) + 8 * used;
+                work += rest[0].fill(spelt, reading, own) + 8 * used as u64;
                 if before.iter().any(|f| f.text == rest[0].text) {
                     continue;
                 }
@@ -983,12 +1019,12 @@ impl Normaliser {
     }
 
     /// Makes `into` the end of what was read last, what it was read behind included: as many whole words as hold
-    /// `letters` letters in every reading.
-    pub fn tail(&self, letters: usize, into: &mut Tail) {
+    /// `letters` letters in every reading. Gives the steps it took, as [`Names::work`] counts them.
+    pub fn tail(&self, letters: usize, into: &mut Tail) -> u64 {
         let [undone, written, _] = &self.spelt;
-        into.undone.end_of(&undone.text, letters);
+        let work = into.undone.end_of(&undone.text, letters);
         let written = if self.written { written } else { undone };
-        into.written.end_of(&written.text, letters);
+        work + into.written.end_of(&written.text, letters)
     }
 
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).
@@ -1007,7 +1043,7 @@ impl Drop for Normaliser {
     fn drop(&mut self) {
         self.wipe();
         #[cfg(test)]
-        tests::dropped(self);
+        tests::dropped(tests::is_wiped(self));
     }
 }
 
@@ -1086,6 +1122,35 @@ fn escape(bytes: &[u8]) -> Option<(char, usize)> {
 
 fn hex(b: u8) -> Option<u8> {
     char::from(b).to_digit(16).map(|d| d as u8)
+}
+
+/// Makes room for `more` in a buffer. Whatever puts something into one asks here before, since a buffer that grows by
+/// itself moves, and what was in the old one stays in memory that nobody can reach.
+fn room<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) {
+    if buffer.capacity() - buffer.len() < more {
+        grow(buffer, more);
+    }
+}
+
+fn room_for_text(s: &mut String, more: usize) {
+    if s.capacity() - s.len() < more {
+        let mut bytes = mem::take(s).into_bytes();
+        grow(&mut bytes, more);
+        // Never the default: these are the bytes of a string
+        *s = String::from_utf8(bytes).unwrap_or_default();
+    }
+}
+
+/// Moves a buffer to a larger one and gives the old one, wiped.
+#[cold]
+fn grow<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>, more: usize) -> Vec<T> {
+    let mut larger = Vec::with_capacity((buffer.len() + more).max(2 * buffer.capacity()));
+    larger.extend_from_slice(buffer);
+    let mut old = mem::replace(buffer, larger);
+    wipe(&mut old);
+    #[cfg(test)]
+    tests::moved();
+    old
 }
 
 /// Empties a buffer, zeroes all of it and keeps its room.

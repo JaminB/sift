@@ -75,8 +75,14 @@ impl Tcp {
         self.ports.contains_key(&port)
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.conns.len()
+    }
+
+    #[cfg(test)]
+    pub fn ports(&self) -> Vec<u16> {
+        self.ports.keys().copied().collect()
     }
 
     /// Whether a segment from there to this port belongs to a connection. Nothing else gets as far as the stack, so

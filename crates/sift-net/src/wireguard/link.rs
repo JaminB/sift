@@ -6,7 +6,7 @@ use super::{
     outer::Outer,
 };
 use crate::gate::State;
-use std::{collections::VecDeque, io, time::Duration};
+use std::{collections::VecDeque, io};
 use tokio::time::Instant;
 
 /// The most sealed packets that wait. A datagram beyond them is dropped.
@@ -40,10 +40,6 @@ impl Link {
 
     pub fn mtu(&self) -> usize {
         self.mtu
-    }
-
-    pub fn age(&self) -> Option<Duration> {
-        self.noise.age()
     }
 
     /// Whether TCP may put in another packet.

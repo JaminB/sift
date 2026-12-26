@@ -1024,8 +1024,9 @@ second guard, with tests, as in Mote's `log.rs`.
 Every byte from the network is hostile. Beyond the caps in section 13:
 
 * **KRPC:** a response is accepted only from the address asked, with the transaction id sent (random, from
-  the OS RNG), within its timeout. `nodes` entries with private, loopback, multicast or reserved addresses
-  or port 0 are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
+  the OS RNG), within its timeout. `nodes` entries with an address in any range of IANA's IPv4
+  special-purpose registry (private, loopback, carrier-grade NAT, link-local and the rest), multicast or reserved
+  space, port 0, or one of this machine's own addresses are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
   `interval` only slows Sift toward itself.
 * **Peers:** addresses from `get_peers` are filtered the same way, so a DHT node cannot aim Sift at a LAN or
   loopback address. Slow senders hit a stall timer and a total timer. `metadata_size` is checked before any

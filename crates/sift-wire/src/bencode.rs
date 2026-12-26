@@ -1,10 +1,10 @@
-//! Bencode (BEP 3): a reader for bytes from strangers, and a small writer for the few messages Sift sends.
+//! Bencode (BEP 3): a reader for bytes from strangers. The writer is `encode`.
 //!
 //! The reader copies nothing. It checks the whole input once, without recursion, and keeps one 16-byte entry per
 //! value, so what a hostile input can make it hold is bounded by [`Limits`]. A [`Value`] gives back its exact bytes
 //! ([`Value::raw`]): an info-hash is taken over the bytes as received, never over a re-encoding.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::fmt;
 
 /// How much one input may hold. There is no default on purpose: each use says what it expects.
 #[derive(Debug, Clone, Copy)]
@@ -438,68 +438,6 @@ impl<'d, 'a> Iterator for Entries<'d, 'a> {
         let key = self.0.next()?.bytes()?;
         Some((key, self.0.next()?))
     }
-}
-
-/// A value to write. A dictionary is a sorted map, so what is written always has its keys in order and none twice.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Out<'a> {
-    Int(i64),
-    Bytes(Cow<'a, [u8]>),
-    List(Vec<Out<'a>>),
-    Dict(BTreeMap<Cow<'a, [u8]>, Out<'a>>),
-}
-
-impl<'a> Out<'a> {
-    pub fn bytes(b: &'a [u8]) -> Self {
-        Out::Bytes(Cow::Borrowed(b))
-    }
-
-    pub fn dict<const N: usize>(entries: [(&'a [u8], Out<'a>); N]) -> Self {
-        Out::Dict(
-            entries
-                .into_iter()
-                .map(|(k, v)| (Cow::Borrowed(k), v))
-                .collect(),
-        )
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.write(&mut out);
-        out
-    }
-
-    fn write(&self, out: &mut Vec<u8>) {
-        match self {
-            Out::Int(n) => out.extend_from_slice(format!("i{n}e").as_bytes()),
-            Out::Bytes(b) => write_bytes(b, out),
-            Out::List(items) => {
-                out.push(b'l');
-                items.iter().for_each(|i| i.write(out));
-                out.push(b'e');
-            }
-            Out::Dict(entries) => {
-                out.push(b'd');
-                for (k, v) in entries {
-                    write_bytes(k, out);
-                    v.write(out);
-                }
-                out.push(b'e');
-            }
-        }
-    }
-}
-
-impl fmt::Debug for Out<'_> {
-    /// As for [`Value`]: a hash or a target is content too.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} bytes to write", self.encode().len())
-    }
-}
-
-fn write_bytes(b: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(format!("{}:", b.len()).as_bytes());
-    out.extend_from_slice(b);
 }
 
 #[cfg(test)]

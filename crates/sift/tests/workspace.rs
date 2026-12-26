@@ -165,6 +165,80 @@ fn pure_crates_touch_nothing_outside() {
     }
 }
 
+/// A second way to make a `Contact` would be a way around the address filter.
+#[test]
+fn a_contact_is_made_only_by_the_filter() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-wire"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let makers: Vec<_> = files.iter().map(|f| contact_makers(&read(f))).collect();
+    assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
+}
+
+/// The lines that make a `Contact`, or promise to.
+fn contact_makers(source: &str) -> Vec<String> {
+    let mut derive = "";
+    let mut out = Vec::new();
+    for l in source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+    {
+        let built = l.contains("Contact(") && !l.starts_with("pub struct Contact(");
+        let promised = l.contains("for Contact") && !l.contains("fmt::Debug for");
+        let derived = l.starts_with("pub struct Contact(")
+            && ["Default", "Deserialize", "From"]
+                .iter()
+                .any(|d| derive.contains(d));
+        if built || promised || derived {
+            out.push(l.to_owned());
+        }
+        if l.starts_with("#[derive") {
+            derive = l;
+        }
+    }
+    out
+}
+
+/// Sift asks and never answers: only the encoder of its three queries writes a message to a node.
+#[test]
+fn only_a_query_is_ever_written() {
+    let krpc = read(&crates()["sift-wire"].join("src/krpc.rs"));
+    assert_eq!(outside_encode(&krpc), 0);
+    for (name, dir) in crates() {
+        assert!(
+            !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
+            "{name}"
+        );
+    }
+}
+
+/// How often something is written outside `Query::encode`.
+fn outside_encode(source: &str) -> usize {
+    let (before, rest) = source
+        .split_once("pub fn encode(&self, own: &NodeId, tx: Tx)")
+        .expect("the encoder");
+    let (_, after) = rest.split_once("\n    }\n}\n").expect("its end");
+    (before.to_owned() + after).matches("Out::").count()
+}
+
+/// The feature that lets the simulator answer may be asked for by tests, or passed on by another such feature.
+fn testkit_in_the_program(manifest: &str) -> bool {
+    let mut table = "";
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|l| {
+            if l.starts_with('[') {
+                table = l;
+            }
+            l.contains("testkit")
+                && !table.starts_with("[dev-dependencies")
+                && table != "[features]"
+        })
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]
@@ -215,6 +289,30 @@ fn the_scans_see_what_they_look_for() {
 
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
+
+    let encoder = "pub fn encode(&self, own: &NodeId, tx: Tx) {\nOut::Int(1)\n    }\n}\n";
+    assert_eq!(outside_encode(encoder), 0);
+    assert_eq!(
+        outside_encode(&format!("{encoder}fn pong() {{ Out::Int(1) }}")),
+        1
+    );
+    let on = "sift-wire = { path = \"x\", features = [\"testkit\"] }";
+    assert!(testkit_in_the_program(&format!("[dependencies]\n{on}")));
+    assert!(!testkit_in_the_program(&format!(
+        "[dev-dependencies]\n{on}"
+    )));
+
+    let contact = |s| contact_makers(s).len();
+    assert_eq!(
+        contact("#[derive(Clone)]\npub struct Contact(SocketAddrV4);"),
+        0
+    );
+    assert_eq!(
+        contact("#[derive(Default)]\npub struct Contact(SocketAddrV4);"),
+        1
+    );
+    assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
+    assert_eq!(contact("let c = Contact(addr);"), 1);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));

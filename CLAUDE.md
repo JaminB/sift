@@ -81,5 +81,5 @@ To come, each with its issue: `ui/` (the interface), `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* Only the workspace and `sift --version` exist. Every other crate is an empty shell.
+* No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

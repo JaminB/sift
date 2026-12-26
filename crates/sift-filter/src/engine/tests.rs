@@ -449,6 +449,128 @@ fn a_panic_in_the_middle_refuses() {
     assert!(passes(&mut e, "vel", &[]));
 }
 
+thread_local! {
+    static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Called at the end of `Drop`, before the buffers go: whether they are empty.
+pub(super) fn dropped(wiped: bool) {
+    DROPPED.set(Some(wiped));
+}
+
+impl Engine {
+    /// Whether nothing is left of any name, nor of what was found in it.
+    pub(super) fn holds_nothing(&self) -> bool {
+        let Search {
+            hits, sums, news, ..
+        } = &self.search;
+        let mut tails = self.path.iter().flat_map(|l| &l.tails);
+        self.names.holds_nothing()
+            && tails.all(|t| *t == Tail::NONE)
+            && (hits.is_empty() && sums.is_empty() && news.is_empty())
+    }
+}
+
+/// Something in each of its buffers.
+fn filled() -> Engine {
+    let mut e = with_everything();
+    e.read(Place::Name, alike("vex"));
+    e.read(Place::Component { depth: 0 }, alike("dr0quen bl1ck b1ick"));
+    let Search {
+        hits, sums, news, ..
+    } = &e.search;
+    assert!(!hits.is_empty() && !sums.is_empty() && !news.is_empty());
+    assert!(!e.names.holds_nothing());
+    assert!(e.path.iter().all(|l| l.tails[0] != Tail::NONE));
+    e
+}
+
+fn with_everything() -> Engine {
+    engine(|d| {
+        d.whole("quokkel", Then::Refuse, false)?;
+        d.whole("mimble tazzig", Then::Refuse, false)?;
+        d.chain(&["quen"], START, Then::Class(1))?;
+        d.chain(&["ossel"], END, Then::Class(1))?;
+        d.chain(&["zorb", "zorb"], ANY, Then::Class(1))?;
+        d.run("blick", Then::Class(2))?;
+        d.run("vandoo", Then::Class(3))?;
+        d.pair(1, 3)?;
+        d.pair(2, 3)
+    })
+}
+
+#[test]
+fn a_refused_torrent_leaves_nothing_in_memory() {
+    let mut e = filled();
+    e.read(Place::Other, alike("quokkel"));
+    assert!(!e.passes());
+    assert!(e.holds_nothing());
+    // Nor does an engine that goes, whatever it read
+    drop(filled());
+    assert_eq!(DROPPED.take(), Some(true));
+}
+
+/// Two names and a part, all of them different in every way: ten readings at each depth.
+#[test]
+fn every_way_behind_every_name_is_read() {
+    let mut e = engine(|d| d.whole("quokkel", Then::Refuse, false));
+    let ends = ["a", "b", "c", "d", "e"];
+    let mut read = |odd: usize| {
+        let names = |n: &str| ends.map(|w| format!("{n}{w} vel{w}"));
+        let (first, mut second) = (names("v"), names("x"));
+        if let Some(name) = second.get_mut(odd) {
+            *name = "quok".into();
+        }
+        for name in [&first, &second] {
+            e.read(Place::Name, std::array::from_fn(|n| name[n].as_bytes()));
+        }
+        for n in 0..50 {
+            // The last one goes on where the name stopped
+            let part = ends.map(|w| {
+                if n == 49 {
+                    format!("kel {w}")
+                } else {
+                    format!("{w}{n}")
+                }
+            });
+            e.read(
+                Place::Component { depth: 0 },
+                std::array::from_fn(|n| part[n].as_bytes()),
+            );
+        }
+        // What was behind an earlier file is not kept
+        assert!(e.path[1].count <= 10 && e.path[1].tails.len() <= 11);
+        e.passes()
+    };
+    assert!(read(9));
+    for odd in 0..WAYS {
+        assert!(!read(odd), "{odd}");
+    }
+}
+
+/// Pinned, so that no cost is lost unseen: a cost that is not counted is how a torrent gets around the budget. When a
+/// change here is meant, look again at what [`BUDGET`] says of the time a step takes.
+#[test]
+fn what_is_done_is_counted() {
+    let mut e = with_everything();
+    let mut work = |name: &str, part: [&str; WAYS]| {
+        e.read(Place::Name, alike(name));
+        e.read(Place::Component { depth: 0 }, part.map(str::as_bytes));
+        let work = e.search.work;
+        assert!(e.passes(), "{name} {part:?}");
+        work
+    };
+    let counted = [
+        work("vel", ["dro"; WAYS]),
+        work("vel dro 2020", ["m1mble x v e x drax.mkv"; WAYS]),
+        work("vel", ["quen dro", "quendro", "quen dro", "quen", "quen"]),
+        work("zorb", ["zorbzorbzorbzorb blick blick"; WAYS]),
+        work("vel", [&"v ".repeat(200); WAYS]),
+        work("vel", [&"zorb".repeat(100); WAYS]),
+    ];
+    assert_eq!(counted, [879, 5749, 2510, 3984, 110_416, 31_623]);
+}
+
 #[test]
 fn a_used_up_budget_refuses_and_every_step_is_counted() {
     let mut e = engine(|d| d.whole("quokkel", Then::Refuse, false));

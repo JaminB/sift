@@ -246,6 +246,8 @@ impl Filter for Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.wipe();
+        #[cfg(test)]
+        tests::dropped(self.holds_nothing());
     }
 }
 

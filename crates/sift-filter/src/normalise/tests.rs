@@ -824,6 +824,13 @@ pub(super) fn dropped(wiped: bool) {
     DROPPED.set(Some(wiped));
 }
 
+impl Normaliser {
+    /// For the tests of the engine, which holds one.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        is_wiped(self)
+    }
+}
+
 /// Called when a buffer moved, with where it was and where it is.
 pub(super) fn moved(from: usize, to: usize) {
     MOVED.with_borrow_mut(|all| all.push((from, to)));

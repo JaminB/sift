@@ -1,4 +1,4 @@
-# Sift: project specification (draft 2, 2026-12-25)
+# Sift: project specification (draft 3, 2026-12-25)
 
 Status: a specification. Nothing is implemented. Licence: MIT, Copyright (c) 2026 Jamin Becker, the same as
 [Mote](https://github.com/JaminB/mote), whose bridge this project takes its working rules from.
@@ -12,8 +12,8 @@ inputs. **[UNK]** not known.
 
 Sift is a small Rust daemon a person runs on their own machine. It learns info-hashes from the public
 BitTorrent DHT with BEP 51, fetches each torrent's info dict from peers with BEP 9, verifies it, filters it,
-stores what passes in an embedded database, and answers searches on a loopback HTTP API. It never downloads
-or uploads torrent content.
+stores what passes in an embedded database, answers searches on a loopback HTTP API, and draws the shape of the
+network from what it hears. It never downloads or uploads torrent content.
 
 Priorities, in order. Where two conflict, the earlier wins.
 
@@ -27,6 +27,9 @@ Priorities, in order. Where two conflict, the earlier wins.
 3. **Speed.** The measure is verified torrents stored per packet sent, then torrents per second inside fixed
    budgets. Fewer packets per torrent serves goals 2 and 3 together.
 
+4. **Showing the network's shape.** The interface draws what the crawl already hears (section 10, and
+   [DESIGN.md](DESIGN.md)). No packet is ever sent for a picture, and no picture links an address to a torrent.
+
 Main decisions:
 
 | Area | Decision |
@@ -39,14 +42,16 @@ Main decisions:
 | Malware | Signals from metadata and local hash sets only; words never say "safe" |
 | Store | redb as the store of record, Tantivy for search, zstd file lists; gated by a benchmark against SQLite + FTS5 |
 | API | `/v1`, loopback, bearer token, `Host` and `Origin` checks, found through an owner-only file, no broadcast |
+| Interface | Served by the daemon on loopback; one visual mark, the grain; plain ES modules with no build step |
 | Releases | Mote's pipeline: per-target builds, Ed25519-signed manifest, `release` environment, SHA256SUMS |
 
-The owner's decisions so far, and what is still open, are in section 20.
+The owner's decisions so far, and what is still open, are in section 21.
 
 ## 2. Goals, non-goals, and relation to Mote
 
 Goals: index public torrent metadata for local search; refuse what must be refused; reveal as little as the
-protocols allow; be fast within stated budgets; stay small (one binary, no server database, no web UI in v1).
+protocols allow; be fast within stated budgets; show the shape of the network truthfully; stay small (one binary, no server
+database).
 
 Non-goals:
 
@@ -55,6 +60,7 @@ Non-goals:
 * A review queue, a moderation UI, or any view of refused items.
 * Building, training or collecting data for a CSAM classifier.
 * Hiding that it is a crawler by imitating another client.
+* Measuring the network for its own sake: a plate that would need extra packets is not built.
 * Private trackers, tracker scraping, or scraping torrent sites.
 * IPv6 (BEP 32) and uTP in v1.
 
@@ -99,7 +105,7 @@ an in-memory simulator for tests. No other module may open a socket; a source sc
    source for any conditional around the call.
 2. Order for every torrent: fetch, verify the hash (SHA-1, or SHA-256 truncated to 20 bytes for a v2 torrent), bounded parse, **filter**, then everything else. Unverified
    bytes are dropped and never filtered or kept. Nothing a filter did not read is stored: an info dict that
-   exceeds a parse cap (section 12) is refused whole, never truncated and kept.
+   exceeds a parse cap (section 13) is refused whole, never truncated and kept.
 3. The filter reads the name, `name.utf-8`, every component of every path in `files` and in a v2 `file tree`,
    and every other string kept from the info dict (`source`, `publisher`, and the like).
 4. A refused torrent leaves no name, path, info-hash, peer address or reason on disk or in the log. Its buffers
@@ -140,7 +146,7 @@ A readable term list in a public repository is a guide for the people it is mean
   any rule whose text the attacker can guess. It stops casual reading and search-engine indexing of the list;
   it does not stop a determined person, who needs no list from Sift anyway.
 * Tests use synthetic rule sets built in the test from invented tokens. CI never sees the real set's source.
-* The compiled set is signed with a rules key separate from the release key (15.3), carries a version and a
+* The compiled set is signed with a rules key separate from the release key (16.3), carries a version and a
   minimum-binary version, and a baseline is compiled into the binary.
 
 ### 4.4 What is remembered about a refusal
@@ -318,7 +324,7 @@ reject) to a peer's own `ut_metadata` request; a listening TCP port; uTP; any IP
 reports or usage counts; a DNS query through the system resolver.
 
 Each line is enforced by test: the simulator records every byte emitted and a checker parses it back against
-the table in 6.2 (section 14).
+the table in 6.2 (section 15).
 
 ### 6.4 Egress
 
@@ -355,7 +361,7 @@ Facts and unknowns:
   query from a bound socket to `egress.dns`, which is then required. Without it, names are refused.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time, up to 1,000,000 entries. When it is full, sampling waits for entries to expire; none is
+  next-allowed time and when it was first heard, up to 1,000,000 entries. When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
 * The default bootstrap list holds the well-known public bootstrap names; a resolver asked for them learns
@@ -518,7 +524,7 @@ If a target is missed the number is published as it is; the budgets are not rais
 ### 8.6 Storage and index
 
 Decision: **redb** as the store of record and **Tantivy** for search, both embedded, both pure Rust, both
-permissively licensed per their repositories (confirmed in CI by a licence check, 15.1). No published
+permissively licensed per their repositories (confirmed in CI by a licence check, 16.1). No published
 benchmark compares the candidates on this workload, so the choice is gated: at M2 the same 10 M synthetic
 torrents go into redb + Tantivy and into SQLite + FTS5, and SQLite wins if it is within 20% on ingest and
 query time and smaller on disk, because one engine is simpler than two.
@@ -547,19 +553,44 @@ do-not-fetch set is memory-mapped.
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
 
+### 8.7 Order of results
+
+`relevance` is the text score (BM25; a match in the name outweighs one in a path), raised a little by the seeder
+estimate and by how recently the hash was seen, both on a log scale and both capped, so a forged count cannot lift
+a poor match over a good one. Torrents in one duplicate group are folded into the best of them, with a count and a
+way to open the rest. A torrent marked suspicious is never raised by its counts. The weights are constants in one
+file with a table of test queries; there is no learning from what the owner searches.
+
+### 8.8 Growth, age and a full disk
+
+* `store.max_gb` (default 20) bounds the store and index together. At 90% Sift stops fetching and says so; it
+  deletes nothing by itself. `sift prune --older-than --seeders-below` does it on request, showing the count first.
+* Below 2 GB free on the volume the crawler pauses, whatever the setting.
+* Estimates go stale: each is stored with its time and shown with it. A hash that is sampled again gets a new
+  estimate from the same `get_peers` answer; nothing is asked only to refresh a number.
+* The store carries a schema version. An upgrade migrates in a new file and swaps, keeping the old one until the
+  next clean start; a newer schema than the binary knows is refused, not guessed at.
+* `sift export` writes accepted records as JSON lines, and `sift import` reads them back through the filter.
+
+### 8.9 Commands
+
+`sift run`, `setup`, `open`, `status`, `pause`, `resume`, `doctor`, `update`, `rules update|import`,
+`hashes import`, `reindex`, `compact`, `prune`, `export`, `import`. Each talks to the running daemon through 9.1
+where one is running.
+
 ## 9. API
 
 ### 9.1 Access
 
 * Listens on `127.0.0.1:<port>` only (default 6785, to be checked against registered ports). No flag widens
   it in v1.
-* Every route needs `Authorization: Bearer <token>`: 128 bits from the OS RNG, per install, kept in
+* Every `/v1` route but `POST /v1/session` needs `Authorization: Bearer <token>`: 128 bits from the OS RNG, per install, kept in
   `<data>/endpoint.json` (owner-only). Wrong or missing: `404`, empty body.
 * `Host` must be `127.0.0.1:<port>` or `localhost:<port>`: otherwise `403`.
-* A request with an `Origin` header is refused (`403`) unless that origin is in `api.origins` (empty by
-  default). No CORS headers are sent for other origins.
+* A request with an `Origin` header is refused (`403`) unless it is Sift's own (`http://127.0.0.1:<port>` or
+  `http://localhost:<port>`) or is in `api.origins` (empty by default). No CORS headers are sent for other origins.
 * **Finding Sift without a broadcast:** a local program reads `<data>/endpoint.json`
-  (`{"v":1,"port":…,"token":"…"}`) from the per-user data directory (section 10). Any program running as the
+  (`{"v":1,"port":…,"token":"…"}`) from the per-user data directory (section 11). Any program running as the
   same user can read it; that is the trust boundary, as with Mote's `pairing.json`. No mDNS, SSDP or UDP
   responder.
 
@@ -573,6 +604,10 @@ one UDP socket; group commit.
 | `GET /v1/torrents/{infohash}/files?limit=&cursor=` | the file list, paged |
 | `GET /v1/stats` | counters and rates: numbers only |
 | `PUT /v1/crawl` | `{"state":"run"}` or `{"state":"pause"}` |
+| `POST /v1/session` | the interface trades a one-time code for a session token (10.5) |
+| `GET /v1/shape` | the plates available and the times held |
+| `GET /v1/shape/{plate}?at=` | one plate's numbers, now or from a snapshot |
+| `GET /v1/live` | sampled events as a stream of JSON lines, for the sieve and heartbeat |
 | `POST /v1/report` | `{"infohash":"…"}`: purge and never fetch again |
 
 Search syntax, close to Mote's (`js/query.js`): words (all must match), `"a phrase"`, `-word`, `field:value`,
@@ -597,7 +632,7 @@ Answers are JSON. Errors: `{"error":{"code":"…","message":"…"}}`.
 
 Not in v1. It would let existing automation tools use Sift as an indexer, and it needs the key in the query
 string, which those tools log. It can be added later as an adapter over `/v1/search`, off by default
-(question 20.6).
+(question 21.6).
 
 ### 9.4 What Mote would need (non-binding)
 
@@ -613,11 +648,94 @@ owner would decide:
 
 Route 1 fits Mote's model better. Sift's side needs nothing beyond 9.1 and 9.2.
 
-## 10. Configuration, data on disk, logs
+## 10. Interface
+
+[DESIGN.md](DESIGN.md) says how it looks; `design/concept.html` is a study of it with simulated data. This section
+holds what must be true of it.
+
+### 10.1 Rules
+
+1. **No packet for a picture.** Plates are drawn from messages the crawl sends and receives anyway. Opening the
+   interface changes nothing on the wire. Test: the same simulated crawl with the interface open and closed emits
+   the same bytes.
+2. **Never an address beside a torrent.** No view, route, export or log joins a node or peer address, or an address
+   block, to an info-hash. Node plates and torrent plates are separate populations with no key between them.
+3. **Peers are never drawn.** They are people in a swarm. Only DHT nodes appear, and only in groups or without
+   their address.
+4. **Nothing refused is shown.** Refusals are part of one "not kept" total, with no reason, name or grain of their own.
+5. **Every plate says what it is made of**, what one grain stands for, and what it cannot show. An estimate shows its
+   range. When there is too little data a plate says so and stays empty.
+
+### 10.2 What is heard and what it can show
+
+| Heard anyway | Kept for plates | Plates |
+| --- | --- | --- |
+| node id of each node that answers, and of nodes it names | count per 16-bit prefix (256 x 256 grid) | keyspace, the well, the tide |
+| node address | count per /16 block (256 x 256 grid) | addresses |
+| `num` in `sample_infohashes` answers | histogram in powers of two | load dune |
+| `v` tag in answers | count per known client, the rest as "other" | species |
+| whether a node heard before still answers | counts by age, from the interval table | half-life |
+| steps of fallback lookups | distance at each step, of the latest 100, target not kept | the well |
+| stage counters | totals per minute | the sieve |
+| accepted torrents | already in the store | strata, kinship, echo, portraits |
+
+A named node that Sift never contacted is counted apart from one that answered: another node's word is weak evidence.
+
+### 10.3 Estimates
+
+* **Network size** [HYP]. From how close the nearest nodes to a random target are, using the ends of fallback
+  lookups already made. Published work found that ignoring missed nodes put earlier estimates wrong by tens of
+  percent, and used a correction factor measured with nodes of its own [PAPER]. Sift will not plant nodes, so it has
+  no such factor: it gives a range, and calls the result "reachable nodes, at least about". Read-only nodes, like Sift
+  itself, are invisible to it. If fallback lookups prove too few for a stable figure, the tide is dropped, not fed
+  with extra lookups.
+* **Chosen ids.** Ids should fall evenly on the grid, so a cell's count should follow chance; a cell far outside it
+  is marked. Published counts of fake nodes were about 300,000 in 2011 [PAPER]. The words are "more than chance
+  allows", never "attack". Sift's own path through the keyspace also makes cells uneven, so counts are divided by the
+  number of answers received for that cell.
+
+### 10.4 What is stored
+
+The grains on screen are a random sample of nodes heard in the last hour: at most 60,000, in memory only, each with 24
+bits of its id, its /16 block, its load class and whether it answered. Never a full id or address.
+
+On disk, `shape.redb` holds one snapshot a day of the two grids and the histograms, and hourly totals: about 50 to 100
+KB a day compressed [EST], capped at 64 MiB, the oldest thinned to one a week. A cell with fewer than 5 nodes is
+stored and shown as "fewer than 5". Deleting the file loses only history.
+
+### 10.5 Serving it and access
+
+* Static files built into the binary, served at `/` on the API's port, without a token: they contain no data. The
+  `Host` check applies to them too.
+* `sift open` asks the daemon for a one-time code (128 bits, 60 seconds, used once) and opens the browser at
+  `/#<code>`. The page removes it from the address bar and trades it at `POST /v1/session` for a session token,
+  kept in the tab's session storage and ending with the daemon's run or after 24 hours. The install token never
+  reaches the browser.
+* Headers: a policy of `default-src 'none'` with scripts, styles, fonts and connections from Sift itself only, no
+  inline script, no framing, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`.
+* Names and paths are hostile: they reach the page as JSON and are set as text, never as markup. A test feeds names
+  with markup, bidirectional controls and very long runs to every view.
+* The page loads nothing from any other host, the font included, and has no link that does.
+
+### 10.6 Cost
+
+Drawing uses WebGL, with a still image drawn on the plain canvas where that is missing. With no page open, the live
+stream and grain sample are not built, only the counters. Targets, to be measured: under 1% of torrents a second lost
+with a plate open; 60 frames a second with 60,000 grains on a five-year-old laptop; under 300 KB for the whole
+interface with its font; at most 60 live events a second, sampled above that.
+
+### 10.7 Code
+
+Plain ES modules, no framework, no bundler, no runtime dependency, as in Mote. Where a grain goes is a pure function
+per plate (numbers in, positions out), tested without a browser; drawing and events are a thin shell around them.
+Tests include: a shared prefix always shares a square; neighbouring blocks on the Hilbert curve touch; the grains of
+a plate add up to the count it was given; every plate has its table and its "drawn from".
+
+## 11. Configuration, data on disk, logs
 
 Config: `sift.toml` in the per-user config directory; flags override it. Sections: `egress` (`mode`,
 `interface`, `proxy`, `dns`, `forbid`, `i_understand`), `budget`, `rules` (`auto`),
-`api` (`port`, `origins`), `store` (`dir`), `bootstrap`. Unknown keys are an error. There is no key for either
+`api` (`port`, `origins`), `store` (`dir`, `max_gb`), `bootstrap`. Unknown keys are an error. There is no key for either
 filter.
 
 Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$XDG_DATA_HOME/sift`.
@@ -625,6 +743,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | File | Holds | Sensitive |
 | --- | --- | --- |
 | `store.redb`, `index/` | accepted torrents | the owner's index |
+| `shape.redb` | daily counts for the plates (10.4) | no address, id or hash |
 | `deny.bin` | the do-not-fetch set (4.4) | not listable |
 | `install.key` | key for `deny.bin`; owner-only | yes |
 | `endpoint.json` | port and token; owner-only | yes |
@@ -641,9 +760,9 @@ Logs hold state changes, counters and errors by kind. Never: a torrent name, a p
 node address, a query, the token. Every line passes a redactor (hex runs of 32 or more, IPv4 addresses) as a
 second guard, with tests, as in Mote's `log.rs`.
 
-## 11. Hostile input
+## 12. Hostile input
 
-Every byte from the network is hostile. Beyond the caps in section 12:
+Every byte from the network is hostile. Beyond the caps in section 13:
 
 * **KRPC:** a response is accepted only from the address asked, with the transaction id sent (random, from
   the OS RNG), within its timeout. `nodes` entries with private, loopback, multicast or reserved addresses
@@ -660,7 +779,7 @@ Every byte from the network is hostile. Beyond the caps in section 12:
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.
 
-## 12. Limits
+## 13. Limits
 
 | Limit | Value | Over it |
 | --- | --- | --- |
@@ -684,21 +803,21 @@ Every byte from the network is hostile. Beyond the caps in section 12:
 "Refused" means refused whole and added to the do-not-fetch set (rule 2 of 4.1). Every row has a test for
 the refusing case.
 
-## 13. Platforms
+## 14. Platforms
 
 Windows x64, macOS (universal), Linux x64 and ARM64 (static musl). Per-OS facts that are [UNK] until run:
 interface binding (6.4), owner-only file permissions on Windows (an ACL, as Mote does), behaviour under
 Windows Defender's network inspection. No service installer in v1: a systemd unit, a launchd plist and a
 Task Scheduler entry are documented.
 
-## 14. Testing
+## 15. Testing
 
 Tests never touch the public network. On Linux CI the test step runs in a network namespace with only
 loopback, so an accidental public send fails the build.
 
 * **Unit:** every pure decision as a table. Access rules (`host_allowed`, `origin_allowed`, token check,
   `egress` checks, address filters, redirect checks, signature verification) each have an accepting and a
-  rejecting case. Every limit in section 12 has its refusing case.
+  rejecting case. Every limit in section 13 has its refusing case.
 * **Filter:** against synthetic rule sets built in the test. Normalisation tested with invented tokens under
   substitution, confusables, separators and mixed scripts. Tests for: no switch exists; order (nothing
   written before the filter ran, checked with a store that records writes); refusal leaves nothing in the
@@ -718,22 +837,24 @@ loopback, so an accidental public send fails the build.
 * **Fuzz** (cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes, `ut_metadata` message,
   info dict to record, normaliser, rule-set file, query parser, config, manifest.
 * **Property:** a stored record round-trips; the index never returns an id the store lacks.
+* **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
+  every screen and plate run by hand in a real browser at 1280 and 390 px, by day and night, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
 
 Coverage is a gate (lines 90, branches 80 to start; raised, never lowered). "Known gaps" are written down as
 Mote does: what was run, where, and what never was.
 
-## 15. CI/CD
+## 16. CI/CD
 
-### 15.1 `ci.yml` (pushes to `main`, pull requests)
+### 16.1 `ci.yml` (pushes to `main`, pull requests)
 
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
 loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
-and advisories; a 60 s smoke run of each fuzz target. A nightly schedule runs the fuzz targets longer.
+and advisories; a 60 s smoke run of each fuzz target. A second job runs the interface's lint, tests, coverage and colour checks. A nightly schedule runs the fuzz targets longer.
 Concurrency and permissions as in Mote's `ci.yml` (`contents: read`, superseded PR runs cancelled). No Pages
 deploy: Sift has no site.
 
-### 15.2 `release.yml` (tag `vX.Y.Z` matching `Cargo.toml`; PRs build only)
+### 16.2 `release.yml` (tag `vX.Y.Z` matching `Cargo.toml`; PRs build only)
 
 Matrix as Mote's `bridge-release.yml` without Android: `sift-windows-x64.exe`, `sift-macos.tar.gz`
 (universal, one plain entry), `sift-linux-x64.tar.gz`, `sift-linux-arm64.tar.gz`; each smoke-tested with
@@ -746,36 +867,37 @@ profile as Mote's, but `opt-level = 3` (speed over size) with `panic = "abort"`.
 version, SHA-256 of the download, exactly one regular file unpacked, swap with rollback; does nothing in a
 debug build. This is Mote's `update.rs` contract.
 
-### 15.3 Rule-set releases
+### 16.3 Rule-set releases
 
 Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the
 binary), published as a release asset on the public repository. A rules signer cannot ship a binary and the
 release key cannot ship rules.
 
-### 15.4 Git workflow
+### 16.4 Git workflow
 
 As Mote: never commit to `main` after the import; branch, PR, green CI. A PR that changes an access rule,
 the packet table or the filter's order says so in its description.
 
-## 16. Dependencies (intended; each confirmed by the licence check)
+## 17. Dependencies (intended; each confirmed by the licence check)
 
 tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, blake3, socket2, unicode-normalization, rand,
 reqwest with rustls (rule and program updates only), an Ed25519 verifier (aws-lc-rs, as Mote). No BitTorrent
 or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
 
-## 17. Milestones
+## 18. Milestones
 
 | # | Content | Exit criteria |
 | --- | --- | --- |
 | M0 | This spec agreed; private rules repository set up | open questions closed |
-| M1 | Wire code, `Transport`, simulator, emission proofs, egress and its kill switch | all of 14's network tests green; binding proven by capture on each offered OS; **no packet has gone to the public network** |
+| M1 | Wire code, `Transport`, simulator, emission proofs, egress and its kill switch | all of 15's network tests green; binding proven by capture on each offered OS; **no packet has gone to the public network** |
 | M2 | Parse, filter, do-not-fetch set, store, index, re-scan and purge | filter tests green; storage benchmark run and the engine decision recorded; bytes per torrent measured |
-| M3 | First live run, by the owner, through a VPN, with the real rule set in place | 24 h run; every target in 8.5 measured and published; H1 to H6 decided |
+| M3 | First live run, by the owner, through a VPN, with the real rule set in place | 24 h run; every target in 8.5 measured and published; H1 to H6 decided; plate counts recorded from the first hour, so their history starts there |
 | M4 | API, malware signals, hash import, stats | API tests; a second program finds and queries Sift through `endpoint.json` |
-| M5 | Release pipeline, `sift update`, rule updates, docs | a signed release installed and updated by hand on Windows and Linux |
+| M5 | Interface: search, results with portraits, first start, status, and the first seven plates | the rules of 10.1 tested; each plate compared by hand with the raw counts behind it; the tide kept or dropped on evidence |
+| M6 | Release pipeline, `sift update`, rule updates, docs | a signed release installed and updated by hand on Windows and Linux |
 | Later | Mote hook, Torznab, IPv6, uTP, encrypted peers | each by its own decision |
 
-## 18. Risks
+## 19. Risks
 
 | Risk | Response |
 | --- | --- |
@@ -786,10 +908,12 @@ or DHT crate. No code is taken from any project without a licence (rusty-magnet 
 | A VPN's NAT drops state under load | H4; low default rates |
 | Crawlers are unwelcome on the DHT | read-only, honoured intervals, one node, fixed courtesy limits |
 | Storage engine choice is wrong | benchmark gate at M2; the index is rebuildable |
+| A plate looks true and is not | "drawn from" on each, ranges on estimates, comparison with raw counts at M5 |
+| The interface weakens the API | one-time code, strict policy, names as text only (10.5) |
 | Targets are missed | numbers published as measured |
-| The name collides (a dormant `sift` crate, a grep-like tool of that name; trademarks unchecked) | question 20.8 |
+| The name collides (a dormant `sift` crate, a grep-like tool of that name; trademarks unchecked) | question 21.8 |
 
-## 19. Claims not verified
+## 20. Claims not verified
 
 * That `pieces[0]` or a v2 `pieces root` equals a file hash in the narrow cases of section 5 (derived from
   the BEPs; not tested).
@@ -801,7 +925,7 @@ or DHT crate. No code is taken from any project without a licence (rusty-magnet 
 * That nodes commonly include the `ip` key in responses.
 * The default port's availability.
 
-## 20. Decisions and open questions
+## 21. Decisions and open questions
 
 Decided by the owner on 2026-12-25:
 
@@ -825,8 +949,11 @@ Still open:
 9. **Passive harvesting of incoming queries (6.8).** Recommendation: keep, as decided; drop it if the
    owner sees it differently.
 10. **Coverage thresholds** (90 / 80). Recommendation: start there and raise.
+11. **The look in DESIGN.md:** sand ground, grains, Archivo. Recommendation: judge it in `design/concept.html`.
+12. **Which of the second set of plates comes first?** Recommendation: kinship, since no other tool shows it as far as
+    this draft knows, and it helps choose between copies.
 
-## 21. Sources
+## 22. Sources
 
 Specifications:
 
@@ -843,6 +970,8 @@ Papers (figures checked in the saved text):
 * [Metadata-Based Detection of Child Sexual Abuse Material, arXiv 2010.02387](https://arxiv.org/abs/2010.02387)
 * [MagnetDB, arXiv 2501.09275](https://arxiv.org/abs/2501.09275)
 * [TorrentGuard, arXiv 1105.3671](https://arxiv.org/abs/1105.3671)
+* [Wang and Kangasharju, Measuring Large-Scale Distributed Systems: Case of BitTorrent Mainline DHT, 2013](https://www.cl.cam.ac.uk/~lw525/publications/P2P2013_13.pdf)
+* [Wang and Kangasharju, Real-World Sybil Attacks in BitTorrent Mainline DHT](https://www.cl.cam.ac.uk/~lw525/publications/security.pdf)
 
 Projects (their own published numbers; pages read 2026-12-25):
 

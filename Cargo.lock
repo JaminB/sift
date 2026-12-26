@@ -634,6 +634,7 @@ dependencies = [
  "sha1",
  "sha2",
  "sift-net",
+ "sift-sys",
  "sift-wire",
  "smoltcp",
  "socket2",

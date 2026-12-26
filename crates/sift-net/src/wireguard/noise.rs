@@ -1,19 +1,24 @@
 //! The WireGuard protocol. The only file that knows boringtun, so that another implementation can take its place
 //! (SPEC 21, 13).
 //!
-//! What boringtun holds of the keys it does not wipe in every place (the preshared key, session keys): the copies made
-//! here are.
+//! Sift begins every handshake. One that the endpoint begins is not looked at: whoever saw it on the way, and kept it from
+//! arriving or saw it in an earlier run, could send it later, and it would count as new. boringtun has one time for the
+//! age of all its sessions, which that would set back, so that the one in use would end without being renewed.
+//!
+//! What boringtun holds of the keys it does not wipe in every place (the preshared key, session keys). [`copied`] wipes
+//! the copy it makes, but not what the compiler leaves of `StaticSecret::from(*k)` and `Some(*k)`, which take the key
+//! by value: a second copy on the stack each, until something else is written there.
 
-use super::random;
+use super::{health::EXPIRED, random};
 use boringtun::{
-    noise::{Tunn, TunnResult},
+    noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
 use sift_wire::{
     tunnel::{Key, Tunnel},
     wiped::wipe,
 };
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 /// What a sealed packet is longer than the packet inside.
 pub(super) const OVERHEAD: usize = 32;
@@ -59,7 +64,10 @@ impl Noise {
         mock_instant::MockClock::set_time(Duration::ZERO);
         let private = copied(&config.private_key, |k| StaticSecret::from(*k));
         let preshared = config.preshared_key.as_ref();
-        // Without an address of its own: a flood of handshakes is then dropped and not answered with a cookie
+        // Without a limit. boringtun's own is 10 handshake messages a second, answers to Sift's included, and old ones
+        // count: whoever sends them again would keep the one real answer out. An old one costs little, since it answers
+        // no handshake that is under way
+        let limit = RateLimiter::new(&PublicKey::from(&private), u64::MAX);
         let new = |k| {
             Tunn::new(
                 private,
@@ -67,7 +75,7 @@ impl Noise {
                 k,
                 config.keepalive,
                 index,
-                None,
+                Some(Arc::new(limit)),
             )
         };
         let tunn = match preshared {
@@ -106,10 +114,13 @@ impl Noise {
         control(self.tunn.format_handshake_initiation(&mut out, true))
     }
 
-    /// Seals an IP packet. Without a session there is no way to, and it is not kept for later. Zeros are added up to a
+    /// Seals an IP packet. Without a session, or with one that is too old, there is no way to, and it is not kept for later.
+    /// The age is asked here because after a sleep of the machine this may run before anything else has noticed. Zeros are added up to a
     /// multiple of 16 bytes, but not beyond `mtu`, as WireGuard does: the endpoint takes them off again.
     pub fn seal(&mut self, packet: &[u8], mtu: usize) -> Option<Vec<u8>> {
-        self.age()?;
+        if self.age()? >= EXPIRED {
+            return None;
+        }
         let len = packet.len().next_multiple_of(16).min(mtu);
         let mut padded = packet.to_vec();
         padded.resize(len.max(packet.len()), 0);
@@ -125,7 +136,7 @@ impl Noise {
     /// Opens a datagram from outside into `plain`, which must be at least as long, and has to be wiped.
     pub fn open(&mut self, datagram: &[u8], plain: &mut [u8]) -> (Heard, Option<Control>) {
         // To boringtun an empty one means something else
-        if datagram.is_empty() {
+        if datagram.is_empty() || datagram[0] == BEGIN[0] {
             return (Heard::Nothing, None);
         }
         self.clock();
@@ -133,7 +144,7 @@ impl Noise {
             TunnResult::WriteToTunnelV4(packet, _) => (Heard::Packet(packet.len()), None),
             // Sift speaks no IPv6
             TunnResult::WriteToTunnelV6(..) => (Heard::Alive, None),
-            // A cookie is no sign of life: whoever saw our handshake can make one
+            // A cookie is no sign of life: whoever saw our handshake can make one. One sent again changes nothing
             TunnResult::Done if datagram[0] == 4 => (Heard::Alive, None),
             TunnResult::Done | TunnResult::Err(_) => (Heard::Nothing, None),
             reply @ TunnResult::WriteToNetwork(_) => {

@@ -1,6 +1,7 @@
 use super::*;
 use State::{Lost, Ready};
 
+const UNREACHABLE: ErrorKind = ErrorKind::NetworkUnreachable;
 const YOUNG: Option<Duration> = Some(Duration::from_secs(1));
 
 fn seconds(n: u64) -> Duration {
@@ -13,7 +14,7 @@ fn just_before(d: Duration) -> Duration {
 
 /// Ready, with a handshake begun at `now`.
 fn ready(now: Instant) -> Health {
-    let mut h = Health::default();
+    let mut h = Health::new(now);
     h.began_handshake(now);
     h.answered_handshake();
     h
@@ -22,7 +23,7 @@ fn ready(now: Instant) -> Health {
 #[test]
 fn only_an_answered_handshake_makes_it_ready() {
     let now = Instant::now();
-    let mut h = Health::default();
+    let mut h = Health::new(now);
     assert_eq!(h.judge(now, YOUNG), Lost);
     h.heard();
     assert_eq!(h.judge(now, YOUNG), Lost);
@@ -68,12 +69,12 @@ fn a_handshake_nobody_answers_is_silence_too() {
 fn an_error_of_the_socket_has_to_last() {
     let now = Instant::now();
     let mut h = ready(now);
-    h.socket_failed(now);
-    h.socket_failed(now + seconds(2));
+    h.socket_failed(now, UNREACHABLE);
+    h.socket_failed(now + seconds(2), UNREACHABLE);
     assert_eq!(h.judge(now + just_before(BROKEN), YOUNG), Ready);
     h.heard();
     assert_eq!(h.judge(now + BROKEN, YOUNG), Ready);
-    h.socket_failed(now);
+    h.socket_failed(now, UNREACHABLE);
     assert_eq!(h.judge(now + BROKEN, YOUNG), Lost);
 }
 
@@ -81,8 +82,8 @@ fn an_error_of_the_socket_has_to_last() {
 fn a_handshake_begins_when_it_is_needed_and_not_too_often() {
     let now = Instant::now();
     let later = now + RETRY;
-    assert!(Health::default().handshake_due(now, None));
-    let mut lost = Health::default();
+    let mut lost = Health::new(now);
+    assert!(lost.handshake_due(now, None));
     lost.began_handshake(now);
     assert!(!lost.handshake_due(now + just_before(RETRY), None));
     assert!(lost.handshake_due(later, None));
@@ -92,6 +93,63 @@ fn a_handshake_begins_when_it_is_needed_and_not_too_often() {
     assert!(!h.handshake_due(later, Some(just_before(REKEY))));
     assert!(h.handshake_due(later, Some(REKEY)));
     assert!(h.handshake_due(later, None));
-    h.socket_failed(now);
+    h.socket_failed(now, UNREACHABLE);
     assert!(h.handshake_due(later, YOUNG));
+}
+
+#[test]
+fn silence_is_asked_about_before_it_is_a_loss() {
+    let now = Instant::now();
+    let mut h = ready(now);
+    h.sent_data(now);
+    assert!(!h.handshake_due(now + just_before(ASK), YOUNG));
+    assert!(h.handshake_due(now + ASK, YOUNG));
+    // Time for two to be answered
+    assert!(ASK + 2 * RETRY <= SILENT);
+}
+
+#[test]
+fn an_outage_says_how_long_and_why() {
+    let now = Instant::now();
+    let mut h = Health::new(now);
+    let outage = |lasts, socket| {
+        Some(Outage {
+            lasts: seconds(lasts),
+            socket,
+        })
+    };
+    assert_eq!(h.outage(now + seconds(60)), outage(60, None));
+    h.answered_handshake();
+    assert_eq!(h.outage(now + seconds(60)), None);
+    // It counts from the loss, however often it is looked at
+    let lost = now + seconds(100);
+    h.judge(lost, None);
+    h.judge(lost + seconds(10), None);
+    assert_eq!(h.outage(lost + seconds(30)), outage(30, None));
+    h.socket_failed(lost + seconds(30), UNREACHABLE);
+    let still = h.outage(lost + seconds(49));
+    assert_eq!(still, outage(49, Some(UNREACHABLE)));
+    // The system no longer complains
+    assert_eq!(h.outage(lost + seconds(50)), outage(50, None));
+}
+
+#[test]
+fn the_socket_is_tied_anew_only_while_lost_and_with_a_handshake() {
+    let now = Instant::now();
+    let mut h = Health::new(now);
+    h.began_handshake(now);
+    assert!(!h.socket_due(now));
+    let later = now + RENEW;
+    assert!(!h.socket_due(later), "no handshake begins");
+    h.began_handshake(later);
+    assert!(h.socket_due(later));
+    assert!(!h.socket_due(later), "it was done");
+    h.began_handshake(later + RETRY);
+    assert!(!h.socket_due(later + RETRY));
+
+    let mut h = ready(now);
+    h.began_handshake(later);
+    assert!(!h.socket_due(later), "it works");
+    h.judge(later, None);
+    assert!(h.socket_due(later));
 }

@@ -39,6 +39,10 @@ socket2 = "0.6"
 getrandom = "0.2"
 mock_instant = { version = "0.3", default-features = false, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# For the tunnel's socket to take another address of this machine
+sift-sys = { path = "../sift-sys" }
+
 [dev-dependencies]
 sift-net = { path = ".", features = ["sim"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }

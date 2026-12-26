@@ -67,6 +67,28 @@ fn it_hears_and_speaks_to_the_endpoint_alone() {
     });
 }
 
+/// As after a change of this machine's address, which a test cannot bring about.
+#[test]
+fn connected_anew_it_is_as_before() {
+    real(async {
+        let (endpoint, stranger) = (local().await, local().await);
+        let text = format!("127.0.0.1:{}", port(&endpoint));
+        let socket = Socket::open(config(2, &text, "", false).endpoint);
+        let socket = socket.await.unwrap();
+        let mut buf = [0; 99];
+        for _ in 0..50 {
+            socket.renew().unwrap();
+            poll_fn(|cx| socket.poll_room(cx)).await;
+            socket.send(b"marble").unwrap();
+            let (n, sift) = endpoint.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"marble");
+            stranger.send_to(b"from elsewhere", sift).await.unwrap();
+            endpoint.send_to(b"back", sift).await.unwrap();
+            assert_eq!(recv(&socket).await, b"back");
+        }
+    });
+}
+
 #[test]
 fn a_tunnel_works_over_it() {
     real(async {

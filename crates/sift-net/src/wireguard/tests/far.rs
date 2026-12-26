@@ -100,6 +100,14 @@ pub struct Lines {
     pub came: Vec<Vec<u8>>,
     pub full: bool,
     pub fails: Option<io::ErrorKind>,
+    /// This machine has another address than the one the socket was tied to: nothing leaves before it is connected anew.
+    pub moved: bool,
+    /// There is no network at all, so connecting fails too.
+    pub unplugged: bool,
+    /// When the socket was connected anew.
+    pub renewed: Vec<Instant>,
+    /// How often the driver asked for something to read.
+    pub polls: usize,
     wakers: Vec<Waker>,
 }
 
@@ -135,6 +143,9 @@ impl Outer for Arc<Wire> {
         if let Some(kind) = lines.fails {
             return Err(kind.into());
         }
+        if lines.moved || lines.unplugged {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
         if lines.full {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -145,6 +156,7 @@ impl Outer for Arc<Wire> {
 
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut lines = self.lines();
+        lines.polls += 1;
         if let Some(kind) = lines.fails {
             return Poll::Ready(Err(kind.into()));
         }
@@ -158,6 +170,16 @@ impl Outer for Arc<Wire> {
                 Poll::Pending
             }
         }
+    }
+
+    fn renew(&self) -> io::Result<()> {
+        let mut lines = self.lines();
+        if lines.unplugged {
+            return Err(io::ErrorKind::NetworkUnreachable.into());
+        }
+        lines.moved = false;
+        lines.renewed.push(Instant::now());
+        Ok(())
     }
 
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()> {

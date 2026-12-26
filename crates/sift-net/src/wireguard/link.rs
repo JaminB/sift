@@ -27,10 +27,10 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub fn new(noise: Noise, mtu: usize) -> Self {
+    pub fn new(noise: Noise, mtu: usize, now: Instant) -> Self {
         Self {
             noise,
-            health: Health::default(),
+            health: Health::new(now),
             mtu,
             data: VecDeque::new(),
             control: VecDeque::new(),
@@ -68,12 +68,17 @@ impl Link {
     }
 
     /// The tunnel's own upkeep. Goes on while it is lost: this is how it comes back.
-    pub fn tick(&mut self, now: Instant) {
+    pub fn tick(&mut self, outer: &dyn Outer, now: Instant) {
         let own = self.noise.tick();
         self.put_control(own, now);
         if self.health.handshake_due(now, self.noise.age()) {
             let begun = self.noise.begin();
             self.put_control(begun, now);
+        }
+        if self.health.socket_due(now)
+            && let Err(e) = outer.renew()
+        {
+            self.health.socket_failed(now, e.kind());
         }
     }
 
@@ -134,8 +139,8 @@ fn handed_over(outer: &dyn Outer, datagram: &[u8], health: &mut Health, now: Ins
     match outer.send(datagram) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
-        Err(_) => {
-            health.socket_failed(now);
+        Err(e) => {
+            health.socket_failed(now, e.kind());
             true
         }
     }

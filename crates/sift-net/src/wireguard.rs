@@ -7,8 +7,8 @@
 //! ```
 //!
 //! No route, interface or right of an administrator is involved. After [`Wireguard::open`] no further socket is made,
-//! so the crawler can give up the right to (SPEC 3). For that reason a tunnel whose socket the system tied to an address
-//! this machine no longer has stays lost, until the crawler is started again.
+//! so the crawler can give up the right to (SPEC 3). When this machine gets another address, the same socket is connected
+//! anew, to the same endpoint.
 
 mod health;
 mod link;
@@ -17,6 +17,7 @@ mod outer;
 mod packet;
 mod tcp;
 
+pub use health::Outage;
 pub use tcp::MAX_CONNECTIONS;
 
 use crate::{
@@ -107,6 +108,8 @@ struct Core {
     plain: Vec<u8>,
     unread: u64,
     fragments: u64,
+    /// The tunnel was dropped. The driver may be in the middle of a turn, which must not open the gate again.
+    closed: bool,
 }
 
 struct Ask {
@@ -136,7 +139,7 @@ impl Wireguard {
         let mtu = usize::from(config.mtu);
         let seed = u64::from_le_bytes(random()?);
         let mut core = Core {
-            link: Link::new(Noise::new(&config)?, mtu),
+            link: Link::new(Noise::new(&config)?, mtu, Instant::now()),
             tcp: Tcp::new(config.address, mtu, seed, Instant::now()),
             own: SocketAddrV4::new(config.address, 0),
             inbox: VecDeque::new(),
@@ -144,6 +147,7 @@ impl Wireguard {
             plain: vec![0; OUTSIDE],
             unread: 0,
             fragments: 0,
+            closed: false,
         };
         core.own.set_port(core.free_port()?);
         let shared = Arc::new(Shared {
@@ -168,6 +172,11 @@ impl Wireguard {
             unread: core.unread,
             fragments: core.fragments,
         }
+    }
+
+    /// How long the tunnel has been lost and what is known of why. `None` while it is there.
+    pub fn outage(&self) -> Option<Outage> {
+        self.shared.core().link.health.outage(Instant::now())
     }
 
     /// Asks the config's name servers, inside the tunnel, for the IPv4 addresses of a name. Each server has 2 s, and all
@@ -234,6 +243,7 @@ impl Drop for Wireguard {
     fn drop(&mut self) {
         self.driver.abort();
         let mut core = self.shared.core();
+        core.closed = true;
         self.shared.lose(&mut core);
     }
 }
@@ -283,7 +293,10 @@ impl Shared {
         let now = Instant::now();
         let mut guard = self.core();
         let core = &mut *guard;
-        core.link.tick(now);
+        if core.closed {
+            return (now + TICK, false);
+        }
+        core.link.tick(&*self.outer, now);
         core.link.flush_control(&*self.outer, now);
         self.judge(core, now);
         let sent = self.gate.pass(|| {
@@ -306,8 +319,12 @@ impl Shared {
         let now = Instant::now();
         let mut guard = self.core();
         let core = &mut *guard;
-        let Ok(datagram) = datagram else {
-            return core.link.health.socket_failed(now);
+        if core.closed {
+            return;
+        }
+        let datagram = match datagram {
+            Ok(datagram) => datagram,
+            Err(e) => return core.link.health.socket_failed(now, e.kind()),
         };
         let mut plain = std::mem::take(&mut core.plain);
         let heard = core.link.open(datagram, &mut plain, now);

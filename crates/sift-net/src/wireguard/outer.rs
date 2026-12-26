@@ -15,6 +15,9 @@ pub(super) trait Outer: Send + Sync + 'static {
     fn send(&self, datagram: &[u8]) -> io::Result<()>;
     /// `buf` is never too short for a datagram.
     fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
+    /// Ties the socket to the address this machine has now, which may not be the one it had. While that fails nothing
+    /// leaves.
+    fn renew(&self) -> io::Result<()>;
     /// Ready when `send` may work again.
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()>;
 }
@@ -25,16 +28,22 @@ pub(super) trait Outer: Send + Sync + 'static {
 const RECEIVE_BUFFER: usize = 2 << 20;
 
 /// Connected to the endpoint, so the system lets nothing else in and sends nothing elsewhere. The system chooses the
-/// source port, a new one per run.
-pub(super) struct Socket(UdpSocket);
+/// source port, a new one per run, and on Linux also whenever the socket is connected anew.
+pub(super) struct Socket(UdpSocket, Endpoint);
 
 impl Socket {
     pub async fn open(endpoint: Endpoint) -> io::Result<Self> {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
         // A smaller one costs speed and nothing else
         let _ = SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
-        socket.connect(endpoint.addr()).await?;
-        Ok(Self(socket))
+        let socket = Self(socket, endpoint);
+        socket.connect()?;
+        Ok(socket)
+    }
+
+    /// Sends nothing, and is done at once. Never told another address, however often it is asked.
+    fn connect(&self) -> io::Result<()> {
+        SockRef::from(&self.0).connect(&self.1.addr().into())
     }
 }
 
@@ -48,6 +57,13 @@ impl Outer for Socket {
         self.0
             .poll_recv(cx, &mut buf)
             .map_ok(|()| buf.filled().len())
+    }
+
+    fn renew(&self) -> io::Result<()> {
+        // Elsewhere connecting again is enough
+        #[cfg(target_os = "linux")]
+        sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.0))?;
+        self.connect()
     }
 
     fn poll_room(&self, cx: &mut Context<'_>) -> Poll<()> {

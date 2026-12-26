@@ -238,3 +238,12 @@ fn noise_does_no_harm() {
         read(&bad);
     }
 }
+
+#[test]
+fn a_giant_answer_is_not_read() {
+    let mut packet = reply(&[record(&name().0, TYPE_A, &[9, 9, 9, 9])]);
+    packet.resize(MAX_ANSWER, 0);
+    assert!(read(&packet).is_some());
+    packet.push(0);
+    assert_eq!(read(&packet), None);
+}

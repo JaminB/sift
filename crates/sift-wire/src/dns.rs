@@ -3,6 +3,9 @@
 
 use std::{fmt, net::Ipv4Addr};
 
+/// The longest answer read. No server sends more than 512 bytes to a question without EDNS (RFC 1035, 4.2.1), and a
+/// long one with many names in it takes long to read: 95 ms for 64 KB.
+pub const MAX_ANSWER: usize = 2048;
 /// The most addresses taken from one answer.
 pub const MAX_ADDRESSES: usize = 16;
 /// Of a name on the wire, lengths and the final zero included (RFC 1035, 2.3.4).
@@ -63,6 +66,9 @@ pub enum Answer {
 
 /// Reads the answer to [`question`]. `None` when it is not one, or is damaged: the real one may still come.
 pub fn answer(packet: &[u8], id: u16, name: &Name) -> Option<Answer> {
+    if packet.len() > MAX_ANSWER {
+        return None;
+    }
     let mut at = Reader { packet, at: 0 };
     let (got, flags) = (at.u16()?, at.u16()?);
     let (questions, answers) = (at.u16()?, at.u16()?);

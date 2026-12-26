@@ -342,6 +342,7 @@ const MAY_OPEN_SOCKETS: [&str; 8] = [
     // Its tests, on 127.0.0.1
     "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
+    "sift-sys/src/udp/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
     // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
@@ -437,18 +438,29 @@ fn only_the_config_names_the_endpoint_and_the_resolvers() {
     let mut files = Vec::new();
     sources(&crates()["sift-wire"].join("src"), &mut files);
     files.retain(|f| !f.ends_with("tests.rs"));
-    let all = |kind| -> Vec<_> { files.iter().flat_map(|f| wrappers(&read(f), kind)).collect() };
+    let all = |kind| -> Vec<_> {
+        files
+            .iter()
+            .flat_map(|f| wrappers(&read(f), kind))
+            .collect()
+    };
     assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
     assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
 }
 
-/// The tunnel's socket is connected once, and never told an address again.
+/// The tunnel's socket is only ever told the endpoint's address, which a config named.
 #[test]
 fn the_tunnel_has_one_socket_and_one_address() {
     let source = read(&crates()["sift-net"].join("src/wireguard/outer.rs"));
     assert_eq!(
         addressed(&source),
-        ["socket.connect(endpoint.addr()).await?;"]
+        [
+            "socket.connect()?;",
+            "fn connect(&self) -> io::Result<()> {",
+            "SockRef::from(&self.0).connect(&self.1.addr().into())",
+            "sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.0))?;",
+            "self.connect()",
+        ]
     );
     assert_eq!(source.matches("::bind(").count(), 1);
 }

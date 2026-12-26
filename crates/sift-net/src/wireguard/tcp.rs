@@ -297,7 +297,8 @@ impl Tcp {
     }
 }
 
-/// Takes out and wipes what nobody read.
+/// Takes out and wipes what nobody read. What arrived behind a gap stays: smoltcp hands it to nobody before the gap is
+/// closed, so there it lies until its memory is used again.
 fn drain(socket: &mut Socket<'_>) {
     while socket.can_recv() {
         let emptied = socket.recv(|bytes| {

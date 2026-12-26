@@ -213,18 +213,134 @@ fn a_quiet_tunnel_stays() {
     });
 }
 
+/// Handshakes the endpoint once began, as whoever saw them can send them again.
+fn begun(how_many: usize) -> Vec<Vec<u8>> {
+    let mut other = Far::new(2, false, MTU);
+    let one = |_| {
+        other.begin = true;
+        other.step(Vec::new()).remove(0)
+    };
+    (0..how_many).map(one).collect()
+}
+
+/// Whoever once saw the endpoint begin a handshake can send it again. It neither renews a session nor ends one.
 #[test]
-fn the_other_end_may_begin_a_handshake_too() {
+fn a_handshake_of_the_other_end_is_not_looked_at() {
     run(async {
         let pair = Pair::ready().await;
+        let mut watch = pair.sift.state();
+        watch.mark_unchanged();
+        let old = begun(5);
         let mut stream = pair.connect(ECHO).await.unwrap();
-        for i in 0..50u8 {
-            pair.far().begin = i % 10 == 0;
+        for i in 0..500u32 {
+            if i % 100 == 60 {
+                pair.wire.deliver(old[i as usize / 100].clone());
+            }
             sleep(seconds(1)).await;
-            echo(&mut stream, &[i; 100]).await.unwrap();
+            echo(&mut stream, &i.to_be_bytes()).await.unwrap();
         }
-        assert!(pair.kinds()[2] >= 4, "{:?}", pair.kinds());
-        assert_eq!(pair.state(), State::Ready);
+        assert!(!watch.has_changed().unwrap());
+        assert_eq!(pair.kinds()[2], 0);
+    });
+}
+
+/// Copies of what the endpoint once sent, thousands a second, do not keep the keys from being renewed.
+#[test]
+fn a_flood_of_old_messages_does_no_harm() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.far().busy = true;
+        pair.until(State::Lost).await;
+        pair.far().busy = false;
+        pair.until(State::Ready).await;
+        pair.sift.send(peer(1), b"marble").unwrap();
+        pair.recv().await.unwrap();
+        let mut old = Vec::new();
+        for kind in [2, 3, 4] {
+            let lines = pair.wire.lines();
+            let mut all = lines.came.iter().rev();
+            old.push(all.find(|m| m[0] == kind).unwrap().clone());
+        }
+        let mut watch = pair.sift.state();
+        watch.mark_unchanged();
+        // From before the keys are due until after the session would have ended
+        sleep(seconds(110)).await;
+        for i in 0..80_000 {
+            // Without a pause: the one real answer has to come between them
+            (0..4).for_each(|_| pair.wire.deliver(old[0].clone()));
+            if i % 20 == 0 {
+                old[1..].iter().for_each(|m| pair.wire.deliver(m.clone()));
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!watch.has_changed().unwrap());
+        pair.sift.send(peer(1), b"marble").unwrap();
+        assert_eq!(pair.recv().await.unwrap(), b"marble");
+    });
+}
+
+/// The endpoint was started again and knows no session: it says nothing until Sift, unanswered, begins a new one.
+#[test]
+fn an_endpoint_that_was_started_again_is_back_before_a_loss() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut watch = pair.sift.state();
+        watch.mark_unchanged();
+        // In use until then. After a quiet time boringtun begins one with the first thing sent
+        for _ in 0..30 {
+            pair.sift.send(peer(1), b"before").unwrap();
+            pair.recv().await.unwrap();
+            sleep(Duration::from_millis(200)).await;
+        }
+        *pair.far() = Far::new(2, false, MTU);
+        let start = Instant::now();
+        loop {
+            pair.sift.send(peer(1), b"marble").unwrap();
+            if pair.recv().await.is_some() {
+                break;
+            }
+        }
+        let took = start.elapsed();
+        assert!((seconds(15)..seconds(17)).contains(&took), "{took:?}");
+        assert!(!watch.has_changed().unwrap());
+    });
+}
+
+/// After a sleep the first thing to run may be someone who sends, and not the driver.
+#[test]
+fn an_old_session_seals_nothing() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.sift.driver.abort();
+        sleep(seconds(179)).await;
+        let sent = || pair.wire.lines().sent.len();
+        let before = sent();
+        pair.sift.send(peer(1), b"marble").unwrap();
+        assert_eq!(sent(), before + 1);
+        sleep(seconds(2)).await;
+        pair.sift.send(peer(1), b"marble").unwrap();
+        assert_eq!(sent(), before + 1);
+        assert_eq!(pair.sift.counts().unsent, 1);
+    });
+}
+
+/// Two runs, or two tunnels, begin their TCP with numbers nobody can work out from the other's.
+#[test]
+fn sequence_numbers_differ_between_runs() {
+    run(async {
+        let mut firsts = Vec::new();
+        for _ in 0..4 {
+            let pair = Pair::ready().await;
+            pair.connect(ECHO).await.unwrap();
+            let far = pair.far();
+            let syn = far.inside.iter().find(|p| p[9] == 6).unwrap();
+            let ip = Ipv4Packet::new_checked(&syn[..]).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            firsts.push(tcp.seq_number().0);
+        }
+        firsts.sort();
+        firsts.dedup();
+        assert_eq!(firsts.len(), 4);
     });
 }
 
@@ -244,7 +360,7 @@ fn a_silent_endpoint_is_a_loss_and_breaks_streams_for_good() {
         pair.sift.send(peer(1), b"asked").unwrap();
         let waited = pair.until(State::Lost).await;
         // From the last thing it left unanswered, a moment before
-        assert!((19..21).contains(&waited.as_secs()), "{waited:?}");
+        assert!((24..26).contains(&waited.as_secs()), "{waited:?}");
         let last = pair.wire.lines().sent.len();
         for broken in [
             old.write(b"x").await.err(),
@@ -291,20 +407,21 @@ fn what_waited_at_a_loss_is_never_sent() {
     });
 }
 
-/// Whoever once saw a handshake of the endpoint can send it again, so that alone brings nothing back.
+/// Nor do they keep a tunnel that is gone, or bring one back.
 #[test]
-fn a_handshake_of_the_other_end_does_not_make_it_ready() {
+fn a_handshake_of_the_other_end_is_no_sign_of_life() {
     run(async {
-        let pair = Pair::new();
-        pair.far().declines = true;
-        for _ in 0..20 {
-            pair.far().begin = true;
-            sleep(seconds(1)).await;
-            assert_eq!(pair.state(), State::Lost);
+        let pair = Pair::ready().await;
+        pair.far().silent = true;
+        pair.sift.send(peer(1), b"x").unwrap();
+        let start = Instant::now();
+        for old in begun(40) {
+            pair.wire.deliver(old);
+            sleep(Duration::from_millis(990)).await;
+            let there = start.elapsed() < health::SILENT;
+            assert_eq!(pair.state() == State::Ready, there, "{:?}", start.elapsed());
         }
-        // It was answered: the other end thinks that there is a tunnel
-        assert!(pair.kinds()[2] > 1, "{:?}", pair.kinds());
-        assert_eq!(pair.kinds()[4], 0);
+        assert_eq!(pair.kinds()[2], 0);
     });
 }
 
@@ -316,7 +433,7 @@ fn a_cookie_is_no_sign_of_life() {
         pair.far().busy = true;
         pair.sift.send(peer(1), b"x").unwrap();
         let waited = pair.until(State::Lost).await;
-        assert!(waited < seconds(21), "{waited:?}");
+        assert!(waited < seconds(26), "{waited:?}");
         assert!(pair.wire.lines().came.iter().any(|m| message(m) == Some(3)));
         pair.far().busy = false;
         assert!(pair.until(State::Ready).await < seconds(6));
@@ -361,7 +478,7 @@ fn whoever_waits_hears_of_the_loss() {
         let name = Name::new("start.example").unwrap();
         // Asked shortly before the loss, or its own time would run out first
         let resolving = tokio::spawn(async move {
-            sleep(seconds(19)).await;
+            sleep(seconds(24)).await;
             let start = Instant::now();
             let lost = sift.resolve(&name).await.map(drop);
             assert!(start.elapsed() < DNS_TIMEOUT, "it hears of it at once");
@@ -403,6 +520,96 @@ fn one_error_of_the_socket_is_no_loss_and_lasting_ones_are() {
         sleep(seconds(60)).await;
         fail(None);
         assert!(pair.until(State::Ready).await < seconds(6));
+    });
+}
+
+/// This machine left one network and joined another after a while. The socket is still tied to the old address.
+#[test]
+fn it_comes_back_with_another_address_of_this_machine() {
+    run(async {
+        let pair = Pair::ready().await;
+        sleep(seconds(100)).await;
+        assert_eq!(pair.sift.outage(), None);
+        {
+            let mut lines = pair.wire.lines();
+            (lines.moved, lines.unplugged) = (true, true);
+        }
+        pair.sift.send(peer(1), b"x").unwrap();
+        assert!(pair.until(State::Lost).await < seconds(9));
+        sleep(seconds(300)).await;
+        let outage = pair.sift.outage().unwrap();
+        assert!((299..=301).contains(&outage.lasts.as_secs()));
+        assert_eq!(outage.socket, Some(ErrorKind::NetworkUnreachable));
+        assert_eq!(pair.wire.lines().renewed, []);
+        pair.wire.lines().unplugged = false;
+        let back = pair.until(State::Ready).await;
+        assert!(back < health::RENEW + health::RETRY, "{back:?}");
+        assert_eq!(pair.sift.outage(), None);
+        // Not again while it works
+        sleep(seconds(1000)).await;
+        assert_eq!(pair.wire.lines().renewed.len(), 1);
+    });
+}
+
+/// A busy endpoint answers with a cookie that is worth something from the same source port alone.
+#[test]
+fn the_source_port_stays_for_a_few_handshakes() {
+    run(async {
+        let pair = Pair::new();
+        pair.far().silent = true;
+        sleep(seconds(300)).await;
+        let lines = pair.wire.lines();
+        for (before, after) in lines.renewed.iter().zip(&lines.renewed[1..]) {
+            let between = |(at, _): &&(Instant, Vec<u8>)| (before..after).contains(&at);
+            assert!((3..=5).contains(&lines.sent.iter().filter(between).count()));
+        }
+        assert!(lines.renewed.len() >= 10);
+        drop(lines);
+        let outage = pair.sift.outage().unwrap();
+        assert_eq!((outage.lasts.as_secs(), outage.socket), (300, None));
+    });
+}
+
+/// The answer to one thing Sift sent was lost, and then nothing passes for 16 s.
+#[test]
+fn a_gap_of_sixteen_seconds_is_no_loss() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut watch = pair.sift.state();
+        watch.mark_unchanged();
+        pair.far().silent = true;
+        pair.sift.send(peer(1), b"x").unwrap();
+        sleep(seconds(16)).await;
+        pair.far().silent = false;
+        sleep(seconds(100)).await;
+        assert!(!watch.has_changed().unwrap());
+    });
+}
+
+/// The driver may be in the middle of a turn when the tunnel is dropped.
+#[test]
+fn a_turn_after_the_end_does_not_open_the_gate_again() {
+    run(async {
+        let pair = Pair::ready().await;
+        let (shared, state) = (pair.sift.shared.clone(), pair.sift.state());
+        pair.sift.send(peer(1), b"x").unwrap();
+        // The answer, which the driver has just read
+        let answer = loop {
+            sleep(Duration::from_millis(1)).await;
+            let mut lines = pair.wire.lines();
+            if lines.came.last().is_some_and(|m| m[0] == 4) {
+                break lines.to_sift.pop_back().or(lines.came.pop()).unwrap();
+            }
+        };
+        let before = pair.wire.lines().sent.len();
+        let Pair { sift, wire, .. } = pair;
+        drop(sift);
+        sleep(seconds(30)).await;
+        shared.turn();
+        assert_eq!(*state.borrow(), State::Lost);
+        shared.received(Ok(&answer));
+        assert_eq!(*state.borrow(), State::Lost);
+        assert_eq!(wire.lines().sent.len(), before);
     });
 }
 
@@ -709,6 +916,47 @@ fn a_socket_without_room_holds_little_and_costs_datagrams() {
 }
 
 /// TCP waits for room and leaves the datagrams theirs.
+/// TCP always has something due while the line is full, but only room helps.
+#[test]
+fn a_full_socket_does_not_keep_the_driver_busy() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut streams = Vec::new();
+        for _ in 0..200 {
+            streams.push(pair.connect(ECHO).await.unwrap());
+        }
+        pair.wire.lines().full = true;
+        for s in &mut streams {
+            s.write_all(&[1; 1000]).await.unwrap();
+        }
+        sleep(seconds(1)).await;
+        assert!(!pair.sift.shared.core().link.room());
+        let before = pair.wire.lines().polls;
+        sleep(seconds(5)).await;
+        let polls = pair.wire.lines().polls - before;
+        // The tunnel's own ticks, 4 a second
+        assert!(polls < 100, "{polls}");
+    });
+}
+
+/// The peer stopped because nobody read. It hears of the room at once, and not with the tunnel's next tick.
+#[test]
+fn room_that_reading_makes_is_told_at_once() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut stream = pair.connect(ENDLESS).await.unwrap();
+        let mut buf = vec![0; 128 * 1024];
+        for _ in 0..10 {
+            sleep(seconds(1)).await;
+            stream.read_exact(&mut buf).await.unwrap();
+            let start = Instant::now();
+            stream.read_exact(&mut buf[..1]).await.unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(30), "{took:?}");
+        }
+    });
+}
+
 #[test]
 fn connections_wait_for_room() {
     run(async {
@@ -795,7 +1043,7 @@ fn noise_from_outside_does_no_harm_and_is_no_sign_of_life() {
 
         pair.far().silent = true;
         pair.sift.send(peer(1), b"x").unwrap();
-        for _ in 0..21 {
+        for _ in 0..26 {
             noise.iter().for_each(|m| pair.wire.deliver(m.clone()));
             sleep(seconds(1)).await;
         }

@@ -1,0 +1,26 @@
+# cargo-fuzz's own workspace: nothing here is built with Sift or ships with it.
+# Run: cargo +nightly fuzz run normaliser
+[package]
+name = "sift-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sift-filter = { path = "../crates/sift-filter" }
+
+[[bin]]
+name = "normaliser"
+path = "fuzz_targets/normaliser.rs"
+test = false
+doc = false
+bench = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]

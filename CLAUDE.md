@@ -40,7 +40,13 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo run -- --version
+cargo deny --locked check          # licences, advisories, sources (deny.toml)
+cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
+scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
+
+CI fails below 90% of lines covered. Never lower that to pass a PR; write the missing test, and raise it when coverage
+rises. A new dependency needs a reason in the PR, a licence `deny.toml` already allows, and a `cargo vet` entry.
 
 The toolchain is pinned in `rust-toolchain.toml`.
 
@@ -65,4 +71,4 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 What was run, where, and what never was. Do not paper over them.
 
 * Only the workspace and `sift --version` exist. Every other crate is an empty shell.
-* Built and tested by hand on Windows x64 only.
+* Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

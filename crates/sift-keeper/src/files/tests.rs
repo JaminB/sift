@@ -580,3 +580,37 @@ fn errors_are_plain_words() {
     let not_read = Error::NotRead("deny.bin").to_string();
     assert_eq!(not_read, "deny.bin was not read, so it is not replaced");
 }
+
+/// TEMPORARY, issue 98: how often the lock is still held after the keeper let go, and for how long.
+#[cfg(unix)]
+#[test]
+#[ignore = "temporary"]
+fn temporary_count() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    let dir = Dir::new("count");
+    for (what, program) in [("failed start", "/no-such-program"), ("child alive", "/bin/sleep")] {
+        let (mut busy, mut longest) = (0, Duration::ZERO);
+        for _ in 0..1000 {
+            let data = Data::open(&dir.0).unwrap();
+            let mut command = Command::new(program);
+            command.arg("20").env_clear().current_dir("/");
+            command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let child = command.spawn();
+            assert_eq!(child.is_ok(), what == "child alive");
+            drop(data);
+            let begun = Instant::now();
+            if Data::open(&dir.0).is_err() {
+                busy += 1;
+                while Data::open(&dir.0).is_err() {}
+                longest = longest.max(begun.elapsed());
+            }
+            if let Ok(mut child) = child {
+                assert!(child.try_wait().unwrap().is_none());
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
+        println!("{what}: busy {busy} of 1000, longest {longest:?}");
+    }
+}

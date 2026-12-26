@@ -32,7 +32,7 @@ Sift draws what it hears. Every node and every torrent is a grain, and the same 
 different pictures: how the network is spread, how a lookup falls towards its target, which address blocks are
 crowded, how the whole thing swells and drains over a day. No packet is ever sent just to draw one.
 
-![Four plates in black grains on yellow: hashes falling through a sieve, nodes in rings around a target, nodes by IPv4 address, and torrents in daily layers](design/plates.png)
+![Four dark screens with orange accents: hashes falling through a sieve, nodes in rings around a target, nodes piled by how many hashes they hold, and a list of finds with a small drawing of each one's files](design/plates.png)
 
 *A design study with simulated data.* [DESIGN.md](DESIGN.md) explains the look; open
 [design/concept.html](design/concept.html) in a browser to try it.

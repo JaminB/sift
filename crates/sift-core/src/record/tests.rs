@@ -110,6 +110,7 @@ fn full() -> Record {
         ]
         .map(|id| Identity { file: 1, id })
         .to_vec(),
+        halves_differ: true,
         name,
         files,
     }
@@ -191,6 +192,7 @@ fn a_record_comes_back_as_it_was() {
             source: None,
             other_keys: Vec::new(),
             identities: Vec::new(),
+            halves_differ: false,
             ..full()
         };
         assert!(passes(&r));
@@ -288,6 +290,7 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         let mut r = full();
         r.hashes = Hashes::V1(InfoHash([1; 20]));
         r.identities.clear();
+        r.halves_differ = false;
         r.piece_length = 10_000;
         r.piece_count = 5;
         f(&mut r);
@@ -297,6 +300,7 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         let mut r = full();
         r.hashes = Hashes::V2(V2Hash([1; 32]));
         r.identities.remove(0);
+        r.halves_differ = false;
         r.padding = 0;
         f(&mut r);
         r
@@ -413,6 +417,24 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         // Its identities, which are looked at in `identity/tests.rs`
         (with(&|r| r.identities.clear()), true),
         (with(&|r| r.identities[0].file = 0), false),
+        // Only the halves of a hybrid can differ, and only between two files
+        (v1(|r| r.halves_differ = true), false),
+        (v2(|r| r.halves_differ = true), false),
+        (
+            one(|r| {
+                r.hashes = Hashes::Hybrid(InfoHash([1; 20]), V2Hash([1; 32]));
+                r.piece_length = 16_384;
+            }),
+            true,
+        ),
+        (
+            one(|r| {
+                r.hashes = Hashes::Hybrid(InfoHash([1; 20]), V2Hash([1; 32]));
+                r.piece_length = 16_384;
+                r.halves_differ = true;
+            }),
+            false,
+        ),
         // One file that is the torrent
         (one(|_| {}), true),
         (one(|r| r.files[0].path = "Road".to_owned()), false),

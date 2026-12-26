@@ -1,16 +1,28 @@
 use super::*;
 use crate::{
     info::tests::{Dict, Pass, both_of, dict, list, parse_within, path, text, with},
-    record::{Attributes, Record, V2Hash},
+    record::{Attributes, Record, V2Hash, describe},
 };
 use sha1::Sha1;
 use sift_wire::{encode::Out, id::InfoHash};
-use std::{borrow::Cow, collections::HashSet};
+use std::{borrow::Cow, cell::RefCell, collections::HashSet};
 
 const PIECE: usize = 1 << 15;
 const V1: u8 = 1;
 const V2: u8 = 2;
 const HYBRID: u8 = 3;
+
+thread_local! {
+    /// How many identities this thread wiped.
+    static WIPED: RefCell<usize> = const { RefCell::new(0) };
+}
+
+/// Called by `wipe`, since nobody may look at memory once it was given back.
+pub(crate) fn wiped(identities: &[Identity]) {
+    let zero = Print::Sha256([0; 32]);
+    assert!(identities.iter().all(|i| i.file == 0 && i.id == zero));
+    WIPED.with_borrow_mut(|n| *n += identities.len());
+}
 
 /// Bytes that stand for a file, others for each seed.
 fn bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -346,6 +358,75 @@ fn a_program_that_is_called_padding_has_one() {
     assert_eq!(prints(&kept, "Quill.exe").len(), 1);
 }
 
+/// The attack that the v2 print of a hybrid is open to: the root of a genuine installer, and the pieces of something else
+/// of the same length. A client that knows only v1 downloads the something else.
+#[test]
+fn a_hybrid_can_claim_the_root_of_another_file() {
+    let genuine = file("setup.exe", bytes(1, 2 * PIECE + 100));
+    let other = file("setup.exe", bytes(2, 2 * PIECE + 100));
+    let torrent = |f: &Source| padded(&[f.clone(), file("z.txt", bytes(3, 9))], PIECE, true);
+    let honest = record(&torrent(&genuine), PIECE, HYBRID);
+    let mixed = made(halves(&torrent(&other), &torrent(&genuine)));
+
+    let (a, b) = (prints(&honest, "setup.exe"), prints(&mixed, "setup.exe"));
+    assert_eq!(a[1], b[1]);
+    // What gives it away beside an honest one, and what a client of v1 gets
+    assert_ne!(a[0], b[0]);
+    let v1 = prints(&record(&torrent(&other), PIECE, V1), "setup.exe");
+    assert_eq!(b[..1], v1);
+    // Alone it cannot be told
+    assert!(!mixed.halves_differ);
+}
+
+/// A hybrid with the piece hashes of the first files and the tree of the second.
+fn halves(v1: &[Source], v2: &[Source]) -> Dict {
+    let pieces = info(v1, PIECE, V1)[&b"pieces"[..]].clone();
+    with(info(v2, PIECE, HYBRID), "pieces", pieces)
+}
+
+/// Two files of one torrent that agree in one half and not in the other.
+#[test]
+fn halves_that_contradict_each_other_within_a_torrent() {
+    let len = PIECE + 100;
+    let [a, b, c, d] = [("a", 1), ("b", 1), ("c", 2), ("d", 3)]
+        .map(|(name, seed)| file(&format!("{name}.exe"), bytes(seed, len)));
+    let files = [a.clone(), b.clone(), c.clone(), d.clone()];
+    let named = |f: &Source, path: &str| file(path, f.bytes.clone());
+    let differ = |v1: &[Source], v2: &[Source], last| {
+        let [v1, v2] = [v1, v2].map(|f| padded(f, PIECE, last));
+        made(halves(&v1, &v2)).halves_differ
+    };
+    // Honest, with two files that are the same, also where the last one ends without padding
+    assert!(!differ(&files, &files, true));
+    let twice = [d.clone(), named(&d, "e.exe")];
+    assert!(!differ(&twice, &twice, false));
+    // The same root for a and b, and other pieces
+    let v1 = [a.clone(), named(&c, "b.exe"), named(&a, "c.exe"), d.clone()];
+    assert!(differ(&v1[..2], &files[..2], true));
+    assert!(differ(&v1, &files, true));
+    // The same pieces for c and d, and other roots
+    let v1 = [a, b, c.clone(), named(&c, "d.exe")];
+    assert!(differ(&v1, &files, true));
+    // Two lengths can have the same pieces: one goes on with a zero
+    let tool = bytes(1, len);
+    let longer = [&tool[..], &[0]].concat();
+    let honest = [file("a.exe", tool), file("b.exe", longer), c];
+    assert!(!differ(&honest, &honest, true));
+}
+
+#[test]
+fn a_symlink_has_none() {
+    let mut link = file("Quill.exe", bytes(1, PIECE));
+    link.attr = "l";
+    let files = [link, file("z.exe", bytes(2, 9))];
+    for kind in [V1, V2, HYBRID] {
+        let r = record(&files, PIECE, kind);
+        assert!(r.files[0].attributes.symlink);
+        assert_eq!(prints(&r, "Quill.exe"), []);
+        assert_ne!(prints(&r, "z.exe"), []);
+    }
+}
+
 #[test]
 fn the_hash_of_a_whole_small_file() {
     let known = |r: &Record| -> Vec<Print> {
@@ -472,11 +553,15 @@ fn chosen(files: &[(File, u8)]) -> Vec<usize> {
         .iter()
         .map(|r| Known {
             root: Some(r),
-            pieces: None,
+            ..Known::default()
         })
         .collect();
     let files: Vec<_> = files.iter().map(|(f, _)| f.clone()).collect();
-    choose(&files, &known).iter().map(|n| *n as usize).collect()
+    let largest = describe("", &files).largest;
+    choose(&files, &known, largest)
+        .iter()
+        .map(|n| *n as usize)
+        .collect()
 }
 
 #[test]
@@ -491,7 +576,7 @@ fn large_files_and_those_that_can_run_code() {
     assert_eq!(chosen(&files), [1, 2, 4]);
     assert_eq!(chosen(&files[..1]), []);
     // One without any hash of its own does not take a place
-    let none = choose(&[plain("c.exe", 1)], &[Known::default()]);
+    let none = choose(&[plain("c.exe", 1)], &[Known::default()], 0);
     assert_eq!(none, []);
 }
 
@@ -507,7 +592,7 @@ fn no_more_than_64_files_and_which() {
 
     // Programs that somebody added to crowd out the film, or the one program that matters
     let mut files: Vec<_> = (0..200)
-        .map(|n| (plain(&format!("{n}.bat"), 100), n))
+        .map(|n| (plain(&format!("{n}.com"), 100), n))
         .collect();
     files.push((plain("Glass Road.mkv", 4 << 30), 98));
     files.push((plain("Quill.exe", 101), 97));
@@ -518,12 +603,25 @@ fn no_more_than_64_files_and_which() {
     files[201].0.length = 99;
     assert!(!chosen(&files).contains(&201));
 
-    // Of several largest ones it is the one that can run code, so a film as large takes no place from the others
-    let mut files: Vec<_> = (100..164).map(|n| (plain("a.exe", 2 * LARGE), n)).collect();
-    files.push((plain("Glass Road.mkv", 2 * LARGE), 0));
+    // The film stays, however many programs claim to be as large and have lower hashes
+    let mut files = vec![(plain("Glass Road.mkv", 2 * LARGE), 255)];
+    files.extend((0..99).map(|n| (plain("a.exe", 2 * LARGE), n)));
     assert_eq!(chosen(&files), (0..64).collect::<Vec<_>>());
 
-    // The same ones, whatever the order. The largest of one size: the one that can run code
+    // An honest folder: the installer stays beside larger libraries and scripts
+    let mut files = vec![(plain("data.bin", 9 << 30), 0)];
+    files.extend((0..40).map(|n| (plain("a.dll", 9 << 20), n)));
+    files.extend((40..80).map(|n| (plain("b.py", 9 << 20), n)));
+    files.push((plain("setup.exe", 9), 99));
+    files.push((plain("setup.msi", 9), 98));
+    assert_eq!(chosen(&files), (0..62).chain([81, 82]).collect::<Vec<_>>());
+
+    // Files of one length by their hashes, the lower first
+    let files: Vec<_> = (0..100).map(|n| (plain("a.exe", 9), 100 - n)).collect();
+    let want: Vec<_> = [0].into_iter().chain(37..100).collect();
+    assert_eq!(chosen(&files), want);
+
+    // The same ones, whatever the order, if one of them is the largest
     let mut rng = Rng(5);
     let mut files: Vec<_> = (0..150)
         .map(|n| {
@@ -531,6 +629,7 @@ fn no_more_than_64_files_and_which() {
             (plain(name, LARGE + rng.below(5) as u64), n)
         })
         .collect();
+    files[0].0.length = 2 * LARGE;
     let seeds = |files: &[(File, u8)]| -> HashSet<u8> {
         chosen(files).iter().map(|n| files[*n].1).collect()
     };
@@ -637,6 +736,11 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
     let pair = [tool(long), tool(9)];
     let odd = [tool(long + 1), tool(9)];
     let film = |length| [plain("a.mkv", length)];
+    // Two gaps are needed: behind the first and before the third
+    let quarter = PIECE as u64 / 4;
+    let tight = [1, 3, 1].map(|n| tool(n * quarter));
+    let mut link = [tool(long), tool(9)];
+    link[0].attributes.symlink = true;
     for (n, (hashes, files, padding, said, good)) in [
         (v1, &pair[..], 0, vec![], true),
         (v1, &pair, 0, vec![(0, one), (1, one)], true),
@@ -648,11 +752,15 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
         (v1, &pair, 0, vec![(0, one), (0, one)], false),
         (v1, &pair, 0, vec![(0, one), (0, Print::V1([2; 16]))], false),
         // Lengths that do not allow it
+        (v1, &tight, 1, vec![(0, one), (2, one)], false),
+        (v1, &tight, 2, vec![(0, one), (2, one)], true),
         (v1, &odd, 0, vec![(0, one)], false),
         (v1, &odd, 0, vec![(1, one)], false),
         (v1, &odd, 1, vec![(0, one), (1, one)], true),
         (v1, &[tool(0)], 0, vec![(0, one)], false),
         (v1, &[tool(long), tool(0)], 0, vec![(1, one)], false),
+        (v1, &link, 0, vec![(0, one)], false),
+        (v2, &link, 0, vec![(0, two)], false),
         (v1, &film(LARGE), 0, vec![(0, one)], true),
         (v1, &film(LARGE - 1), 0, vec![(0, one)], false),
         // Kinds that the torrent does not have
@@ -710,7 +818,7 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
 
 #[test]
 fn no_hash_in_debug_and_none_left_when_wiped() {
-    let mut all = [
+    let all = [
         Print::V1([0xab; 16]),
         Print::V2([0xab; 16]),
         Print::Sha1([0xab; 20]),
@@ -721,9 +829,13 @@ fn no_hash_in_debug_and_none_left_when_wiped() {
         let shown = format!("{i:?} {:?}", i.id);
         assert!(!shown.contains("171") && !shown.contains("ab"), "{shown}");
     }
-    blank(&mut all);
-    let zero = Print::Sha256([0; 32]);
-    assert!(all.iter().all(|i| i.file == 0 && i.id == zero));
+    wipe(all.to_vec());
+    assert_eq!(WIPED.take(), 4);
+    // And with the record it stands in
+    let r = record(&[file("Quill.exe", bytes(1, 9))], PIECE, HYBRID);
+    assert_eq!(WIPED.take(), 0);
+    r.wipe();
+    assert_eq!(WIPED.take(), 4);
 }
 
 /// By hand, for the numbers in the issue:
@@ -782,7 +894,8 @@ fn time_of_identities() {
         let mut best = [std::time::Duration::MAX; 2];
         for _ in 0..20 {
             let start = std::time::Instant::now();
-            assert!(of(&info, &record.files) == record.identities);
+            let (again, _) = of(&info, &record.files, record.derived.largest);
+            assert!(again == record.identities);
             best[0] = best[0].min(start.elapsed());
             let start = std::time::Instant::now();
             let again = info.record();

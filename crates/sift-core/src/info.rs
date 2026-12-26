@@ -422,7 +422,7 @@ impl<'a> Cleared<'a> {
             });
         }
         let derived = describe(&name, &files);
-        let identities = identity::of(self, &files);
+        let (identities, halves_differ) = identity::of(self, &files, derived.largest);
         Record {
             hashes: self.hashes,
             name,
@@ -441,6 +441,7 @@ impl<'a> Cleared<'a> {
             oddities,
             derived,
             identities,
+            halves_differ,
             files,
         }
     }

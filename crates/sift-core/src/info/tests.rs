@@ -294,6 +294,7 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
             },
         // Hashes only
         identities: _,
+        halves_differ: _,
     } = r;
     let all: String = files
         .iter()

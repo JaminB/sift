@@ -46,6 +46,9 @@ pub struct Record {
     pub derived: Derived,
     /// What some of the files are known by elsewhere, by file and kind (SPEC 5.1). Claims of the torrent like the rest.
     pub identities: Vec<Identity>,
+    /// The v1 and v2 hashes of this hybrid were seen to contradict each other, so clients of the two kinds do not get
+    /// the same files.
+    pub halves_differ: bool,
 }
 
 /// A length, attributes and the length of a path.
@@ -90,6 +93,7 @@ impl Record {
             oddities: Oddities { direction, control },
             derived: _,
             identities,
+            halves_differ,
         } = self;
         let paths: usize = files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
         if paths > max || files.len() > MAX_FILES || other_keys.len() > MAX_OTHER_KEYS {
@@ -113,7 +117,16 @@ impl Record {
         }
         let others = [source, publisher, publisher_url];
         let [a, b, c] = others.map(Option::is_some);
-        w.u8(bits([*single, *private, *direction, *control, a, b, c]));
+        w.u8(bits([
+            *single,
+            *private,
+            *direction,
+            *control,
+            a,
+            b,
+            c,
+            *halves_differ,
+        ]));
         w.u32(*padding);
         w.u64(*piece_length);
         w.u64(*piece_count);
@@ -158,7 +171,7 @@ impl Record {
             3 => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
             _ => return None,
         };
-        let [single, private, direction, control, a, b, c] = flags(r.u8()?)?;
+        let [single, private, direction, control, a, b, c, halves_differ] = flags(r.u8()?)?;
         let padding = r.u32()?;
         let piece_length = r.u64()?;
         let piece_count = r.u64()?;
@@ -191,7 +204,9 @@ impl Record {
         let related = similar.max(collections) <= dict_size;
         // The one file of such a torrent has its name
         let alone = files.len() == 1 && files[0].path == name;
-        if !numbers.fit(&files) || !related || single && !alone {
+        // It takes two halves and two files
+        let differ = !halves_differ || matches!(hashes, Hashes::Hybrid(..)) && files.len() > 1;
+        if !numbers.fit(&files) || !related || !differ || single && !alone {
             return None;
         }
         // After the sums, which it relies on
@@ -216,6 +231,7 @@ impl Record {
             oddities: Oddities { direction, control },
             derived,
             identities,
+            halves_differ,
         })
     }
 
@@ -267,6 +283,7 @@ impl Record {
                         },
                 },
             identities: _,
+            halves_differ: _,
         } = self;
         let single = [source, publisher, publisher_url, title, group];
         std::iter::once(name)

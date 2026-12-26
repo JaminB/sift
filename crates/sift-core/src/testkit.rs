@@ -32,6 +32,7 @@ pub fn record(name: &str, size: u32) -> Record {
         oddities: Oddities::default(),
         derived: describe(name, &files),
         identities: Vec::new(),
+        halves_differ: false,
         files,
     }
 }

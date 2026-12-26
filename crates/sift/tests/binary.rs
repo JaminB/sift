@@ -180,14 +180,24 @@ fn run_ends_in_order_when_asked() {
     fs::remove_dir_all(&home).unwrap();
 }
 
+/// Ended however the test ends, and its crawler with it.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// `sift run`, once it has said what holds its crawler, which it says when the crawler has started. The rest of what it
 /// says has to be kept, or it would write to nobody.
-fn running(home: &Path) -> (Child, BufReader<ChildStdout>) {
+fn running(home: &Path) -> (Ended, BufReader<ChildStdout>) {
     let mut keeper = run_in(home);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut keeper, 0);
-    let mut keeper = keeper.stdout(Stdio::piped()).spawn().unwrap();
-    let mut out = BufReader::new(keeper.stdout.take().unwrap());
+    let mut keeper = Ended(keeper.stdout(Stdio::piped()).spawn().unwrap());
+    let mut out = BufReader::new(keeper.0.stdout.take().unwrap());
     let said = out.by_ref().lines().map(Result::unwrap);
     assert!(said.take_while(|l| l != sift_sys::sandbox::WORDS).count() < 9);
     (keeper, out)
@@ -198,9 +208,8 @@ fn running(home: &Path) -> (Child, BufReader<ChildStdout>) {
 fn run_says_what_holds_the_crawler() {
     let home = home("sandbox");
     let (mut keeper, _out) = running(&home);
-    assert!(keeper.try_wait().unwrap().is_none());
-    keeper.kill().unwrap();
-    keeper.wait().unwrap();
+    assert!(keeper.0.try_wait().unwrap().is_none());
+    drop(keeper);
     let find = |dir: PathBuf| fs::read_to_string(dir.join("sift.log")).ok();
     let log = [
         "sift",
@@ -227,13 +236,12 @@ fn crawler_of(keeper: u32) -> u32 {
 fn the_crawlers_memory_is_nobodys() {
     use std::os::unix::fs::MetadataExt;
     let home = home("memory");
-    let (mut keeper, _out) = running(&home);
+    let (keeper, _out) = running(&home);
     let of = |id: u32, what: &str| PathBuf::from(format!("/proc/{id}/{what}"));
-    let crawler = crawler_of(keeper.id());
+    let crawler = crawler_of(keeper.0.id());
     let owner = fs::metadata(of(crawler, "mem")).unwrap().uid();
     let limits = fs::read_to_string(of(crawler, "limits")).unwrap();
-    keeper.kill().unwrap();
-    keeper.wait().unwrap();
+    drop(keeper);
     fs::remove_dir_all(&home).unwrap();
     assert_eq!(owner, 0);
     let limit = limits
@@ -249,7 +257,7 @@ fn the_crawlers_memory_is_nobodys() {
 fn ctrl_z_halts_both_and_both_go_on() {
     let home = home("halt");
     let (mut keeper, mut out) = running(&home);
-    let id = keeper.id();
+    let id = keeper.0.id();
     let crawler = crawler_of(id);
     // Behind a name in brackets: the state, the parent, the group and the session
     let stat = |id: u32| {
@@ -282,7 +290,7 @@ fn ctrl_z_halts_both_and_both_go_on() {
         both(false);
     }
     send("-INT");
-    assert_eq!(keeper.wait().unwrap().code(), Some(0));
+    assert_eq!(keeper.0.wait().unwrap().code(), Some(0));
     assert_eq!(out.read_line(&mut String::new()).unwrap(), 0);
     fs::remove_dir_all(&home).unwrap();
 }

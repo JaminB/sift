@@ -78,7 +78,7 @@ To come, each with its issue: `ui/` (the interface), `fuzz/`, `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* Nothing runs but `sift --version`. The other crates are libraries with tests, or still empty.
+* No Sift has ever sent a packet. `sift` itself only prints its version; the crates hold parts that nothing runs yet.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

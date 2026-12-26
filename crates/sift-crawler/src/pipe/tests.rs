@@ -167,6 +167,28 @@ async fn queue_bounded_in_bytes() {
     assert_eq!(sizes, [2, 4]);
 }
 
+/// Else what waits in the pipe would come on top of what the queue may hold.
+#[test]
+fn room_is_given_back_only_once_it_is_written() {
+    struct Looks(Arc<Semaphore>, usize);
+    impl Write for Looks {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert_eq!(self.0.available_permits(), self.1 - bytes.len());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    const ALL: usize = 10_000;
+    let (out, frames) = Outbox::new(1, ALL);
+    let room = out.room.clone();
+    block_on(async { out.record(record(1)).await.unwrap() });
+    drop(out);
+    assert!(write(Looks(room.clone(), ALL), frames).is_some());
+    assert_eq!(room.available_permits(), ALL);
+}
+
 #[test]
 fn a_record_that_is_too_long_is_given_back_as_such() {
     block_on(async {

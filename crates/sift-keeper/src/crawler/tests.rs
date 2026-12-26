@@ -78,21 +78,34 @@ fn messages_have_their_order() {
 
 #[test]
 fn events_beyond_the_limit_are_counted_and_said_once() {
-    let mut messages = vec![EVENT; 65];
+    let mut messages = vec![EVENT; 11];
     messages.insert(0, ToKeeper::Ready);
     let (_, calls) = heard(&messages);
-    assert_eq!(calls.iter().filter(|c| *c == "event").count(), 60);
-    assert_eq!(calls[60..], ["lost 5", "finish"]);
+    assert_eq!(calls.iter().filter(|c| *c == "event").count(), 6);
+    assert_eq!(calls[6..], ["lost 5", "finish"]);
 
     let mut meter = Meter::default();
     let at = Duration::from_secs;
-    for _ in 0..Meter::EVENTS {
-        assert_eq!(meter.take(at(59)), (true, 0));
+    for _ in 0..Meter::A_MINUTE {
+        assert_eq!(meter.take(at(59)), Some(0));
     }
-    assert_eq!(meter.take(at(59)), (false, 0));
-    assert_eq!(meter.take(at(59)), (false, 0));
-    assert_eq!(meter.take(at(60)), (true, 2));
-    assert_eq!(meter.take(at(61)), (true, 0));
+    assert_eq!(meter.take(at(59)), None);
+    assert_eq!(meter.take(at(59)), None);
+    assert_eq!(meter.take(at(60)), Some(2));
+    assert_eq!(meter.take(at(61)), Some(0));
+}
+
+#[test]
+fn a_day_of_events_has_a_limit_too() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut meter = Meter::default();
+    let mut lines = |day: u64| {
+        let taken = (0..DAY).filter_map(|s| meter.take(Duration::from_secs(day * DAY + s)));
+        taken.collect::<Vec<_>>()
+    };
+    assert_eq!(lines(0).len(), Meter::A_DAY as usize);
+    // What was left out is one number in the next line, not a line a minute
+    assert!(lines(1)[0] > 80_000);
 }
 
 /// A debug build unwinds: the keeper must hear of it and not wait for ever.
@@ -132,9 +145,178 @@ fn every_end_has_words_and_none_quotes_the_crawler() {
 fn a_finished_sink_gets_nothing_more() {
     let calls = Calls::default();
     let desk = Desk::new(calls.clone());
-    assert!(desk.take(COUNT, Duration::ZERO));
+    assert!(desk.take(COUNT, 1, Duration::ZERO));
     desk.finish();
     desk.finish();
-    assert!(!desk.take(COUNT, Duration::ZERO));
+    assert!(!desk.take(COUNT, 1, Duration::ZERO));
     assert_eq!(*calls.0.lock().unwrap(), ["count", "finish"]);
+}
+
+const SHORT: Duration = Duration::from_millis(100);
+/// Never reached, unless a test fails.
+const LONG: Duration = Duration::from_secs(60);
+
+/// What `watch` makes of these notices, the last of which is followed by nothing, and how often it asked for the end.
+fn watched(
+    notices: &[Notice],
+    limits: Limits,
+    slack: &Slack,
+    is_gone: impl FnMut() -> bool,
+) -> (Result<(), Fault>, usize) {
+    let (notify, heard) = mpsc::channel();
+    let (ask, asked) = mpsc::channel();
+    notices.iter().for_each(|n| notify.send(*n).unwrap());
+    let mut watch = Watch {
+        notices: &heard,
+        ask: &ask,
+        slack,
+        limits,
+        now: false,
+    };
+    let result = watch.run(is_gone);
+    (result, asked.try_iter().count())
+}
+
+const ALL_LONG: Limits = Limits {
+    start: LONG,
+    stop: LONG,
+    stop_now: LONG,
+};
+
+#[test]
+fn each_end_is_named_for_what_it_was() {
+    use Notice::{Over, Ready, Stop, StopNow};
+    const DIED: Notice = Over(Err(Fault::Died));
+    const NONSENSE: Notice = Over(Err(Fault::Message(Bad::Kind)));
+    for (notices, want) in [
+        (&[Ready, Stop, Over(Ok(()))][..], Ok(())),
+        (&[Ready, StopNow, Over(Ok(()))], Ok(())),
+        (&[Ready, Over(Ok(()))], Err(Fault::Left)),
+        (&[Ready, DIED], Err(Fault::Died)),
+        (&[Ready, Stop, DIED], Err(Fault::Died)),
+        // Ctrl+C during the start: the crawler dies of it, and which of the two is heard of first is chance
+        (&[Stop, DIED], Ok(())),
+        (&[DIED, Stop], Ok(())),
+        (&[DIED, StopNow], Ok(())),
+        (&[DIED], Err(Fault::Died)),
+        (&[Ready, DIED, Stop], Err(Fault::Died)),
+        (&[Stop, NONSENSE], Err(Fault::Message(Bad::Kind))),
+    ] {
+        let (result, asked) = watched(notices, ALL_LONG, &Slack::default(), || false);
+        assert_eq!(result, want, "{notices:?}");
+        assert!(asked <= 1, "{notices:?}");
+    }
+}
+
+#[test]
+fn a_crawler_that_does_not_end_meets_its_limit() {
+    use Notice::{Ready, Stop, StopNow};
+    let start = Limits {
+        start: SHORT,
+        ..ALL_LONG
+    };
+    let stop = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    let stop_now = Limits {
+        stop_now: SHORT,
+        ..ALL_LONG
+    };
+    for (notices, limits, want) in [
+        (&[][..], start, Fault::NotStarted),
+        (&[Ready, Stop], stop, Fault::NotStopped),
+        // Neither a late "ready" nor asking again gives it more time
+        (&[Stop, Ready], stop, Fault::NotStopped),
+        (&[Stop, Stop, StopNow], stop, Fault::NotStopped),
+        (&[Stop, StopNow, Stop], stop_now, Fault::NotStopped),
+        (&[Ready, StopNow], stop_now, Fault::NotStopped),
+        (&[StopNow, Ready], stop_now, Fault::NotStopped),
+    ] {
+        let begun = Instant::now();
+        let (result, _) = watched(notices, limits, &Slack::default(), || false);
+        assert_eq!(result, Err(want), "{notices:?}");
+        assert!((SHORT..LONG).contains(&begun.elapsed()), "{notices:?}");
+    }
+    // Asked over and over
+    let (notify, heard) = mpsc::channel();
+    let (ask, _asked) = mpsc::channel();
+    thread::spawn(move || while notify.send(Notice::Stop).is_ok() {});
+    let mut watch = Watch {
+        notices: &heard,
+        ask: &ask,
+        slack: &Slack::default(),
+        limits: stop,
+        now: false,
+    };
+    assert_eq!(watch.run(|| false), Err(Fault::NotStopped));
+}
+
+/// A child of its own may hold the pipe open, so the reader hears nothing.
+#[test]
+fn a_crawler_that_is_gone_is_noticed_without_the_pipe() {
+    let slack = Slack::default();
+    let died = Err(Fault::Died);
+    assert_eq!(watched(&[Notice::Ready], ALL_LONG, &slack, || true).0, died);
+    let stopped = [Notice::Ready, Notice::Stop];
+    assert_eq!(watched(&stopped, ALL_LONG, &slack, || true).0, died);
+}
+
+/// SPEC 8.2: what the crawler hands over at the end is not lost because the store is slow.
+#[test]
+fn time_in_the_sink_does_not_count_until_there_was_too_much_of_it() {
+    let limits = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    // Four times as long as the limit, for one message or in ten parts
+    let slowly = |slack: &Slack, bytes: usize, notices: &[Notice]| {
+        let (notify, heard) = mpsc::channel();
+        let (ask, _asked) = mpsc::channel();
+        notices.iter().for_each(|n| notify.send(*n).unwrap());
+        let sink = slack.clone();
+        // Busy before the request comes
+        sink.busy(bytes);
+        let store = thread::spawn(move || {
+            for _ in 0..10 {
+                thread::sleep(SHORT * 4 / 10);
+                sink.idle();
+                sink.busy(bytes);
+            }
+            sink.idle();
+            let _ = notify.send(Notice::Over(Ok(())));
+        });
+        let mut watch = Watch {
+            notices: &heard,
+            ask: &ask,
+            slack,
+            limits,
+            now: false,
+        };
+        let result = watch.run(|| false);
+        store.join().unwrap();
+        result
+    };
+    let stop = [Notice::Ready, Notice::Stop];
+    let late = Err(Fault::NotStopped);
+    assert_eq!(slowly(&Slack::default(), 1, &stop), Ok(()));
+
+    // One that floods has used it up
+    let spent = Slack::default();
+    spent.begin();
+    for _ in 0..Slack::MESSAGES {
+        spent.busy(1);
+        spent.idle();
+    }
+    spent.begin();
+    assert_eq!(slowly(&spent, 1, &stop), late);
+    let spent = Slack::default();
+    spent.begin();
+    spent.busy(Slack::BYTES);
+    spent.idle();
+    assert_eq!(slowly(&spent, 1, &stop), late);
+
+    // Windows does not wait for the store either
+    let now = [Notice::Ready, Notice::Stop, Notice::StopNow];
+    assert_eq!(slowly(&Slack::default(), 1, &now), late);
 }

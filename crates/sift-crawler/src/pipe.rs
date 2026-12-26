@@ -21,6 +21,8 @@ use std::{
     fmt,
     future::Future,
     io::{self, Read, Write},
+    panic,
+    process::{self, ExitCode},
     sync::Arc,
     thread,
     time::Duration,
@@ -69,7 +71,12 @@ impl Outbox {
 
     /// A torrent the filter let through.
     pub async fn record(&self, record: Record) -> Result<(), NotSent> {
-        self.send(ToKeeper::Record(record)).await
+        let message = ToKeeper::Record(record);
+        let frame = message.frame();
+        if let (Err(TooLong), ToKeeper::Record(record)) = (&frame, message) {
+            record.wipe();
+        }
+        self.put(frame?).await
     }
 
     /// One it did not. The mark is all that is left of it.
@@ -87,7 +94,10 @@ impl Outbox {
     }
 
     async fn send(&self, message: ToKeeper) -> Result<(), NotSent> {
-        let frame = message.frame()?;
+        self.put(message.frame()?).await
+    }
+
+    async fn put(&self, frame: Frame) -> Result<(), NotSent> {
         let bytes = u32::try_from(frame.bytes().len()).map_err(|_| NotSent::TooLong)?;
         let room = self.room.clone().acquire_many_owned(bytes);
         let room = room.await.map_err(|_| NotSent::Gone)?;
@@ -131,11 +141,26 @@ impl fmt::Display for End {
 
 impl std::error::Error for End {}
 
+/// The whole life of the crawler process, over its standard input and output.
+pub fn process<F: Future<Output = ()>>(
+    crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
+) -> ExitCode {
+    // A panic message can hold what a stranger sent, and an abort can leave a memory dump with all of it on the disk
+    // (SPEC 4.1). So a panic, in any thread, only ends the process, and the keeper sees that it is gone.
+    panic::set_hook(Box::new(|_| process::exit(101)));
+    let leave = || process::exit(1);
+    // The reason has nowhere to go: the keeper is gone, or knows
+    match run(io::stdin(), io::stdout(), leave, crawl) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
 /// Speaks with the keeper over `input` and `output` and runs `crawl` in between.
 ///
 /// `leave` is called from another thread when the keeper is gone and the crawl did not end within [`GRACE`]. It has to
 /// end the process.
-pub fn run<F: Future<Output = ()>>(
+fn run<F: Future<Output = ()>>(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     leave: impl FnOnce() + Send + 'static,

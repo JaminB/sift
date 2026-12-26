@@ -10,10 +10,11 @@ use sift_keeper::{
     places::{self, System},
     setup,
 };
+use signals::Ask;
 use std::{
     error::Error,
-    io::{self, IsTerminal},
-    process::{self, ExitCode},
+    io::{self, IsTerminal, Write},
+    process::ExitCode,
 };
 
 fn main() -> ExitCode {
@@ -34,7 +35,7 @@ fn main() -> ExitCode {
         }
         cli::Action::Run => {
             if let Err(why) = run() {
-                eprintln!("sift: {why}");
+                let _ = writeln!(io::stderr(), "sift: {why}");
                 return ExitCode::FAILURE;
             }
         }
@@ -49,8 +50,15 @@ fn run() -> Result<(), Box<dyn Error>> {
         .ok_or("the environment does not say where this user's files are")?;
     let crawler = Crawler::default();
     let stopper = crawler.stopper();
-    signals::each(move || stopper.stop())?;
-    println!("Sift is running. It does not crawl yet and sends nothing. Ctrl+C ends it.");
+    signals::each(move |how| match how {
+        Ask::Stop => stopper.stop(),
+        Ask::Now => stopper.stop_now(),
+    })?;
+    // A keeper whose output was closed goes on all the same
+    let _ = writeln!(
+        io::stdout(),
+        "Sift is running. It does not crawl yet and sends nothing. Ctrl+C ends it."
+    );
     let program = std::env::current_exe()?;
     sift_keeper::run::run(&places, crawler, &program, cli::CRAWLER)
 }
@@ -61,24 +69,10 @@ fn crawler() -> ExitCode {
         eprintln!("sift starts its crawler by itself: use \"sift run\"");
         return ExitCode::from(2);
     }
-    // A panic message can hold what a stranger sent, and an abort can leave a memory dump with all of it on the disk
-    // (SPEC 4.1). So a panic only ends the process, and the keeper sees that it is gone.
-    std::panic::set_hook(Box::new(|_| process::exit(101)));
     // Ctrl+C, or a system that stops every process of Sift, also reaches the keeper, which then asks the crawler to stop
     // in order. Without this the crawler would die at once.
-    if signals::each(|| {}).is_err() {
+    if signals::each(|_| {}).is_err() {
         return ExitCode::FAILURE;
     }
-    let ended = sift_crawler::pipe::run(
-        io::stdin(),
-        io::stdout(),
-        || process::exit(1),
-        sift_crawler::work,
-    );
-    // The reason has nowhere to go: the keeper is gone, or knows
-    if ended.is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    sift_crawler::pipe::process(sift_crawler::work)
 }

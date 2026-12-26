@@ -36,7 +36,7 @@ notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustC
 [[exemptions.errno]]
 version = "0.3.15"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because tokio's signal handling needs it on Unix. The imported audits end at an earlier version."
+notes = "Not audited by us and not read; exempted because tokio's signal handling needs it on Unix. Bytecode Alliance audited the changes from 0.3.14 to this version; from 0.3.3 to 0.3.14 the imported audits have gaps."
 
 [[exemptions.generic-array]]
 version = "0.14.7"
@@ -91,7 +91,7 @@ notes = "Not audited by us and not read; exempted because it is the RustCrypto S
 [[exemptions.signal-hook-registry]]
 version = "1.4.9"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because tokio's signal handling is built on it on Unix. The imported audits end at 1.4.1."
+notes = "Not audited by us and not read; exempted because tokio's signal handling is built on it on Unix. Mozilla audited 1.4.8, but only as safe to run, and nobody we import this version."
 
 [[exemptions.syn]]
 version = "3.0.10"

@@ -3,7 +3,7 @@ use super::*;
 fn written(r: &Record) -> Vec<u8> {
     let mut w = Writer::default();
     r.write(&mut w).unwrap();
-    w.0
+    w.0.to_vec()
 }
 
 fn record(name: &str) -> Record {

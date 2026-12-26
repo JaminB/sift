@@ -3,6 +3,7 @@
 //! The reading side trusts nothing: the kind says how long a body may be, and that is checked on the header, before a
 //! byte of the body is taken in.
 
+use sift_wire::wiped::Wiped;
 use std::{fmt, marker::PhantomData};
 
 const HEADER: usize = 5;
@@ -33,16 +34,17 @@ pub trait Message: Sized {
     fn read(kind: u8, r: &mut Reader) -> Option<Self>;
 }
 
-/// A message ready to be written, whole or not at all.
+/// A message ready to be written, whole or not at all. Wiped when it is dropped: it may hold a key.
 #[derive(PartialEq, Eq)]
-pub struct Frame(Vec<u8>);
+pub struct Frame(Wiped);
 
 impl Frame {
     pub(crate) fn new<M: Message>(
         kind: u8,
         body: impl FnOnce(&mut Writer) -> Result<(), TooLong>,
     ) -> Result<Self, TooLong> {
-        let mut w = Writer(vec![0, 0, 0, 0, kind]);
+        let mut w = Writer::default();
+        w.raw(&[0, 0, 0, 0, kind]);
         body(&mut w)?;
         let len = w.0.len() - HEADER;
         if M::cap(kind).is_none_or(|cap| len > cap) {
@@ -131,15 +133,15 @@ impl<M: Message> Decoder<M> {
 
 /// Puts a body together.
 #[derive(Default)]
-pub struct Writer(pub(crate) Vec<u8>);
+pub struct Writer(pub(crate) Wiped);
 
 impl Writer {
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.0.push(bytes);
     }
 
     pub(crate) fn u8(&mut self, n: u8) {
-        self.0.push(n);
+        self.raw(&[n]);
     }
 
     pub(crate) fn u32(&mut self, n: u32) {

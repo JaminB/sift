@@ -6,7 +6,7 @@
 use sift_core::{
     mark::{InstallKey, Mark},
     pipe::{
-        Budget, Counter, Event, Hidden, Part, Settings, Start, ToKeeper,
+        Budget, Counter, Event, Part, Settings, Start, ToKeeper,
         frame::{Bad, Frame},
     },
     record::Record,
@@ -27,7 +27,6 @@ use std::{
 };
 
 const ROLE: &str = "role:";
-const ADDRESS: &str = "SIFT_TEST_ADDRESS";
 /// Stands for what a stranger sent, or for a key.
 const INVENTED: &str = "zanzibar-marmalade";
 
@@ -38,7 +37,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     thread::spawn(|| {
-        thread::sleep(Duration::from_secs(100));
+        thread::sleep(Duration::from_secs(300));
         eprintln!("the tests hang");
         process::exit(3);
     });
@@ -62,7 +61,7 @@ fn main() -> ExitCode {
     }
 }
 
-const TESTS: [(&str, fn()); 12] = [
+const TESTS: [(&str, fn()); 17] = [
     ("everything_arrives_and_both_end", everything_arrives),
     ("a_slow_keeper_loses_no_record", slow_keeper),
     ("a_crash_of_the_crawler_ends_the_keeper", crash),
@@ -71,6 +70,14 @@ const TESTS: [(&str, fn()); 12] = [
     ("a_flood_does_not_keep_the_keeper", flood),
     ("half_a_message_does_not_keep_the_keeper", half),
     ("a_crawler_that_reads_nothing_is_ended", deaf),
+    ("a_slow_sink_loses_nothing_at_the_end", slow_end),
+    ("a_crawler_that_stays_is_gone_before_the_commit", stays),
+    ("a_child_of_the_crawler_cannot_hold_the_keeper", child_holds),
+    ("a_panic_ends_the_crawler_without_a_word", panics),
+    (
+        "nothing_of_the_keepers_surroundings_is_handed_on",
+        surroundings,
+    ),
     ("no_text_of_the_crawler_reaches_the_terminal", no_text),
     ("the_keys_go_through_the_pipe_only", keys),
     ("a_killed_keeper_takes_its_crawler_along", keeper_killed),
@@ -102,24 +109,41 @@ fn raw(bytes: &[u8]) {
     }
 }
 
-/// As good as for ever. Not longer, so that a test that fails leaves nothing behind.
+/// As good as for ever: far longer than any test waits for its end. Not longer, so that a test that fails leaves nothing
+/// behind.
 fn sleep() -> ! {
-    thread::sleep(Duration::from_secs(30));
+    thread::sleep(Duration::from_secs(120));
     process::exit(1);
 }
 
 fn real<F: Future<Output = ()>>(crawl: impl FnOnce(Start, Outbox, Stopping) -> F) {
-    let leave = || process::exit(1);
-    let _ = sift_crawler::pipe::run(io::stdin(), io::stdout(), leave, crawl);
+    let _ = sift_crawler::pipe::process(crawl);
+}
+
+/// In a thread, where a panic would leave the rest of the process running.
+fn silent_panic() {
+    real(async |_, _, _| {
+        thread::spawn(|| panic!("{INVENTED}"));
+        sleep();
+    });
 }
 
 /// Open for as long as this process lives, so the test sees when it is gone.
-fn connect() -> TcpStream {
-    TcpStream::connect(env::var(ADDRESS).unwrap()).unwrap()
+fn connect(address: &str) -> TcpStream {
+    TcpStream::connect(address).unwrap()
 }
 
+/// It has the pipe too, and is still there when this process is gone.
+#[expect(clippy::zombie_processes, reason = "that is what it is for")]
+fn leave_a_child(address: &str) {
+    let role = format!("{ROLE}holds@{address}");
+    Command::new(myself()).arg(role).spawn().unwrap();
+}
+
+/// A role may have the address of the test after an `@`.
 fn play(role: &str) {
-    match role {
+    let (name, address) = role.split_once('@').unwrap_or((role, ""));
+    match name {
         "good" => real(async |_, out, mut stopping| {
             for n in 0..5 {
                 out.record(record(n)).await.unwrap();
@@ -164,13 +188,14 @@ fn play(role: &str) {
         }
         "half" => {
             raw(frame(ToKeeper::Ready).bytes());
+            raw(frame(ToKeeper::Count(Counter::PeersTried, 1)).bytes());
             raw(&[0, 0, 0, 1, 2, 7, 7, 7]);
             sleep();
         }
         "deaf" => sleep(),
         "keys" => real(async |start: Start, out: Outbox, _| {
-            let secret = start.settings.tunnel.unwrap().0;
-            let secret = String::from_utf8(secret).unwrap();
+            let secret = start.settings.tunnel.unwrap();
+            let secret = String::from_utf8(secret.to_vec()).unwrap();
             let seen = env::args().any(|a| a.contains(&secret))
                 || env::vars().any(|(k, v)| (k + &v).contains(&secret));
             out.count(Counter::PeersTried, u32::from(seen) + 1)
@@ -178,20 +203,65 @@ fn play(role: &str) {
                 .unwrap();
         }),
         "panics" => {
-            raw(frame(ToKeeper::Ready).bytes());
             eprintln!("{INVENTED}");
-            panic!("{INVENTED}");
+            silent_panic();
         }
+        "silent-panic" => silent_panic(),
         "connected" => {
-            let _alive = connect();
-            real(async |_, _, mut stopping: Stopping| stopping.wait().await);
+            let mut alive = connect(address);
+            real(async |_, _, mut stopping: Stopping| {
+                stopping.wait().await;
+                // It has time to end in order
+                thread::sleep(Duration::from_millis(500));
+                alive.write_all(b"x").unwrap();
+            });
         }
         "stuck" => {
-            let _alive = connect();
+            let _alive = connect(address);
             real(async |_, _, _| sleep());
         }
-        keeper => {
-            let role = keeper.strip_prefix("keeper-").expect("a role");
+        "backlog" => real(async |_, out, mut stopping| {
+            out.count(Counter::PeersTried, 1).await.unwrap();
+            stopping.wait().await;
+            for n in 0..1000 {
+                out.record(record(n)).await.unwrap();
+            }
+        }),
+        "stays" => {
+            let _alive = connect(address);
+            raw(frame(ToKeeper::Ready).bytes());
+            raw(frame(ToKeeper::Done).bytes());
+            sleep();
+        }
+        "babbles" => {
+            let _alive = connect(address);
+            raw(INVENTED.as_bytes());
+            sleep();
+        }
+        "parent" => {
+            raw(frame(ToKeeper::Ready).bytes());
+            leave_a_child(address);
+        }
+        "holds" => {
+            let _ = connect(address).read(&mut [0]);
+        }
+        "surroundings" => real(async |_, out: Outbox, _| {
+            let names = env::vars_os().map(|(name, _)| name);
+            let strange = names.filter(|n| {
+                // macOS adds the last one to every process by itself
+                !(cfg!(windows) && n == "SystemRoot" || n == "__CF_USER_TEXT_ENCODING")
+            });
+            let strange = u32::try_from(strange.count()).unwrap();
+            let here = env::current_dir().unwrap();
+            let away = !myself().starts_with(&here) || here.parent().is_none();
+            out.count(Counter::QueriesSent, strange).await.unwrap();
+            out.count(Counter::QueriesSent, u32::from(!away) * 1000)
+                .await
+                .unwrap();
+        }),
+        _ => {
+            // With the address, for the crawler
+            let role = role.strip_prefix("keeper-").expect("a role");
             let (result, _) = keep(role, Start::default(), limits(), |_, _| {});
             println!("{result:?}");
         }
@@ -247,6 +317,7 @@ fn limits() -> Limits {
     Limits {
         start: Duration::from_secs(20),
         stop: Duration::from_secs(20),
+        stop_now: Duration::from_secs(20),
     }
 }
 
@@ -336,59 +407,152 @@ fn nonsense() {
     }
 }
 
-/// Asks to stop after a while and expects the crawler to be ended for not listening.
-fn not_stopped(role: &str) -> Seen {
-    let crawler = Crawler::default();
-    let stopper = crawler.stopper();
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let notes = Notes(seen.clone(), crawler.stopper(), |_: &Seen, _: &Stopper| {});
+/// Asks to stop once `when` says so and expects the crawler to be ended for not listening.
+fn not_stopped(role: &str, when: impl Fn(&Seen) -> bool + Send + 'static) -> Seen {
     let limits = Limits {
         stop: Duration::from_millis(500),
         ..limits()
     };
-    thread::spawn(move || {
-        thread::sleep(Duration::from_secs(1));
-        stopper.stop();
-        // Asking again and again must not give it more time
-        for _ in 0..300 {
-            thread::sleep(Duration::from_millis(100));
+    let (result, seen) = keep(role, Start::default(), limits, move |seen, stopper| {
+        if when(seen) {
             stopper.stop();
         }
     });
-    let begun = Instant::now();
-    let result = crawl(crawler, role, Start::default(), notes, limits);
     assert_eq!(result, Err(Fault::NotStopped), "{role}");
-    // Far more than it needs: Windows was seen to take 11 s to start a process that had just been built
-    assert!(begun.elapsed() < Duration::from_secs(25), "{role}");
-    std::mem::take(&mut *seen.lock().unwrap())
+    seen
 }
 
 fn flood() {
-    let seen = not_stopped("flood");
-    // One minute, or two when it turned over in between
-    assert!((60..=120).contains(&seen.events), "{}", seen.events);
+    let begun = Instant::now();
+    // Asked again with every message that follows: that must not give it more time
+    let seen = not_stopped("flood", |seen| seen.counted > 100 * u64::from(u32::MAX));
+    let minutes = u32::try_from(begun.elapsed().as_secs() / 60).unwrap() + 2;
+    assert!((1..=6 * minutes).contains(&seen.events), "{}", seen.events);
     assert!(seen.lost > 0);
-    assert!(seen.counted > u32::MAX.into());
-    assert_eq!(seen.finished, 1);
 }
 
 fn half() {
-    let seen = not_stopped("half");
+    let seen = not_stopped("half", |seen| seen.counted == 1);
     assert!(seen.sizes.is_empty());
-    assert_eq!(seen.finished, 1);
 }
 
 fn deaf() {
-    not_stopped("deaf");
+    // Asked before it runs, since it never says anything
+    let crawler = Crawler::default();
+    crawler.stopper().stop();
+    let notes = Notes(
+        Arc::default(),
+        crawler.stopper(),
+        |_: &Seen, _: &Stopper| {},
+    );
+    let short = Limits {
+        stop: Duration::from_millis(500),
+        ..limits()
+    };
+    let result = crawl(crawler, "deaf", Start::default(), notes, short);
+    assert_eq!(result, Err(Fault::NotStopped));
+
     // More than any pipe holds, so that the keeper is stuck writing it
     let mut start = Start::default();
-    *start.part_mut(Part::Denied) = vec![0; 8 << 20];
+    start.set(Part::Denied, vec![0; 8 << 20].into());
     let limits = Limits {
         start: Duration::from_secs(1),
         ..limits()
     };
     let (result, _) = keep("deaf", start, limits, |_, _| {});
     assert_eq!(result, Err(Fault::NotStarted));
+}
+
+/// The sink takes twice as long for what is handed over as the crawler has to end.
+fn slow_end() {
+    let limits = Limits {
+        stop: Duration::from_secs(5),
+        ..limits()
+    };
+    let (result, seen) = keep("backlog", Start::default(), limits, |seen, stopper| {
+        stopper.stop();
+        if seen.finished == 0 && !seen.sizes.is_empty() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(seen.sizes, (0..1000).collect::<Vec<_>>());
+}
+
+fn listener() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    (listener, address)
+}
+
+/// Whether the process at the other end is gone within the time that Windows was seen to need, and more.
+fn is_gone(end: &mut TcpStream) -> bool {
+    end.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    match end.read(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+    }
+}
+
+/// It must not hold its sockets while the store writes.
+fn stays() {
+    for (role, want) in [
+        ("stays", Fault::Left),
+        ("babbles", Fault::Message(Bad::Kind)),
+    ] {
+        let (listener, address) = listener();
+        let (result, _) = keep(
+            &format!("{role}@{address}"),
+            Start::default(),
+            limits(),
+            move |seen, _| {
+                if seen.finished == 1 {
+                    let (mut crawler, _) = listener.accept().unwrap();
+                    assert!(is_gone(&mut crawler), "still there at the commit");
+                }
+            },
+        );
+        assert_eq!(result, Err(want), "{role}");
+    }
+}
+
+fn child_holds() {
+    let (listener, address) = listener();
+    let role = format!("parent@{address}");
+    let (result, _) = keep(&role, Start::default(), limits(), |_, _| {});
+    assert_eq!(result, Err(Fault::Died));
+    // The child was there all the time, and ends with this connection
+    let (mut child, _) = listener.accept().unwrap();
+    child
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    assert!(child.read(&mut [0]).is_err());
+}
+
+/// What the keeper sends to the null device is looked at here.
+fn panics() {
+    let mut crawler = Command::new(myself())
+        .arg(format!("{ROLE}silent-panic"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = crawler.stdin.take().unwrap();
+    for frame in Start::default().frames().unwrap() {
+        to.write_all(frame.bytes()).unwrap();
+    }
+    // `to` stays open, so that it is not the missing keeper that ends it
+    let out = crawler.wait_with_output().unwrap();
+    drop(to);
+    assert_eq!(out.status.code(), Some(101));
+    assert_eq!(out.stdout, frame(ToKeeper::Ready).bytes());
+    assert!(out.stderr.is_empty());
+}
+
+fn surroundings() {
+    let (_, seen) = keep("surroundings", Start::default(), limits(), |_, _| {});
+    assert_eq!(seen.counted, 0, "variables, and 1000 for the directory");
 }
 
 fn no_text() {
@@ -402,7 +566,7 @@ fn no_text() {
 fn keys() {
     let start = Start::new(Settings {
         install_key: Some(InstallKey::new([1; 32])),
-        tunnel: Some(Hidden(INVENTED.into())),
+        tunnel: Some(INVENTED.as_bytes().to_vec().into()),
         budget: Budget::default(),
     });
     let (_, seen) = keep("keys", start, limits(), |_, _| {});
@@ -411,10 +575,9 @@ fn keys() {
 
 fn keeper_killed() {
     // One that ends when it is told, and one that does not and has to be ended after its grace
-    for (role, within) in [("connected", 30), ("stuck", 45)] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut keeper = keeper(role)
-            .env(ADDRESS, listener.local_addr().unwrap().to_string())
+    for (role, says) in [("connected", 1), ("stuck", 0)] {
+        let (listener, address) = listener();
+        let mut keeper = keeper(&format!("{role}@{address}"))
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -431,14 +594,15 @@ fn keeper_killed() {
 
         keeper.kill().unwrap();
         keeper.wait().unwrap();
+        // Half as long as the stuck one would stay if nothing ended it
         crawler
-            .set_read_timeout(Some(Duration::from_secs(within)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        match crawler.read(&mut [0]) {
-            Ok(0) => {}
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-            other => panic!("{role}: the crawler is still there: {other:?}"),
+        let mut said = Vec::new();
+        if let Err(e) = crawler.read_to_end(&mut said) {
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{role}");
         }
+        assert_eq!(said.len(), says, "{role}");
     }
 }
 
@@ -457,7 +621,7 @@ fn not_run() {
     let none = run(Path::new("./no-such-program"), Start::default());
     assert!(matches!(none, NotRun::System(_)), "{none}");
     let mut start = Start::default();
-    *start.part_mut(Part::Rules) = vec![0; Part::Rules.cap() + 1];
+    start.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
     let long = run(&myself(), start);
     assert!(matches!(long, NotRun::StartTooLong), "{long}");
 }

@@ -1,9 +1,14 @@
 //! The built program itself.
 
+use sift_core::pipe::{Start, stop};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 fn sift(args: &[&str]) -> Output {
@@ -33,7 +38,7 @@ fn an_unknown_option_exits_with_2_and_is_not_repeated() {
 fn home(name: &str) -> PathBuf {
     let name = format!("sift-home-{name}-{}", std::process::id());
     let home = std::env::temp_dir().join(name);
-    std::fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&home).unwrap();
     home
 }
 
@@ -49,18 +54,83 @@ fn run_in(home: &Path) -> Command {
     keeper
 }
 
+fn config_that_is_wrong(home: &Path) {
+    // Where each system looks
+    for dir in ["sift", ".config/sift", "Library/Application Support/sift"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+        fs::write(home.join(dir).join("sift.toml"), "[filter]\n").unwrap();
+    }
+}
+
 #[test]
 fn run_ends_with_words_when_the_config_is_wrong() {
     let home = home("config");
-    // Where each system looks
-    for dir in ["sift", ".config/sift", "Library/Application Support/sift"] {
-        std::fs::create_dir_all(home.join(dir)).unwrap();
-        std::fs::write(home.join(dir).join("sift.toml"), "[filter]\n").unwrap();
-    }
+    config_that_is_wrong(&home);
     let out = run_in(&home).output().unwrap();
-    std::fs::remove_dir_all(&home).unwrap();
+    fs::remove_dir_all(&home).unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stderr.starts_with(b"sift: "));
+}
+
+/// A service manager may close it, and Sift goes on.
+#[test]
+fn run_does_not_need_its_output() {
+    let home = home("closed");
+    config_that_is_wrong(&home);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = run_in(&home).stdout(writer).output().unwrap();
+    fs::remove_dir_all(&home).unwrap();
+    // It came as far as the config
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.starts_with(b"sift: "));
+}
+
+/// The real crawler, stuck: the pipe it writes to is full and nobody reads. It must not outlive its keeper by more than
+/// its grace.
+#[test]
+fn a_stuck_crawler_ends_without_its_keeper() {
+    // How much a pipe holds is found out with another one, since a write that stands still in here would hold on to the
+    // end that the crawler gets
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let (count, counted) = mpsc::channel();
+    let filler =
+        thread::spawn(move || while writer.write_all(&[0]).is_ok() && count.send(()).is_ok() {});
+    let mut holds = 0;
+    while counted.recv_timeout(Duration::from_secs(1)).is_ok() {
+        holds += 1;
+    }
+    drop(reader);
+    filler.join().unwrap();
+    let (reader, mut output) = std::io::pipe().unwrap();
+    (0..holds).for_each(|_| output.write_all(&[0]).unwrap());
+
+    let mut crawler = Command::new(env!("CARGO_BIN_EXE_sift"))
+        .arg("crawler")
+        .stdin(Stdio::piped())
+        .stdout(output)
+        .spawn()
+        .unwrap();
+    let mut to = crawler.stdin.take().unwrap();
+    for frame in Start::default().frames().unwrap() {
+        to.write_all(frame.bytes()).unwrap();
+    }
+    to.write_all(stop().bytes()).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    assert!(crawler.try_wait().unwrap().is_none(), "it is not stuck");
+    drop(to);
+    let begun = Instant::now();
+    let end = loop {
+        match crawler.try_wait().unwrap() {
+            None if begun.elapsed() < Duration::from_secs(60) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            end => break end,
+        }
+    };
+    let _ = crawler.kill();
+    drop(reader);
+    assert_eq!(end.expect("it is still there").code(), Some(1));
 }
 
 /// Without a keeper at the other end it has nothing to do, and it says nothing.
@@ -80,7 +150,7 @@ fn a_crawler_without_a_keeper_ends() {
 #[cfg(unix)]
 #[test]
 fn run_ends_in_order_when_asked() {
-    use std::{io::Read, os::unix::process::CommandExt, thread, time::Duration};
+    use std::{io::Read, os::unix::process::CommandExt};
 
     let home = home("signals");
     for signal in ["-INT", "-TERM", "-HUP"] {
@@ -95,8 +165,6 @@ fn run_ends_in_order_when_asked() {
             let mut out = keeper.stdout.take().unwrap();
             out.read_exact(&mut first).unwrap();
             assert_eq!(&first, b"Sift");
-            // Until the crawler has its own handling of signals in place
-            thread::sleep(Duration::from_millis(1000));
             // A terminal sends to the whole group, so to the crawler too
             let to = format!("{}{}", if group { "-" } else { "" }, keeper.id());
             let sent = Command::new("kill")
@@ -109,7 +177,7 @@ fn run_ends_in_order_when_asked() {
             assert_eq!(end.status.code(), Some(0), "{signal} {group}: {why}");
         }
     }
-    std::fs::remove_dir_all(&home).unwrap();
+    fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]

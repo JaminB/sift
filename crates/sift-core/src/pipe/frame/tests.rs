@@ -49,7 +49,7 @@ fn the_layout_is_length_kind_body() {
 
 #[test]
 fn frames_come_out_however_the_bytes_were_cut() {
-    let stream = [number(1), bytes(3000).unwrap().0, number(2)].concat();
+    let stream = [number(1), bytes(3000).unwrap().bytes().to_vec(), number(2)].concat();
     let want = [Toy::Number(1), Toy::Bytes(vec![7; 3000]), Toy::Number(2)];
     for step in [1, 2, 5, 9, 1000, stream.len()] {
         let mut d = Decoder::<Toy>::default();

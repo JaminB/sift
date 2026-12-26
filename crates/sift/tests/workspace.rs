@@ -22,7 +22,10 @@ const IMPURE: [&str; 10] = [
     "sift-keeper",
 ];
 /// Never named in the source of a pure crate. Plain data such as `Ipv4Addr` and `Duration` is fine.
-const OUTSIDE: [&str; 12] = [
+const OUTSIDE: [&str; 14] = [
+    // Everything of `std` at once, or under another name, would hide the rest
+    "std::*",
+    "std as",
     "std::io",
     "std::thread",
     "tokio",
@@ -111,8 +114,55 @@ fn outside(source: &str) -> Option<&'static str> {
     names(source, &OUTSIDE)
 }
 
-/// The first of `words` that stands in `source` as a word of its own.
+/// `source`, and after it a line for each path that its `use` lines import: in `use std::{fs, io::{self, Read}}` nobody
+/// would find `std::fs`.
+fn with_imports(source: &str) -> String {
+    let code: String = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let mut out = format!("{source}\n");
+    for (at, _) in code.match_indices("use ") {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if !code[..at].ends_with(word) {
+            let tree = code[at + 4..].split(';').next().unwrap_or_default();
+            // One space at most, so that `a as b` stays
+            let tree: Vec<_> = tree.split_whitespace().collect();
+            import("", &tree.join(" "), &mut out);
+        }
+    }
+    out
+}
+
+fn import(before: &str, tree: &str, out: &mut String) {
+    let tree = tree.trim();
+    let Some((path, group)) = tree.split_once('{') else {
+        // `std::{self as s}` is `std as s`
+        let whole = format!("{before}{tree}");
+        out.push_str(&whole.replace("::self", ""));
+        out.push('\n');
+        return;
+    };
+    let before = format!("{before}{}", path.trim());
+    let group = group.trim_end().strip_suffix('}').unwrap_or(group);
+    let (mut depth, mut from) = (0, 0);
+    for (at, c) in group.char_indices().chain([(group.len(), ',')]) {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 || at == group.len() => {
+                import(&before, &group[from..at], out);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The first of `words` that stands in `source`, or in what it imports, as a word of its own.
 fn names(source: &str, words: &[&'static str]) -> Option<&'static str> {
+    let source = with_imports(source);
     words.iter().copied().find(|w| {
         source.match_indices(w).any(|(at, _)| {
             let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -182,7 +232,9 @@ const IN_THE_CRAWLER: [&str; 5] = [
     "sift-net",
     "sift-crawler",
 ];
-const PRINTS_OR_WRITES: [&str; 9] = [
+const PRINTS_OR_WRITES: [&str; 11] = [
+    "std::*",
+    "std as",
     "println",
     "print",
     "eprintln",
@@ -450,6 +502,7 @@ fn hidden_sends(source: &str) -> usize {
 
 /// Whether a file uses the private module that writes bencode. `lib.rs` only declares it.
 fn names_the_writer(source: &str) -> bool {
+    let source = with_imports(source);
     source.contains("encode::Out") || source.contains("crate::encode") || source.contains("Out::")
 }
 
@@ -625,6 +678,35 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(socket("SocketAddrV4, SimStream"), None);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
+    for (source, want) in [
+        ("use std::{fs, io};\nfs::write(p, b)", "std::io"),
+        ("use std::{fmt, fs};", "std::fs"),
+        (
+            "use std::{\n    fmt::{self, Debug},\n    fs as f,\n};",
+            "std::fs",
+        ),
+        (
+            "pub(crate) use std::{collections::{BTreeMap, BTreeSet}, thread::{self, sleep}};",
+            "std::thread",
+        ),
+        ("use {core::fmt, std::{process}};", "std::process"),
+        ("use ::std::{env};", "std::env"),
+        ("use std::*;", "std::*"),
+        ("use std::{self as s};\ns::fs::write(p, b)", "std as"),
+        ("use std as s;", "std as"),
+        ("fn f() { use std::{fs}; }", "std::fs"),
+    ] {
+        assert_eq!(outside(source), Some(want), "{source}");
+    }
+    assert_eq!(
+        outside("use std::{fmt, net::{IpAddr}};\nuse crate::{io, fs};"),
+        None
+    );
+    assert_eq!(
+        printing("use std::{fs, fmt};\nfs::write(p, b)"),
+        Some("std::fs")
+    );
+    assert!(names_the_writer("use crate::{encode as e};\ne::Out"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));
     assert_eq!(outside("std::net::Ipv4Addr, Duration, Instantly"), None);
 }

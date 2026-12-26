@@ -4,7 +4,7 @@
 //! `write` and `read` beside them; the framing does not know what a record holds.
 
 use crate::pipe::frame::{Reader, TooLong, Writer};
-use sift_wire::id::InfoHash;
+use sift_wire::{id::InfoHash, wiped::Wiped};
 use std::fmt;
 
 /// The longest name (SPEC 13). One over it is refused before there is a record.
@@ -24,6 +24,18 @@ impl Record {
         w.bytes(self.name.as_bytes(), MAX_NAME)?;
         w.u64(self.size);
         Ok(())
+    }
+
+    /// For one that is refused after all: its words must not linger (SPEC 4.1). The hash is a value that is copied
+    /// about, out of reach.
+    pub fn wipe(self) {
+        // Taken apart, so that a new field has to be thought of here
+        let Self {
+            hash: _,
+            name,
+            size: _,
+        } = self;
+        drop(Wiped::from(name.into_bytes()));
     }
 
     pub(crate) fn read(r: &mut Reader) -> Option<Self> {

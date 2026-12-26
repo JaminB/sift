@@ -9,7 +9,7 @@ use crate::{
 };
 use sift_core::{
     mark::{InstallKey, Mark},
-    pipe::{self, Counter, Hidden, Settings, Start},
+    pipe::{self, Counter, Settings, Start},
     record::Record,
 };
 use std::{
@@ -51,7 +51,7 @@ fn start(config: &Config, data: &Data) -> Result<Start, files::Error> {
         Loaded::Missing | Loaded::SetAside => None,
     };
     let tunnel = match &config.egress {
-        Egress::WireGuard { config } => Some(Hidden(files::load_tunnel(config)?.to_vec())),
+        Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
         _ => None,
     };
     Ok(Start::new(Settings {

@@ -146,7 +146,7 @@ fn noise_is_survived() {
 fn start() -> Start {
     let mut start = Start::new(Settings {
         install_key: Some(InstallKey::new(KEY)),
-        tunnel: Some(Hidden(b"PrivateKey = zzz".to_vec())),
+        tunnel: Some(b"PrivateKey = zzz".to_vec().into()),
         budget: Budget {
             queries: 1,
             connections: 2,
@@ -155,9 +155,11 @@ fn start() -> Start {
             info_dict_bytes: 5,
         },
     });
-    *start.part_mut(Part::Rules) = vec![1; 10];
+    start.set(Part::Rules, vec![1; 10].into());
+    start.set(Part::Nodes, Wiped::default());
     // Two pieces and a little
-    *start.part_mut(Part::Denied) = (0..2 * PIECE + 5).map(|n| n as u8).collect();
+    let long: Vec<_> = (0..2 * PIECE + 5).map(|n| n as u8).collect();
+    start.set(Part::Denied, long.into());
     start
 }
 
@@ -180,7 +182,18 @@ fn the_start_message_comes_back_as_it_was() {
         let frames = start.frames().unwrap();
         assert_eq!(gather(frames), Ok(Heard::Start(start)));
     }
-    assert_eq!(start().frames().unwrap().count(), 1 + 1 + 3 + 1);
+    assert_eq!(start().frames().unwrap().count(), 1 + 2 + 1 + 4 + 1);
+}
+
+/// SPEC 4.9: a do-not-fetch set that is missing means "fetch nothing", an empty one means "nothing is denied yet".
+#[test]
+fn a_missing_part_is_not_an_empty_one() {
+    let Ok(Heard::Start(back)) = gather(start().frames().unwrap()) else {
+        panic!("no start");
+    };
+    assert_eq!(back.part(Part::Nodes), Some(&[][..]));
+    assert_eq!(back.part(Part::Stored), None);
+    assert_ne!(start(), Start::new(start().settings));
 }
 
 /// SPEC 3: it carries the tunnel's private key and `install.key`.
@@ -190,37 +203,49 @@ fn the_start_message_shows_nothing_of_itself() {
     for secret in ["zzz", "Private", "90", "5a", "[1, 1"] {
         assert!(!text.contains(secret), "{text}");
     }
-    let piece = ToCrawler::Piece(Part::Rules, Hidden(vec![90; 9]));
-    assert_eq!(format!("{piece:?}"), "Piece(Rules, Hidden)");
+    let piece = ToCrawler::Piece(vec![90; 9].into());
+    assert_eq!(format!("{piece:?}"), "Piece(9 bytes)");
 }
 
 #[test]
 fn a_start_message_out_of_order_or_too_long_is_refused() {
     let settings = || start().frames().unwrap().next().unwrap();
-    let piece = || start().frames().unwrap().nth(1).unwrap();
-    assert_eq!(gather([empty(GO)]), Err(Bad::Order));
-    assert_eq!(gather([piece()]), Err(Bad::Order));
-    assert_eq!(gather([settings(), settings()]), Err(Bad::Order));
-    assert_eq!(gather([settings(), piece()]), Ok(Heard::More));
-    assert_eq!(gather([settings(), stop()]), Ok(Heard::Stop));
+    let head = || start().frames().unwrap().nth(1).unwrap();
+    let piece = || start().frames().unwrap().nth(2).unwrap();
+    for (frames, want) in [
+        (vec![empty(GO)], Err(Bad::Order)),
+        (vec![head()], Err(Bad::Order)),
+        (vec![settings(), settings()], Err(Bad::Order)),
+        (vec![settings(), piece()], Err(Bad::Order)),
+        // Not whole: "go" and the next part come too early
+        (vec![settings(), head(), empty(GO)], Err(Bad::Order)),
+        (vec![settings(), head(), head()], Err(Bad::Order)),
+        (vec![settings(), head(), piece(), head()], Err(Bad::Order)),
+        (vec![settings(), head(), piece(), piece()], Err(Bad::Long)),
+        (vec![settings(), head(), piece()], Ok(Heard::More)),
+        (vec![settings(), head(), stop()], Ok(Heard::Stop)),
+    ] {
+        let sent = format!("{frames:?}");
+        assert_eq!(gather(frames), want, "{sent}");
+    }
 
     let mut long = Start::default();
-    *long.part_mut(Part::Rules) = vec![0; Part::Rules.cap()];
+    long.set(Part::Rules, vec![0; Part::Rules.cap()].into());
     assert!(long.frames().is_ok());
-    long.part_mut(Part::Rules).push(0);
+    long.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
     assert!(long.frames().is_err());
 
-    let mut g = Gather::default();
-    g.take(ToCrawler::Settings(Settings::default())).unwrap();
-    let mib = || ToCrawler::Piece(Part::Rules, Hidden(vec![0; 1 << 20]));
-    for _ in 0..4 {
-        assert_eq!(g.take(mib()), Ok(Heard::More));
-    }
-    assert_eq!(g.take(mib()), Err(Bad::Long));
+    let part = |len| {
+        let mut g = Gather::default();
+        g.take(ToCrawler::Settings(Settings::default())).unwrap();
+        g.take(ToCrawler::Part(Part::Rules, len))
+    };
+    assert_eq!(part(4 << 20), Ok(Heard::More));
+    assert_eq!(part((4 << 20) + 1), Err(Bad::Long));
 
     let tunnel = |n| {
         Start::new(Settings {
-            tunnel: Some(Hidden(vec![0; n])),
+            tunnel: Some(vec![0; n].into()),
             ..Settings::default()
         })
     };

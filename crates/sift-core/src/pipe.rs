@@ -27,7 +27,7 @@ use crate::{
     record::Record,
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
-use std::fmt;
+use sift_wire::wiped::Wiped;
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -151,16 +151,6 @@ impl Message for ToKeeper {
     }
 }
 
-/// Bytes that must not be seen: a private key, or lists that are nobody's business.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Hidden(pub Vec<u8>);
-
-impl fmt::Debug for Hidden {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Hidden")
-    }
-}
-
 /// The budgets of SPEC 8.4. The config holds them to their hard maximum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
@@ -192,7 +182,7 @@ pub struct Settings {
     /// Without it no refusal could be marked, so nothing may be fetched.
     pub install_key: Option<InstallKey>,
     /// The imported tunnel config, private key included. Without a way out no packet is sent (SPEC 6.4).
-    pub tunnel: Option<Hidden>,
+    pub tunnel: Option<Wiped>,
     pub budget: Budget,
 }
 
@@ -207,7 +197,7 @@ impl Settings {
         }
         w.u8(self.tunnel.is_some().into());
         if let Some(tunnel) = &self.tunnel {
-            w.bytes(&tunnel.0, MAX_TUNNEL)?;
+            w.bytes(tunnel, MAX_TUNNEL)?;
         }
         let b = &self.budget;
         w.u32(b.queries);
@@ -229,7 +219,7 @@ impl Settings {
         };
         let tunnel = match r.u8()? {
             0 => None,
-            1 => Some(Hidden(r.bytes(MAX_TUNNEL)?.to_vec())),
+            1 => Some(r.bytes(MAX_TUNNEL)?.to_vec().into()),
             _ => return None,
         };
         let budget = Budget {
@@ -278,7 +268,7 @@ impl Part {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Start {
     pub settings: Settings,
-    parts: [Hidden; Part::ALL.len()],
+    parts: [Option<Wiped>; Part::ALL.len()],
 }
 
 impl Start {
@@ -289,32 +279,34 @@ impl Start {
         }
     }
 
-    pub fn part(&self, part: Part) -> &[u8] {
-        &self.parts[part as usize].0
+    /// None if it was not handed over, which is not the same as an empty one: without a rule set, or with a
+    /// do-not-fetch set that is missing, nothing may be fetched (SPEC 4.9).
+    pub fn part(&self, part: Part) -> Option<&[u8]> {
+        self.parts[part as usize].as_deref()
     }
 
-    pub fn part_mut(&mut self, part: Part) -> &mut Vec<u8> {
-        &mut self.parts[part as usize].0
+    pub fn set(&mut self, part: Part, bytes: Wiped) {
+        self.parts[part as usize] = Some(bytes);
     }
 
     /// The whole start message. Each frame is made only when it is asked for, so a long part is not held twice.
     pub fn frames(&self) -> Result<impl Iterator<Item = Frame> + '_, TooLong> {
-        if Part::ALL.iter().any(|p| self.part(*p).len() > p.cap()) {
+        let there = |part: &Part| Some((*part, self.part(*part)?));
+        let parts = || Part::ALL.iter().filter_map(there);
+        if parts().any(|(part, bytes)| bytes.len() > part.cap()) {
             return Err(TooLong);
         }
         let settings = Frame::new::<ToCrawler>(SETTINGS, |w| self.settings.write(w))?;
-        let pieces = Part::ALL.iter().flat_map(|part| {
-            self.part(*part).chunks(PIECE).map(|piece| {
-                Frame::new::<ToCrawler>(PART, |w| {
-                    w.u8(*part as u8);
-                    w.raw(piece);
-                    Ok(())
-                })
-                .expect("a piece fits")
-            })
+        let parts = parts().flat_map(|(part, bytes)| {
+            let head = made(PART, |w| {
+                w.u8(part as u8);
+                w.u32(bytes.len().try_into().expect("a cap fits"));
+            });
+            let pieces = bytes.chunks(PIECE);
+            std::iter::once(head).chain(pieces.map(|piece| made(PIECES, |w| w.raw(piece))))
         });
         Ok(std::iter::once(settings)
-            .chain(pieces)
+            .chain(parts)
             .chain(std::iter::once(empty(GO))))
     }
 }
@@ -325,7 +317,16 @@ pub fn stop() -> Frame {
 }
 
 fn empty(kind: u8) -> Frame {
-    Frame::new::<ToCrawler>(kind, |_| Ok(())).expect("an empty body fits")
+    made(kind, |_| {})
+}
+
+/// For bodies that are known to fit.
+fn made(kind: u8, body: impl FnOnce(&mut Writer)) -> Frame {
+    let body = |w: &mut Writer| {
+        body(w);
+        Ok(())
+    };
+    Frame::new::<ToCrawler>(kind, body).expect("it fits")
 }
 
 // Not the numbers of the other direction, so that a pipe the wrong way round fails at once
@@ -333,12 +334,15 @@ const SETTINGS: u8 = 0x81;
 const PART: u8 = 0x82;
 const GO: u8 = 0x83;
 const STOP: u8 = 0x84;
+const PIECES: u8 = 0x85;
 
 /// From the keeper.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToCrawler {
     Settings(Settings),
-    Piece(Part, Hidden),
+    /// This part was handed over and is so long. Its pieces follow.
+    Part(Part, u32),
+    Piece(Wiped),
     /// The start message is whole.
     Go,
     Stop,
@@ -349,7 +353,8 @@ impl Message for ToCrawler {
         Some(match kind {
             // The fields around the tunnel config take less than 1 KiB
             SETTINGS => MAX_TUNNEL + 1024,
-            PART => 1 + PIECE,
+            PART => 1 + 4,
+            PIECES => PIECE,
             GO | STOP => 0,
             _ => return None,
         })
@@ -358,7 +363,8 @@ impl Message for ToCrawler {
     fn read(kind: u8, r: &mut Reader) -> Option<Self> {
         Some(match kind {
             SETTINGS => Self::Settings(Settings::read(r)?),
-            PART => Self::Piece(Part::read(r.u8()?)?, Hidden(r.rest().to_vec())),
+            PART => Self::Part(Part::read(r.u8()?)?, r.u32()?),
+            PIECES => Self::Piece(r.rest().to_vec().into()),
             GO => Self::Go,
             STOP => Self::Stop,
             _ => return None,
@@ -371,6 +377,8 @@ impl Message for ToCrawler {
 pub struct Gather {
     settings: Option<Settings>,
     start: Start,
+    /// The part whose pieces come now, and how many bytes of it are still to come.
+    coming: Option<(Part, usize)>,
 }
 
 /// What a message from the keeper came to.
@@ -387,22 +395,40 @@ impl Gather {
         match message {
             ToCrawler::Stop => return Ok(Heard::Stop),
             ToCrawler::Settings(s) if self.settings.is_none() => self.settings = Some(s),
-            ToCrawler::Piece(part, piece) if self.settings.is_some() => {
-                let whole = self.start.part_mut(part);
-                if whole.len() + piece.0.len() > part.cap() {
+            ToCrawler::Part(part, len) if self.settings.is_some() && self.whole() => {
+                let len = len as usize;
+                if len > part.cap() {
                     return Err(Bad::Long);
                 }
-                whole.extend_from_slice(&piece.0);
+                if self.start.part(part).is_some() {
+                    return Err(Bad::Order);
+                }
+                // All at once: growing step by step would leave copies and take up to three times as much
+                self.start.set(part, Wiped::with_capacity(len));
+                self.coming = Some((part, len));
             }
-            ToCrawler::Go => {
+            ToCrawler::Piece(piece) => {
+                let (part, left) = self.coming.as_mut().ok_or(Bad::Order)?;
+                *left = left.checked_sub(piece.len()).ok_or(Bad::Long)?;
+                if let Some(bytes) = &mut self.start.parts[*part as usize] {
+                    bytes.push(&piece);
+                }
+            }
+            ToCrawler::Go if self.whole() => {
                 let settings = self.settings.take().ok_or(Bad::Order)?;
-                let mut start = std::mem::take(&mut self.start);
-                start.parts.iter_mut().for_each(|p| p.0.shrink_to_fit());
+                let start = std::mem::take(&mut self.start);
                 return Ok(Heard::Start(Start { settings, ..start }));
             }
-            ToCrawler::Settings(_) | ToCrawler::Piece(..) => return Err(Bad::Order),
+            ToCrawler::Settings(_) | ToCrawler::Part(..) | ToCrawler::Go => {
+                return Err(Bad::Order);
+            }
         }
         Ok(Heard::More)
+    }
+
+    /// Whether nothing is missing of the last part.
+    fn whole(&self) -> bool {
+        self.coming.is_none_or(|(_, left)| left == 0)
     }
 }
 

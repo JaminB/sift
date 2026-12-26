@@ -2,7 +2,11 @@
 //! nothing of it may linger (SPEC 4.1), but nobody knows that while its pieces are still coming in. Keys, and files that
 //! hold them, use it too.
 
-use std::{fmt, hint::black_box, ops::Deref};
+use std::{
+    fmt,
+    hint::black_box,
+    ops::{Deref, DerefMut},
+};
 
 /// Bytes that are wiped when dropped, and wiped where they were when they have to move to grow.
 ///
@@ -46,6 +50,13 @@ impl Deref for Wiped {
 
     fn deref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+/// What is there may be changed in place, but not grow this way.
+impl DerefMut for Wiped {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
     }
 }
 

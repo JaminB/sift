@@ -27,8 +27,8 @@ use sift_core::info::{Filter, Place};
 use std::{fmt, mem, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
-/// same torrent. A step is about 0.6 ns on the machine it was measured on (a Ryzen 7 7800X3D), whatever a name is made
-/// of, so the worst torrent there takes about 0.6 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
+/// same torrent. A step took about 0.6 ns, and never more than 1.2, on the machine it was measured on (a Ryzen 7 7800X3D
+/// that was two thirds busy), whatever a name is made of. So the worst torrent there takes 0.6 to 1 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
 /// to about 0.7 of it with a rule set that has as many lengths of windows as it may: a test counts them.
 pub const BUDGET: u64 = 1_000_000_000;
 

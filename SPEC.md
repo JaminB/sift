@@ -252,8 +252,8 @@ A deterministic rule engine, not a learned model. Stages:
      reads it behind the end of the part before it, and the first one behind the torrent's name, which is the directory
      it lies in: `quok/kel` is `quokkel`. It does so in each of the ways of 4.1.
    * **A work budget.** What a torrent costs is counted in steps, not in time, so every machine decides alike. One
-     that takes more than 1,000 million is refused whole. A step is about 0.6 ns on a fast desktop of 2023 (measured),
-     so the worst torrent takes about 0.6 s there. The largest ordinary torrents, whose names fill an
+     that takes more than 1,000 million is refused whole. On a fast desktop of 2023, two thirds of it busy with
+     other things, the worst torrents found took 0.6 s in the median and 0.94 s at most (measured). The largest ordinary torrents, whose names fill an
      info dict of 4 MiB, take 350 to 700 million with the most expensive rule set there can be (4.3); a test counts
      them. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as releases have can go
      over.

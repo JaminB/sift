@@ -105,7 +105,12 @@ fn needs(lock: &str, from: &str) -> BTreeSet<String> {
 }
 
 fn outside(source: &str) -> Option<&'static str> {
-    OUTSIDE.into_iter().find(|w| {
+    names(source, &OUTSIDE)
+}
+
+/// The first of `words` that stands in `source` as a word of its own.
+fn names(source: &str, words: &[&'static str]) -> Option<&'static str> {
+    words.iter().copied().find(|w| {
         source.match_indices(w).any(|(at, _)| {
             let word = |c: char| c.is_alphanumeric() || c == '_';
             !source[..at].ends_with(word) && !source[at + w.len()..].starts_with(word)
@@ -161,6 +166,37 @@ fn pure_crates_touch_nothing_outside() {
         assert!(!files.is_empty());
         for f in files {
             assert_eq!(outside(&read(&f)), None, "{}", f.display());
+        }
+    }
+}
+
+/// Names that open a socket or ask the system resolver.
+const SOCKETS: [&str; 9] = [
+    "UdpSocket",
+    "TcpStream",
+    "TcpListener",
+    "TcpSocket",
+    "UnixStream",
+    "UnixDatagram",
+    "ToSocketAddrs",
+    "lookup_host",
+    "socket2",
+];
+/// The files that may, each with its reason.
+const MAY_OPEN_SOCKETS: [&str; 0] = [];
+
+/// All traffic goes through `Transport`, so that there is one place to hold it back (SPEC 3).
+#[test]
+fn sockets_are_opened_nowhere_else() {
+    for (name, dir) in crates() {
+        let mut files = Vec::new();
+        sources(&dir.join("src"), &mut files);
+        for f in files {
+            let path = f.strip_prefix(dir.parent().unwrap()).unwrap();
+            let path = path.to_str().unwrap().replace('\\', "/");
+            if !MAY_OPEN_SOCKETS.contains(&&*path) {
+                assert_eq!(names(&read(&f), &SOCKETS), None, "{name}: {path}");
+            }
         }
     }
 }
@@ -222,8 +258,14 @@ fn outside_encode(source: &str) -> usize {
     (before.to_owned() + after).matches("Out::").count()
 }
 
-/// The feature that lets the simulator answer may be asked for by tests, or passed on by another such feature.
+/// The features that hold the simulator and let it answer may be asked for by tests, or passed on by another such feature.
 fn testkit_in_the_program(manifest: &str) -> bool {
+    ["testkit", "\"sim\""]
+        .iter()
+        .any(|w| in_the_program(manifest, w))
+}
+
+fn in_the_program(manifest: &str, word: &str) -> bool {
     let mut table = "";
     manifest
         .lines()
@@ -233,9 +275,7 @@ fn testkit_in_the_program(manifest: &str) -> bool {
             if l.starts_with('[') {
                 table = l;
             }
-            l.contains("testkit")
-                && !table.starts_with("[dev-dependencies")
-                && table != "[features]"
+            l.contains(word) && !table.starts_with("[dev-dependencies") && table != "[features]"
         })
 }
 
@@ -283,9 +323,9 @@ fn the_scans_see_what_they_look_for() {
     let lock = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1\"\ndependencies = [\n \"b\",\n]\n\n\
                 [[package]]\nname = \"b\"\ndependencies = [\n \"tokio 1.0.0\",\n]\n\n\
                 [[package]]\nname = \"tokio\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"c\"\n";
-    let names = |from| needs(lock, from).into_iter().collect::<Vec<_>>();
-    assert_eq!(names("a"), ["b", "tokio"]);
-    assert!(names("c").is_empty());
+    let deep = |from| needs(lock, from).into_iter().collect::<Vec<_>>();
+    assert_eq!(deep("a"), ["b", "tokio"]);
+    assert!(deep("c").is_empty());
 
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
@@ -313,6 +353,11 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    let socket = |s| names(s, &SOCKETS);
+    assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
+    assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));
+    assert_eq!(socket("SocketAddrV4, SimStream"), None);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));

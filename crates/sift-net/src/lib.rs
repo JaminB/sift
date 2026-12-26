@@ -2,3 +2,8 @@
 //! socket to the network.
 
 #![forbid(unsafe_code)]
+
+pub mod gate;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod transport;

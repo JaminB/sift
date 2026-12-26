@@ -8,5 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The simulator, for tests of this and other crates only
+sim = ["tokio/rt", "tokio/test-util", "tokio/io-util", "sift-wire/testkit"]
+
+[dependencies]
+sift-wire = { path = "../sift-wire" }
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+sift-net = { path = ".", features = ["sim"] }
+
 [lints]
 workspace = true

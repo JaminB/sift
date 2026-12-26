@@ -12,3 +12,18 @@ url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
 
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[[exemptions.bytes]]
+version = "1.12.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+
+[[exemptions.pin-project-lite]]
+version = "0.2.19"
+criteria = "safe-to-deploy"
+notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+
+[[exemptions.tokio]]
+version = "1.55.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."

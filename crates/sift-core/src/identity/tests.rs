@@ -157,12 +157,12 @@ fn prints(r: &Record, path: &str) -> Vec<Print> {
     r.identities
         .iter()
         .filter(|i| i.file as usize == at)
-        .map(|i| i.print)
+        .map(|i| i.id)
         .collect()
 }
 
 fn all_prints(r: &Record) -> HashSet<Print> {
-    r.identities.iter().map(|i| i.print).collect()
+    r.identities.iter().map(|i| i.id).collect()
 }
 
 fn hash16(parts: &[&[u8]]) -> [u8; 16] {
@@ -604,9 +604,9 @@ fn both_sides_find_the_same_layouts() {
 fn heard(hashes: Hashes, files: &[File], padding: u32, said: &[(u32, Print)]) -> bool {
     let identities: Vec<_> = said
         .iter()
-        .map(|(file, print)| Identity {
+        .map(|(file, id)| Identity {
             file: *file,
-            print: *print,
+            id: *id,
         })
         .collect();
     let mut w = Writer::default();
@@ -691,13 +691,7 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
     let said: Vec<_> = (0..65).map(|n| (n, one)).collect();
     assert!(heard(v1, &files, 0, &said[..64]));
     assert!(!heard(v1, &files, 0, &said));
-    let many = vec![
-        Identity {
-            file: 0,
-            print: one
-        };
-        MAX_IDENTITIES + 1
-    ];
+    let many = vec![Identity { file: 0, id: one }; MAX_IDENTITIES + 1];
     assert_eq!(write(&many, &mut Writer::default()), Err(TooLong));
     let unknown = [
         1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -716,14 +710,14 @@ fn no_hash_in_debug_and_none_left_when_wiped() {
         Print::Sha1([0xab; 20]),
         Print::Sha256([0xab; 32]),
     ]
-    .map(|print| Identity { file: 3, print });
+    .map(|id| Identity { file: 3, id });
     for i in &all {
-        let shown = format!("{i:?} {:?}", i.print);
+        let shown = format!("{i:?} {:?}", i.id);
         assert!(!shown.contains("171") && !shown.contains("ab"), "{shown}");
     }
     blank(&mut all);
     let zero = Print::Sha256([0; 32]);
-    assert!(all.iter().all(|i| i.file == 0 && i.print == zero));
+    assert!(all.iter().all(|i| i.file == 0 && i.id == zero));
 }
 
 /// By hand, for the numbers in the issue:

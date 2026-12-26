@@ -38,7 +38,7 @@ const HEAD: usize = 1 + 4;
 pub struct Identity {
     /// The place of the file in [`Record::files`](crate::record::Record::files).
     pub file: u32,
-    pub print: Print,
+    pub id: Print,
 }
 
 /// Each kind is a case of its own, so none is ever equal to another. The digests of the first two are taken over a
@@ -117,7 +117,7 @@ pub(crate) fn of(torrent: &Cleared, files: &[File]) -> Vec<Identity> {
     let mut out = Vec::with_capacity(3 * chosen.len() + 1);
     for n in chosen {
         let length = files[n as usize].length;
-        let mut add = |print| out.push(Identity { file: n, print });
+        let mut add = |id| out.push(Identity { file: n, id });
         let Known { pieces, root } = hashes[n as usize];
         if let Some(pieces) = pieces {
             add(Print::v1(torrent.piece_length(), length, pieces));
@@ -204,13 +204,13 @@ pub(crate) fn write(identities: &[Identity], w: &mut Writer) -> Result<(), TooLo
         return Err(TooLong);
     }
     w.u8(identities.len() as u8);
-    for Identity { file, print } in identities {
-        let bytes = match print {
+    for Identity { file, id } in identities {
+        let bytes = match id {
             Print::V1(b) | Print::V2(b) => &b[..],
             Print::Sha1(b) => &b[..],
             Print::Sha256(b) => &b[..],
         };
-        w.u8(print.kind());
+        w.u8(id.kind());
         w.u32(*file);
         w.raw(bytes);
     }
@@ -233,21 +233,21 @@ pub(crate) fn read(
     let mut out: Vec<Identity> = Vec::with_capacity(count);
     for _ in 0..count {
         let (kind, file) = (r.u8()?, r.u32()?);
-        let print = match kind {
+        let id = match kind {
             1 => Print::V1(r.array()?),
             2 => Print::V2(r.array()?),
             3 => Print::Sha1(r.array()?),
             4 => Print::Sha256(r.array()?),
             _ => return None,
         };
-        out.push(Identity { file, print });
+        out.push(Identity { file, id });
     }
     let (v1, v2) = match hashes {
         Hashes::V1(_) => (true, false),
         Hashes::V2(_) => (false, true),
         Hashes::Hybrid(..) => (true, true),
     };
-    let rising = |i: &Identity| (i.file, i.print.kind());
+    let rising = |i: &Identity| (i.file, i.id.kind());
     if !out.is_sorted_by(|a, b| rising(a) < rising(b)) {
         return None;
     }
@@ -255,7 +255,7 @@ pub(crate) fn read(
     for of_one in out.chunk_by(|a, b| a.file == b.file) {
         let file = of_one[0].file;
         let f = files.get(file as usize)?;
-        let has = |kind| of_one.iter().any(|i| i.print.kind() == kind);
+        let has = |kind| of_one.iter().any(|i| i.id.kind() == kind);
         let alone = files.len() == 1 && padding == 0;
         let good = f.length > 0
             && (f.length >= LARGE || code(f).is_some())
@@ -320,13 +320,13 @@ pub(crate) fn wipe(mut identities: Vec<Identity>) {
 fn blank(identities: &mut [Identity]) {
     identities.fill(Identity {
         file: 0,
-        print: Print::Sha256([0; 32]),
+        id: Print::Sha256([0; 32]),
     });
 }
 
 impl fmt::Debug for Print {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a print of kind {}", self.kind())
+        write!(f, "identity of kind {}", self.kind())
     }
 }
 

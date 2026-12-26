@@ -108,7 +108,7 @@ fn full() -> Record {
             Print::V2([6; 16]),
             Print::Sha256([7; 32]),
         ]
-        .map(|print| Identity { file: 1, print })
+        .map(|id| Identity { file: 1, id })
         .to_vec(),
         name,
         files,
@@ -493,11 +493,11 @@ fn the_longest_record_is_as_long_as_reckoned() {
         Print::Sha256([0; 32]),
     ];
     r.identities = (0..identity::MAX_FILES_KNOWN as u32)
-        .flat_map(|file| prints.map(|print| Identity { file, print }))
+        .flat_map(|file| prints.map(|id| Identity { file, id }))
         .collect();
     r.identities.push(Identity {
         file: 0,
-        print: Print::Sha1([0; 20]),
+        id: Print::Sha1([0; 20]),
     });
     let paths: usize = r.files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
     let head = bytes_of(&r).len() - paths;

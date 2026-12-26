@@ -566,9 +566,9 @@ fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Whether these windows lie one behind the other in the token from `start` to `last`. The leftmost place for each leaves the
-/// most room for the next, and the last one of all must be at the end if it has to be. Adds to `seen` for each place it
-/// looked at.
+/// Whether these windows lie one behind the other in the token from `start` to `last`. The leftmost place for each leaves
+/// the most room for the next, and the last one of all must be at the end if it has to be. Adds to `seen` for each place
+/// it looked at.
 fn lies(
     steps: impl Iterator<Item = u32>,
     (at_start, at_end): (bool, bool),

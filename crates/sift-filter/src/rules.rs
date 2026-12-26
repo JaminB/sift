@@ -2,8 +2,8 @@
 //!
 //! **What is in it.** A rule names texts, and each distinct text is there as a SHA-256 hash cut to 64 bits, of a block
 //! that holds the set's key and then the text. The key is in the file, so it is a salt and no secret: tables made for
-//! one set are of no use for the next. Beside the hashes are only facts about the set as a whole: how long the longest text is, which lengths windows have, and one
-//! [`Bitmap`] for all texts together. Never anything about a single text: its length alone would make it much quicker
+//! one set are of no use for the next. Beside the hashes are only facts about the set as a whole: how long the longest
+//! text is, which lengths windows have, and one [`Bitmap`] for all texts together. Never anything about a single text: its length alone would make it much quicker
 //! to guess.
 //!
 //! **What the file does not say.** Whether a rule belongs to the always-on class or to the adult one. The engine treats
@@ -212,7 +212,7 @@ impl Lengths {
     }
 }
 
-/// Tells most texts that no rule names from the others for a few nanoseconds instead of the sixty of a BLAKE3 hash.
+/// Tells most texts that no rule names from the others for a few nanoseconds instead of a SHA-256 hash.
 ///
 /// One bit for each text, at a place given by a keyed [`mark`], in room for at least 64 times as many: so at most one in
 /// 64 other texts gets past it. It holds nothing that belongs to one rule. Whoever tries words against the file can use
@@ -563,7 +563,7 @@ impl RuleSet {
         self.bitmap.has(self.keys.mark(text))
     }
 
-    /// The sums that [`may_hold_window`](Self::may_hold_window) takes: one before the first byte, and one after each.
+    /// The sums that [`may_hold_windows`](Self::may_hold_windows) takes: one before the first byte, and one after each.
     pub(crate) fn sums(&self, text: &[u8]) -> impl Iterator<Item = u64> {
         std::iter::once(0).chain(self.keys.sums.of(text))
     }

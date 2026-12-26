@@ -206,7 +206,7 @@ The problem: a refused hash must not be fetched again, but a stored list of hash
 would be a directory of the material.
 
 Decision: one **do-not-fetch set** for every reason a torrent is not stored (always-on filter, adult filter,
-over a cap, malformed, operator refuse-list, user report). It is a Bloom filter over
+over a cap once fetched and verified, malformed, operator refuse-list, user report). It is a Bloom filter over
 `HMAC(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
 
 * It cannot be listed, and no entry records a reason. Someone holding the file, the key and a candidate hash
@@ -219,6 +219,9 @@ over a cap, malformed, operator refuse-list, user report). It is a Bloom filter 
 * **Unreachable hashes are not in this set.** Most fetches fail because no peer answers (8.1), so they would
   fill it and keep good torrents out for months. They go to a separate in-memory retry filter: no attempt
   for 24 hours after 2 failed rounds, then 7 days. It is never written to disk.
+* **A size over the limit that a peer only claims** is no refusal: any peer could bar any torrent that way. It ends
+  the connection and counts as a failed round, so a torrent that really is too large goes to the retry filter too and
+  is not tried without end.
 * Counters by reason are kept as numbers only (shown in `/v1/stats`): they name nothing.
 * Candidate hashes not yet fetched live in memory only. Sift keeps no on-disk backlog of unknown hashes.
 
@@ -605,9 +608,15 @@ lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This t
 to be missed.
 
 **A fetch needs three round trips, not more.** Connect; both handshakes sent in one flight and both answers
-back; every piece asked for at once (the count follows from `metadata_size`). Asking one at a time costs 3
-plus the piece count, typically 1 to 4. At 150 ms a round trip that is 0.45 s against up to 1.05 s: small
-beside dead peers, and free.
+back; up to 32 pieces asked for at once (the count follows from `metadata_size`), which is all of a dict up to
+512 KiB. Asking one at a time costs 3 plus the piece count, typically 1 to 4. At 150 ms a round trip that is 0.45 s
+against up to 1.05 s: small beside dead peers, and free.
+
+**A larger dict: at most 32 requests unanswered,** the next with each piece that arrives. Transmission holds 64 and
+rejects the rest at once, which would end the fetch of every dict over 1 MiB; it answers what it holds every 0.5 s.
+libtorrent answers about ten at once and the rest at ten a second. With 32, a dict of 4 MiB takes 4 to 8 s from the
+first and about 11 s at most from the second at 0.3 s a round trip [EST, from their sources; never measured]. One of
+16 MiB takes the first 16 s or more, over the limit of 13.
 
 ### 8.2 Pipeline
 
@@ -1020,6 +1029,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   because the hash is taken over the raw bytes as received.
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
+* **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
+  holds follows the bytes that arrived. The budget for metadata in flight (8.4) counts bytes held, not sizes claimed.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.
@@ -1032,8 +1043,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
-| TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s / 3 s / 15 s | closed |
-| Info dict size | 4 MiB (configurable to 16 MiB) | refused before fetching |
+| TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s, both handshakes together / 3 s without a whole new piece / 15 s | closed |
+| Info dict size | 4 MiB (configurable to 16 MiB) | connection closed before anything is asked; the size is the peer's claim, so it counts as a failed round (retry filter, 4.4) and not for the do-not-fetch set |
+| One peer: its extended handshake / bytes nobody asked for (other messages, repeated pieces) | 16 KiB / 1 MiB in all | closed |
 | Bencode depth, info dict / DHT packet | 64 / 8 | refused |
 | Bencode values in an info dict, keys included | one for every 3 bytes of the size limit | refused |
 | Name | 1,024 bytes | refused |

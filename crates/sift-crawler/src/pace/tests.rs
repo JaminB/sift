@@ -377,6 +377,37 @@ fn few_questions_say_nothing_and_one_answer_counts_once() {
     assert_eq!(pace.rate, LEAST);
 }
 
+#[test]
+fn a_round_is_as_long_as_it_must_be() {
+    let ends = |asked, answered, after| {
+        let mut pace = Pace::new(&budgets(400));
+        pace.next_round(SEC);
+        pace.round.asked = [asked, 0];
+        pace.round.answered = [answered, 0];
+        pace.look(SEC + after);
+        pace.round.ended.is_some()
+    };
+    let ms = Duration::from_millis(1);
+    for (asked, answered, after, end) in [
+        (300, 200, 3 * SEC, true),
+        (300, 200, 3 * SEC - ms, false),
+        (299, 200, 3 * SEC, false),
+        (300, 199, 3 * SEC, false),
+        // A dead path answers nothing, and that is not worth 30 s of questions
+        (1_999, 0, 3 * SEC, false),
+        (2_000, 0, 3 * SEC, true),
+        (2_000, 0, 3 * SEC - ms, false),
+        (0, 0, 30 * SEC - ms, false),
+        (0, 0, 30 * SEC, true),
+    ] {
+        assert_eq!(
+            ends(asked, answered, after),
+            end,
+            "{asked} {answered} {after:?}"
+        );
+    }
+}
+
 /// The same through the simulator's own link, with its latency, and nodes of which half never answer.
 #[test]
 fn it_finds_the_limit_of_the_simulated_link() {

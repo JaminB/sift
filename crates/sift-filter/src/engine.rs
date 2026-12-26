@@ -496,6 +496,8 @@ impl Search {
                 }
             }
         }
+        // Back where it is wiped, whatever comes now
+        self.news = new;
         self.hits.clear();
         for length in bits(lengths) {
             let Some(end) = (run.len() + 1).checked_sub(length) else {
@@ -503,14 +505,14 @@ impl Search {
             };
             // Up to where the windows of this length were looked at
             let mut done = (own + 1).saturating_sub(length);
-            for (from, to) in &new {
+            for n in 0..self.news.len() {
+                let (from, to) = self.news[n];
                 // A stretch without any length still is a place where two sides met
                 let from = done.max((from + 1).saturating_sub(length));
-                done = from.max(end.min(*to));
+                done = from.max(end.min(to));
                 self.windows(run, length, from, done)?;
             }
         }
-        self.news = new;
         let rules = Arc::clone(&self.rules);
         for n in 0..self.hits.len() {
             for chain in rules.chains(self.hits[n].window) {

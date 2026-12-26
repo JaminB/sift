@@ -499,6 +499,26 @@ fn with_everything() -> Engine {
     })
 }
 
+/// A buffer that is taken for a while is put back, or it would go without a wipe.
+#[test]
+fn what_was_found_stays_where_it_is_wiped() {
+    let mut e = engine(|d| d.chain(&["zorb"], START, Then::Refuse));
+    e.read(Place::Name, alike("zorbel"));
+    assert!(!e.search.hits.is_empty());
+    assert!(!e.passes());
+    assert!(e.holds_nothing());
+    // The budget ends amid the stretches of the second form
+    let mut e = engine(|d| d.run("blick", Then::Refuse));
+    e.read(Place::Name, alike("bl0ck vel dr0x"));
+    let work = e.search.work;
+    assert!(!e.search.news.is_empty() && e.passes());
+    e.search.work = BUDGET - work + 1;
+    e.read(Place::Name, alike("bl0ck vel dr0x"));
+    assert!(!e.search.news.is_empty());
+    assert!(!e.passes());
+    assert!(e.holds_nothing());
+}
+
 #[test]
 fn a_refused_torrent_leaves_nothing_in_memory() {
     let mut e = filled();

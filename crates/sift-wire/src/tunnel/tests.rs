@@ -110,6 +110,107 @@ fn the_ways_a_file_is_written() {
 }
 
 #[test]
+fn lists_are_parted_as_the_tools_do() {
+    let one = "Address = 10.64.1.2\nDNS = 10.64.0.1, 10.64.0.2, 10.64.0.3";
+    let want = fine(&file(one, PEER));
+    for dns in [
+        "10.64.0.1 10.64.0.2\t10.64.0.3",
+        "10.64.0.1,10.64.0.2 10.64.0.3 ,",
+        ",10.64.0.1,,10.64.0.2,10.64.0.3",
+    ] {
+        let text = file(&format!("Address = 10.64.1.2,\nDNS = {dns}"), PEER);
+        assert_eq!(fine(&text), want, "{dns}");
+    }
+    let peer = "Endpoint = 192.0.2.7:51820\nAllowedIPs = 0.0.0.0/0,";
+    assert_eq!(fine(&file(one, peer)), want);
+    let two = fine(&file(
+        "Address = 10.64.1.2 10.64.1.3\nDNS = 10.64.0.1",
+        PEER,
+    ));
+    assert_eq!(
+        (two.0.address, two.1),
+        (want.0.address, vec![Note::MoreAddresses])
+    );
+}
+
+/// They are shown on one line, above a question.
+#[test]
+fn more_resolvers_than_eight_are_refused() {
+    let dns = |n: usize| {
+        let all: Vec<_> = (1..=n).map(|i| format!("10.64.0.{i}")).collect();
+        parse(
+            file(
+                &format!(
+                    "Address = 10.64.1.2\nDNS = {}, lan.example, fc00::1",
+                    all.join(", ")
+                ),
+                PEER,
+            )
+            .as_bytes(),
+        )
+    };
+    assert_eq!(dns(8).unwrap().0.dns.len(), 8);
+    assert_eq!(
+        dns(9),
+        Err(Error {
+            line: Some(4),
+            why: Why::TooManyDns
+        })
+    );
+    let lines = "DNS = 10.64.0.1\n".repeat(9);
+    assert_eq!(
+        refused(&file(&lines, PEER)),
+        Error {
+            line: Some(11),
+            why: Why::TooManyDns
+        }
+    );
+}
+
+#[test]
+fn a_preshared_key_of_zeros_is_none() {
+    let line = format!("PresharedKey = {}", base64(&[0; 32]));
+    let (t, notes) = fine(&file(INTERFACE, &format!("{PEER}\n{line}")));
+    assert_eq!((t.preshared_key, notes), (None, vec![]));
+    let twice = refused(&file(INTERFACE, &format!("{line}\n{line}")));
+    assert_eq!(twice.why, Why::Twice("PresharedKey"));
+    for empty in ["PresharedKey =", "PresharedKey = # none"] {
+        let e = refused(&file(INTERFACE, empty));
+        assert_eq!(e.why, Why::EmptyPresharedKey);
+        assert!(e.to_string().contains("delete this line"));
+    }
+}
+
+#[test]
+fn a_relay_on_this_machine_is_said() {
+    let (t, notes) = fine(&file(
+        INTERFACE,
+        "Endpoint = 127.0.0.1:51820\nAllowedIPs = 0.0.0.0/0",
+    ));
+    assert!(t.endpoint.ip().is_loopback());
+    assert_eq!(notes, [Note::LocalEndpoint]);
+}
+
+/// Such a line has the private key where the name of a key belongs.
+#[test]
+fn a_key_on_the_wrong_side_is_not_repeated() {
+    for line in [
+        format!("PrivateKey: {}", key(1)),
+        key(1),
+        format!("{}=", key(1)),
+    ] {
+        let e = refused(&format!("[Interface]\n{line}"));
+        assert_eq!(
+            e,
+            Error {
+                line: Some(2),
+                why: Why::UnknownKey
+            }
+        );
+    }
+}
+
+#[test]
 fn ipv6_is_passed_over_and_said_once() {
     let text = file(
         "Address = fc00::2/128, 10.64.1.2/32\nDNS = 10.64.0.1,fc00::1",
@@ -142,6 +243,14 @@ fn what_sift_does_not_use_is_said() {
         (
             "Address = 10.64.1.2\nDNS = 10.64.0.1\nListenPort = 51820",
             Note::SystemKey,
+        ),
+        (
+            "Address = 10.64.1.2\nDNS = 10.64.0.1\nExcludedApplications = com.example.a",
+            Note::Apps,
+        ),
+        (
+            "Address = 10.64.1.2\nDNS = 10.64.0.1\nIncludedApplications = com.example.a, b",
+            Note::Apps,
         ),
         (
             "Address = 10.64.1.2\nDNS = 10.64.0.1\nTable = off",
@@ -190,7 +299,6 @@ fn values_out_of_bounds_are_refused() {
         other => panic!("{other:?}"),
     };
     for address in [
-        ",",
         "10.64.1.2/33",
         "10.64.1.2/",
         "10.64.1.2/+8",
@@ -201,8 +309,6 @@ fn values_out_of_bounds_are_refused() {
         "255.255.255.255",
         "marble",
         "fc00::1/129",
-        "10.64.1.2,",
-        "10.64.1.2 10.64.1.3",
     ] {
         assert_eq!(
             wrong(&format!("Address = {address}"), PEER),
@@ -216,7 +322,6 @@ fn values_out_of_bounds_are_refused() {
         "10.64.0.256",
         "10.64.0.1/32",
         "a..b",
-        "a b",
         "ä.example",
     ] {
         assert_eq!(wrong(&format!("DNS = {dns}"), PEER), (3, "DNS"), "{dns}");
@@ -232,7 +337,13 @@ fn values_out_of_bounds_are_refused() {
             "{seconds}"
         );
     }
-    for allowed in ["0.0.0.0/33", "marble", "0.0.0.0/0,", "::/129"] {
+    for allowed in [
+        "0.0.0.0/33",
+        "marble",
+        "0.0.0.0/0,,",
+        "0.0.0.0/0 ::/0",
+        "::/129",
+    ] {
         let line = format!("AllowedIPs = {allowed}");
         assert_eq!(wrong("MTU = 65535", &line), (5, "AllowedIPs"), "{allowed}");
     }
@@ -342,6 +453,10 @@ fn only_a_real_key_is_taken() {
     ] {
         assert!(Key::parse(&bad).is_none(), "{bad}");
         for name in ["PrivateKey", "PublicKey", "PresharedKey"] {
+            if name == "PresharedKey" && (bad.is_empty() || bad == ZEROS) {
+                // These mean something else, see a_preshared_key_of_zeros_is_none
+                continue;
+            }
             let text = match name {
                 "PrivateKey" => format!("[Interface]\n{name} = {bad}"),
                 _ => format!("[Peer]\n{name} = {bad}"),
@@ -430,15 +545,47 @@ fn what_is_missing_is_named() {
     assert_eq!(refused(&v6).why, Why::OnlyIpv6);
 }
 
-/// Notepad and an old PowerShell write UTF-16.
+/// Notepad and the older PowerShell write UTF-16.
 #[test]
-fn other_text_forms_are_refused() {
-    let utf16: Vec<u8> = iter::once(0xfeff)
-        .chain(file(INTERFACE, PEER).encode_utf16())
+fn utf16_is_read_with_its_mark_in_front() {
+    let text = format!("# Bärenfels \u{1f33f}\n{}", file(INTERFACE, PEER));
+    let units: Vec<u16> = iter::once(0xfeff).chain(text.encode_utf16()).collect();
+    let little: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let big: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+    for form in [&little, &big] {
+        assert_eq!(parse(form).unwrap(), fine(&text));
+        assert!(parse(&form[2..]).is_err());
+        // Cut off in the middle of a character
+        assert_eq!(parse(&form[..form.len() - 1]), Err(error(Why::NotText)));
+    }
+    let half_a_pair = [0xff, 0xfe, 0x3c, 0xd8, b'a', 0];
+    assert_eq!(parse(&half_a_pair), Err(error(Why::NotText)));
+    assert_eq!(
+        parse(&[0xff, 0xfe]).unwrap_err().why,
+        Why::Missing("PrivateKey")
+    );
+}
+
+/// The largest text three bytes can take for two, so the memory never moves.
+#[test]
+fn text_made_utf8_stays_where_it_is() {
+    let bytes: Vec<u8> = iter::once(0xfeffu16)
+        .chain(iter::repeat_n(0x20ac, 500))
         .flat_map(u16::to_le_bytes)
         .collect();
-    assert_eq!(parse(&utf16), Err(error(Why::NotText)));
-    assert_eq!(parse(&[0xff; 40]), Err(error(Why::NotText)));
+    let out = utf16(&bytes).unwrap().unwrap();
+    assert_eq!((out.len(), out.capacity()), (1500, 1500));
+}
+
+#[test]
+fn other_text_forms_are_refused() {
+    // An older Windows encoding
+    let old = [&b"# B\xe4renfels\n"[..], file(INTERFACE, PEER).as_bytes()].concat();
+    for bytes in [&old[..], &[0xff; 40]] {
+        let e = parse(bytes).unwrap_err();
+        assert_eq!(e, error(Why::NotText));
+        assert!(e.to_string().contains("encoding UTF-8"));
+    }
 }
 
 /// Damages a file in every place in several ways. Whatever comes of it, no word shown holds a part of a key or a

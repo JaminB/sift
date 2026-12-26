@@ -476,13 +476,16 @@ Facts and unknowns:
   at 5 torrents a second of about 50 KB each, 250 KB/s. [HYP] until M1: smoltcp holds 512 short connections
   at once; a capture on the machine's own interface shows only packets to the endpoint; the tunnel's MTU
   (1,420) never needs fragmenting.
-* **What `sift setup <file>` takes.** One `[Interface]` with `PrivateKey`, `Address`, `DNS` and `MTU`, and one `[Peer]` with
+* **What `sift setup <file>` takes.** A text file in UTF-8, or in UTF-16 with its mark, with one `[Interface]` with `PrivateKey`, `Address`, `DNS` and `MTU`, and one `[Peer]` with
   `PublicKey`, `PresharedKey`, `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. Refused: `PreUp`, `PostUp`, `PreDown` and
   `PostDown` (Sift runs nothing), a second peer, an `Endpoint` that is a name or IPv6, `AllowedIPs` that together leave
-  out any IPv4 address, a file without an IPv4 `Address`, a key that is not 32 bytes of base64 or is all zeros, a value given
-  twice, and any unknown key: other keys can mean another protocol, whose tunnel would never come up. Passed over, and said:
+  out any IPv4 address, a file without an IPv4 `Address`, more than 8 `DNS` addresses, a key that is not 32 bytes of base64
+  or is all zeros (for `PresharedKey` zeros mean none, as in WireGuard), a value given twice, and any unknown key: other keys can mean another protocol, whose tunnel would never come up. Passed over, and said:
   IPv6 entries, names under `DNS`, a second IPv4 `Address`, an `MTU` over 1,420 (1,420 is used), no `DNS`, and
-  `ListenPort`, `FwMark`, `Table` and `SaveConfig`. An error names the line and never what is in it.
+  `ListenPort`, `FwMark`, `Table`, `SaveConfig`, `ExcludedApplications` and `IncludedApplications`. An error names the line and never what is in it.
+* An `Endpoint` on this machine (`127.0.0.0/8`) is taken, since some networks let a tunnel through only by way of a relay
+  program. Setup says what that means: Sift then sends only to that program, and what the program sends, and where to,
+  is outside Sift's control.
 * Setup copies the file as it is to `tunnel.conf` in the data directory, owner-only, and shows the lines `sift.toml` needs. It
   asks before it replaces a tunnel that is there, does nothing while Sift runs, and leaves the original, saying that it
   still holds the key. It sends nothing, so it cannot say whether the tunnel works.
@@ -1089,6 +1092,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Results per page / depth | 100 / 10,000 | `400` |
 | Searches at once / time | 8 / 2 s | `429` / `503` |
 | Report body | 256 bytes | `400` |
+| Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
 | File identities kept per torrent | 64 | the largest files first; the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |

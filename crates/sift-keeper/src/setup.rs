@@ -13,7 +13,7 @@ use sift_wire::tunnel::{self, Tunnel};
 use std::{
     fmt,
     io::{self, BufRead, Write},
-    path::{self, Path},
+    path::{self, Component, Path, PathBuf, Prefix},
 };
 
 /// Why it stopped. A path is not repeated, since it is the owner's typing and could hold anything.
@@ -24,10 +24,13 @@ pub enum Error {
     /// The path of the copy could not be written in `sift.toml`, or a path could not be shown.
     OddPlace,
     Share,
-    /// No file, or a larger one than any config.
+    NoFile,
+    /// No file on a disk, or a larger one than any config.
     NotAConfig,
-    /// The file is the imported copy itself.
+    /// The file is the imported copy itself, or what is left of one.
     Same,
+    /// Another Sift holds the data directory.
+    Busy,
     Tunnel(tunnel::Error),
     Files(files::Error),
     /// The owner did not say yes to replacing.
@@ -51,7 +54,13 @@ impl fmt::Display for Error {
             Error::Share => f.write_str(
                 "the file is on a network share, and reading it would send packets. Copy it to this machine first",
             ),
-            Error::NotAConfig => f.write_str("this is no file, or one larger than 64 KiB"),
+            Error::NotAConfig => f.write_str(
+                "this is not a config: it is a folder, a device or a pipe, or larger than 64 KiB",
+            ),
+            Error::NoFile => f.write_str("there is no file with this name"),
+            Error::Busy => f.write_str(
+                "Sift is running, or another sift setup waits for an answer. End it, then try again",
+            ),
             Error::Same => f.write_str("this file is the imported copy itself"),
             Error::Tunnel(e) => e.fmt(f),
             Error::Files(e) => e.fmt(f),
@@ -65,7 +74,10 @@ impl std::error::Error for Error {}
 
 impl From<files::Error> for Error {
     fn from(e: files::Error) -> Error {
-        Error::Files(e)
+        match e {
+            files::Error::Busy => Error::Busy,
+            e => Error::Files(e),
+        }
     }
 }
 
@@ -88,11 +100,11 @@ pub fn run(
     let quoted = quoted(&copy)
         .filter(|_| quoted(&places.config).is_some())
         .ok_or(Error::OddPlace)?;
-    // Against the folder Sift was started in, which can be on a share too
-    if !path::absolute(source).is_ok_and(|p| places::local(&p)) {
-        return Err(Error::Share);
-    }
-    let bytes = files::load_import(source)?.ok_or(Error::NotAConfig)?;
+    let source = on_disk(source)?;
+    let bytes = match files::load_import(&source) {
+        Err(files::Error::Io(_, io::ErrorKind::NotFound)) => return Err(Error::NoFile),
+        read => read?.ok_or(Error::NotAConfig)?,
+    };
     let (tunnel, notes) = tunnel::parse(&bytes).map_err(Error::Tunnel)?;
     write!(out, "{}", summary(&tunnel))?;
     for note in notes {
@@ -100,14 +112,13 @@ pub fn run(
     }
 
     // Held to the end, so what was asked about is what is replaced
-    let data = Data::open(&places.data)?;
+    let _data = Data::open(&places.data)?;
+    // The advice below, to delete the source, would delete the copy. The other one is about to go.
+    if same(&source, &copy) || same(&source, &files::temporary(&copy)) {
+        return Err(Error::Same);
+    }
+    files::drop_tunnel_left(&copy)?;
     if files::there(&copy) {
-        // The advice below, to delete the source, would delete the copy
-        if let (Ok(a), Ok(b)) = (source.canonicalize(), copy.canonicalize())
-            && a == b
-        {
-            return Err(Error::Same);
-        }
         write!(
             out,
             "\nA tunnel is already set up. Its file, with its key, will be replaced and cannot be brought back.\n\
@@ -119,7 +130,6 @@ pub fn run(
         }
     }
     files::save_tunnel(&copy, &bytes)?;
-    drop(data);
 
     let next = match config::load(&places.config) {
         Ok(c) => next(&c, &copy, &quoted),
@@ -165,18 +175,39 @@ fn summary(t: &Tunnel) -> String {
     )
 }
 
-/// Only a plain yes. An end of the input, or one that cannot be read, is a no.
+/// The full path of the file to import. Only this one is opened: Windows reads the path as typed in more ways than std
+/// does, and `\??\UNC\host\share` is a share to it.
+fn on_disk(source: &Path) -> Result<PathBuf, Error> {
+    // Against the folder Sift was started in, which can be on a share too
+    let full = path::absolute(source).map_err(|_| Error::NoFile)?;
+    if places::local(&full) {
+        return Ok(full);
+    }
+    // `NUL` and `CON` are devices in every folder
+    Err(match full.components().next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::DeviceNS(_)) => Error::NotAConfig,
+        _ => Error::Share,
+    })
+}
+
+/// Whether both names lead to one file, whatever the case of the letters where that does not matter.
+fn same(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Only a line that is a yes and nothing else. An end of the input, or one that cannot be read, is a no.
 fn yes(input: &mut impl BufRead) -> bool {
     let mut answer = String::new();
-    // A few letters are enough, however much comes
+    // However much comes, no more is held. A line that long is no yes, whatever it starts with.
     let read = io::Read::take(input, 16).read_line(&mut answer);
-    read.is_ok() && matches!(&*answer.trim().to_ascii_lowercase(), "y" | "yes")
+    read.is_ok_and(|n| n < 16 || answer.ends_with('\n'))
+        && matches!(&*answer.trim().to_ascii_lowercase(), "y" | "yes")
 }
 
 /// What is left to do in `sift.toml`.
 fn next(config: &Config, copy: &Path, quoted: &str) -> String {
     match &config.egress {
-        Egress::WireGuard { config } if config == copy => {
+        Egress::WireGuard { config } if same(config, copy) => {
             "It already names this tunnel as the way out.\n".into()
         }
         Egress::Unset => format!(

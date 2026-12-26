@@ -279,6 +279,11 @@ pub fn save_tunnel(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     replace(path, TUNNEL, true, |f| f.write_all(bytes))
 }
 
+/// Removes what a write of the copy that was cut off left behind, key and all.
+pub(crate) fn drop_tunnel_left(path: &Path) -> Result<(), Error> {
+    remove(&temporary(path)).map_err(io(TUNNEL))
+}
+
 /// Tries again for a third of a second: a virus scanner or a backup holds a file for a moment, which on Windows stops
 /// others from opening or renaming it. What is still wrong then is an error, and never a reason to call a file damaged.
 fn patient<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
@@ -353,6 +358,12 @@ fn read(path: &Path, name: &'static str, max: u64, owner_only: bool) -> Result<F
     })
 }
 
+pub(crate) fn temporary(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
+}
+
 /// Writes beside the file, makes that durable, then renames it into place. Cut off at any point, the old file or the new
 /// one is whole; what is left of a new one is removed by the next write.
 fn replace(
@@ -361,9 +372,7 @@ fn replace(
     owner_only: bool,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), Error> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = temporary(path);
     remove(&temporary).map_err(io(name))?;
     let written = (|| {
         let mut file = if owner_only {

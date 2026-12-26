@@ -2,6 +2,7 @@ use super::*;
 use crate::files::tests::{Dir, loosen};
 use sift_sys::owner_only;
 use std::{
+    cell::RefCell,
     fs::{self, File},
     path::PathBuf,
 };
@@ -122,6 +123,18 @@ fn the_lines_for_sift_toml_work() {
         let (done, shown) = s.run(&source, "y\n");
         assert_eq!(done, Ok(()));
         assert!(shown.contains("already names this tunnel") && !shown.contains("[egress]"));
+
+        #[cfg(windows)]
+        {
+            // One file, whatever the case
+            let text = lines.join("\n").replace("tunnel.conf", "TUNNEL.conf");
+            fs::write(&s.places.config, text).unwrap();
+            assert!(
+                s.run(&source, "y\n")
+                    .1
+                    .contains("already names this tunnel")
+            );
+        }
     }
 }
 
@@ -166,6 +179,7 @@ fn a_tunnel_that_is_there_is_replaced_only_after_a_yes() {
         "\n",
         "n\n",
         "no",
+        "y                    no thanks\n",
         "yep",
         "y y",
         &format!("{}y\n", " ".repeat(99)),
@@ -176,10 +190,95 @@ fn a_tunnel_that_is_there_is_replaced_only_after_a_yes() {
         assert!(shown.contains("Replace it? [y/N]"));
         assert_eq!(fs::read_to_string(s.copy()).unwrap(), conf('K'));
     }
-    for (letter, answer) in [('L', "y\n"), ('K', " YES \r\n")] {
+    for (letter, answer) in [
+        ('L', "y\n"),
+        ('K', " YES \r\n"),
+        ('L', "y              \n"),
+        ('K', "yes"),
+    ] {
         assert_eq!(s.run(&s.source(&conf(letter)), answer).0, Ok(()));
         assert_eq!(fs::read_to_string(s.copy()).unwrap(), conf(letter));
     }
+}
+
+#[test]
+fn what_a_cut_off_import_left_is_removed_and_not_imported() {
+    let s = Setup::new("left");
+    let source = s.source(&conf('K'));
+    s.run(&source, "").0.unwrap();
+    let left = s.places.data.join("tunnel.conf.tmp");
+    fs::write(&left, conf('L')).unwrap();
+    assert_eq!(s.run(&left, "y\n").0, Err(Error::Same));
+    assert!(left.exists());
+    assert_eq!(s.run(&source, "n\n").0, Err(Error::Kept));
+    assert!(!left.exists());
+    // Without a whole one beside it too
+    fs::remove_file(s.copy()).unwrap();
+    fs::write(&left, conf('L')).unwrap();
+    assert_eq!(s.run(&left, "").0, Err(Error::Same));
+}
+
+/// The owner at the keyboard, who looks at what is on the screen and starts Sift meanwhile.
+struct Owner<'a> {
+    data: &'a Path,
+    screen: &'a RefCell<Screen>,
+}
+
+#[derive(Default)]
+struct Screen {
+    written: Vec<u8>,
+    flushed: usize,
+}
+
+impl io::Read for Owner<'_> {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        unreachable!("asked by the line")
+    }
+}
+
+impl BufRead for Owner<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        assert_eq!(Data::open(self.data).unwrap_err(), files::Error::Busy);
+        let screen = self.screen.borrow();
+        assert!(screen.written[..screen.flushed].ends_with(b"[y/N] "));
+        Ok(b"y\n")
+    }
+
+    fn consume(&mut self, _: usize) {}
+}
+
+struct Shown<'a>(&'a RefCell<Screen>);
+
+impl Write for Shown<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().written.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut screen = self.0.borrow_mut();
+        screen.flushed = screen.written.len();
+        Ok(())
+    }
+}
+
+#[test]
+fn while_it_asks_the_question_is_shown_and_sift_cannot_start() {
+    let s = Setup::new("asks");
+    s.run(&s.source(&conf('K')), "").0.unwrap();
+    let screen = RefCell::default();
+    let mut owner = Owner {
+        data: &s.places.data,
+        screen: &screen,
+    };
+    let source = s.source(&conf('L'));
+    let done = run(
+        &source,
+        Some(s.places.clone()),
+        &mut owner,
+        &mut Shown(&screen),
+    );
+    assert_eq!(done, Ok(()));
+    assert_eq!(fs::read_to_string(s.copy()).unwrap(), conf('L'));
 }
 
 /// Following the advice to delete the file given would delete the tunnel.
@@ -195,11 +294,9 @@ fn the_copy_is_not_imported_from_itself() {
 #[test]
 fn a_file_that_is_refused_leaves_nothing() {
     let s = Setup::new("refused");
-    let gone = Err(Error::Files(files::Error::Io(
-        "the file",
-        io::ErrorKind::NotFound,
-    )));
-    assert_eq!(s.run(&s.dir.0.join("none"), "").0, gone);
+    for none in [&s.dir.0.join("none"), Path::new("")] {
+        assert_eq!(s.run(none, "").0, Err(Error::NoFile));
+    }
     assert_eq!(s.run(&s.dir.0, "").0, Err(Error::NotAConfig));
     let large = s.source(&"#".repeat((64 << 10) + 1));
     assert_eq!(s.run(&large, "").0, Err(Error::NotAConfig));
@@ -224,7 +321,7 @@ fn while_sift_runs_nothing_is_changed() {
     let s = Setup::new("runs");
     let _running = Data::open(&s.places.data).unwrap();
     let (done, _) = s.run(&s.source(&conf('K')), "y\n");
-    assert_eq!(done, Err(Error::Files(files::Error::Busy)));
+    assert_eq!(done, Err(Error::Busy));
     assert!(!s.copy().exists());
 }
 
@@ -235,12 +332,37 @@ fn places_that_cannot_be_used_are_refused() {
     let none = run(&source, None, &mut &b""[..], &mut Vec::new());
     assert_eq!(none, Err(Error::NoPlaces));
     #[cfg(windows)]
-    for share in [r"\\host.invalid\a\b.conf", r"\\.\pipe\marble", "NUL"] {
-        assert_eq!(s.run(Path::new(share), "").0, Err(Error::Share), "{share}");
+    {
+        for share in [
+            r"\\host.invalid\a\b.conf",
+            "//host.invalid/a/b.conf",
+            r"\\?\UNC\host.invalid\a\b.conf",
+        ] {
+            assert_eq!(s.run(Path::new(share), "").0, Err(Error::Share), "{share}");
+        }
+        for device in ["NUL", "con", r"\\.\pipe\marble", r"\\.\UNC\127.0.0.1\C$"] {
+            assert_eq!(s.run(Path::new(device), "").0, Err(Error::NotAConfig));
+        }
+        // To std these are folders of this drive, to Windows the file itself and the same by way of the network
+        let full = source.to_str().unwrap();
+        let share = full.replacen(':', "$", 1);
+        for path in [
+            format!(r"\??\{full}"),
+            format!(r"\??\UNC\127.0.0.1\{share}"),
+        ] {
+            assert!(s.run(Path::new(&path), "").0.is_err(), "{path}");
+        }
+        assert!(!s.places.data.exists());
     }
-    s.places.data = s.dir.0.join("a\nb");
-    let (done, _) = s.run(&source, "");
-    assert_eq!(done, Err(Error::OddPlace));
+    let good = s.places.clone();
+    for odd in ["a\nb", "a\u{1b}[31mb"] {
+        s.places.data = s.dir.0.join(odd);
+        assert_eq!(s.run(&source, "").0, Err(Error::OddPlace));
+        s.places = good.clone();
+        s.places.config = s.dir.0.join(odd);
+        assert_eq!(s.run(&source, "").0, Err(Error::OddPlace));
+        s.places = good.clone();
+    }
 }
 
 /// Fails once this many bytes were written.
@@ -289,7 +411,9 @@ fn every_error_says_that_nothing_was_imported() {
         Error::NotAConfig,
         Error::Same,
         Error::Kept,
-        Error::Files(files::Error::Busy),
+        Error::NoFile,
+        Error::Busy,
+        Error::Files(files::Error::Unreadable("tunnel.conf")),
         Error::Terminal(io::ErrorKind::BrokenPipe),
     ] {
         assert!(e.to_string().starts_with("Nothing was imported: "));

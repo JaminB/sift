@@ -12,6 +12,8 @@ use std::{
 
 /// What Sift uses at most (SPEC 6.4), and when the file does not say.
 pub const MTU: u16 = 1420;
+/// The most resolvers a file may name.
+pub const MAX_DNS: usize = 8;
 
 /// All of the file that Sift uses.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,9 +24,9 @@ pub struct Tunnel {
     pub preshared_key: Option<Key>,
     /// This end's address inside the tunnel.
     pub address: Ipv4Addr,
-    /// The only address the machine's own network sees.
+    /// The only address the machine's own network sees. On this machine when a relay here carries the tunnel on.
     pub endpoint: SocketAddrV4,
-    /// Resolvers asked inside the tunnel, in the order of the file. Without one no name can be looked up.
+    /// Resolvers asked inside the tunnel, in the order of the file, at most [`MAX_DNS`]. Without one no name can be looked up.
     pub dns: Vec<Ipv4Addr>,
     /// From 576 to [`MTU`].
     pub mtu: u16,
@@ -79,6 +81,10 @@ pub enum Note {
     LargeMtu,
     /// `ListenPort`, `FwMark`, `Table` and `SaveConfig`.
     SystemKey,
+    /// `ExcludedApplications` and `IncludedApplications`.
+    Apps,
+    /// The endpoint is a program on this machine.
+    LocalEndpoint,
 }
 
 impl fmt::Display for Note {
@@ -93,6 +99,13 @@ impl fmt::Display for Note {
             Note::LargeMtu => "Its MTU is over 1420. Sift uses 1420.",
             Note::SystemKey => {
                 "ListenPort, FwMark, Table and SaveConfig are for the system's own WireGuard. Sift does not use them."
+            }
+            Note::Apps => {
+                "ExcludedApplications and IncludedApplications are for Android. Sift does not use them."
+            }
+            Note::LocalEndpoint => {
+                "Its Endpoint is a program on this machine, which carries the tunnel on. What that program sends, and \
+                 where to, is outside Sift's control."
             }
         })
     }
@@ -124,6 +137,8 @@ pub enum Why {
     },
     EndpointName,
     EndpointIpv6,
+    TooManyDns,
+    EmptyPresharedKey,
     /// Of these keys there must be one.
     Missing(&'static str),
     OnlyIpv6,
@@ -136,7 +151,10 @@ impl fmt::Display for Error {
             write!(f, "line {line}: ")?;
         }
         match self.why {
-            Why::NotText => f.write_str("the file is not UTF-8 text"),
+            Why::NotText => f.write_str(
+                "the file is not in a text encoding Sift reads. Open it in Notepad or another editor and save it with \
+                 the encoding UTF-8",
+            ),
             Why::NotALine => f.write_str("neither a [section] nor a key with a value"),
             Why::UnknownSection => {
                 f.write_str("unknown section. A WireGuard config has [Interface] and [Peer]")
@@ -161,12 +179,18 @@ impl fmt::Display for Error {
             Why::EndpointIpv6 => {
                 f.write_str("Endpoint is an IPv6 address. Sift sends over IPv4 only")
             }
+            Why::TooManyDns => write!(f, "more than {MAX_DNS} addresses under DNS"),
+            Why::EmptyPresharedKey => f.write_str(
+                "PresharedKey is empty. If your tunnel has none, delete this line",
+            ),
             Why::Missing(key) => write!(f, "{key} is missing"),
             Why::OnlyIpv6 => {
                 f.write_str("Address has no IPv4 address, and Sift sends over IPv4 only")
             }
             Why::NotEverything => f.write_str(
-                "AllowedIPs does not cover all of IPv4 (0.0.0.0/0), so the tunnel would not carry everything Sift sends",
+                "AllowedIPs leaves out some IPv4 addresses, often those of a home network. Sift sends everything \
+                 through the tunnel, so make a copy of the file and write AllowedIPs = 0.0.0.0/0 there. Only Sift \
+                 uses this tunnel: for other programs nothing changes",
             ),
         }
     }
@@ -177,6 +201,28 @@ impl std::error::Error for Error {}
 fn error(why: Why) -> Error {
     Error { line: None, why }
 }
+
+const HOOKS: [&str; 4] = ["PreUp", "PostUp", "PreDown", "PostDown"];
+/// What may stand under `[Interface]`. The last two are of WireGuard for Android.
+const INTERFACE: [&str; 10] = [
+    "PrivateKey",
+    "Address",
+    "DNS",
+    "MTU",
+    "ListenPort",
+    "FwMark",
+    "Table",
+    "SaveConfig",
+    "ExcludedApplications",
+    "IncludedApplications",
+];
+const PEER: [&str; 5] = [
+    "PublicKey",
+    "PresharedKey",
+    "Endpoint",
+    "PersistentKeepalive",
+    "AllowedIPs",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -191,8 +237,10 @@ struct Found {
     peer: bool,
     private_key: Option<Key>,
     public_key: Option<Key>,
-    preshared_key: Option<Key>,
-    addresses: Vec<Ipv4Addr>,
+    /// `Some(None)` is a key of zeros.
+    preshared_key: Option<Option<Key>>,
+    /// The first.
+    address: Option<Ipv4Addr>,
     any_address: bool,
     endpoint: Option<SocketAddrV4>,
     dns: Vec<Ipv4Addr>,
@@ -204,8 +252,11 @@ struct Found {
     notes: Vec<Note>,
 }
 
-/// Reads the file. Keys and sections may be written in any case, and `#` starts a comment, as for WireGuard's own tools.
+/// Reads the file, in UTF-8 or, with a mark in front, UTF-16. Keys and sections may be written in any case, and `#`
+/// starts a comment, as for WireGuard's own tools.
 pub fn parse(bytes: &[u8]) -> Result<(Tunnel, Vec<Note>), Error> {
+    let decoded = utf16(bytes).map_err(error)?;
+    let bytes = decoded.as_deref().unwrap_or(bytes);
     let text = str::from_utf8(bytes).map_err(|_| error(Why::NotText))?;
     // Windows editors put a mark in front
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -223,6 +274,26 @@ pub fn parse(bytes: &[u8]) -> Result<(Tunnel, Vec<Note>), Error> {
     found.finish().map_err(error)
 }
 
+/// UTF-16 as Notepad and the older PowerShell write it, made UTF-8. `None` without its mark in front.
+fn utf16(bytes: &[u8]) -> Result<Option<Wiped>, Why> {
+    let unit: fn([u8; 2]) -> u16 = match bytes {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return Ok(None),
+    };
+    let (pairs, rest) = bytes[2..].as_chunks();
+    // Two bytes become three at most, so it never moves
+    let mut out = Wiped::with_capacity(pairs.len() * 3);
+    for c in char::decode_utf16(pairs.iter().map(|p| unit(*p))) {
+        let c = c.map_err(|_| Why::NotText)?;
+        out.push(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    if !rest.is_empty() {
+        return Err(Why::NotText);
+    }
+    Ok(Some(out))
+}
+
 impl Found {
     fn line(&mut self, line: &str, section: &mut Option<Section>) -> Result<(), Why> {
         if line.starts_with('[') {
@@ -230,51 +301,65 @@ impl Found {
             return Ok(());
         }
         let (key, value) = line.split_once('=').ok_or(Why::NotALine)?;
-        let (key, value) = (key.trim_end().to_ascii_lowercase(), value.trim_start());
-        let belongs = match &*key {
-            "preup" | "postup" | "predown" | "postdown" => return Err(Why::Hook),
-            "privatekey" | "address" | "dns" | "mtu" | "listenport" | "fwmark" | "table"
-            | "saveconfig" => Section::Interface,
-            "publickey" | "presharedkey" | "endpoint" | "persistentkeepalive" | "allowedips" => {
-                Section::Peer
-            }
-            _ => return Err(Why::UnknownKey),
+        let (key, value) = (key.trim_end(), value.trim_start());
+        // Compared where it is: a line written wrong can have the private key in front of the `=`, and a copy in small
+        // letters would not be wiped
+        let is = |k: &&str| key.eq_ignore_ascii_case(k);
+        if HOOKS.iter().any(is) {
+            return Err(Why::Hook);
+        }
+        let (belongs, name, key) = if let Some(k) = INTERFACE.iter().copied().find(|k| is(k)) {
+            (Section::Interface, "Interface", k)
+        } else if let Some(k) = PEER.iter().copied().find(|k| is(k)) {
+            (Section::Peer, "Peer", k)
+        } else {
+            return Err(Why::UnknownKey);
         };
         if *section != Some(belongs) {
-            return Err(Why::Misplaced(match belongs {
-                Section::Interface => "Interface",
-                Section::Peer => "Peer",
-            }));
+            return Err(Why::Misplaced(name));
         }
-        match &*key {
-            "privatekey" => once(&mut self.private_key, "PrivateKey", KEY, Key::parse(value)),
-            "publickey" => once(&mut self.public_key, "PublicKey", KEY, Key::parse(value)),
-            "presharedkey" => once(
-                &mut self.preshared_key,
-                "PresharedKey",
-                KEY,
-                Key::parse(value),
-            ),
-            "address" => self.address(value),
-            "dns" => self.dns(value),
-            "mtu" => {
+        match key {
+            "PrivateKey" => once(&mut self.private_key, key, KEY, Key::parse(value)),
+            "PublicKey" => once(&mut self.public_key, key, KEY, Key::parse(value)),
+            "PresharedKey" => {
+                if value.is_empty() {
+                    return Err(Why::EmptyPresharedKey);
+                }
+                // To WireGuard all zeros is no preshared key
+                let preshared = match value == ZEROS {
+                    true => Some(None),
+                    false => Key::parse(value).map(Some),
+                };
+                once(&mut self.preshared_key, key, KEY, preshared)
+            }
+            "Address" => self.address(value),
+            "DNS" => self.dns(value),
+            "MTU" => {
                 let mtu = number(value).filter(|n| *n >= 576);
-                once(&mut self.mtu, "MTU", "a number from 576 to 65535", mtu)
+                once(&mut self.mtu, key, "a number from 576 to 65535", mtu)
             }
-            "endpoint" => {
+            "Endpoint" => {
                 let endpoint = endpoint(value)?;
-                once(&mut self.endpoint, "Endpoint", "", Some(endpoint))
+                if endpoint.ip().is_loopback() {
+                    self.note(Note::LocalEndpoint);
+                }
+                once(&mut self.endpoint, key, "", Some(endpoint))
             }
-            "persistentkeepalive" => {
+            "PersistentKeepalive" => {
                 let off = value.eq_ignore_ascii_case("off").then_some(0);
+                let want = "a number from 0 to 65535, or off";
                 once(
                     &mut self.keepalive,
-                    "PersistentKeepalive",
-                    "a number from 0 to 65535, or off",
+                    key,
+                    want,
                     off.or_else(|| number(value)),
                 )
             }
-            "allowedips" => self.allowed(value),
+            "AllowedIPs" => self.allowed(value),
+            "ExcludedApplications" | "IncludedApplications" => {
+                self.note(Note::Apps);
+                Ok(())
+            }
             _ => {
                 self.note(Note::SystemKey);
                 Ok(())
@@ -305,9 +390,14 @@ impl Found {
             key: "Address",
             want: "one or more addresses, such as 10.0.0.2/32",
         };
-        for one in list(value) {
+        for one in words(value) {
             match prefix(one) {
-                Some(Prefix::V4(a, _)) if usable(a) && !a.is_loopback() => self.addresses.push(a),
+                Some(Prefix::V4(a, _)) if usable(a) && !a.is_loopback() => {
+                    if self.address.is_some() {
+                        self.note(Note::MoreAddresses);
+                    }
+                    self.address.get_or_insert(a);
+                }
                 Some(Prefix::V6) => self.note(Note::Ipv6),
                 _ => return Err(wrong),
             }
@@ -317,11 +407,14 @@ impl Found {
     }
 
     fn dns(&mut self, value: &str) -> Result<(), Why> {
-        for one in list(value) {
+        for one in words(value) {
             if let Ok(a) = one.parse::<Ipv4Addr>()
                 && usable(a)
                 && !a.is_loopback()
             {
+                if self.dns.len() == MAX_DNS {
+                    return Err(Why::TooManyDns);
+                }
                 self.dns.push(a);
             } else if one.parse::<Ipv6Addr>().is_ok() {
                 self.note(Note::Ipv6);
@@ -338,7 +431,10 @@ impl Found {
     }
 
     fn allowed(&mut self, value: &str) -> Result<(), Why> {
-        for one in list(value) {
+        // Android passes over a comma at the end
+        let value = value.strip_suffix(',').unwrap_or(value);
+        let all = value.split(',').map(str::trim);
+        for one in all.filter(|_| !value.is_empty()) {
             match prefix(one) {
                 Some(Prefix::V4(a, bits)) => {
                     let host = u32::MAX.checked_shr(bits).unwrap_or(0);
@@ -366,7 +462,7 @@ impl Found {
 
     fn finish(mut self) -> Result<(Tunnel, Vec<Note>), Why> {
         let private_key = self.private_key.take().ok_or(Why::Missing("PrivateKey"))?;
-        let address = *self.addresses.first().ok_or(match self.any_address {
+        let address = self.address.ok_or(match self.any_address {
             true => Why::OnlyIpv6,
             false => Why::Missing("Address"),
         })?;
@@ -378,9 +474,6 @@ impl Found {
         if !everything(&mut self.allowed) {
             return Err(Why::NotEverything);
         }
-        if self.addresses.len() > 1 {
-            self.note(Note::MoreAddresses);
-        }
         if self.dns.is_empty() {
             self.note(Note::NoDns);
         }
@@ -391,7 +484,7 @@ impl Found {
         let tunnel = Tunnel {
             private_key,
             public_key,
-            preshared_key: self.preshared_key,
+            preshared_key: self.preshared_key.flatten(),
             address,
             endpoint,
             dns: self.dns,
@@ -403,6 +496,8 @@ impl Found {
 }
 
 const KEY: &str = "a WireGuard key: 44 characters of base64";
+/// 32 zeros, as a key is written.
+const ZEROS: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /// Fills a place that may be filled once. WireGuard's tools would let the last one win.
 fn once<T>(
@@ -418,13 +513,11 @@ fn once<T>(
     Ok(())
 }
 
-/// The parts of a list. An empty value is an empty list, as for WireGuard's tools; an empty part among others is not
-/// taken out and is refused by who reads it.
-fn list(value: &str) -> impl Iterator<Item = &str> {
+/// The parts of an `Address` or `DNS`. `wg-quick` takes blanks for commas there and passes over empty parts.
+fn words(value: &str) -> impl Iterator<Item = &str> {
     value
-        .split(',')
-        .map(str::trim)
-        .filter(move |_| !value.is_empty())
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
 }
 
 enum Prefix {

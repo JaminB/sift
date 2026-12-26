@@ -1335,14 +1335,19 @@ fn the_work_is_counted_and_follows_the_input() {
     let most = "1a1aÍ1 1a1 1 $1○a1Ν1 b$1 ●";
     let counted = ["zorb blick", "z0rb.blick.2020", most].map(|raw| work(raw.as_bytes()));
     assert_eq!(counted, [159, 886, 25_180]);
+    assert_eq!(
+        [work(b"zorb\xf6blick"), work("\u{fdfa}".as_bytes())],
+        [973, 377]
+    );
     // One character that becomes many, and bytes that are no text
     assert!(work("\u{fdfa}".as_bytes()) > 3 * work("\u{4e00}".as_bytes()));
     assert!(work(&[0xff; 60]) > 3 * work(&[b' '; 60]));
     let mut tail = Tail::NONE;
     n.read(&b"zorb ".repeat(50));
-    let few = n.tail(5, &mut tail);
-    let all = n.tail(200, &mut tail);
-    assert!(few >= 20 && all > 10 * few, "{few} {all}");
+    assert_eq!(
+        [5, 200].map(|letters| n.tail(letters, &mut tail)),
+        [152, 3_032]
+    );
     assert!(n.read_behind(&tail, b"a").work > 2 * n.read(b"a").work);
 }
 

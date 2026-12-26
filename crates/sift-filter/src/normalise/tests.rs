@@ -234,6 +234,7 @@ fn escapes_are_undone() {
             "x xzorb 12ab 1114112 xd800 123456789",
         ),
         ("&zorb; &#122", "zorb 122"),
+        ("&#122.orb &#122zorb &#x7a orb", "122 orb 122zorb x7a orb"),
     ]);
 }
 

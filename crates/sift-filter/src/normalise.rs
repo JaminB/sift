@@ -708,8 +708,10 @@ fn hex(b: u8) -> Option<u8> {
 }
 
 /// Empties a buffer, zeroes all of it and keeps its room.
-fn wipe<T: Copy + Default>(buffer: &mut Vec<T>) {
+fn wipe<T: Copy + Default + PartialEq>(buffer: &mut Vec<T>) {
     *buffer = zeroed(mem::take(buffer));
+    // Once it is empty no test can see this
+    debug_assert!(buffer.len() == buffer.capacity() && buffer.iter().all(|x| *x == T::default()));
     buffer.clear();
 }
 

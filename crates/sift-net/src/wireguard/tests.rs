@@ -726,6 +726,8 @@ fn connections_wait_for_room() {
             pair.sift.send(peer(1), b"x").unwrap();
         }
         assert_eq!(pair.sift.counts().unsent, 0);
+        // The driver is done with these before there is room, so that room alone wakes it
+        sleep(Duration::from_millis(10)).await;
         pair.wire.has_room();
         let mut back = [0; 6];
         let read = timeout(Duration::from_millis(100), stream.read_exact(&mut back)).await;

@@ -1198,7 +1198,10 @@ fn the_work_is_counted_and_follows_the_input() {
     assert!(short >= 10 && long > 50 * short);
     // Readings that give nothing new are paid for as well
     assert!(work(b"1$1$1$1$1$") > 2 * work(b"zzzzzzzzzz"));
-    assert_eq!(work(b"z0rb blick"), work(b"z0rb blick"));
+    // The budget of the engine is counted in these: whoever changes them must look at it again
+    let most = "1a1aÍ1 1a1 1 $1○a1Ν1 b$1 ●";
+    let counted = ["zorb blick", "z0rb.blick.2020", most].map(|raw| work(raw.as_bytes()));
+    assert_eq!(counted, [159, 886, 25_180]);
     let mut tail = Tail::NONE;
     n.read(&b"zorb ".repeat(50));
     n.tail(200, &mut tail);

@@ -1,0 +1,392 @@
+//! The files of the data directory (SPEC 4.9, 11): one instance, whole writes, and what happens to a file that cannot be
+//! read.
+
+use sift_sys::owner_only;
+use std::{
+    fmt, fs,
+    fs::{File, OpenOptions, TryLockError},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// The files Sift replaces whole. The store, the index and the log look after themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The signed rule set.
+    Rules,
+    /// The key behind every mark in `Deny`. Without it they mean nothing, so it is made once and never replaced.
+    InstallKey,
+    /// The do-not-fetch set.
+    Deny,
+    /// Marked file identities.
+    Files,
+    /// The API's port and token.
+    Endpoint,
+    /// DHT nodes and when each may be asked again.
+    Nodes,
+}
+
+impl Kept {
+    pub const ALL: [Kept; 6] = [
+        Kept::Rules,
+        Kept::InstallKey,
+        Kept::Deny,
+        Kept::Files,
+        Kept::Endpoint,
+        Kept::Nodes,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kept::Rules => "rules/rules.bin",
+            Kept::InstallKey => "install.key",
+            Kept::Deny => "deny.bin",
+            Kept::Files => "files.bin",
+            Kept::Endpoint => "endpoint.json",
+            Kept::Nodes => "nodes.bin",
+        }
+    }
+
+    fn owner_only(self) -> bool {
+        matches!(self, Kept::InstallKey | Kept::Endpoint)
+    }
+
+    /// Whether Sift can go on without what was in it. Of the others an unreadable one stays where it is and the crawler
+    /// does not start (SPEC 4.9): started afresh, it would fetch again what was refused.
+    fn replaceable(self) -> bool {
+        matches!(self, Kept::Endpoint | Kept::Nodes)
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// The most that is read into memory. Room over the sizes in SPEC 4.4, 6.5 and 13.
+    fn max(self) -> u64 {
+        match self {
+            Kept::InstallKey | Kept::Endpoint => 4 << 10,
+            Kept::Rules => 4 << 20,
+            Kept::Nodes => 64 << 20,
+            Kept::Deny | Kept::Files => 1 << 30,
+        }
+    }
+}
+
+/// What a file held.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Loaded<T> {
+    Fine(T),
+    /// There is none. For a file that is not replaceable this is still something to think about: a missing key beside a
+    /// `deny.bin` is not a first start.
+    Missing,
+    /// It could not be read and now has another name; go on as if there were none.
+    SetAside,
+}
+
+/// What went wrong, with the name of a file of Sift's own and never a path or what was in it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Another Sift uses this data directory.
+    Busy,
+    /// Others can open a file that holds a secret, so the secret may be known.
+    Loose(&'static str),
+    /// Not what Sift writes there, and left as it is.
+    Unreadable(&'static str),
+    /// It is there already and is never replaced.
+    Exists(&'static str),
+    /// This file was made with an `install.key` that is not there. A new key would make every mark in it meaningless.
+    KeyGone(&'static str),
+    /// Marks would be lost: the file was not read in this run, or could not be.
+    NotRead(&'static str),
+    Io(&'static str, io::ErrorKind),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Busy => f.write_str("Sift is already running with this data directory"),
+            Error::Loose(name) => {
+                write!(
+                    f,
+                    "other accounts on this machine can open {name}: what it holds may be known. "
+                )?;
+                f.write_str(match *name {
+                    "endpoint.json" => "Delete it: Sift then makes a new token",
+                    "install.key" => {
+                        "Make it yours alone, and do not delete it: deny.bin means nothing without it"
+                    }
+                    _ => "Make it yours alone",
+                })
+            }
+            Error::Unreadable(name) => write!(f, "{name} is damaged; it was left as it is"),
+            Error::Exists(name) => write!(f, "{name} is there already and is never replaced"),
+            Error::KeyGone(name) => write!(
+                f,
+                "install.key is gone and {name} was made with it. Put the key back: no new one is made"
+            ),
+            Error::NotRead(name) => write!(f, "{name} was not read, so it is not replaced"),
+            Error::Io(name, kind) => write!(f, "{name}: {kind}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn io(name: &'static str) -> impl Fn(io::Error) -> Error {
+    move |e| Error::Io(name, e.kind())
+}
+
+/// The data directory, held for as long as this lives.
+#[derive(Debug)]
+pub struct Data {
+    dir: PathBuf,
+    /// The system lets go of it when the process ends, however it ends. The file itself stays: removing it would let two
+    /// instances hold two different files of one name.
+    _lock: File,
+    /// A bit for each file whose content, or absence, is known in this run.
+    known: AtomicU8,
+}
+
+impl Data {
+    /// Makes the directory when it is not there, and takes it.
+    pub fn open(dir: &Path) -> Result<Data, Error> {
+        let mut make = fs::DirBuilder::new();
+        make.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make.create(dir).map_err(io("the data directory"))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("sift.lock"))
+            .map_err(io("sift.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Data {
+                dir: dir.to_owned(),
+                _lock: lock,
+                known: AtomicU8::new(0),
+            }),
+            Err(TryLockError::WouldBlock) => Err(Error::Busy),
+            Err(TryLockError::Error(e)) => Err(io("sift.lock")(e)),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Reads a file and hands it to `parse`, which says `None` to anything it did not write itself.
+    pub fn load<T>(
+        &self,
+        file: Kept,
+        now: SystemTime,
+        parse: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Result<Loaded<T>, Error> {
+        let (path, name) = (self.dir.join(file.name()), file.name());
+        self.known.fetch_and(!file.bit(), Ordering::Relaxed);
+        let loaded = match read(&path, name, file.max(), file.owner_only())? {
+            Found::Missing => Loaded::Missing,
+            Found::Bytes(bytes) if let Some(value) = parse(&bytes) => Loaded::Fine(value),
+            _ if !file.replaceable() => return Err(Error::Unreadable(name)),
+            _ => {
+                rename(&path, &self.unused(file, now), name)?;
+                Loaded::SetAside
+            }
+        };
+        self.known.fetch_or(file.bit(), Ordering::Relaxed);
+        Ok(loaded)
+    }
+
+    /// `<name>.unusable-<seconds>`, with a number behind it when that is taken: an older one is never written over.
+    fn unused(&self, file: Kept, now: SystemTime) -> PathBuf {
+        let time = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let name = format!("{}.unusable-{time}", file.name());
+        let mut path = self.dir.join(&name);
+        for n in 2.. {
+            if fs::symlink_metadata(&path).is_err() {
+                break;
+            }
+            path = self.dir.join(format!("{name}-{n}"));
+        }
+        path
+    }
+
+    /// Replaces a file with what `fill` writes, all of it or nothing. The two files of marks only after a `load` that
+    /// went well: a damaged one is not written over.
+    pub fn save(
+        &self,
+        file: Kept,
+        fill: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<(), Error> {
+        let (path, name) = (self.dir.join(file.name()), file.name());
+        match file {
+            Kept::InstallKey => {
+                if there(&path) {
+                    return Err(Error::Exists(name));
+                }
+                for marks in [Kept::Deny, Kept::Files].map(Kept::name) {
+                    if there(&self.dir.join(marks)) {
+                        return Err(Error::KeyGone(marks));
+                    }
+                }
+            }
+            Kept::Deny | Kept::Files if self.known.load(Ordering::Relaxed) & file.bit() == 0 => {
+                return Err(Error::NotRead(name));
+            }
+            Kept::Rules => {
+                fs::create_dir_all(self.dir.join("rules")).map_err(io(name))?;
+                sync_folder(&self.dir).map_err(io(name))?;
+            }
+            _ => {}
+        }
+        replace(&path, name, file.owner_only(), fill)
+    }
+}
+
+const TUNNEL: &str = "the tunnel config";
+const TUNNEL_MAX: u64 = 64 << 10;
+
+/// Reads the imported tunnel config, which holds a private key, wherever `egress.wireguard` says it is.
+pub fn load_tunnel(path: &Path) -> Result<Vec<u8>, Error> {
+    match read(path, TUNNEL, TUNNEL_MAX, true)? {
+        Found::Bytes(bytes) => Ok(bytes),
+        Found::Missing => Err(Error::Io(TUNNEL, io::ErrorKind::NotFound)),
+        Found::Damaged => Err(Error::Unreadable(TUNNEL)),
+    }
+}
+
+/// Writes the copy that `sift setup` imports.
+pub fn save_tunnel(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    replace(path, TUNNEL, true, |f| f.write_all(bytes))
+}
+
+/// Tries again for a third of a second: a virus scanner or a backup holds a file for a moment, which on Windows stops
+/// others from opening or renaming it. What is still wrong then is an error, and never a reason to call a file damaged.
+fn patient<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    for wait in [50, 100, 200] {
+        match attempt() {
+            Err(Error::Io(_, kind)) if kind != io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    attempt()
+}
+
+pub(crate) fn rename(from: &Path, to: &Path, name: &'static str) -> Result<(), Error> {
+    patient(|| fs::rename(from, to).map_err(io(name)))
+}
+
+/// Takes the answer of [`owner_only::is`]. No answer is not a yes.
+pub(crate) fn owners_alone(answer: io::Result<bool>, name: &'static str) -> Result<(), Error> {
+    match answer {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::Loose(name)),
+        Err(e) => Err(io(name)(e)),
+    }
+}
+
+/// Whether the name is taken, by a link to nothing too. When that cannot be told, it is.
+fn there(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+#[derive(Debug)]
+enum Found {
+    Bytes(Vec<u8>),
+    Missing,
+    /// Too large, or no file.
+    Damaged,
+}
+
+fn read(path: &Path, name: &'static str, max: u64, owner_only: bool) -> Result<Found, Error> {
+    patient(|| {
+        // Asked first, since opening a named pipe would wait for ever
+        match fs::metadata(path) {
+            Ok(m) if !m.is_file() => return Ok(Found::Damaged),
+            // A link to a disk that is not mounted looks like no file at all. The link may also be the folder.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !there(path)
+                    && path.parent().is_none_or(|p| p.exists() || !there(p)) =>
+            {
+                return Ok(Found::Missing);
+            }
+            other => other.map_err(io(name))?,
+        };
+        let file = File::open(path).map_err(io(name))?;
+        if owner_only {
+            owners_alone(owner_only::is(&file), name)?;
+        }
+        let mut bytes = Vec::new();
+        file.take(max + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io(name))?;
+        Ok(if bytes.len() as u64 > max {
+            Found::Damaged
+        } else {
+            Found::Bytes(bytes)
+        })
+    })
+}
+
+/// Writes beside the file, makes that durable, then renames it into place. Cut off at any point, the old file or the new
+/// one is whole; what is left of a new one is removed by the next write.
+fn replace(
+    path: &Path,
+    name: &'static str,
+    owner_only: bool,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), Error> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    remove(&temporary).map_err(io(name))?;
+    let written = (|| {
+        let mut file = if owner_only {
+            let file = owner_only::create(&temporary).map_err(io(name))?;
+            // Some volumes have no permissions to set. A secret does not go there.
+            owners_alone(owner_only::is(&file), name).map_err(|e| match e {
+                Error::Loose(_) => Error::Io(name, io::ErrorKind::Unsupported),
+                other => other,
+            })?;
+            file
+        } else {
+            File::create_new(&temporary).map_err(io(name))?
+        };
+        fill(&mut file).map_err(io(name))?;
+        file.sync_all().map_err(io(name))?;
+        drop(file);
+        rename(&temporary, path, name)
+    })();
+    if written.is_err() {
+        let _ = remove(&temporary);
+        return written;
+    }
+    path.parent().map_or(Ok(()), sync_folder).map_err(io(name))
+}
+
+/// Makes a new name in this folder durable. On Windows std has no way to (a rename there would need
+/// `MOVEFILE_WRITE_THROUGH`), so a power cut just after a write can bring the old file back, whole.
+fn sync_folder(dir: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

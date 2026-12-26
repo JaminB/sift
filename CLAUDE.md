@@ -101,6 +101,9 @@ What was run, where, and what never was. Do not paper over them.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.
+* What the filter is shown of text that is turned around (4.1) leaves out Hebrew or Arabic written backwards under a
+  left-to-right override (U+202D), and screens whose line runs from right to left. No client was
+  ever run to see what it shows.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

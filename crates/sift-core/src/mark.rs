@@ -19,8 +19,9 @@
 //! let _: sift_core::mark::Mark = [1u8; 32].into();
 //! ```
 
+use crate::info;
 use sha2::{Digest, Sha256};
-use sift_wire::id::InfoHash;
+use sift_wire::{id::InfoHash, peer::Verified};
 use std::fmt;
 
 /// The key of `install.key`.
@@ -68,6 +69,12 @@ impl Mark {
         let mut hmac = Sealing::new(&key.0);
         hmac.add(&hash.0);
         Self(hmac.done())
+    }
+
+    /// The marks of a refused torrent: always two, since a hybrid is found under two hashes and a dict that could not be
+    /// read does not say what it is.
+    pub fn both(key: &InstallKey, refused: &Verified) -> [Self; 2] {
+        info::both_hashes(refused).map(|hash| Self::of(key, &hash))
     }
 
     /// As the other process computed it.

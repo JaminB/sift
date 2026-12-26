@@ -13,6 +13,7 @@ sift-core = { path = "../sift-core" }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+sift-core = { path = "../sift-core", features = ["testkit"] }
 sift-wire = { path = "../sift-wire" }
 
 [lints]

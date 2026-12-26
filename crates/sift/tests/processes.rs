@@ -10,6 +10,7 @@ use sift_core::{
         frame::{Bad, Frame},
     },
     record::Record,
+    testkit,
 };
 use sift_crawler::pipe::{Outbox, Stopping};
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
@@ -89,12 +90,8 @@ const TESTS: [(&str, fn()); 17] = [
 
 // The crawler's side
 
-fn record(size: u64) -> Record {
-    Record {
-        hash: InfoHash([1; 20]),
-        name: "Glass Harbour".to_owned(),
-        size,
-    }
+fn record(size: u32) -> Record {
+    testkit::record("Glass Harbour", size)
 }
 
 fn frame(m: ToKeeper) -> Frame {
@@ -148,8 +145,8 @@ fn play(role: &str) {
             for n in 0..5 {
                 out.record(record(n)).await.unwrap();
             }
-            let mark = Mark::of(&InstallKey::new([1; 32]), &InfoHash([2; 20]));
-            out.refused(mark).await.unwrap();
+            let mark = |n| Mark::of(&InstallKey::new([1; 32]), &InfoHash([n; 20]));
+            out.refused([mark(2), mark(3)]).await.unwrap();
             out.count(Counter::PeersTried, 7).await.unwrap();
             out.event(Event::WayOutLost).await.unwrap();
             stopping.wait().await;
@@ -294,7 +291,7 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Notes<F> {
 
 impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     fn record(&mut self, record: Record) {
-        self.note(|s| s.sizes.push(record.size));
+        self.note(|s| s.sizes.push(record.derived.total));
     }
     fn refused(&mut self, _: Mark) {
         self.note(|s| s.refused += 1);
@@ -308,7 +305,7 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     fn events_lost(&mut self, number: u64) {
         self.note(|s| s.lost += number);
     }
-    fn finish(&mut self) {
+    fn finish(&mut self, _: Duration) {
         self.note(|s| s.finished += 1);
     }
 }
@@ -367,7 +364,7 @@ fn everything_arrives() {
     assert_eq!(result, Ok(()));
     assert_eq!(seen.sizes, (0..5000).collect::<Vec<_>>());
     let rest = (seen.refused, seen.counted, seen.events, seen.lost);
-    assert_eq!(rest, (1, 7, 1, 0));
+    assert_eq!(rest, (2, 7, 1, 0));
 }
 
 fn slow_keeper() {

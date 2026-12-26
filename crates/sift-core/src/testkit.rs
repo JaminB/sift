@@ -1,0 +1,36 @@
+//! For tests, here and in other crates: a record without a torrent and without a filter. Never in the program: a scan in
+//! `workspace.rs` keeps the feature out of it.
+
+use crate::{
+    record::{Attributes, File, Hashes, Record, describe},
+    text::Oddities,
+};
+use sift_wire::id::InfoHash;
+
+/// A torrent of one file. `size` also tells it from another.
+pub fn record(name: &str, size: u32) -> Record {
+    let files = vec![File {
+        path: name.to_owned(),
+        length: size.into(),
+        attributes: Attributes::default(),
+    }];
+    Record {
+        hashes: Hashes::V1(InfoHash([1; 20])),
+        name: name.to_owned(),
+        single: true,
+        padding: 0,
+        piece_length: 1 << 32,
+        piece_count: u64::from(size > 0),
+        private: false,
+        source: None,
+        publisher: None,
+        publisher_url: None,
+        other_keys: Vec::new(),
+        similar: 0,
+        collections: 0,
+        dict_size: 100,
+        oddities: Oddities::default(),
+        derived: describe(name, &files),
+        files,
+    }
+}

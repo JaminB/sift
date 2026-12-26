@@ -70,7 +70,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
 | `sift-sys` | socket options, permissions, sandbox | grow: it is the only crate with `unsafe` |
-| `sift-store` | record store, search index, do-not-fetch set | be written by the crawler, which gets only the read-only do-not-fetch and stored-hash views |
+| `sift-store` | record store, search index, do-not-fetch set | be written by the crawler, which gets only copies of the do-not-fetch set and the stored-hash filter |
 | `sift-crawler` | the process with the sockets | write a file |
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |
@@ -101,6 +101,12 @@ What was run, where, and what never was. Do not paper over them.
 * The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
   memory: never another implementation, a provider or a real network. Its socket after a change of this machine's address
   was never tried either.
+* An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
+* The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
+* `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.
+* What the filter is shown of text that is turned around (4.1) leaves out Hebrew or Arabic written backwards under a
+  left-to-right override (U+202D), and screens whose line runs from right to left. No client was
+  ever run to see what it shows.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

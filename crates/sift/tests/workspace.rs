@@ -332,7 +332,7 @@ const SOCKETS: [&str; 13] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 8] = [
+const MAY_OPEN_SOCKETS: [&str; 9] = [
     // Starts the crawler, which is `sift` itself
     "sift-keeper/src/crawler.rs",
     // Start the system's own tools for permissions and links
@@ -342,6 +342,7 @@ const MAY_OPEN_SOCKETS: [&str; 8] = [
     // Its tests, on 127.0.0.1
     "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
+    // On 127.0.0.1
     "sift-sys/src/udp/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",

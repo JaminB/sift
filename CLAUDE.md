@@ -10,11 +10,15 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
    owner's to start (issue #43).
 2. **Never write a filter term, a hint of one, or a readable real rule** in this repository: code, tests, issues,
    commits, logs. Tests use invented words. The readable rules live in a private repository.
-3. **The filter has no off switch**, and nothing is stored, indexed or logged before it ran (SPEC 4.1).
+3. **The filter has no off switch**, and nothing is stored, indexed or logged before it ran (SPEC 4.1). What it refused
+   leaves no name, path, info-hash, address or reason on disk, in a log or in a picture: only a keyed mark. No review
+   queue, no quarantine, no "show filtered", no export of refusals. An info dict over a limit is refused whole, never cut
+   short and kept.
 4. **Sift sends only what table 6.2 lists.** It never announces, answers a query, asks a tracker or opens a listening
    port to the network (6.3).
 5. **No way out chosen means no packet.** A lost way out stops all sending; there is no fallback (6.4).
 6. **Nothing joins an address to a torrent**: no file, log, route or picture (10.1). Peers never reach the disk.
+   No packet is ever sent for a picture.
 7. **Names from the network are hostile.** Never print one to the terminal or log, use it as a path, or set it as markup.
 8. **No word ever says a torrent is "safe", "clean" or "verified"** (5).
 9. **No keys** in the repository, a log or a PR build.
@@ -27,6 +31,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Never commit to `main`. Branch, PR with `Closes #n`, green CI.
 * Every behaviour change ships with a test, and a bug fix starts with a failing one. Every access rule and every limit has
   a test for the accepting **and** the refusing case.
+* A PR that changes an access rule, the packet table (6.2) or the order around the filter says so in its description.
+* New and updated dependencies pass `cargo vet` before they merge.
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
   test that it can fail.
@@ -39,7 +45,7 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
-cargo run -- --version
+cargo run -p sift -- --version
 cargo deny --locked check          # licences, advisories, sources (deny.toml)
 cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
 scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
@@ -59,7 +65,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
 | `sift-sys` | socket options, permissions, sandbox | grow: it is the only crate with `unsafe` |
-| `sift-store` | record store, search index, do-not-fetch set | be used by the crawler |
+| `sift-store` | record store, search index, do-not-fetch set | be written by the crawler, which gets only the read-only do-not-fetch and stored-hash views |
 | `sift-crawler` | the process with the sockets | write a file |
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |

@@ -12,6 +12,7 @@ use std::{
     collections::VecDeque,
     future::{Future, pending, poll_fn},
     pin::pin,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -89,11 +90,13 @@ enum End {
 
 /// A peer at its end of one connection.
 pub(super) struct Line {
+    /// Gone when the connection is over or was given up before it opened.
+    pub(super) alive: Arc<()>,
     dht: Dht,
     host: u32,
     kind: PeerKind,
-    /// Its place among the dials.
-    number: usize,
+    /// Its number among the dials.
+    number: u64,
     /// Of the run.
     start: Instant,
     rng: Rng,
@@ -115,9 +118,10 @@ pub(super) struct Line {
 }
 
 impl Line {
-    pub(super) fn new(dht: Dht, host: u32, kind: PeerKind, number: usize, start: Instant) -> Self {
-        let mut rng = dht.map.draw(For::Dial, host.into(), number as u64);
+    pub(super) fn new(dht: Dht, host: u32, kind: PeerKind, number: u64, start: Instant) -> Self {
+        let mut rng = dht.map.draw(For::Dial, host.into(), number);
         Self {
+            alive: Arc::new(()),
             dht,
             host,
             kind,
@@ -147,7 +151,9 @@ impl Line {
     }
 
     fn note(&self, what: impl FnOnce(&mut Dial)) {
-        what(&mut self.dht.book().dials[self.number]);
+        if let Some((dial, _)) = self.dht.book().dials.get_mut(&self.number) {
+            what(dial);
+        }
     }
 
     fn waiting(&self) -> usize {

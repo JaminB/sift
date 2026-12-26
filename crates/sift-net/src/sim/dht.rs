@@ -28,7 +28,7 @@ use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddrV4},
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -39,12 +39,17 @@ const K: usize = 8;
 /// Sybils in one /24.
 const SYBILS: u32 = 250;
 
+/// The first byte of the addresses that only answers name which must be dropped: a wrong transaction id or source, too
+/// long, or cut off. Whoever goes there believed one.
+const DECOYS: u8 = 46;
+
 /// What a node does when it is asked. Every kind but `Silent` is told of torrents by others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodeKind {
     /// Answers as the BEPs say. Its samples stay the same for the length of its interval.
     Honest,
-    /// Honest, but does not know BEP 51: half of these answer with nodes alone, half with an error.
+    /// Honest, but does not know BEP 51: a third of these answer with nodes alone, a third with an error and a third not
+    /// at all, though they answer everything else.
     NoSamples,
     /// Honest, and 0.3 to 4 s late, so sometimes after Sift has given up.
     Slow,
@@ -70,7 +75,8 @@ pub enum NodeKind {
     WrongTx,
     /// Answers from another address or port.
     WrongSource,
-    /// Answers with 1.5 to 60 KB.
+    /// Answers with 1,500 to 60,000 bytes. Half of the answers are over 2,048; the others can be used, but the hashes
+    /// are invented.
     Giant,
     /// Answers with something that is no answer.
     Malformed,
@@ -181,9 +187,11 @@ pub struct Config {
     /// Of 1,000 torrents, how many have a dict of more than a piece or so.
     pub medium_per_mille: u32,
     pub formats: Vec<(Format, u32)>,
-    /// Samples in one answer, at most 50: with more, an answer would be cut into fragments on the way.
+    /// Of 1,000 peers that open a connection at all, how many take 0.5 to 3 s for it. Always the same ones.
+    pub slow_connect_per_mille: u32,
+    /// Samples in one answer, 1 to 50: with more, an answer would be cut into fragments on the way.
     pub samples: usize,
-    /// How long a node's samples stay the same, and what it says about that. Whole seconds.
+    /// How long a node's samples stay the same, and what it says about that. Whole seconds, 1 to 21,600 (BEP 51).
     pub interval: Duration,
     /// Of 1,000 announcements of a peer to a node, how many did not arrive.
     pub missed_per_mille: u32,
@@ -250,6 +258,7 @@ impl Default for Config {
             huge: 0,
             medium_per_mille: 20,
             formats: vec![(Format::V1, 80), (Format::V2, 5), (Format::Hybrid, 15)],
+            slow_connect_per_mille: 100,
             samples: 20,
             interval: Duration::from_secs(21_600),
             missed_per_mille: 100,
@@ -261,6 +270,40 @@ impl Default for Config {
             // Of a range for documentation: nobody's
             seen_as: SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 40_000),
         }
+    }
+}
+
+impl Config {
+    /// Says what is wrong with it, by a panic: only tests make one.
+    fn check(&self) {
+        let own = self.own.len() as u64;
+        assert!(self.nodes > 0, "a world needs a node");
+        assert!(self.peers > 0, "a world needs a peer");
+        let both = self.both <= self.nodes.min(self.peers);
+        assert!(both, "more hosts are both than are nodes, or peers");
+        let hosts = u64::from(self.nodes - self.both) + u64::from(self.peers);
+        assert!(hosts <= 1 << 24, "more hosts than addresses");
+        assert!(self.torrents <= 1 << 30, "too many torrents");
+        let special = own + u64::from(self.huge);
+        let room = special <= self.torrents.into();
+        assert!(room, "more own and huge torrents than torrents");
+        let empty = self.own.iter().any(Vec::is_empty);
+        assert!(!empty, "an empty dict of the test's own");
+        let samples = (1..=50).contains(&self.samples);
+        assert!(samples, "samples must be 1 to 50");
+        let interval = (1..=21_600).contains(&self.interval.as_secs());
+        assert!(interval, "the interval must be 1 to 21,600 s");
+        let sybil = self.node_mix.iter().any(|m| m.0 == NodeKind::Sybil);
+        assert!(!sybil, "sybils come by the network, not in a mix");
+        fn some<T>(mix: &[(T, u32)]) -> bool {
+            mix.iter().any(|m| m.1 > 0)
+        }
+        assert!(some(&self.node_mix), "an empty mix of nodes");
+        let alone = self.peers == self.both || some(&self.peer_mix);
+        assert!(alone, "an empty mix of peers");
+        let both = self.both == 0 || some(&self.both_mix);
+        assert!(both, "an empty mix of peers that are nodes");
+        assert!(some(&self.formats), "an empty mix of formats");
     }
 }
 
@@ -297,6 +340,8 @@ pub struct Dial {
     pub kind: Option<PeerKind>,
     /// What the handshake asked for.
     pub hash: Option<InfoHash>,
+    /// How long the peer takes before it opens the connection. The way there and back comes on top.
+    pub delay: Duration,
     /// Requests for pieces.
     pub requests: u32,
     /// How many of them were rejected.
@@ -307,8 +352,9 @@ pub struct Dial {
     pub ended: Option<Duration>,
 }
 
-/// What there is to find. "Found" means by a crawler that waits 2 s for an answer, believes only what it may, has all
-/// the time in the world and loses no packet.
+/// What there is to find. "Found" means by a crawler that waits 2 s for an answer and 4 s for a connection, believes only
+/// what it may, asks for peers without `scrape`, has all the time in the world and loses no packet. One that gives up on
+/// a connection sooner misses what only slow peers have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Truth {
     /// Without sybils.
@@ -348,6 +394,8 @@ struct Map {
     hashes: Vec<(Key, u32)>,
     /// The length of each torrent's dict.
     sizes: Vec<u32>,
+    /// How the peers are shuffled: a factor that has no divisor in common with their number, and an offset.
+    shuffle: (u64, u64),
 }
 
 /// What happened so far.
@@ -355,7 +403,9 @@ struct Map {
 struct Book {
     nodes: BTreeMap<SocketAddrV4, Ledger>,
     asked: Vec<Asked>,
-    dials: Vec<Dial>,
+    /// By their number, with what is gone when nothing more can happen to one.
+    dials: BTreeMap<u64, (Dial, Weak<()>)>,
+    dialled: u64,
 }
 
 /// One node's memory.
@@ -397,24 +447,24 @@ enum For {
     Answer,
     Dial,
     Addresses,
+    Program,
+    Connect,
+    Shuffle,
 }
 
 impl Dht {
     /// Makes every torrent once for its hash, on all processors. What comes out does not depend on their number.
     pub fn new(c: Config) -> Self {
-        let own = c.own.len() as u32;
-        assert!(own + c.huge <= c.torrents && c.torrents <= 1 << 30);
-        assert!(c.both <= c.nodes.min(c.peers));
-        assert!(c.nodes - c.both + c.peers <= 1 << 24, "addresses run out");
-        assert!(c.nodes > 0 && c.peers > 0 && c.samples <= 50);
-        assert!(c.interval >= Duration::from_secs(1));
+        c.check();
         let mut map = Map {
             c,
             ids: Vec::new(),
             stores: Vec::new(),
             hashes: Vec::new(),
             sizes: Vec::new(),
+            shuffle: (1, 0),
         };
+        map.shuffle = map.shuffled();
         let nodes = map.c.nodes + u32::from(map.c.sybil_nets) * SYBILS;
         map.ids = (0..nodes).map(|n| (map.id(n), n)).collect();
         map.ids.sort_unstable();
@@ -517,9 +567,27 @@ impl Dht {
         self.book().asked.clone()
     }
 
+    /// Every datagram that arrived since this was last called, for long runs.
+    pub fn take_asked(&self) -> Vec<Asked> {
+        std::mem::take(&mut self.book().asked)
+    }
+
     /// Every connection attempt that arrived, in order.
     pub fn dials(&self) -> Vec<Dial> {
-        self.book().dials.clone()
+        let book = self.book();
+        book.dials.values().map(|d| d.0.clone()).collect()
+    }
+
+    /// The same, and forgets those that are over. One that is open, or may still open, stays until it is over.
+    pub fn take_dials(&self) -> Vec<Dial> {
+        let mut book = self.book();
+        let over = book.dials.extract_if(.., |_, d| d.1.strong_count() == 0);
+        over.map(|(_, d)| d.0).collect()
+    }
+
+    /// Whether nothing but an answer that must be dropped can have named this address.
+    pub fn is_decoy(&self, at: SocketAddrV4) -> bool {
+        at.ip().octets()[0] == DECOYS
     }
 
     /// The nodes that lost their patience with Sift, and how often.
@@ -542,30 +610,35 @@ impl World for Dht {
         };
         let kind = host.and_then(|h| self.map.peer_kind(h));
         let mut book = self.book();
-        let number = book.dials.len();
-        book.dials.push(Dial {
+        let number = book.dialled;
+        book.dialled += 1;
+        let delay = host.map_or(Duration::ZERO, |h| self.map.connect_delay(h));
+        let mut dial = Dial {
             at,
             to,
             kind,
             hash: None,
+            delay: Duration::ZERO,
             requests: 0,
             rejected: 0,
             strange: 0,
             ended: None,
-        });
-        match (host, kind) {
+        };
+        let mut alive = Weak::new();
+        let answer = match (host, kind) {
+            (Some(_), Some(PeerKind::Refuses)) => Answer::Refused,
             (Some(host), Some(kind)) if kind != PeerKind::Dead => {
-                if kind == PeerKind::Refuses {
-                    return Answer::Refused;
-                }
-                let start = Instant::now() - at;
-                let line = peer::Line::new(self.clone(), host, kind, number, start);
-                Answer::Accept(Box::new(move |stream| Box::pin(line.serve(stream))))
+                dial.delay = delay;
+                let line = peer::Line::new(self.clone(), host, kind, number, Instant::now() - at);
+                alive = Arc::downgrade(&line.alive);
+                Answer::AcceptAfter(delay, Box::new(move |stream| Box::pin(line.serve(stream))))
             }
             // A machine that is up and has no such port open says so
             (Some(_), None) => Answer::Refused,
             _ => Answer::Silent,
-        }
+        };
+        book.dials.insert(number, (dial, alive));
+        answer
     }
 }
 
@@ -753,12 +826,39 @@ impl Map {
         let mut hosts: Vec<u32> = (0..count)
             .map(|_| {
                 let most = 1 + rng.below(self.c.peers.into());
-                first + rng.below(most) as u32
+                first + self.shuffle(rng.below(most))
             })
             .collect();
         hosts.sort_unstable();
         hosts.dedup();
         hosts
+    }
+
+    /// Each peer's number once, in another order: which hosts are in many swarms must not go by whether they are nodes.
+    fn shuffle(&self, peer: u64) -> u32 {
+        let (factor, offset) = self.shuffle;
+        ((peer * factor + offset) % u64::from(self.c.peers)) as u32
+    }
+
+    fn shuffled(&self) -> (u64, u64) {
+        fn divisor(a: u64, b: u64) -> u64 {
+            if b == 0 { a } else { divisor(b, a % b) }
+        }
+        let peers = self.c.peers.into();
+        let mut rng = self.draw(For::Shuffle, 0, 0);
+        let mut factor = 1 + rng.below(peers);
+        while divisor(factor, peers) != 1 {
+            factor = 1 + rng.below(peers);
+        }
+        (factor, rng.below(peers))
+    }
+
+    fn connect_delay(&self, host: u32) -> Duration {
+        let mut rng = self.draw(For::Connect, host.into(), 0);
+        match rng.below(1000) < self.c.slow_connect_per_mille.into() {
+            true => Duration::from_millis(500 + rng.below(2501)),
+            false => Duration::ZERO,
+        }
     }
 
     /// Whether this peer's announcement reached this node.

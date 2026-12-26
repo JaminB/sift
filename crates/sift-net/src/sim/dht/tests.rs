@@ -1,4 +1,4 @@
-use super::*;
+use super::{node::Program, *};
 use crate::{
     sim::{Link, Sent, Sim, What, run, until},
     transport::Transport,
@@ -45,13 +45,30 @@ fn only(node: NodeKind, peer: PeerKind) -> Config {
     }
 }
 
+/// A question as it goes out, for peers without `scrape`: a libtorrent node gives no peers with it.
+fn packet(q: &Query, tx: Tx) -> Vec<u8> {
+    let whole = q.encode(&OWN, tx);
+    let scrape = b"6:scrapei1e";
+    match whole.windows(scrape.len()).position(|w| w == scrape) {
+        Some(i) => [&whole[..i], &whole[i + scrape.len()..]].concat(),
+        None => whole,
+    }
+}
+
+/// The same question for the filters.
+fn scrape(hash: InfoHash) -> Vec<u8> {
+    let id = b"d1:ad2:id20:\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09\x09";
+    let rest = b"6:scrapei1ee1:q9:get_peers2:roi1e1:t4:aaaa1:y1:qe";
+    [&id[..], b"9:info_hash20:", &hash.0, rest].concat()
+}
+
 /// Sends every question at once and gives the answers that came in time from the address asked, with the transaction id
 /// it was asked with. No address twice in one call.
 async fn ask(sim: &Sim, questions: &[(Contact, Query)]) -> Vec<(usize, Response)> {
     let start = sim.now();
     for (n, (to, q)) in questions.iter().enumerate() {
         let tx = Tx((n as u32).to_be_bytes());
-        sim.send(*to, &q.encode(&OWN, tx)).unwrap();
+        sim.send(*to, &packet(q, tx)).unwrap();
     }
     let mut answers = Vec::new();
     while let Some(left) = (start + 2 * SEC).checked_sub(sim.now())
@@ -79,8 +96,8 @@ async fn raw(sim: &Sim, to: SocketAddrV4, packet: &[u8]) -> Vec<(SocketAddrV4, V
 }
 
 async fn fetch(sim: &Sim, to: SocketAddrV4, want: InfoHash) -> Result<Vec<u8>, Option<Fault>> {
-    let whole = timeout(15 * SEC, async {
-        let connect = timeout(2 * SEC, sim.connect(contact(to))).await;
+    let whole = timeout(19 * SEC, async {
+        let connect = timeout(4 * SEC, sim.connect(contact(to))).await;
         let mut s = connect.map_err(|_| None)?.map_err(|_| None)?;
         let (mut fetch, hello) = Fetch::new(want, &PeerId([7; 20]), LIMIT);
         s.write_all(&hello).await.map_err(|_| None)?;
@@ -119,6 +136,10 @@ async fn crawl(sim: &Sim, dht: &Dht, rounds: u32, fetches: bool) -> Found {
     let mut ids: BTreeMap<SocketAddrV4, NodeId> = BTreeMap::new();
     let mut new: Vec<SocketAddrV4> = dht.bootstrap(3);
     let mut heard: BTreeMap<InfoHash, BTreeSet<SocketAddrV4>> = BTreeMap::new();
+    assert!(
+        new.iter()
+            .all(|n| dht.node_kind(*n) == Some(NodeKind::Honest))
+    );
     let mut from = new.clone();
     let mut rng = Rng::new(11);
     for round in 0..rounds {
@@ -159,11 +180,11 @@ async fn crawl(sim: &Sim, dht: &Dht, rounds: u32, fetches: bool) -> Found {
         return found;
     }
     found.dicts = resolve(sim, heard.clone()).await;
-    // For the rest, all nodes that answered: a holder without BEP 51 may know a peer the others do not. Then the slow
+    // For the rest, all nodes it heard of: a holder without BEP 51 may know a peer the others do not. Then the slow
     // ones again, whose answer may have come too late
     heard.retain(|h, _| !found.dicts.contains(h));
     for pass in 0..8 {
-        let mut nodes = found.nodes.clone();
+        let mut nodes: BTreeSet<_> = from.iter().copied().collect();
         nodes.retain(|n| pass == 0 || dht.node_kind(*n) == Some(NodeKind::Slow));
         heard.retain(|h, _| !found.late.contains(h));
         heard.values_mut().for_each(|n| *n = nodes.clone());
@@ -246,6 +267,8 @@ fn a_patient_crawler_finds_exactly_what_the_world_says_there_is() {
     let (got, there) = (found.dicts.len(), all.len());
     assert!(got * 100 >= there * 90, "{got} of {there}");
     assert!(there > 40 && there < truth.findable.len(), "{there}");
+    assert!(!found.nodes.iter().any(|n| dht.is_decoy(*n)));
+    assert!(!dht.asked().iter().any(|a| dht.is_decoy(a.to)));
     assert!(found.invented > 300, "{}", found.invented);
     // Every node that can be used was found, however far from the start
     let usable = (0..250).filter(|n| dht.map.kind(*n).truthful());
@@ -480,10 +503,6 @@ fn an_honest_node_answers_by_the_book() {
         let swarm = dht.swarm(&hash);
         assert!(!r.peers.is_empty());
         assert!(r.peers.iter().all(|p| swarm.contains(&p.addr())));
-        let bits = |b: &krpc::Bloom| b.0.iter().map(|b| b.count_ones() as usize).sum::<usize>();
-        let counted = bits(&r.seeds.unwrap()) + bits(&r.downloaders.unwrap());
-        assert!(counted > 0 && counted <= 2 * swarm.len(), "{counted}");
-
         // The nodes of an answer come nearest first, and it says how it sees Sift
         let q = Query::FindNode { target }.encode(&OWN, Tx([1; 4]));
         let answers = raw(&sim, at, &q).await;
@@ -505,22 +524,603 @@ fn an_honest_node_answers_by_the_book() {
     });
 }
 
+/// The nodes that hold a hash and were told of a peer, with their answers to the question with `scrape` and without.
+fn both_ways(dht: &Dht) -> Vec<(u32, InfoHash, Vec<u8>, Vec<u8>)> {
+    let m = &dht.map;
+    run(async {
+        let sim = sim(dht);
+        let mut all = Vec::new();
+        for n in 0..m.c.nodes.min(40) {
+            let told = |p: &&u32| {
+                let torrent = m.hashes[**p as usize].1 / 2;
+                m.swarm(torrent).iter().any(|h| m.told(n, torrent, *h))
+            };
+            let store = m.store(n);
+            let Some(place) = store.iter().find(told) else {
+                continue;
+            };
+            let hash = InfoHash(m.hashes[*place as usize].0);
+            let at = m.node_addr(n);
+            let with = raw(&sim, at, &scrape(hash)).await.remove(0).1;
+            let q = packet(&Query::GetPeers { info_hash: hash }, Tx([1; 4]));
+            let without = raw(&sim, at, &q).await.remove(0).1;
+            all.push((n, hash, with, without));
+        }
+        all
+    })
+}
+
+fn has(data: &[u8], key: &[u8]) -> bool {
+    data.windows(key.len()).any(|w| w == key)
+}
+
+/// As the sources of libtorrent and jech/dht have it.
 #[test]
-fn filters_come_only_when_asked_for_and_count_no_seed_without_a_dict() {
-    let dht = Dht::new(only(NodeKind::Honest, PeerKind::NoMetadata));
-    let (at, hash) = holder(&dht);
+fn scrape_gives_filters_or_peers_and_never_both() {
+    for kind in [NodeKind::Honest, NodeKind::NoSamples] {
+        let dht = Dht::new(only(kind, PeerKind::Plain));
+        let mut seen = BTreeSet::new();
+        for (n, _, with, without) in both_ways(&dht) {
+            let program = dht.map.program(n);
+            let filters = program == Program::Libtorrent;
+            assert_eq!(has(&with, b"4:BFsd256:"), filters, "{program:?}");
+            assert_eq!(has(&with, b"4:BFpe256:"), filters);
+            assert_eq!(has(&with, b"6:valuesl"), !filters);
+            assert!(has(&without, b"6:valuesl") && !has(&without, b"4:BF"));
+            let v = [&b"1:v4:LT"[..], b"1:v4:TR", b"1:v4:"].map(|v| has(&with, v));
+            let expected = match program {
+                Program::Libtorrent => [true, false, true],
+                Program::Jech => [false, true, true],
+                Program::Unnamed => [false; 3],
+            };
+            assert_eq!(v, expected);
+            seen.insert(v);
+        }
+        // Who knows BEP 51 is not Transmission
+        let programs = if kind == NodeKind::Honest { 2 } else { 3 };
+        assert_eq!(seen.len(), programs, "{kind:?}");
+    }
+}
+
+#[test]
+fn filters_count_seeds_and_others_and_nobody_else() {
+    let count = |peer| {
+        let dht = Dht::new(only(NodeKind::Honest, peer));
+        let m = &dht.map;
+        let (mut seeds, mut others) = (0, 0);
+        for (n, hash, with, _) in both_ways(&dht) {
+            let Ok(Message::Response(_, r)) = krpc::parse(&with, &filter()).message else {
+                panic!("no answer")
+            };
+            let (Some(s), Some(o)) = (r.seeds, r.downloaders) else {
+                continue;
+            };
+            let torrent = m.torrent(&hash).unwrap();
+            let mut left = [s.0, o.0];
+            for h in m.swarm(torrent) {
+                let mut one = [0; 256];
+                node::count_in(&mut one, &m.host_addr(h).ip().octets());
+                let inside = |f: &[u8; 256]| one.iter().zip(f).all(|(a, b)| a & b == *a);
+                let (seed, other) = (inside(&s.0), inside(&o.0));
+                assert!(!m.told(n, torrent, h) || seed || other);
+                seeds += usize::from(seed);
+                others += usize::from(other);
+                for f in &mut left {
+                    f.iter_mut().zip(&one).for_each(|(f, b)| *f &= !b);
+                }
+            }
+            assert_eq!(left, [[0; 256]; 2], "bits of nobody");
+        }
+        (seeds, others)
+    };
+    let (seeds, others) = count(PeerKind::Plain);
+    assert!(seeds > others * 3 / 2 && others > 0, "{seeds} {others}");
+    // Who has no dict is no seed
+    let (seeds, others) = count(PeerKind::NoMetadata);
+    assert!(others > 20 * (seeds + 1), "{seeds} {others}");
+}
+
+#[test]
+fn a_node_without_bep_51_answers_everything_else() {
+    let dht = Dht::new(only(NodeKind::NoSamples, PeerKind::Plain));
+    let mut seen = [0; 3];
     run(async {
         let sim = sim(&dht);
-        let q = Query::GetPeers { info_hash: hash }.encode(&OWN, Tx([1; 4]));
-        let has = |data: &[u8], key: &[u8]| data.windows(key.len()).any(|w| w == key);
-        let with = raw(&sim, at, &q).await.remove(0).1;
-        assert!(has(&with, &[&b"4:BFsd256:"[..], &[0; 256]].concat()));
-        assert!(has(&with, b"4:BFpe256:") && !has(&with, &[0; 257]));
-        let i = q.windows(11).position(|w| w == b"6:scrapei1e").unwrap();
-        let plain = [&q[..i], &q[i + 11..]].concat();
-        let without = raw(&sim, at, &plain).await.remove(0).1;
-        assert!(has(&without, b"6:values") && !has(&without, b"4:BF"));
+        for n in 0..60 {
+            let at = dht.map.node_addr(n);
+            let sample = Query::SampleInfohashes { target: OWN };
+            let answers = raw(&sim, at, &packet(&sample, Tx([0; 4]))).await;
+            let way = match answers
+                .first()
+                .map(|a| krpc::parse(&a.1, &filter()).message)
+            {
+                Some(Ok(Message::Response(_, r))) => {
+                    assert!(r.nodes.len() == 8 && r.samples.is_none());
+                    0
+                }
+                Some(Ok(Message::Error(_, Some(204)))) => 1,
+                None => 2,
+                other => panic!("{other:?}"),
+            };
+            let program = dht.map.program(n);
+            let expected = [Program::Libtorrent, Program::Unnamed, Program::Jech];
+            assert_eq!(program, expected[way]);
+            seen[way] += 1;
+            let find = [(contact(at), Query::FindNode { target: OWN })];
+            assert_eq!(ask(&sim, &find).await.len(), 1);
+        }
     });
+    assert!(seen.iter().all(|n| *n >= 10), "{seen:?}");
+}
+
+/// Everything 60 nodes of a kind send when each is asked for samples once.
+fn sweep(kind: NodeKind) -> (Dht, Vec<(SocketAddrV4, SocketAddrV4, Vec<u8>)>) {
+    let mut c = only(NodeKind::Honest, PeerKind::Plain);
+    c.node_mix = vec![(kind, 1), (NodeKind::Honest, 1)];
+    let dht = Dht::new(c);
+    let nodes = (0..200).filter(|n| dht.map.kind(*n) == kind).take(60);
+    let nodes: Vec<_> = nodes.map(|n| dht.map.node_addr(n)).collect();
+    let mut all = Vec::new();
+    run(async {
+        let sim = sim(&dht);
+        for at in nodes {
+            let q = Query::SampleInfohashes { target: OWN };
+            for (from, data) in raw(&sim, at, &q.encode(&OWN, Tx([0x33; 4]))).await {
+                all.push((at, from, data));
+            }
+        }
+    });
+    (dht, all)
+}
+
+/// The addresses in the `nodes` of a packet, whatever else is wrong with it.
+fn named(data: &[u8]) -> Vec<SocketAddrV4> {
+    let Some(i) = data.windows(11).position(|w| w == b"5:nodes208:") else {
+        return Vec::new();
+    };
+    let nodes = &data[i + 11..];
+    let addr = |n: &[u8; 26]| {
+        let ip: [u8; 4] = *n[20..].first_chunk().unwrap();
+        SocketAddrV4::new(ip.into(), u16::from_be_bytes([n[24], n[25]]))
+    };
+    nodes.as_chunks::<26>().0.iter().take(8).map(addr).collect()
+}
+
+#[test]
+fn one_sweep_meets_every_way_to_be_wrong() {
+    let (dht, all) = sweep(NodeKind::WrongTx);
+    let tx = |data: &[u8]| {
+        let doc = bencode::parse(data, &Limits::PACKET).unwrap();
+        doc.root().get(b"t").unwrap().bytes().unwrap().to_vec()
+    };
+    assert_eq!(all.len(), 60);
+    let ids: Vec<_> = all.iter().map(|a| tx(&a.2)).collect();
+    assert!(!ids.contains(&vec![0x33; 4]));
+    let same_length = ids.iter().filter(|t| t.len() == 4).count();
+    assert!((15..45).contains(&same_length), "{same_length}");
+    let only_decoys = |dht: &Dht, data: &[u8]| {
+        let nodes = named(data);
+        nodes.len() == 8 && nodes.iter().all(|n| dht.is_decoy(*n))
+    };
+    assert!(all.iter().all(|a| only_decoys(&dht, &a.2)));
+
+    let (dht, all) = sweep(NodeKind::WrongSource);
+    assert_eq!(all.len(), 60);
+    let port = all.iter().filter(|(at, from, _)| {
+        let (ip, port) = (at.ip() != from.ip(), at.port() != from.port());
+        assert!(ip != port, "one of the two");
+        port
+    });
+    let port = port.count();
+    assert!((15..45).contains(&port), "{port}");
+    assert!(all.iter().all(|a| only_decoys(&dht, &a.2)));
+
+    let (_, all) = sweep(NodeKind::Malformed);
+    let deep = |d: &[u8]| d.len() == 1900 && d.iter().all(|b| *b == b'l');
+    let cut = |d: &[u8]| {
+        d.starts_with(b"d2:ip6:") && {
+            assert!(named(d).iter().all(|n| dht.is_decoy(*n)));
+            true
+        }
+    };
+    type Is<'a> = &'a dyn Fn(&[u8]) -> bool;
+    let kinds: [Is; 8] = [
+        &cut,
+        &|d| has(d, b"7:samples41:"),
+        &|d| has(d, b"7:samples40:") && !has(d, b"2:id"),
+        &|d| has(d, b"2:id19:"),
+        &|d| has(d, b"1:rl20:"),
+        &deep,
+        &|d| d.is_empty(),
+        &|d| d.len() == 300,
+    ];
+    let found = |k: Is| all.iter().filter(|a| k(&a.2)).count();
+    let found = kinds.map(found);
+    assert!(found.iter().all(|n| *n > 0), "{found:?}");
+    assert_eq!(found.iter().sum::<usize>(), 60, "{found:?}");
+
+    // What fits is whole, and names real nodes
+    let (dht, all) = sweep(NodeKind::Giant);
+    assert!((15..45).contains(&all.len()), "{}", all.len());
+    for (at, from, data) in &all {
+        assert!(at == from && (1500..=2048).contains(&data.len()));
+        assert_eq!(named(data).len(), 8);
+        assert!(named(data).iter().all(|n| dht.node_kind(*n).is_some()));
+        let message = krpc::parse(data, &filter()).message;
+        let Ok(Message::Response(_, r)) = message else {
+            panic!("{message:?}")
+        };
+        assert!(!r.samples.unwrap().hashes.iter().any(|h| dht.knows(h)));
+    }
+    let lengths: BTreeSet<_> = all.iter().map(|a| a.2.len() / 100).collect();
+    assert!(lengths.len() > 3, "{lengths:?}");
+}
+
+#[test]
+fn a_giant_that_does_not_fit_names_decoys() {
+    let mut dht = Dht::new(only(NodeKind::Giant, PeerKind::Plain));
+    let q = packet(&Query::FindNode { target: OWN }, Tx([0; 4]));
+    let mut big = 0;
+    for n in 0..100 {
+        let at = dht.map.node_addr(n);
+        let data = &dht.datagram(at, &q, Duration::ZERO)[0].data;
+        assert_eq!(named(data).len(), 8);
+        let decoys = named(data).iter().all(|n| dht.is_decoy(*n));
+        assert_eq!(data.len() > 2048, decoys);
+        big += usize::from(decoys);
+    }
+    assert!((30..70).contains(&big), "{big}");
+}
+
+/// What a node says in an answer, read without Sift's parser.
+fn said(data: &[u8], key: &[u8]) -> Option<i64> {
+    let doc = bencode::parse(data, &Limits::PACKET).unwrap();
+    doc.root().get(b"r")?.get(key)?.int()
+}
+
+#[test]
+fn lies_and_refused_addresses_are_in_the_bytes() {
+    let (_, all) = sweep(NodeKind::LyingInterval);
+    let intervals: BTreeSet<_> = all.iter().map(|a| said(&a.2, b"interval")).collect();
+    let expected = [None, Some(-1), Some(0), Some(i64::MAX)];
+    assert_eq!(intervals, BTreeSet::from(expected));
+
+    let (dht, all) = sweep(NodeKind::LyingId);
+    for (at, _, data) in &all {
+        let Ok(Message::Response(_, r)) = krpc::parse(data, &filter()).message else {
+            panic!("no answer")
+        };
+        assert_eq!(r.id.0[..19], OWN.0[..19], "right beside the target");
+        let Some(Who::Host(n)) = dht.map.who(*at) else {
+            panic!("nobody")
+        };
+        assert_ne!(r.id.0, dht.map.id(n));
+    }
+
+    let (_, all) = sweep(NodeKind::PrivateNodes);
+    let refused = |a: &SocketAddrV4| filter().allow(*a).is_none();
+    let mut seen = BTreeSet::new();
+    for (_, _, data) in &all {
+        let bad: Vec<_> = named(data).into_iter().filter(refused).collect();
+        assert_eq!(bad.len(), 4);
+        seen.extend(bad);
+    }
+    assert_eq!(seen.len(), 10, "each kind of address once: {seen:?}");
+    // Among the peers too: as many as true ones
+    let dht = Dht::new(only(NodeKind::PrivateNodes, PeerKind::Plain));
+    for (_, hash, _, without) in both_ways(&dht) {
+        let doc = bencode::parse(&without, &Limits::PACKET).unwrap();
+        let values = doc.root().get(b"r").unwrap().get(b"values").unwrap();
+        let addr = |v: bencode::Value| {
+            let [a, b, c, d, hi, lo] = v.bytes().unwrap().try_into().unwrap();
+            SocketAddrV4::new([a, b, c, d].into(), u16::from_be_bytes([hi, lo]))
+        };
+        let all: Vec<_> = values.list().unwrap().map(addr).collect();
+        let bad = all.iter().filter(|a| refused(a)).count();
+        let swarm = dht.swarm(&hash);
+        assert_eq!(
+            all.iter().filter(|a| swarm.contains(a)).count(),
+            all.len() - bad
+        );
+        assert!(bad > 0 && (bad * 2 == all.len() || all.len() == 50));
+    }
+}
+
+#[test]
+fn the_endless_answer_and_name_more() {
+    let (dht, all) = sweep(NodeKind::Endless);
+    let mut next = named(&all[0].2);
+    run(async {
+        let sim = sim(&dht);
+        let mut seen = BTreeSet::new();
+        for _ in 0..5 {
+            assert_eq!(next.len(), 8);
+            for at in &next {
+                assert_eq!(at.ip().octets()[0], 45);
+                assert!(seen.insert(*at), "never the same again");
+            }
+            let q = Query::SampleInfohashes { target: OWN }.encode(&OWN, Tx([0; 4]));
+            next = named(&raw(&sim, next[0], &q).await[0].1);
+        }
+    });
+}
+
+#[test]
+fn sybils_name_only_each_other() {
+    let dht = Dht::new(small());
+    run(async {
+        let sim = sim(&dht);
+        for n in 400..430 {
+            let q = Query::SampleInfohashes { target: OWN }.encode(&OWN, Tx([0; 4]));
+            let answer = raw(&sim, dht.map.node_addr(n), &q).await.remove(0).1;
+            let nodes = named(&answer);
+            assert_eq!(nodes.len(), 8);
+            let sybil = |a: &SocketAddrV4| dht.node_kind(*a) == Some(NodeKind::Sybil);
+            assert!(nodes.iter().all(sybil));
+        }
+    });
+}
+
+#[test]
+fn samples_change_with_the_interval_or_with_every_question() {
+    let samples = |kind| {
+        let c = Config {
+            nodes: 20,
+            both: 10,
+            torrents: 500,
+            interval: 60 * SEC,
+            ..only(kind, PeerKind::Plain)
+        };
+        let dht = Dht::new(c);
+        let held = dht.map.store(0).len();
+        assert!(held > 100);
+        run(async {
+            let sim = sim(&dht);
+            let q = [(
+                contact(dht.map.node_addr(0)),
+                Query::SampleInfohashes { target: OWN },
+            )];
+            let mut all = Vec::new();
+            for at in [0, 10, 20, 50, 61, 80, 110, 121] {
+                until(&sim, at * SEC).await;
+                let s = ask(&sim, &q).await.remove(0).1.samples.unwrap();
+                assert_eq!((s.hashes.len(), s.total), (20, Some(held as u64)));
+                all.push(s.hashes);
+            }
+            all
+        })
+    };
+    let honest = samples(NodeKind::Honest);
+    let changes: Vec<_> = honest.windows(2).map(|w| w[0] != w[1]).collect();
+    assert_eq!(changes, [false, false, false, true, false, false, true]);
+    let changing = samples(NodeKind::Changing);
+    assert!(changing.windows(2).all(|w| w[0] != w[1]));
+}
+
+#[test]
+fn a_hash_only_nodes_without_samples_hold_is_not_findable() {
+    let mut c = only(NodeKind::Honest, PeerKind::Plain);
+    c.node_mix = vec![
+        (NodeKind::NoSamples, 8),
+        (NodeKind::Honest, 1),
+        (NodeKind::Invents, 1),
+    ];
+    let dht = Dht::new(c);
+    let m = &dht.map;
+    let truth = dht.truth(LIMIT);
+    let samples = |h: &&InfoHash| {
+        let holders = nearest_of_all(&m.stores, &h.0, K);
+        holders.iter().any(|n| m.kind(*n) == NodeKind::Honest)
+    };
+    let expected: Vec<_> = truth.hashes.iter().filter(samples).copied().collect();
+    assert_eq!(truth.findable, expected);
+    assert!(expected.len() * 10 < truth.hashes.len() * 9);
+    assert!(expected.len() * 10 > truth.hashes.len() * 2);
+}
+
+#[test]
+fn being_a_node_does_not_put_a_peer_in_more_swarms() {
+    // 25% of the peers are nodes. Few hosts are in many swarms, so one world can be off; ten together are not
+    let (mut both, mut all) = (0, 0);
+    for seed in 0..10 {
+        let dht = Dht::new(Config {
+            seed,
+            ..Config::default()
+        });
+        let m = &dht.map;
+        let mut order: Vec<_> = (0..2000).map(|p| m.shuffle(p)).collect();
+        order.sort_unstable();
+        assert!(order.into_iter().eq(0..2000), "every peer once");
+        for t in 0..2000 {
+            let swarm = m.swarm(t);
+            both += swarm.iter().filter(|h| **h < 1000).count();
+            all += swarm.len();
+        }
+    }
+    let share = both * 100 / all;
+    assert!((20..=30).contains(&share), "{share}%");
+}
+
+#[test]
+fn some_peers_take_long_to_connect() {
+    let mut c = only(NodeKind::Honest, PeerKind::Plain);
+    c.slow_connect_per_mille = 500;
+    let dht = Dht::new(c);
+    run(async {
+        let link = Link {
+            latency: 10 * MS..=10 * MS,
+            ..Link::default()
+        };
+        let sim = Sim::new(1, link, dht.clone());
+        let mut slow = 0;
+        for h in 150..250 {
+            let (at, delay) = (dht.map.host_addr(h), dht.map.connect_delay(h));
+            let start = sim.now();
+            drop(sim.connect(contact(at)).await.unwrap());
+            assert_eq!(sim.now() - start, delay + 20 * MS);
+            assert_eq!(dht.dials().last().unwrap().delay, delay);
+            assert!(delay.is_zero() || (500 * MS..=3 * SEC).contains(&delay));
+            slow += usize::from(!delay.is_zero());
+        }
+        assert!((35..65).contains(&slow), "{slow}");
+        // Lost meanwhile: it does not open
+        let h = (150..250)
+            .find(|h| dht.map.connect_delay(*h) > SEC)
+            .unwrap();
+        let (other, at) = (sim.clone(), contact(dht.map.host_addr(h)));
+        let opening = tokio::spawn(async move { other.connect(at).await.err() });
+        sleep(500 * MS).await;
+        sim.set(crate::gate::State::Lost);
+        sim.set(crate::gate::State::Ready);
+        let error = opening.await.unwrap().unwrap().kind();
+        assert_eq!(error, std::io::ErrorKind::NetworkDown);
+    });
+    let never = Config {
+        slow_connect_per_mille: 0,
+        ..small()
+    };
+    let dht = Dht::new(never);
+    assert!((300..600).all(|h| dht.map.connect_delay(h).is_zero()));
+}
+
+#[test]
+fn what_was_taken_is_gone_and_what_is_open_stays() {
+    let mut c = only(NodeKind::Honest, PeerKind::Hangs);
+    c.slow_connect_per_mille = 1000;
+    let dht = Dht::new(c);
+    run(async {
+        let sim = sim(&dht);
+        let q = [(
+            contact(dht.map.node_addr(0)),
+            Query::FindNode { target: OWN },
+        )];
+        ask(&sim, &q).await;
+        assert_eq!((dht.take_asked().len(), dht.asked().len()), (1, 0));
+
+        let peer = |h| contact(dht.map.host_addr(h));
+        let open = sim.connect(peer(150)).await.unwrap();
+        // Given up before it opened, and one that never could
+        assert!(timeout(400 * MS, sim.connect(peer(151))).await.is_err());
+        let nobody = contact("90.1.1.1:6881".parse().unwrap());
+        assert!(timeout(SEC, sim.connect(nobody)).await.is_err());
+        let to = |all: Vec<Dial>| all.iter().map(|d| contact(d.to)).collect::<Vec<_>>();
+        assert_eq!(dht.dials().len(), 3);
+        assert!(to(dht.take_dials()) == [peer(151), nobody]);
+        assert!(to(dht.dials()) == [peer(150)] && dht.take_dials().is_empty());
+        drop(open);
+        sleep(SEC).await;
+        let last = dht.take_dials();
+        assert!(last.len() == 1 && last[0].ended.is_some());
+        assert!(dht.dials().is_empty());
+    });
+}
+
+#[test]
+fn a_world_that_cannot_be_is_refused_with_its_reason() {
+    type Change = fn(&mut Config);
+    let refused = |change: Change| {
+        let mut c = small();
+        change(&mut c);
+        let panic = std::panic::catch_unwind(|| Dht::new(c)).err().unwrap();
+        panic.downcast_ref::<&str>().unwrap().to_string()
+    };
+    let cases: [(Change, &str); 15] = [
+        (|c| (c.nodes, c.both) = (0, 0), "needs a node"),
+        (|c| (c.peers, c.both) = (0, 0), "needs a peer"),
+        (|c| c.both = c.peers + 1, "more hosts are both"),
+        (|c| c.peers = 1 << 24, "than addresses"),
+        (|c| c.torrents = u32::MAX, "too many torrents"),
+        (|c| c.huge = c.torrents + 1, "own and huge"),
+        (|c| c.own = vec![vec![]], "an empty dict"),
+        (|c| c.samples = 0, "samples must be"),
+        (|c| c.samples = 51, "samples must be"),
+        (|c| c.interval = Duration::ZERO, "interval must be"),
+        (|c| c.interval = Duration::MAX, "interval must be"),
+        (|c| c.node_mix = vec![], "mix of nodes"),
+        (|c| c.peer_mix = vec![(PeerKind::Plain, 0)], "mix of peers"),
+        (|c| c.both_mix = vec![], "peers that are nodes"),
+        (|c| c.formats = vec![], "mix of formats"),
+    ];
+    for (change, reason) in cases {
+        let said = refused(change);
+        assert!(said.contains(reason), "{said}");
+    }
+    let sybil = |c: &mut Config| c.node_mix = vec![(NodeKind::Sybil, 1)];
+    assert!(refused(sybil).contains("not in a mix"));
+}
+
+#[test]
+fn a_very_small_world_and_endless_times_work() {
+    let dht = Dht::new(Config {
+        nodes: 1,
+        peers: 1,
+        both: 1,
+        torrents: 0,
+        peer_mix: vec![],
+        node_mix: vec![(NodeKind::Strict, 1)],
+        patience: Patience {
+            questions: 1,
+            within: Duration::MAX,
+            silence: Duration::MAX,
+        },
+        ..Config::default()
+    });
+    assert!(dht.truth(LIMIT).hashes.is_empty());
+    let mut dht = Dht::new(Config {
+        node_mix: vec![(NodeKind::Honest, 1)],
+        torrents: 0,
+        ..dht.map.c.clone()
+    });
+    let at = dht.map.node_addr(0);
+    let q = packet(&Query::SampleInfohashes { target: OWN }, Tx([0; 4]));
+    for (second, answers) in [(1, 1), (2, 0), (u32::MAX, 0)] {
+        let got = dht.datagram(at, &q, second * SEC);
+        assert_eq!(got.len(), answers, "{second}");
+    }
+}
+
+#[test]
+fn a_question_while_it_is_silent_makes_the_silence_longer() {
+    let mut dht = Dht::new(only(NodeKind::Strict, PeerKind::Plain));
+    let at = dht.map.node_addr(0);
+    let q = packet(&Query::FindNode { target: OWN }, Tx([0; 4]));
+    let mut asks = |second: u32| dht.datagram(at, &q, second * SEC).len();
+    // Silent until 601 s, by the question at 500 until 1,100, by the one at 1,000 until 1,600
+    let times = [0, 1, 500, 1000, 1599, 2198, 2799];
+    assert_eq!(times.map(&mut asks), [1, 0, 0, 0, 0, 0, 1]);
+}
+
+#[test]
+fn claims_of_a_size_differ() {
+    let claims = |kind| {
+        let mut c = only(NodeKind::Honest, kind);
+        c.slow_connect_per_mille = 0;
+        let dht = Dht::new(c);
+        let mut seen = BTreeSet::new();
+        run(async {
+            let sim = sim(&dht);
+            for (key, _) in &dht.map.hashes[..60] {
+                let hash = InfoHash(*key);
+                let Some(at) = dht.swarm(&hash).first().copied() else {
+                    continue;
+                };
+                let mut s = sim.connect(contact(at)).await.unwrap();
+                let hello = Fetch::new(hash, &PeerId([7; 20]), LIMIT).1;
+                s.write_all(&hello).await.unwrap();
+                let mut all = Vec::new();
+                let _ = timeout(SEC, s.read_to_end(&mut all)).await;
+                let key = b"13:metadata_sizei";
+                let i = all.windows(key.len()).position(|w| w == key).unwrap();
+                let digits = all[i + key.len()..].split(|b| *b == b'e').next().unwrap();
+                let text = std::str::from_utf8(digits).unwrap();
+                seen.insert(text.parse::<i64>().unwrap());
+            }
+        });
+        seen
+    };
+    assert_eq!(claims(PeerKind::NoSize), BTreeSet::from([-1, 0]));
+    let all = [(4 << 20) + 1, 17 << 20, 1 << 32, i64::MAX];
+    assert_eq!(claims(PeerKind::Oversized), BTreeSet::from(all));
 }
 
 #[test]
@@ -579,7 +1179,7 @@ fn meet(kind: NodeKind) -> (Dht, Vec<Response>, usize) {
     let mut c = only(NodeKind::Honest, PeerKind::Plain);
     c.node_mix = vec![(kind, 1), (NodeKind::Honest, 1)];
     let dht = Dht::new(c);
-    let node = (0..200).find(|n| dht.map.kind(*n) == kind && n % 2 == 1);
+    let node = (0..200).find(|n| dht.map.kind(*n) == kind);
     let at = dht.map.node_addr(node.unwrap());
     let (mut accepted, mut packets) = (Vec::new(), 0);
     run(async {
@@ -593,7 +1193,7 @@ fn meet(kind: NodeKind) -> (Dht, Vec<Response>, usize) {
                 },
             };
             let tx = Tx([n; 4]);
-            for (from, data) in raw(&sim, at, &q.encode(&OWN, tx)).await {
+            for (from, data) in raw(&sim, at, &packet(&q, tx)).await {
                 packets += 1;
                 if let Ok(Message::Response(t, r)) = krpc::parse(&data, &filter()).message
                     && (t, from) == (tx, at)
@@ -619,13 +1219,7 @@ fn hostile_nodes_are_as_hostile_as_they_say() {
         assert_eq!((all.len(), packets), (0, 16), "{kind:?}");
     }
     let (_, all, packets) = meet(NodeKind::Malformed);
-    assert_eq!(all.len(), 0);
-    assert!(packets >= 14, "{packets}");
-    let (_, all, packets) = meet(NodeKind::Giant);
-    assert!(
-        packets < 5 && all.len() <= packets,
-        "most are over 2,048 bytes"
-    );
+    assert_eq!((all.len(), packets), (0, 16));
 
     let (dht, all, _) = meet(NodeKind::Changing);
     let sets = samples(&all);
@@ -659,8 +1253,6 @@ fn hostile_nodes_are_as_hostile_as_they_say() {
     assert!(all.len() == 16 && all.iter().all(|r| r.nodes.len() <= 4));
     let (_, all, packets) = meet(NodeKind::Curious);
     assert_eq!((all.len(), packets), (16, 32));
-    let (_, all, packets) = meet(NodeKind::NoSamples);
-    assert_eq!((samples(&all).len(), all.len(), packets), (0, 8, 16));
 }
 
 #[test]

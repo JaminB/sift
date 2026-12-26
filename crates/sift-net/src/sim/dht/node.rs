@@ -1,8 +1,11 @@
 //! What the nodes answer.
 
-use super::{Asked, Dht, For, K, Key, Map, NodeKind, Patience, PeerKind, Question, Who};
+use super::{Asked, DECOYS, Dht, For, K, Key, Map, NodeKind, Patience, PeerKind, Question, Who};
 use super::{flipped, shared, under};
-use crate::sim::{Reply, Rng};
+use crate::{
+    sim::{Reply, Rng},
+    transport::MAX_DATAGRAM,
+};
 use sha1::{Digest, Sha1};
 use sift_wire::{
     bencode::{self, Limits},
@@ -39,6 +42,29 @@ const REFUSED: [([u8; 4], u16); 10] = [
     ([0, 0, 0, 0], 6881),
     ([80, 1, 2, 3], 0),
 ];
+
+/// Which program a node is, as far as it matters here. It decides the `v` of its answers, and what `scrape` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Program {
+    /// Knows BEP 51 (old versions do not, and answer with nodes). With `scrape` it gives the filters and no peers,
+    /// without it peers and no filters (RC_2_0, `dht_storage.cpp`, read on 2026-12-26).
+    Libtorrent,
+    /// The library in Transmission. Never looks at `scrape`, and says nothing to a question it does not know (jech/dht,
+    /// `parse_message`, read on 2026-12-26).
+    Jech,
+    /// Does not say. Made up: ignores `scrape`, as Transmission does, and answers an unknown question with an error.
+    Unnamed,
+}
+
+impl Program {
+    fn v(self) -> Option<&'static [u8]> {
+        match self {
+            Program::Libtorrent => Some(b"LT\x01\x02"),
+            Program::Jech => Some(b"TR\x04\x00"),
+            Program::Unnamed => None,
+        }
+    }
+}
 
 /// A query, taken apart.
 struct Query {
@@ -95,28 +121,38 @@ pub(super) fn datagram(dht: &Dht, to: SocketAddrV4, data: &[u8], at: Duration) -
     };
     ledger.questions += 1;
     let number = ledger.questions;
-    if at >= ledger.since + patience.within {
+    if at >= ledger.since.saturating_add(patience.within) {
         (ledger.since, ledger.recent) = (at, 0);
     }
     ledger.recent += 1;
     let was_ignored = at < ledger.ignores_until;
     if was_ignored || ledger.recent > patience.questions {
         ledger.angered += u32::from(!was_ignored);
-        ledger.ignores_until = at + patience.silence;
+        ledger.ignores_until = at.saturating_add(patience.silence);
         asked.ignored = true;
         book.asked.push(asked);
         return Vec::new();
     }
+    let node = match who {
+        Who::Host(n) | Who::Sybil(n) => Some(n),
+        Who::Endless => None,
+    };
+    let mut rng = map.draw(For::Answer, addr_number(to), number);
+    let variant = rng.number() >> 8;
     let mut me = Me {
         map,
         to,
         kind,
+        program: node.map_or(Program::Unnamed, |n| map.program(n)),
         number,
-        node: match who {
-            Who::Host(n) | Who::Sybil(n) => Some(n),
-            Who::Endless => None,
+        variant,
+        unusable: match kind {
+            NodeKind::WrongTx | NodeKind::WrongSource | NodeKind::Malformed => true,
+            NodeKind::Giant => variant.is_multiple_of(2),
+            _ => false,
         },
-        rng: map.draw(For::Answer, addr_number(to), number),
+        node,
+        rng,
     };
     // Only who needs it: it is worked out at the first question about hashes
     let store = match (kind.truthful(), me.node, asked.what) {
@@ -161,8 +197,14 @@ struct Me<'a> {
     map: &'a Map,
     to: SocketAddrV4,
     kind: NodeKind,
+    program: Program,
     /// Counts its questions.
     number: u64,
+    /// Which of several ways to be wrong it takes. Another one for every node and every question, so that a crawler
+    /// that asks each node once meets them all.
+    variant: u64,
+    /// Nobody may use this answer. The nodes and peers in it are decoys.
+    unusable: bool,
     /// None for the endless ones, which are nobody.
     node: Option<u32>,
     rng: Rng,
@@ -173,7 +215,7 @@ impl Me<'_> {
         let target = match q.what {
             Question::FindNode(t) | Question::SampleInfohashes(t) => t.0,
             Question::GetPeers(h) => h.0,
-            _ => return self.error(&q.tx, 204, "Method Unknown"),
+            _ => return self.unknown(&q.tx),
         };
         let id = match self.node {
             _ if self.kind == NodeKind::LyingId => self.close_to(&target, 19),
@@ -186,8 +228,9 @@ impl Me<'_> {
         put(b"nodes", bytes(self.nodes(&target)));
         match q.what {
             Question::SampleInfohashes(_) if self.kind == NodeKind::NoSamples => {
-                if self.node.is_some_and(|n| n % 2 == 1) {
-                    return self.error(&q.tx, 204, "Method Unknown");
+                // An old libtorrent takes a question with a target for `find_node`
+                if self.program != Program::Libtorrent {
+                    return self.unknown(&q.tx);
                 }
             }
             Question::SampleInfohashes(_) => {
@@ -207,11 +250,12 @@ impl Me<'_> {
                     true => self.peers(&hash, store),
                     false => (self.no_peers(), Some([[0xff; 256]; 2])),
                 };
-                if !peers.is_empty() {
+                let filters = q.scrape && self.program == Program::Libtorrent;
+                if !filters && !peers.is_empty() {
                     let peers = peers.into_iter().map(|p| bytes(compact(p)));
                     put(b"values", Out::List(peers.collect()));
                 }
-                if let Some([seeds, others]) = blooms.filter(|_| q.scrape) {
+                if let Some([seeds, others]) = blooms.filter(|_| filters) {
                     put(b"BFsd", bytes(seeds));
                     put(b"BFpe", bytes(others));
                 }
@@ -220,7 +264,7 @@ impl Me<'_> {
         }
         let tx = match self.kind {
             // One of our length and one of another
-            NodeKind::WrongTx if self.number.is_multiple_of(2) => {
+            NodeKind::WrongTx if self.variant.is_multiple_of(2) => {
                 q.tx.iter().map(|b| b ^ 0x55).collect()
             }
             NodeKind::WrongTx => b"tx".to_vec(),
@@ -235,21 +279,28 @@ impl Me<'_> {
             (Cow::Borrowed(b"t"), bytes(tx)),
             (Cow::Borrowed(b"y"), Out::bytes(b"r")),
         ]);
-        let program = [&b"LT\x01\x02"[..], b"UT\xb1\x02", b"TR\x04\x00", b""][id[19] as usize % 4];
-        if !program.is_empty() {
-            packet.insert(Cow::Borrowed(b"v"), bytes(program));
+        if let Some(v) = self.program.v() {
+            packet.insert(Cow::Borrowed(b"v"), bytes(v));
         }
+        let mut data = Out::Dict(packet.clone()).encode();
         if self.kind == NodeKind::Giant {
-            let padding = vec![b'x'; 1500 + self.rng.below(58_500) as usize];
+            // Half fit in what Sift accepts, and are whole
+            let size = match self.unusable {
+                true => MAX_DATAGRAM as u64 + 10 + self.rng.below(58_000),
+                false => 1510 + self.rng.below(MAX_DATAGRAM as u64 - 1509),
+            };
+            // `1:x`, a length of up to four or five digits, and a colon
+            let more = 8 + u64::from(size > 10_000);
+            let padding = vec![b'x'; (size - more) as usize - data.len()];
             packet.insert(Cow::Borrowed(b"x"), bytes(padding));
+            data = Out::Dict(packet).encode();
         }
-        let mut data = Out::Dict(packet).encode();
         if self.kind == NodeKind::Malformed {
             data = self.broken(data, &q.tx);
         }
         let mut from = self.to;
         if self.kind == NodeKind::WrongSource {
-            match self.number % 2 {
+            match self.variant % 2 {
                 0 => from.set_port(from.port() ^ 1),
                 _ => from.set_ip(Ipv4Addr::from_bits(from.ip().to_bits() ^ 1)),
             }
@@ -266,6 +317,14 @@ impl Me<'_> {
             replies.push(Reply { from, data, after });
         }
         replies
+    }
+
+    /// What a question gets that the program does not know.
+    fn unknown(&mut self, tx: &[u8]) -> Vec<Reply> {
+        match self.program {
+            Program::Jech => Vec::new(),
+            _ => self.error(tx, 204, "Method Unknown"),
+        }
     }
 
     fn error(&mut self, tx: &[u8], code: i64, text: &'static str) -> Vec<Reply> {
@@ -288,7 +347,7 @@ impl Me<'_> {
     /// Something a stranger asks.
     fn question(&self, id: &Key, target: &Key) -> Vec<u8> {
         let mut args = BTreeMap::from([(Cow::Borrowed(&b"id"[..]), Out::bytes(id))]);
-        let name = match self.number % 3 {
+        let name = match self.variant % 3 {
             0 => &b"ping"[..],
             n => {
                 args.insert(Cow::Borrowed(b"info_hash"), Out::bytes(target));
@@ -321,6 +380,9 @@ impl Me<'_> {
     fn nodes(&mut self, target: &Key) -> Vec<u8> {
         let map = self.map;
         let mut nodes: Vec<(Key, SocketAddrV4)> = match self.node {
+            _ if self.unusable => (0..K)
+                .map(|_| (self.close_to(target, 6), self.decoy()))
+                .collect(),
             Some(_) if self.kind == NodeKind::Sybil => {
                 let first = map.c.nodes;
                 let all = u64::from(map.ids.len() as u32 - first);
@@ -346,6 +408,11 @@ impl Me<'_> {
         }
         let entry = |(id, addr): &(Key, SocketAddrV4)| [&id[..], &compact(*addr)].concat();
         nodes.iter().flat_map(entry).collect()
+    }
+
+    fn decoy(&mut self) -> SocketAddrV4 {
+        let ip = u32::from(DECOYS) << 24 | self.rng.below(1 << 24) as u32;
+        SocketAddrV4::new(ip.into(), 6881)
     }
 
     fn refused(&mut self) -> SocketAddrV4 {
@@ -423,6 +490,7 @@ impl Me<'_> {
         (0..K)
             .map(|n| match n % 4 {
                 0 => self.refused(),
+                _ if self.unusable => self.decoy(),
                 _ => {
                     let ip = 90 << 24 | self.rng.below(1 << 24) as u32;
                     SocketAddrV4::new(ip.into(), 6881)
@@ -438,7 +506,7 @@ impl Me<'_> {
             Out::dict([(b"r", r), t, (b"y", Out::bytes(b"r"))]).encode()
         };
         let id = (&b"id"[..], bytes([7; 20]));
-        match self.number % 8 {
+        match self.variant % 8 {
             0 => {
                 whole.truncate(whole.len() / 2);
                 whole
@@ -467,6 +535,19 @@ fn choose(from: &[u32], most: usize, rng: &mut Rng) -> Vec<u32> {
 }
 
 impl Map {
+    pub(super) fn program(&self, node: u32) -> Program {
+        let n = self.draw(For::Program, node.into(), 0).below(12);
+        match self.kind(node) {
+            // A third each: nodes, an error, silence
+            NodeKind::NoSamples if n < 4 => Program::Libtorrent,
+            NodeKind::NoSamples if n < 8 => Program::Jech,
+            NodeKind::NoSamples => Program::Unnamed,
+            // The one of the two that knows BEP 51
+            _ if n < 9 => Program::Libtorrent,
+            _ => Program::Unnamed,
+        }
+    }
+
     /// The [`K`] nearest to `target` in the routing table of `node`, the nearest first. The table has a bucket for each
     /// number of leading bits a node can share with its owner, and at most [`K`] nodes in each, always the same ones.
     /// So a node knows its own neighbourhood and a few of everywhere else, and a lookup takes as many steps as it does

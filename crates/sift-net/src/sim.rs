@@ -56,6 +56,8 @@ pub enum Answer {
     Silent,
     Refused,
     Accept(Serve),
+    /// The same, but the other side takes this long before it opens the connection.
+    AcceptAfter(Duration, Serve),
 }
 
 /// Everything on the other side of the network. What arrives there comes in order: `at`, the time since the start of the
@@ -350,14 +352,17 @@ impl Transport for Sim {
             self.arrive_first(&mut inner);
             inner.world.connection(to, self.now())
         };
-        if let Answer::Silent = answer {
-            return Err(self.lost_since(losses).await.into());
-        }
-        sleep(back).await;
+        let (late, serve) = match answer {
+            Answer::Silent => return Err(self.lost_since(losses).await.into()),
+            Answer::Refused => (Duration::ZERO, None),
+            Answer::Accept(serve) => (Duration::ZERO, Some(serve)),
+            Answer::AcceptAfter(late, serve) => (late, Some(serve)),
+        };
+        sleep(late + back).await;
         // Held to the end: a loss comes before the stream is there, or finds it and breaks it
         let mut inner = self.inner();
         inner.still(losses)?;
-        let Answer::Accept(serve) = answer else {
+        let Some(serve) = serve else {
             return Err(io::ErrorKind::ConnectionRefused.into());
         };
         let shared = Arc::downgrade(&self.0);

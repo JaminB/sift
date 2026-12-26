@@ -1133,12 +1133,14 @@ loopback, so an accidental public send fails the build.
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
   Linux each process tries the calls it gave up and must fail.
 * **Simulated DHT, in process:** the `Transport` simulator, no sockets, paused tokio time, seeded. Node
-  behaviours: honest, silent, slow, wrong transaction id, wrong source, giant or malformed answers, private
+  behaviours: honest, as the program it claims to be (one gives only filters for `scrape`, one never looks at it), without
+  BEP 51 in three ways (nodes, an error, silence), silent, slow, wrong transaction id, wrong source, giant or malformed answers, private
   addresses in `nodes` and peers, lying `interval`, another id or other samples with every question, invented hashes,
   endless new nodes, sybils in one /24, and nodes that ignore who asks too often. Peer behaviours: dead, refuse,
-  slow drip, wrong hash, oversize, extra data, encrypted only, a reset, and pieces sent as Transmission and libtorrent
+  slow to connect (0.5 to 3 s), slow drip, wrong hash, oversize, extra data, encrypted only, a reset, and pieces sent as Transmission and libtorrent
   send them. The world knows which hashes and info dicts can be found, so coverage and yield are measured against the
-  truth; hashes from answers a careful crawler must not believe exist nowhere else in it.
+  truth; hashes from answers a careful crawler must not believe exist nowhere else in it,
+  and the nodes in answers it must drop are at addresses nothing else names.
 * **Emission proofs:** every simulated run records each byte Sift emits; a checker parses it and fails on
   anything not in 6.2: a query type outside the three, a missing `ro=1`, a `v` key, any response, any
   extended-handshake key but `m`, any peer message but the two handshakes and `ut_metadata` requests. A

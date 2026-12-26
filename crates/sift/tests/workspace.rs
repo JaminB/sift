@@ -253,10 +253,11 @@ fn pure_crates_touch_nothing_outside() {
 
 /// The crates that run inside the crawler, whose standard output is the pipe to the keeper. What a stranger sent must not
 /// be printed anywhere, and a file must not be written by them (SPEC 3, 4.1).
-const IN_THE_CRAWLER: [&str; 5] = [
+const IN_THE_CRAWLER: [&str; 6] = [
     "sift-wire",
     "sift-core",
     "sift-filter",
+    "sift-store",
     "sift-net",
     "sift-crawler",
 ];

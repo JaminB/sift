@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod pipe;
+pub mod retry;
 
 use pipe::{Outbox, Stopping};
 use sift_core::pipe::Start;

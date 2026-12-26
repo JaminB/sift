@@ -79,9 +79,12 @@ impl Outbox {
         self.put(frame?).await
     }
 
-    /// One it did not. The mark is all that is left of it.
-    pub async fn refused(&self, mark: Mark) -> Result<(), NotSent> {
-        self.send(ToKeeper::Refused(mark)).await
+    /// One it did not, or that is over a cap, `TooLong` above included. [`Mark::both`] is all that is left of it.
+    pub async fn refused(&self, marks: [Mark; 2]) -> Result<(), NotSent> {
+        for mark in marks {
+            self.send(ToKeeper::Refused(mark)).await?;
+        }
+        Ok(())
     }
 
     /// Add up first and call this now and then: it waits as the others do, and the stages that send packets must not.

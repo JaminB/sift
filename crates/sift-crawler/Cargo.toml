@@ -14,6 +14,7 @@ sift-wire = { path = "../sift-wire" }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+sift-core = { path = "../sift-core", features = ["testkit"] }
 sift-net = { path = "../sift-net", features = ["sim"] }
 
 [lints]

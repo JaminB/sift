@@ -1,58 +1,515 @@
-//! An accepted torrent as it goes into the store.
+//! What Sift keeps of a torrent (SPEC 7). Plain owned data: nothing in it borrows from the info dict.
 //!
-//! Only what the pipe needs to be built and tested: the fields of SPEC 7 come with issue #27. They go in here, with
-//! `write` and `read` beside them; the framing does not know what a record holds.
+//! No `Debug` here shows a name, a path or a hash: a record passed the filter, but a log is still no place for it.
 
-use crate::pipe::frame::{Reader, TooLong, Writer};
+use crate::{
+    guess::{self, Content, Guesses},
+    info::{
+        MAX_COMPONENT, MAX_DEPTH, MAX_DICT, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
+        v2_piece_length,
+    },
+    pipe::frame::{Reader, TooLong, Writer},
+    text::{GROWTH, Oddities, is_clean},
+};
 use sift_wire::{id::InfoHash, wiped::Wiped};
-use std::fmt;
+use std::{cmp::Reverse, collections::HashMap, fmt};
 
-/// The longest name (SPEC 13). One over it is refused before there is a record.
-pub const MAX_NAME: usize = 1024;
+/// Kinds of file kept in [`Derived::extensions`], the most frequent first.
+pub const MAX_EXTENSIONS: usize = 32;
+/// A longer ending is no kind of file but part of a name.
+const LONGEST_EXTENSION: usize = 8;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Record {
-    pub hash: InfoHash,
-    /// Cleaned, and still a stranger's words.
+    pub hashes: Hashes,
+    /// `name.utf-8` if there is one, else `name`.
     pub name: String,
-    pub size: u64,
+    /// One file that is the torrent, not a directory with one file in it.
+    pub single: bool,
+    pub files: Vec<File>,
+    /// How many padding files were left out of `files` and of every count.
+    pub padding: u32,
+    pub piece_length: u64,
+    pub piece_count: u64,
+    pub private: bool,
+    pub source: Option<String>,
+    pub publisher: Option<String>,
+    pub publisher_url: Option<String>,
+    /// The names of keys Sift does not know. Never their values.
+    pub other_keys: Vec<String>,
+    /// How many torrents and collections it names as related (BEP 38).
+    pub similar: u32,
+    pub collections: u32,
+    pub dict_size: u32,
+    pub oddities: Oddities,
+    pub derived: Derived,
+}
+
+/// A length, attributes and the length of a path.
+const FILE_BYTES: usize = 8 + 1 + 4;
+/// Everything of a record that is not in its files, at most, and more than that.
+const HEAD_BYTES: usize =
+    256 + GROWTH * (MAX_NAME + 3 * MAX_EXTRA) + MAX_OTHER_KEYS * (4 + GROWTH * MAX_EXTRA);
+/// The longest path written out.
+const MAX_PATH: usize = MAX_DEPTH * (GROWTH * MAX_COMPONENT + 1);
+
+/// The longest a record can be on the pipe that comes from an info dict of `max` bytes: as much text in paths as the dict
+/// may have bytes, all of it grown.
+pub(crate) const fn longest(max: usize) -> usize {
+    HEAD_BYTES + MAX_FILES * FILE_BYTES + GROWTH * max
 }
 
 impl Record {
-    pub(crate) fn write(&self, w: &mut Writer) -> Result<(), TooLong> {
-        w.raw(&self.hash.0);
-        w.bytes(self.name.as_bytes(), MAX_NAME)?;
-        w.u64(self.size);
+    /// For the pipe. What is derived is not written: the keeper works it out itself.
+    ///
+    /// One that does not fit is refused before any of it is written.
+    pub(crate) fn write(&self, w: &mut Writer, max: usize) -> Result<(), TooLong> {
+        // Taken apart, so that a new field has to be thought of here, and in `read` and `wipe`. If it can hold anything
+        // from the network, the filter reads it first (SPEC 4.1)
+        let Self {
+            hashes,
+            name,
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities: Oddities { direction, control },
+            derived: _,
+        } = self;
+        let paths: usize = files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
+        if paths > max || files.len() > MAX_FILES || other_keys.len() > MAX_OTHER_KEYS {
+            return Err(TooLong);
+        }
+        w.reserve(HEAD_BYTES + paths);
+        match hashes {
+            Hashes::V1(v1) => {
+                w.u8(1);
+                w.raw(&v1.0);
+            }
+            Hashes::V2(v2) => {
+                w.u8(2);
+                w.raw(&v2.0);
+            }
+            Hashes::Hybrid(v1, v2) => {
+                w.u8(3);
+                w.raw(&v1.0);
+                w.raw(&v2.0);
+            }
+        }
+        let others = [source, publisher, publisher_url];
+        let [a, b, c] = others.map(Option::is_some);
+        w.u8(bits([*single, *private, *direction, *control, a, b, c]));
+        w.u32(*padding);
+        w.u64(*piece_length);
+        w.u64(*piece_count);
+        w.u32(*similar);
+        w.u32(*collections);
+        w.u32(*dict_size);
+        w.bytes(name.as_bytes(), GROWTH * MAX_NAME)?;
+        for text in others.into_iter().flatten() {
+            w.bytes(text.as_bytes(), GROWTH * MAX_EXTRA)?;
+        }
+        w.u8(other_keys.len() as u8);
+        for key in other_keys {
+            w.bytes(key.as_bytes(), GROWTH * MAX_EXTRA)?;
+        }
+        w.u32(files.len() as u32);
+        for File {
+            path,
+            length,
+            attributes,
+        } in files
+        {
+            let Attributes {
+                executable,
+                hidden,
+                symlink,
+                padding,
+            } = *attributes;
+            w.u64(*length);
+            w.u8(bits([executable, hidden, symlink, padding]));
+            w.bytes(path.as_bytes(), MAX_PATH)?;
+        }
         Ok(())
     }
 
-    /// For one that is refused after all: its words must not linger (SPEC 4.1). The hash is a value that is copied
-    /// about, out of reach.
-    pub fn wipe(self) {
-        // Taken apart, so that a new field has to be thought of here
-        let Self {
-            hash: _,
+    /// What the other process wrote, which may have been taken over: `None` for whatever [`crate::info`] could not have
+    /// made, as far as the record itself tells. What it cannot tell is whether the filter has read it, and whether the
+    /// numbers and marks are those of that torrent.
+    pub(crate) fn read(r: &mut Reader) -> Option<Self> {
+        let hashes = match r.u8()? {
+            1 => Hashes::V1(InfoHash(r.array()?)),
+            2 => Hashes::V2(V2Hash(r.array()?)),
+            3 => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
+            _ => return None,
+        };
+        let [single, private, direction, control, a, b, c] = flags(r.u8()?)?;
+        let padding = r.u32()?;
+        let piece_length = r.u64()?;
+        let piece_count = r.u64()?;
+        let (similar, collections, dict_size) = (r.u32()?, r.u32()?, r.u32()?);
+        let name = cleaned(r, MAX_NAME)?;
+        let mut other = |there| match there {
+            true => cleaned(r, MAX_EXTRA).map(Some),
+            false => Some(None),
+        };
+        let (source, publisher, publisher_url) = (other(a)?, other(b)?, other(c)?);
+        let count = usize::from(r.u8()?);
+        if count > MAX_OTHER_KEYS {
+            return None;
+        }
+        let other_keys = (0..count)
+            .map(|_| cleaned(r, MAX_EXTRA))
+            .collect::<Option<_>>()?;
+        let count = how_many_files(r)?;
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            files.push(File::read(r)?);
+        }
+        let numbers = Numbers {
+            hashes,
+            padding,
+            piece_length,
+            piece_count,
+            dict_size,
+        };
+        let related = similar.max(collections) <= dict_size;
+        // The one file of such a torrent has its name
+        let alone = files.len() == 1 && files[0].path == name;
+        if !numbers.fit(&files) || !related || single && !alone {
+            return None;
+        }
+        let derived = describe(&name, &files);
+        Some(Record {
+            hashes,
             name,
-            size: _,
-        } = self;
-        drop(Wiped::from(name.into_bytes()));
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities: Oddities { direction, control },
+            derived,
+        })
     }
 
-    pub(crate) fn read(r: &mut Reader) -> Option<Self> {
-        Some(Self {
-            hash: InfoHash(r.array()?),
-            name: r.text(MAX_NAME)?,
-            size: r.u64()?,
+    /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
+    /// about, out of reach.
+    pub fn wipe(self) {
+        for text in self.texts() {
+            drop(Wiped::from(text.into_bytes()));
+        }
+    }
+
+    fn texts(self) -> impl Iterator<Item = String> {
+        let Self {
+            hashes: _,
+            name,
+            single: _,
+            files,
+            padding: _,
+            piece_length: _,
+            piece_count: _,
+            private: _,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar: _,
+            collections: _,
+            dict_size: _,
+            oddities: _,
+            derived:
+                Derived {
+                    total: _,
+                    largest: _,
+                    depth: _,
+                    extensions,
+                    guesses:
+                        Guesses {
+                            kind: _,
+                            title,
+                            year: _,
+                            season: _,
+                            episode: _,
+                            last_episode: _,
+                            resolution: _,
+                            codec: _,
+                            group,
+                            languages: _,
+                        },
+                },
+        } = self;
+        let single = [source, publisher, publisher_url, title, group];
+        std::iter::once(name)
+            .chain(single.into_iter().flatten())
+            .chain(other_keys)
+            .chain(files.into_iter().map(|f| f.path))
+            .chain(extensions.into_iter().map(|e| e.name))
+    }
+}
+
+impl File {
+    fn read(r: &mut Reader) -> Option<Self> {
+        let length = r.u64()?;
+        let [executable, hidden, symlink, padding] = flags(r.u8()?)?;
+        let path = r.text(MAX_PATH)?;
+        let good = path.split('/').count() <= MAX_DEPTH
+            && path.split('/').all(|part| is_clean(part, MAX_COMPONENT));
+        good.then(|| Self {
+            path: path.to_owned(),
+            length,
+            attributes: Attributes {
+                executable,
+                hidden,
+                symlink,
+                padding,
+            },
         })
     }
 }
 
-impl fmt::Debug for Record {
-    /// Without what it holds: neither names nor hashes belong in a log (SPEC 11).
+/// The numbers of a record that hold each other in place.
+struct Numbers {
+    hashes: Hashes,
+    padding: u32,
+    piece_length: u64,
+    piece_count: u64,
+    dict_size: u32,
+}
+
+impl Numbers {
+    /// Whether a torrent of these files can have them. After this the sum of all lengths is one that an `i64` holds.
+    fn fit(&self, files: &[File]) -> bool {
+        let total = files.iter().try_fold(0_i64, |sum, f| {
+            sum.checked_add(i64::try_from(f.length).ok()?)
+        });
+        let (Some(total), Ok(1..)) = (total, i64::try_from(self.piece_length)) else {
+            return false;
+        };
+        if self.dict_size as usize > MAX_DICT {
+            return false;
+        }
+        let v2 = !matches!(self.hashes, Hashes::V1(_));
+        if v2 && !v2_piece_length(self.piece_length) {
+            return false;
+        }
+        if let Hashes::V2(_) = self.hashes {
+            // Each file starts a piece of its own
+            let count: u64 = files
+                .iter()
+                .map(|f| f.length.div_ceil(self.piece_length))
+                .sum();
+            return self.padding == 0 && self.piece_count == count;
+        }
+        // Each file may have padding behind it, of one byte to one less than a piece
+        let (total, padding) = (total as u128, u128::from(self.padding));
+        let piece = u128::from(self.piece_length);
+        let least = (total + padding).div_ceil(piece);
+        let most = (total + padding * (piece - 1)).div_ceil(piece);
+        padding <= files.len() as u128
+            && (least..=most).contains(&self.piece_count.into())
+            // 20 bytes each in the dict
+            && self.piece_count <= u64::from(self.dict_size) / 20
+    }
+}
+
+/// Never more than there is room for in what is left, so that no memory is taken for files that are not there.
+fn how_many_files(r: &mut Reader) -> Option<usize> {
+    let count = r.u32()? as usize;
+    ((1..=MAX_FILES).contains(&count) && count <= r.left() / FILE_BYTES).then_some(count)
+}
+
+/// The text of a record: clean as [`crate::text`] leaves it, and made of at most `max` bytes.
+fn cleaned(r: &mut Reader, max: usize) -> Option<String> {
+    let text = r.text(GROWTH * max)?;
+    is_clean(text, max).then(|| text.to_owned())
+}
+
+/// The first is the lowest bit.
+fn bits<const N: usize>(of: [bool; N]) -> u8 {
+    const { assert!(N <= 8) };
+    of.iter()
+        .rev()
+        .fold(0, |all, bit| all << 1 | u8::from(*bit))
+}
+
+fn flags<const N: usize>(byte: u8) -> Option<[bool; N]> {
+    let of = std::array::from_fn(|n| byte >> n & 1 == 1);
+    (bits(of) == byte).then_some(of)
+}
+
+/// The SHA-256 of an info dict (BEP 52).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct V2Hash(pub [u8; 32]);
+
+impl V2Hash {
+    /// As the DHT has it: the first 20 bytes.
+    pub fn short(&self) -> InfoHash {
+        let (short, _) = self.0.split_first_chunk().expect("20 of 32 bytes");
+        InfoHash(*short)
+    }
+}
+
+/// The hashes a torrent has, which also say what kind it is. The same whichever of them it was found under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hashes {
+    V1(InfoHash),
+    V2(V2Hash),
+    Hybrid(InfoHash, V2Hash),
+}
+
+impl Hashes {
+    /// The hash a record is stored under: SHA-1 where there is one.
+    pub fn key(&self) -> InfoHash {
+        match self {
+            Hashes::V1(h) | Hashes::Hybrid(h, _) => *h,
+            Hashes::V2(h) => h.short(),
+        }
+    }
+
+    /// The other hash a hybrid is found under. Whoever remembers what is stored must remember both.
+    pub fn other(&self) -> Option<InfoHash> {
+        match self {
+            Hashes::Hybrid(_, h) => Some(h.short()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct File {
+    /// Its parts with `/` between them, without the torrent's name in front. A name, never a place on this machine:
+    /// `..` and the like stand in it as the stranger wrote them.
+    pub path: String,
+    pub length: u64,
+    pub attributes: Attributes,
+}
+
+/// What BEP 47 lets a torrent say about a file. A claim.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Attributes {
+    pub executable: bool,
+    pub hidden: bool,
+    pub symlink: bool,
+    /// Said to be padding, by its mark or its name, and kept all the same because it may be something else. Programs
+    /// that do not know the mark download it like any file.
+    pub padding: bool,
+}
+
+/// What follows from the names and lengths.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Derived {
+    pub total: u64,
+    /// The place of the largest file in [`Record::files`], the first of them if there are several.
+    pub largest: u32,
+    /// Parts of the longest path.
+    pub depth: u32,
+    pub extensions: Vec<Extension>,
+    pub guesses: Guesses,
+}
+
+/// How much of the torrent ends in this. Files without an ending are not listed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Extension {
+    /// Small letters and digits, without the dot.
+    pub name: String,
+    pub files: u32,
+    pub bytes: u64,
+}
+
+impl fmt::Debug for V2Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Record")
+        f.write_str("V2Hash")
+    }
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a record of {} files", self.files.len())
+    }
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a file of {} bytes", self.length)
+    }
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "derived from {} bytes", self.total)
+    }
+}
+
+impl fmt::Debug for Extension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an extension of {} files", self.files)
+    }
+}
+
+/// The ending of a file's name in small letters, if it looks like one.
+pub fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    let (stem, end) = name.rsplit_once('.')?;
+    let plain = (1..=LONGEST_EXTENSION).contains(&end.len())
+        && end.bytes().all(|b| b.is_ascii_alphanumeric());
+    (plain && !stem.is_empty()).then(|| end.to_ascii_lowercase())
+}
+
+/// Takes only text the filter has read: the finished name and paths of a record.
+pub(crate) fn describe(name: &str, files: &[File]) -> Derived {
+    let mut endings: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut content = Content::default();
+    let (mut total, mut largest, mut depth) = (0, 0, 0);
+    for (n, f) in files.iter().enumerate() {
+        total += f.length;
+        if f.length > files[largest].length {
+            largest = n;
+        }
+        depth = depth.max(1 + f.path.matches('/').count());
+        let ending = extension(&f.path);
+        content.add(ending.as_deref(), f.length);
+        if let Some(ending) = ending {
+            let e = endings.entry(ending).or_default();
+            e.0 += 1;
+            e.1 += f.length;
+        }
+    }
+    let mut extensions: Vec<_> = endings
+        .into_iter()
+        .map(|(name, (files, bytes))| Extension { name, files, bytes })
+        .collect();
+    extensions.sort_unstable_by(|a, b| {
+        (Reverse((a.files, a.bytes)), &a.name).cmp(&(Reverse((b.files, b.bytes)), &b.name))
+    });
+    extensions.truncate(MAX_EXTENSIONS);
+    let main = files.get(largest).map_or("", |f| &f.path);
+    Derived {
+        total,
+        largest: largest as u32,
+        depth: depth as u32,
+        extensions,
+        guesses: guess::guess(name, main, &content),
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -57,8 +57,8 @@ use windows_sys::Win32::{
 
 /// Everything else was done by [`start`].
 ///
-/// A crash is over at once: the system neither looks for a way to report it nor keeps the memory. From within this sandbox
-/// that takes it a minute, in which the sockets stay open.
+/// Asks the system not to report a crash, since a report can hold the memory. No test shows a difference: a token that is
+/// held this tightly does not reach the service that reports.
 pub fn enter() -> io::Result<Held> {
     // SAFETY: only numbers. It gives the mode there was.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };

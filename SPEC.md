@@ -168,7 +168,7 @@ the network. None of it needs administrator rights, and none of it changes anyth
 | The keeper: its memory, handles, a signal | refused | refused | not enforced |
 | Outlive the keeper | killed with it, as is one that is halted | the job ends with its last handle, which only the keeper has | not enforced; one that behaves ends after 5 s |
 | Files the keeper was started with | closed | not handed on | not closed |
-| Memory dump of a crash | none | none, if it has not asked for one | none |
+| Memory dump of a crash | none | asked not to report it; a machine set up to keep dumps was not tried | none |
 | Sockets | IPv4, UDP and TCP; no listening, broadcast, multicast or sockets to programs here | not limited | not limited |
 | Memory that runs as code | refused | refused | not enforced |
 | Windows, clipboard, input | none | refused in the kernel | not enforced |

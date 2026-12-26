@@ -613,7 +613,7 @@ fn slow_keeper() {
 fn crash() {
     let begun = Instant::now();
     let (result, seen) = keep("crash", Start::default(), limits(), |_, _| {});
-    // Windows would look for a way to report it for a minute
+    // With a token that could reach the service for crash reports, Windows held on to it for a minute
     assert!(begun.elapsed() < Duration::from_secs(40));
     assert_eq!(result, Err(Fault::Died));
     assert_eq!(seen.sizes, [1]);

@@ -1,7 +1,8 @@
 //! The compiled rule set (SPEC 4.3): one file, read whole and checked whole before any of it is used.
 //!
-//! **What is in it.** A rule names texts, and each distinct text is there as a keyed BLAKE3 hash cut to 64 bits. Beside
-//! them are only facts about the set as a whole: how long the longest text is, which lengths windows have, and one
+//! **What is in it.** A rule names texts, and each distinct text is there as a SHA-256 hash cut to 64 bits, of a block
+//! that holds the set's key and then the text. The key is in the file, so it is a salt and no secret: tables made for
+//! one set are of no use for the next. Beside the hashes are only facts about the set as a whole: how long the longest text is, which lengths windows have, and one
 //! [`Bitmap`] for all texts together. Never anything about a single text: its length alone would make it much quicker
 //! to guess.
 //!
@@ -29,7 +30,7 @@
 //! | 8 each | hashes of the windows, ascending |
 //! | 18 each | chains, ascending: four windows by number or `ffffffff`, where they must lie, what follows |
 //! | 2 each | pairs of classes, ascending, the smaller first |
-//! | 32 | BLAKE3 of everything before |
+//! | 32 | SHA-256 of everything before |
 //!
 //! The last line finds damage and nothing else: whoever changes a file can make it anew. Who made a file is for the
 //! signature to say, which is checked before anything gets here.
@@ -37,6 +38,7 @@
 //! [`Draft`] writes such a file. The rule compiler builds on it, and so do the tests.
 
 use crate::normalise::{self, Normaliser};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -234,21 +236,26 @@ impl Bitmap {
 }
 
 /// The three keys that come from the one in the file.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 struct Keys {
     /// Apart, so that the file does not show when a token of one rule is a window of another.
-    whole: [u8; 32],
-    window: [u8; 32],
+    whole: Sha256,
+    window: Sha256,
     mark: [u64; 2],
 }
 
 impl Keys {
     fn new(key: &[u8; 32]) -> Keys {
-        let derive = |what: &[u8]| *blake3::keyed_hash(key, what).as_bytes();
-        let marks = derive(b"mark");
+        // A whole block, so that all of this is done once and a text of up to 55 bytes takes one block more
+        let begin = |what: u8| {
+            let mut block = [what; 64];
+            block[..32].copy_from_slice(key);
+            Sha256::new().chain_update(block)
+        };
+        let marks = begin(3).finalize();
         Keys {
-            whole: derive(b"whole"),
-            window: derive(b"window"),
+            whole: begin(1),
+            window: begin(2),
             mark: [word(&marks[..8]), word(&marks[8..16])],
         }
     }
@@ -264,10 +271,16 @@ impl Keys {
     fn mark(&self, text: &[u8]) -> u64 {
         mark(self.mark, text)
     }
+
+    fn window_mark(&self, text: &[u8]) -> u64 {
+        window_marks(self.mark, text, text.len())
+            .next()
+            .unwrap_or(0)
+    }
 }
 
-fn cut(key: &[u8; 32], text: &[u8]) -> u64 {
-    word(&blake3::keyed_hash(key, text).as_bytes()[..8])
+fn cut(key: &Sha256, text: &[u8]) -> u64 {
+    word(&key.clone().chain_update(text).finalize()[..8])
 }
 
 /// Up to eight bytes as a number.
@@ -304,6 +317,26 @@ fn mark(key: [u64; 2], text: &[u8]) -> u64 {
     mix(mix(state ^ last, odd) ^ key[0], odd.rotate_left(32) | 1)
 }
 
+/// The same for windows, all those of one length in a text. Each is made out of the one before, since there are many: a
+/// long one costs no more than a short one. None if `length` is 0 or the text is shorter.
+fn window_marks(key: [u64; 2], text: &[u8], length: usize) -> impl Iterator<Item = u64> {
+    let base = key[0] & !7 | 5;
+    let first = u32::try_from(length).map_or(0, |n| base.wrapping_pow(n.saturating_sub(1)));
+    let head = text.get(..length.saturating_sub(1)).unwrap_or(&[]);
+    let add = move |sum: u64, byte: u8| sum.wrapping_mul(base).wrapping_add(byte.into());
+    let mut sum = head.iter().fold(0, |sum, byte| add(sum, *byte));
+    let ends = (length > 0).then(|| text.get(length - 1..)).flatten();
+    ends.unwrap_or(&[])
+        .iter()
+        .zip(text)
+        .map(move |(end, begin)| {
+            let whole = add(sum, *end);
+            sum = whole.wrapping_sub(first.wrapping_mul(u64::from(*begin)));
+            let wide = u128::from(whole ^ key[0]) * u128::from(key[1] | 1);
+            wide as u64 ^ (wide >> 64) as u64
+        })
+}
+
 /// A rule set that was checked whole. It never changes, so any number of threads can share one.
 pub struct RuleSet {
     version: u64,
@@ -338,7 +371,7 @@ impl RuleSet {
         let (body, digest) = (file.len().checked_sub(DIGEST))
             .and_then(|at| file.split_at_checked(at))
             .ok_or(Unusable::Damaged)?;
-        if blake3::hash(body).as_bytes() != digest {
+        if Sha256::digest(body)[..] != *digest {
             return Err(Unusable::Damaged);
         }
         let mut rest = Bytes(&body[10..]);
@@ -496,6 +529,15 @@ impl RuleSet {
     /// Whether it is worth a real hash.
     pub(crate) fn may_hold(&self, text: &[u8]) -> bool {
         self.bitmap.has(self.keys.mark(text))
+    }
+
+    /// The same for each window of so many bytes.
+    pub(crate) fn may_hold_windows(
+        &self,
+        text: &[u8],
+        length: usize,
+    ) -> impl Iterator<Item = bool> {
+        window_marks(self.keys.mark, text, length).map(|mark| self.bitmap.has(mark))
     }
 
     pub(crate) fn whole(&self, text: &[u8]) -> Option<Whole> {
@@ -737,10 +779,12 @@ impl Draft {
             return Err(BadRule::TooMany);
         }
         let mut bitmap = Bitmap(vec![0; Bitmap::words(wholes.len() + windows.len())]);
-        let texts = wholes.values().map(|(text, _)| *text);
-        texts
-            .chain(windows.values().copied())
-            .for_each(|text| bitmap.set(keys.mark(text.as_bytes())));
+        for (text, _) in wholes.values() {
+            bitmap.set(keys.mark(text.as_bytes()));
+        }
+        for text in windows.values() {
+            bitmap.set(keys.window_mark(text.as_bytes()));
+        }
 
         let mut out = Vec::with_capacity(HEAD);
         out.extend_from_slice(MAGIC);
@@ -775,8 +819,8 @@ impl Draft {
             out.extend_from_slice(&[chain.place, chain.then]);
         }
         out.extend(self.pairs.iter().flatten());
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
+        let digest = Sha256::digest(&out);
+        out.extend_from_slice(&digest);
         Ok(out)
     }
 }

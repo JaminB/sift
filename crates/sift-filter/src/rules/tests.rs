@@ -32,8 +32,8 @@ fn with(file: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
 }
 
 fn sealed(mut body: Vec<u8>) -> Vec<u8> {
-    let digest = blake3::hash(&body);
-    body.extend_from_slice(digest.as_bytes());
+    let digest = Sha256::digest(&body);
+    body.extend_from_slice(&digest);
     body
 }
 
@@ -100,8 +100,8 @@ fn a_set_is_read_as_it_was_written() {
 fn the_format_stays_what_it_is() {
     let file = draft().finish().unwrap();
     assert_eq!(&file[..10], b"SIFTRULE\x01\x00");
-    let digest = blake3::hash(&file).to_hex();
-    assert_eq!(&digest[..16], "33ee240bfdfa19f7", "{} bytes", file.len());
+    let digest = word(&Sha256::digest(&file)[..8]);
+    assert_eq!(digest, 0x8495_8cba_2810_6897, "{} bytes", file.len());
 }
 
 #[test]
@@ -121,6 +121,31 @@ fn a_mark_differs_with_the_key_and_with_every_byte() {
     assert_ne!(mark(key, b"a"), mark(key, b"a\0"));
 }
 
+#[test]
+fn the_marks_of_windows_are_those_each_has_alone() {
+    let key = [3, 4];
+    let text: Vec<u8> = (0..90).map(|n: u8| n.wrapping_mul(n) | 1).collect();
+    for length in 1..=text.len() {
+        let all: Vec<u64> = window_marks(key, &text, length).collect();
+        assert_eq!(all.len(), text.len() + 1 - length);
+        for (at, mark) in all.iter().enumerate() {
+            let window = &text[at..at + length];
+            assert!(
+                window_marks(key, window, length).eq([*mark]),
+                "{at} {length}"
+            );
+            assert!(!window_marks([12, 4], window, length).eq([*mark]));
+            assert!(!window_marks([3, 6], window, length).eq([*mark]));
+            let mut other = window.to_vec();
+            other[at % length] ^= 0x10;
+            assert!(!window_marks(key, &other, length).eq([*mark]));
+        }
+    }
+    assert_eq!(window_marks(key, &text, 0).count(), 0);
+    assert_eq!(window_marks(key, &text, 91).count(), 0);
+    assert_eq!(window_marks(key, &[], 1).count(), 0);
+}
+
 /// At most one in 64 texts that no rule names gets as far as a real hash.
 #[test]
 fn the_bitmap_lets_few_through() {
@@ -133,6 +158,20 @@ fn the_bitmap_lets_few_through() {
         let through = (0..100_000).filter(|n| r.may_hold(format!("{n}quok").as_bytes()));
         let through = through.count();
         assert!(through < 100_000 / 64 * 5 / 4, "{rules}: {through}");
+        // Windows as well
+        let name: String = (0..20_000).map(|n| format!("{n}quok")).collect();
+        for length in [3, 9, 40] {
+            let all = r.may_hold_windows(name.as_bytes(), length);
+            let (mut through, mut of) = (0, 0);
+            all.for_each(|may| {
+                through += usize::from(may);
+                of += 1;
+            });
+            assert!(
+                through < of / 64 * 3 / 2,
+                "{rules} {length}: {through} of {of}"
+            );
+        }
     }
 }
 

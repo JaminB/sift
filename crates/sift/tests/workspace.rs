@@ -403,6 +403,39 @@ fn testkit_in_the_program(manifest: &str) -> bool {
         })
 }
 
+/// The tunnel config holds private keys, and a copy of a line in ordinary memory is not wiped.
+#[test]
+fn the_tunnel_config_is_read_without_copies() {
+    let source = read(&crates()["sift-wire"].join("src/tunnel.rs"));
+    assert_eq!(copies(&source), None);
+    for bad in [
+        "let k = key.to_ascii_lowercase();",
+        "String::from(line)",
+        "a.to_vec()",
+    ] {
+        assert!(copies(bad).is_some(), "{bad}");
+    }
+    assert_eq!(copies("/// A String."), None);
+}
+
+fn copies(source: &str) -> Option<&str> {
+    const MAKERS: [&str; 9] = [
+        "String",
+        "format!",
+        "to_string",
+        "to_owned",
+        "to_vec",
+        "to_ascii_",
+        "to_lowercase",
+        "clone()",
+        ".collect",
+    ];
+    source
+        .lines()
+        .filter(|l| !l.trim().starts_with("//"))
+        .find(|l| MAKERS.iter().any(|m| l.contains(m)))
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]

@@ -2,6 +2,7 @@
 //! read.
 
 use sift_sys::owner_only;
+use sift_wire::wiped::Wiped;
 use std::{
     fmt, fs,
     fs::{File, OpenOptions, TryLockError},
@@ -248,11 +249,13 @@ impl Data {
     }
 }
 
+/// The imported tunnel config in the data directory.
+pub const TUNNEL_NAME: &str = "tunnel.conf";
 const TUNNEL: &str = "the tunnel config";
 const TUNNEL_MAX: u64 = 64 << 10;
 
 /// Reads the imported tunnel config, which holds a private key, wherever `egress.wireguard` says it is.
-pub fn load_tunnel(path: &Path) -> Result<Vec<u8>, Error> {
+pub fn load_tunnel(path: &Path) -> Result<Wiped, Error> {
     match read(path, TUNNEL, TUNNEL_MAX, true)? {
         Found::Bytes(bytes) => Ok(bytes),
         Found::Missing => Err(Error::Io(TUNNEL, io::ErrorKind::NotFound)),
@@ -260,9 +263,25 @@ pub fn load_tunnel(path: &Path) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Reads the file the owner wants to import, wherever it is and whoever else can open it. `None` when it is no file or
+/// over 64 KiB.
+pub(crate) fn load_import(path: &Path) -> Result<Option<Wiped>, Error> {
+    const NAME: &str = "the file";
+    match read(path, NAME, TUNNEL_MAX, false)? {
+        Found::Bytes(bytes) => Ok(Some(bytes)),
+        Found::Missing => Err(Error::Io(NAME, io::ErrorKind::NotFound)),
+        Found::Damaged => Ok(None),
+    }
+}
+
 /// Writes the copy that `sift setup` imports.
 pub fn save_tunnel(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     replace(path, TUNNEL, true, |f| f.write_all(bytes))
+}
+
+/// Removes what a write of the copy that was cut off left behind, key and all.
+pub(crate) fn drop_tunnel_left(path: &Path) -> Result<(), Error> {
+    remove(&temporary(path)).map_err(io(TUNNEL))
 }
 
 /// Tries again for a third of a second: a virus scanner or a backup holds a file for a moment, which on Windows stops
@@ -293,13 +312,14 @@ pub(crate) fn owners_alone(answer: io::Result<bool>, name: &'static str) -> Resu
 }
 
 /// Whether the name is taken, by a link to nothing too. When that cannot be told, it is.
-fn there(path: &Path) -> bool {
+pub(crate) fn there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 #[derive(Debug)]
 enum Found {
-    Bytes(Vec<u8>),
+    /// Some hold keys, so all are wiped after use.
+    Bytes(Wiped),
     Missing,
     /// Too large, or no file.
     Damaged,
@@ -324,16 +344,24 @@ fn read(path: &Path, name: &'static str, max: u64, owner_only: bool) -> Result<F
         if owner_only {
             owners_alone(owner_only::is(&file), name)?;
         }
-        let mut bytes = Vec::new();
-        file.take(max + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io(name))?;
+        // A small file gets all its room at once: growing would leave pieces of a key behind. The few bytes over keep
+        // std from reading the end into memory of its own.
+        let mut bytes = Vec::with_capacity((max as usize).min(TUNNEL_MAX as usize) + 64);
+        let read = file.take(max + 1).read_to_end(&mut bytes);
+        let bytes = Wiped::from(bytes);
+        read.map_err(io(name))?;
         Ok(if bytes.len() as u64 > max {
             Found::Damaged
         } else {
             Found::Bytes(bytes)
         })
     })
+}
+
+pub(crate) fn temporary(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".tmp");
+    name.into()
 }
 
 /// Writes beside the file, makes that durable, then renames it into place. Cut off at any point, the old file or the new
@@ -344,9 +372,7 @@ fn replace(
     owner_only: bool,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> Result<(), Error> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
+    let temporary = temporary(path);
     remove(&temporary).map_err(io(name))?;
     let written = (|| {
         let mut file = if owner_only {

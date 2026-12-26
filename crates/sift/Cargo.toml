@@ -8,5 +8,8 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+sift-keeper = { path = "../sift-keeper" }
+
 [lints]
 workspace = true

@@ -1,5 +1,6 @@
 //! Memory that is set to zero before it is given back. An info dict may turn out to be one the filter refuses, and then
-//! nothing of it may linger (SPEC 4.1), but nobody knows that while its pieces are still coming in.
+//! nothing of it may linger (SPEC 4.1), but nobody knows that while its pieces are still coming in. Keys, and files that
+//! hold them, use it too.
 
 use std::{fmt, hint::black_box, ops::Deref};
 
@@ -30,6 +31,13 @@ impl Wiped {
     /// The memory in use, filled or not.
     pub fn capacity(&self) -> usize {
         self.0.capacity()
+    }
+}
+
+/// Takes the memory over without a copy.
+impl From<Vec<u8>> for Wiped {
+    fn from(bytes: Vec<u8>) -> Wiped {
+        Wiped(bytes)
     }
 }
 

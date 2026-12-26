@@ -26,6 +26,16 @@ fn old_memory_is_wiped_when_it_moves_and_when_it_goes() {
 }
 
 #[test]
+fn memory_taken_over_is_wiped_too() {
+    let bytes = vec![5; 11];
+    let at = bytes.as_ptr();
+    let w = Wiped::from(bytes);
+    assert_eq!((w.as_ptr(), w.len()), (at, 11));
+    drop(w);
+    assert_eq!(WIPED.take(), [11]);
+}
+
+#[test]
 fn it_moves_seldom() {
     let mut w = Wiped::default();
     let mut rooms = BTreeSet::new();

@@ -1,6 +1,7 @@
 //! The budgets of SPEC 8.4, which are the owner's to lower, and the two of them that are counted here: memory for info
 //! dicts, and the questions of a lookup.
 
+use sift_core::pipe::Budget;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The most each budget may be. The config refuses more, and [`Budgets::new`] does so again: what comes through the pipe
@@ -16,75 +17,51 @@ const LARGE: u64 = 512 << 10;
 
 /// Budgets within their bounds: there is no other way to make one.
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0423
 /// use sift_crawler::budget::Budgets;
-/// let _ = Budgets { queries: 100_000, ..Budgets::default() };
+/// let _ = Budgets(sift_core::pipe::Budget { queries: 100_000, ..Default::default() });
 /// ```
 ///
 /// Nothing in here is a courtesy limit (see [`courtesy`](crate::courtesy)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Budgets {
-    queries: u32,
-    connections: u32,
-    metadata: u64,
-    lookups: u32,
-    info_dict: u64,
-}
+pub struct Budgets(Budget);
 
 impl Budgets {
     /// `None` when one is over its hard maximum, or 0 where nothing would work, or a dict could never fit. Nothing is
     /// rounded into place: a number like that means that something is wrong.
-    pub fn new(
-        queries: u32,
-        connections: u32,
-        metadata_bytes: u64,
-        lookups: u32,
-        info_dict_bytes: u64,
-    ) -> Option<Self> {
-        let ok = (1..=MAX_QUERIES).contains(&queries)
-            && (1..=MAX_CONNECTIONS).contains(&connections)
-            && metadata_bytes <= MAX_METADATA
-            && lookups <= MAX_LOOKUPS
-            && (1..=MAX_INFO_DICT.min(metadata_bytes)).contains(&info_dict_bytes);
-        ok.then_some(Self {
-            queries,
-            connections,
-            metadata: metadata_bytes,
-            lookups,
-            info_dict: info_dict_bytes,
-        })
+    pub fn new(b: &Budget) -> Option<Self> {
+        let ok = (1..=MAX_QUERIES).contains(&b.queries)
+            && (1..=MAX_CONNECTIONS).contains(&b.connections)
+            && b.metadata_bytes <= MAX_METADATA
+            && b.lookups <= MAX_LOOKUPS
+            && (1..=MAX_INFO_DICT.min(b.metadata_bytes)).contains(&b.info_dict_bytes);
+        ok.then_some(Self(*b))
     }
 
     /// Queries a second, once risen.
     pub fn queries(&self) -> u32 {
-        self.queries
+        self.0.queries
     }
 
     /// Connections at once.
     pub fn connections(&self) -> u32 {
-        self.connections
+        self.0.connections
     }
 
     /// The largest info dict that is asked for.
     pub fn info_dict_bytes(&self) -> u64 {
-        self.info_dict
+        self.0.info_dict_bytes
     }
 
     /// For one hash whose sampling node knew no peers.
     pub fn lookup(&self) -> Lookup {
-        Lookup(self.lookups)
+        Lookup(self.0.lookups)
     }
 }
 
 impl Default for Budgets {
     fn default() -> Self {
-        Self {
-            queries: 200,
-            connections: 128,
-            metadata: 64 << 20,
-            lookups: 8,
-            info_dict: 4 << 20,
-        }
+        Self::new(&Budget::default()).expect("the defaults are within bounds")
     }
 }
 
@@ -131,8 +108,8 @@ pub enum NoRoom {
 impl Metadata {
     pub fn new(b: &Budgets) -> Self {
         Self {
-            most: b.metadata,
-            one: b.info_dict,
+            most: b.0.metadata_bytes,
+            one: b.0.info_dict_bytes,
             used: Arc::default(),
         }
     }

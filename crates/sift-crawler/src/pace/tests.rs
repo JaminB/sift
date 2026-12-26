@@ -1,11 +1,16 @@
 use super::*;
+use sift_core::pipe::Budget;
 use sift_net::sim::Rng;
 use std::{collections::VecDeque, fmt::Write};
 
 const SEC: Duration = Duration::from_secs(1);
 
 fn budgets(queries: u32) -> Budgets {
-    Budgets::new(queries, 128, 64 << 20, 8, 4 << 20).unwrap()
+    let b = Budget {
+        queries,
+        ..Budget::default()
+    };
+    Budgets::new(&b).unwrap()
 }
 
 /// What a way out does with a question that is sent through it.

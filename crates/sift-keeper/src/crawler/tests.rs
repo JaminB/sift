@@ -1,0 +1,327 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+
+/// Notes the name of each call.
+#[derive(Clone, Default)]
+struct Calls(Arc<Mutex<Vec<String>>>);
+
+impl Calls {
+    fn note(&self, what: impl Into<String>) {
+        self.0.lock().unwrap().push(what.into());
+    }
+}
+
+impl Sink for Calls {
+    fn record(&mut self, _: Record) {
+        self.note("record");
+    }
+    fn refused(&mut self, _: Mark) {
+        self.note("refused");
+    }
+    fn count(&mut self, _: Counter, more: u32) {
+        assert_ne!(more, 13, "a sink that breaks");
+        self.note("count");
+    }
+    fn event(&mut self, _: Event) {
+        self.note("event");
+    }
+    fn events_lost(&mut self, number: u64) {
+        self.note(format!("lost {number}"));
+    }
+    fn finish(&mut self) {
+        self.note("finish");
+    }
+}
+
+/// What comes of a crawler that sent these and then went away.
+fn heard(messages: &[ToKeeper]) -> (Result<(), Fault>, Vec<String>) {
+    let bytes: Vec<u8> = messages
+        .iter()
+        .flat_map(|m| m.frame().unwrap().bytes().to_vec())
+        .collect();
+    let calls = Calls::default();
+    let (notify, notices) = mpsc::channel();
+    let desk = Desk::new(calls.clone());
+    read(&bytes[..], &desk, Over(notify, Err(Fault::Died)));
+    desk.finish();
+    let over = notices.iter().find_map(|n| match n {
+        Notice::Over(result) => Some(result),
+        _ => None,
+    });
+    let calls = std::mem::take(&mut *calls.0.lock().unwrap());
+    (over.unwrap(), calls)
+}
+
+const EVENT: ToKeeper = ToKeeper::Event(Event::WayOutLost);
+const COUNT: ToKeeper = ToKeeper::Count(Counter::PeersTried, 1);
+const ORDER: Result<(), Fault> = Err(Fault::Message(Bad::Order));
+
+#[test]
+fn messages_have_their_order() {
+    use ToKeeper::{Done, Ready};
+    for (messages, want, calls) in [
+        (&[Ready, COUNT, Done][..], Ok(()), &["count", "finish"][..]),
+        (&[Done], Ok(()), &["finish"]),
+        // What follows the end is not heard
+        (&[Ready, Done, COUNT], Ok(()), &["finish"]),
+        (&[Ready, COUNT], Err(Fault::Died), &["count", "finish"]),
+        (&[], Err(Fault::Died), &["finish"]),
+        (&[COUNT], ORDER, &["finish"]),
+        (&[EVENT], ORDER, &["finish"]),
+        (&[Ready, Ready], ORDER, &["finish"]),
+    ] {
+        let (result, seen) = heard(messages);
+        assert_eq!(result, want, "{messages:?}");
+        assert_eq!(seen, calls, "{messages:?}");
+    }
+}
+
+#[test]
+fn events_beyond_the_limit_are_counted_and_said_once() {
+    let mut messages = vec![EVENT; 11];
+    messages.insert(0, ToKeeper::Ready);
+    let (_, calls) = heard(&messages);
+    assert_eq!(calls.iter().filter(|c| *c == "event").count(), 6);
+    assert_eq!(calls[6..], ["lost 5", "finish"]);
+
+    let mut meter = Meter::default();
+    let at = Duration::from_secs;
+    for _ in 0..Meter::A_MINUTE {
+        assert_eq!(meter.take(at(59)), Some(0));
+    }
+    assert_eq!(meter.take(at(59)), None);
+    assert_eq!(meter.take(at(59)), None);
+    assert_eq!(meter.take(at(60)), Some(2));
+    assert_eq!(meter.take(at(61)), Some(0));
+}
+
+#[test]
+fn a_day_of_events_has_a_limit_too() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut meter = Meter::default();
+    let mut lines = |day: u64| {
+        let taken = (0..DAY).filter_map(|s| meter.take(Duration::from_secs(day * DAY + s)));
+        taken.collect::<Vec<_>>()
+    };
+    assert_eq!(lines(0).len(), Meter::A_DAY as usize);
+    // What was left out is one number in the next line, not a line a minute
+    assert!(lines(1)[0] > 80_000);
+}
+
+/// A debug build unwinds: the keeper must hear of it and not wait for ever.
+#[test]
+fn a_sink_that_panics_still_ends_the_reader() {
+    let (notify, notices) = mpsc::channel();
+    let bytes = [ToKeeper::Ready, ToKeeper::Count(Counter::PeersTried, 13)]
+        .iter()
+        .flat_map(|m| m.frame().unwrap().bytes().to_vec())
+        .collect::<Vec<_>>();
+    let over = Over(notify, Err(Fault::Died));
+    let desk = Desk::new(Calls::default());
+    let at = desk.clone();
+    let reader = thread::spawn(move || read(&bytes[..], &at, over));
+    assert!(reader.join().is_err());
+    desk.finish();
+    assert!(matches!(notices.recv(), Ok(Notice::Ready)));
+    assert!(matches!(notices.recv(), Ok(Notice::Over(Err(Fault::Died)))));
+}
+
+#[test]
+fn every_end_has_words_and_none_quotes_the_crawler() {
+    for fault in [
+        Fault::Left,
+        Fault::Died,
+        Fault::Message(Bad::Kind),
+        Fault::NotStarted,
+        Fault::NotStopped,
+    ] {
+        assert!(fault.to_string().starts_with("the crawler "));
+    }
+    assert!(NotRun::StartTooLong.to_string().contains("too long"));
+}
+
+/// A killed crawler may keep the pipe open for a while. The commit does not wait for that, and nothing comes after it.
+#[test]
+fn a_finished_sink_gets_nothing_more() {
+    let calls = Calls::default();
+    let desk = Desk::new(calls.clone());
+    assert!(desk.take(COUNT, 1, Duration::ZERO));
+    desk.finish();
+    desk.finish();
+    assert!(!desk.take(COUNT, 1, Duration::ZERO));
+    assert_eq!(*calls.0.lock().unwrap(), ["count", "finish"]);
+}
+
+const SHORT: Duration = Duration::from_millis(100);
+/// Never reached, unless a test fails.
+const LONG: Duration = Duration::from_secs(60);
+
+/// What `watch` makes of these notices, the last of which is followed by nothing, and how often it asked for the end.
+fn watched(
+    notices: &[Notice],
+    limits: Limits,
+    slack: &Slack,
+    is_gone: impl FnMut() -> bool,
+) -> (Result<(), Fault>, usize) {
+    let (notify, heard) = mpsc::channel();
+    let (ask, asked) = mpsc::channel();
+    notices.iter().for_each(|n| notify.send(*n).unwrap());
+    // So that a watch without a limit fails its test and does not hold it for ever
+    thread::spawn(move || {
+        thread::sleep(LONG / 2);
+        let _ = notify.send(Notice::Over(Err(Fault::Left)));
+    });
+    let mut watch = Watch {
+        notices: &heard,
+        ask: &ask,
+        slack,
+        limits,
+        now: false,
+    };
+    let result = watch.run(is_gone);
+    (result, asked.try_iter().count())
+}
+
+const ALL_LONG: Limits = Limits {
+    start: LONG,
+    stop: LONG,
+    stop_now: LONG,
+};
+
+#[test]
+fn each_end_is_named_for_what_it_was() {
+    use Notice::{Over, Ready, Stop, StopNow};
+    const DIED: Notice = Over(Err(Fault::Died));
+    const NONSENSE: Notice = Over(Err(Fault::Message(Bad::Kind)));
+    for (notices, want) in [
+        (&[Ready, Stop, Over(Ok(()))][..], Ok(())),
+        (&[Ready, StopNow, Over(Ok(()))], Ok(())),
+        (&[Ready, Over(Ok(()))], Err(Fault::Left)),
+        (&[Ready, DIED], Err(Fault::Died)),
+        (&[Ready, Stop, DIED], Err(Fault::Died)),
+        // Ctrl+C during the start: the crawler dies of it, and which of the two is heard of first is chance
+        (&[Stop, DIED], Ok(())),
+        (&[DIED, Stop], Ok(())),
+        (&[DIED, StopNow], Ok(())),
+        (&[DIED], Err(Fault::Died)),
+        (&[Ready, DIED, Stop], Err(Fault::Died)),
+        (&[Stop, NONSENSE], Err(Fault::Message(Bad::Kind))),
+    ] {
+        let (result, asked) = watched(notices, ALL_LONG, &Slack::default(), || false);
+        assert_eq!(result, want, "{notices:?}");
+        assert!(asked <= 1, "{notices:?}");
+    }
+}
+
+#[test]
+fn a_crawler_that_does_not_end_meets_its_limit() {
+    use Notice::{Ready, Stop, StopNow};
+    let start = Limits {
+        start: SHORT,
+        ..ALL_LONG
+    };
+    let stop = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    let stop_now = Limits {
+        stop_now: SHORT,
+        ..ALL_LONG
+    };
+    for (notices, limits, want) in [
+        (&[][..], start, Fault::NotStarted),
+        (&[Ready, Stop], stop, Fault::NotStopped),
+        // Neither a late "ready" nor asking again gives it more time
+        (&[Stop, Ready], stop, Fault::NotStopped),
+        (&[Stop, Stop, StopNow], stop, Fault::NotStopped),
+        (&[Stop, StopNow, Stop], stop_now, Fault::NotStopped),
+        (&[Ready, StopNow], stop_now, Fault::NotStopped),
+        (&[StopNow, Ready], stop_now, Fault::NotStopped),
+    ] {
+        let begun = Instant::now();
+        let (result, _) = watched(notices, limits, &Slack::default(), || false);
+        assert_eq!(result, Err(want), "{notices:?}");
+        assert!((SHORT..LONG).contains(&begun.elapsed()), "{notices:?}");
+    }
+    // Asked over and over
+    let (notify, heard) = mpsc::channel();
+    let (ask, _asked) = mpsc::channel();
+    thread::spawn(move || while notify.send(Notice::Stop).is_ok() {});
+    let mut watch = Watch {
+        notices: &heard,
+        ask: &ask,
+        slack: &Slack::default(),
+        limits: stop,
+        now: false,
+    };
+    assert_eq!(watch.run(|| false), Err(Fault::NotStopped));
+}
+
+/// A child of its own may hold the pipe open, so the reader hears nothing.
+#[test]
+fn a_crawler_that_is_gone_is_noticed_without_the_pipe() {
+    let slack = Slack::default();
+    let died = Err(Fault::Died);
+    assert_eq!(watched(&[Notice::Ready], ALL_LONG, &slack, || true).0, died);
+    let stopped = [Notice::Ready, Notice::Stop];
+    assert_eq!(watched(&stopped, ALL_LONG, &slack, || true).0, died);
+}
+
+/// SPEC 8.2: what the crawler hands over at the end is not lost because the store is slow.
+#[test]
+fn time_in_the_sink_does_not_count_until_there_was_too_much_of_it() {
+    let limits = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    // Four times as long as the limit, for one message or in ten parts
+    let slowly = |slack: &Slack, bytes: usize, notices: &[Notice]| {
+        let (notify, heard) = mpsc::channel();
+        let (ask, _asked) = mpsc::channel();
+        notices.iter().for_each(|n| notify.send(*n).unwrap());
+        let sink = slack.clone();
+        // Busy before the request comes
+        sink.busy(bytes);
+        let store = thread::spawn(move || {
+            for _ in 0..10 {
+                thread::sleep(SHORT * 4 / 10);
+                sink.idle();
+                sink.busy(bytes);
+            }
+            sink.idle();
+            let _ = notify.send(Notice::Over(Ok(())));
+        });
+        let mut watch = Watch {
+            notices: &heard,
+            ask: &ask,
+            slack,
+            limits,
+            now: false,
+        };
+        let result = watch.run(|| false);
+        store.join().unwrap();
+        result
+    };
+    let stop = [Notice::Ready, Notice::Stop];
+    let late = Err(Fault::NotStopped);
+    assert_eq!(slowly(&Slack::default(), 1, &stop), Ok(()));
+
+    // One that floods has used it up
+    let spent = Slack::default();
+    spent.begin();
+    for _ in 0..Slack::MESSAGES {
+        spent.busy(1);
+        spent.idle();
+    }
+    spent.begin();
+    assert_eq!(slowly(&spent, 1, &stop), late);
+    let spent = Slack::default();
+    spent.begin();
+    spent.busy(Slack::BYTES);
+    spent.idle();
+    assert_eq!(slowly(&spent, 1, &stop), late);
+
+    // Windows does not wait for the store either
+    let now = [Notice::Ready, Notice::Stop, Notice::StopNow];
+    assert_eq!(slowly(&Slack::default(), 1, &now), late);
+}

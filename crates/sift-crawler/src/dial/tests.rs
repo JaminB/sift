@@ -1,4 +1,5 @@
 use super::*;
+use sift_core::pipe::Budget;
 use sift_net::sim::Rng;
 use sift_wire::addr::Filter;
 use std::net::SocketAddrV4;
@@ -14,7 +15,11 @@ fn at(s: &str) -> Contact {
 }
 
 fn dials(connections: u32) -> Dials {
-    Dials::new(&Budgets::new(1, connections, 1, 1, 1).unwrap())
+    let b = Budget {
+        connections,
+        ..Budget::default()
+    };
+    Dials::new(&Budgets::new(&b).unwrap())
 }
 
 fn no(r: Result<Slot, No>) -> No {

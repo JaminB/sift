@@ -4,10 +4,19 @@ use std::panic::catch_unwind;
 
 const MIB: u64 = 1 << 20;
 
+fn budgets(b: [u64; 5]) -> Option<Budgets> {
+    Budgets::new(&Budget {
+        queries: b[0] as u32,
+        connections: b[1] as u32,
+        metadata_bytes: b[2],
+        lookups: b[3] as u32,
+        info_dict_bytes: b[4],
+    })
+}
+
 #[test]
 fn a_budget_over_its_hard_maximum_is_refused() {
-    let new =
-        |b: [u64; 5]| Budgets::new(b[0] as u32, b[1] as u32, b[2], b[3] as u32, b[4]).is_some();
+    let new = |b| budgets(b).is_some();
     let most = [400, 512, 256 * MIB, 16, 16 * MIB];
     let least = [1, 1, 1, 0, 1];
     assert!(new(most));
@@ -26,7 +35,7 @@ fn a_budget_over_its_hard_maximum_is_refused() {
     assert!(new([200, 128, 4 * MIB, 8, 4 * MIB]));
     assert!(!new([200, 128, 4 * MIB - 1, 8, 4 * MIB]));
     let d = Budgets::default();
-    let same = Budgets::new(200, 128, 64 * MIB, 8, 4 * MIB);
+    let same = budgets([200, 128, 64 * MIB, 8, 4 * MIB]);
     assert_eq!(same, Some(d));
     let all = (d.queries(), d.connections(), d.info_dict_bytes());
     assert_eq!(all, (200, 128, 4 * MIB));
@@ -35,7 +44,7 @@ fn a_budget_over_its_hard_maximum_is_refused() {
 #[test]
 fn a_lookup_has_so_many_questions() {
     for most in [0, 1, 8, 16] {
-        let mut lookup = Budgets::new(1, 1, 1, most, 1).unwrap().lookup();
+        let mut lookup = budgets([1, 1, 1, most, 1]).unwrap().lookup();
         for _ in 0..most {
             assert!(lookup.take());
         }
@@ -45,7 +54,7 @@ fn a_lookup_has_so_many_questions() {
 }
 
 fn room(all: u64, one: u64) -> Metadata {
-    Metadata::new(&Budgets::new(1, 1, all, 1, one).unwrap())
+    Metadata::new(&budgets([1, 1, all, 1, one]).unwrap())
 }
 
 #[test]

@@ -65,7 +65,7 @@ fn the_three_queries_byte_for_byte() {
     let info_hash = InfoHash(*b"mnopqrstuvwxyz123456");
     assert_eq!(
         Query::GetPeers { info_hash }.encode(&OWN, TX),
-        b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz1234566:scrapei1ee\
+        b"d1:ad2:id20:abcdefghij01234567899:info_hash20:mnopqrstuvwxyz123456e\
           1:q9:get_peers2:roi1e1:t4:aa\x00\xff1:y1:qe"
     );
 }

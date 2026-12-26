@@ -10,11 +10,35 @@ publish.workspace = true
 
 [features]
 # The simulator, for tests of this and other crates only
-sim = ["tokio/rt", "tokio/test-util", "tokio/io-util", "sift-wire/testkit"]
+# With it boringtun reads the clock from mock_instant, which `noise.rs` sets to tokio's, so that tests can jump
+sim = [
+    "tokio/test-util",
+    "tokio/io-util",
+    "sift-wire/testkit",
+    "boringtun/mock-instant",
+    "dep:mock_instant",
+]
 
 [dependencies]
 sift-wire = { path = "../sift-wire" }
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time"] }
+# The WireGuard protocol, and nothing else of it: no device, no bindings. Exact, since it is being restructured (SPEC 19)
+boringtun = { version = "=0.7.1", default-features = false }
+# TCP and the headers of IPv4 and UDP
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "async",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+    # Gaps between segments that arrived out of order; what comes behind more of them is dropped and asked for again
+    "assembler-max-segment-count-32",
+    "iface-max-addr-count-1",
+    "iface-max-route-count-1",
+] }
+# The version boringtun brings through rand_core
+getrandom = "0.2"
+mock_instant = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 sift-net = { path = ".", features = ["sim"] }

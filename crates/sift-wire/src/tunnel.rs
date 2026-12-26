@@ -25,13 +25,46 @@ pub struct Tunnel {
     /// This end's address inside the tunnel.
     pub address: Ipv4Addr,
     /// The only address the machine's own network sees. On this machine when a relay here carries the tunnel on.
-    pub endpoint: SocketAddrV4,
+    pub endpoint: Endpoint,
     /// Resolvers asked inside the tunnel, in the order of the file, at most [`MAX_DNS`]. Without one no name can be looked up.
-    pub dns: Vec<Ipv4Addr>,
+    pub dns: Vec<Resolver>,
     /// From 576 to [`MTU`].
     pub mtu: u16,
     /// Seconds between keepalive packets, never 0.
     pub keepalive: Option<u16>,
+}
+
+/// Where the tunnel goes. The owner's word, not the network's, so it may be any address, and is no `Contact`. Only
+/// [`parse`] makes one: nothing learnt from the network can become the place all of Sift's packets go to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Endpoint(SocketAddrV4);
+
+impl Endpoint {
+    pub fn addr(self) -> SocketAddrV4 {
+        self.0
+    }
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Endpoint")
+    }
+}
+
+/// Who may be asked for the address of a name, inside the tunnel. Often a private address. Only [`parse`] makes one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Resolver(Ipv4Addr);
+
+impl Resolver {
+    pub fn addr(self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.0, 53)
+    }
+}
+
+impl fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Resolver")
+    }
 }
 
 /// A key of 32 bytes, wiped when dropped. It lives on the heap, so moving it leaves no copy behind.
@@ -486,8 +519,8 @@ impl Found {
             public_key,
             preshared_key: self.preshared_key.flatten(),
             address,
-            endpoint,
-            dns: self.dns,
+            endpoint: Endpoint(endpoint),
+            dns: self.dns.into_iter().map(Resolver).collect(),
             mtu: mtu.min(MTU),
             keepalive: self.keepalive.filter(|s| *s != 0),
         };

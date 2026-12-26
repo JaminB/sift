@@ -10,6 +10,7 @@ pub mod dial;
 pub mod pace;
 pub mod pipe;
 pub mod queries;
+pub mod retry;
 mod window;
 
 use pipe::{Outbox, Stopping};

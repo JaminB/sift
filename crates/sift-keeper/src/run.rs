@@ -2,22 +2,37 @@
 
 use crate::{
     config::{self, Config, Egress},
-    crawler::{Crawler, Limits, Sink},
+    crawler::{Crawler, Limits, Sink, Stopper},
+    deny::{Deny, Key, Now},
     files::{self, Data, Kept, Loaded},
     log::{Event, Log},
     places::Places,
 };
 use sift_core::{
     mark::{InstallKey, Mark},
-    pipe::{self, Counter, Settings, Start},
+    pipe::{self, Counter, Part, Settings, Start},
     record::Record,
 };
+use sift_store::deny::marks_an_hour;
+use sift_wire::wiped::Wiped;
 use std::{
     error::Error,
+    io,
     path::Path,
-    sync::{Arc, Mutex},
-    time::SystemTime,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
+
+/// How often what waits to be saved is looked at.
+const LOOK: Duration = Duration::from_secs(1);
+/// How long refusals may go unsaved before the crawler has to stop. A backup or a virus scanner holds a file for less.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// Between two tries of the last commit.
+const PAUSE: Duration = Duration::from_millis(250);
 
 /// Runs until the crawler has ended. `program` with `argument` is the crawler.
 pub fn run(
@@ -27,26 +42,47 @@ pub fn run(
     argument: &str,
 ) -> Result<(), Box<dyn Error>> {
     let config = config::load(&places.config)?;
-    let data = Data::open(&places.data)?;
-    let log = Shared::new(Log::open(&data)?);
-    log.write(Event::Started);
+    let data = Arc::new(Data::open(&places.data)?);
+    let desk = Desk::new(Log::open(&data)?, crawler.stopper());
+    desk.write(Event::Started);
     if config.egress == Egress::Unset {
-        log.write(Event::NoWayOut);
+        desk.write(Event::NoWayOut);
     }
-    let start = start(&config, &data)?;
-    let ended = crawler.run(program, argument, start, log.clone(), Limits::default());
-    log.write(match ended {
+    let (start, deny, missing) = start(&config, &data, desk.now())?;
+    missing.into_iter().for_each(|event| desk.write(event));
+    desk.with(|inside| inside.deny = deny);
+    let (done, wait) = mpsc::channel::<()>();
+    let ended = thread::scope(|scope| {
+        let looking = desk.clone();
+        scope.spawn(move || {
+            looking.save_until(&wait, LOOK);
+        });
+        // Dropped at the end, also by a panic, so that the other thread ends
+        let _done = done;
+        crawler.run(program, argument, start, desk.clone(), Limits::default())
+    });
+    desk.write(match ended {
         Ok(Err(fault)) => Event::CrawlerEnded(fault),
         _ => Event::Stopped,
     });
+    if let Some(failed) = desk.with(|inside| inside.failed.take()).flatten() {
+        return Err(failed.into());
+    }
     Ok(ended??)
 }
 
-/// What the crawler is handed. The rule set, the node cache and the two sets come with the issues that make them; until
-/// there is a rule set nothing may be fetched (SPEC 4.9).
-fn start(config: &Config, data: &Data) -> Result<Start, files::Error> {
+/// What the crawler is handed, the do-not-fetch set to go on with, and what the log has to say about it. The rule set, the
+/// node cache and the stored-hash filter come with the issues that make them; until there is a rule set nothing may be
+/// fetched (SPEC 4.9).
+///
+/// The key is made by the issue that starts the crawl. Without one there is no set either, and nothing may be fetched.
+fn start(
+    config: &Config,
+    data: &Arc<Data>,
+    now: Now,
+) -> Result<(Start, Option<Deny>, Vec<Event>), files::Error> {
     let key = |bytes: &[u8]| bytes.try_into().ok().map(InstallKey::new);
-    let install_key = match data.load(Kept::InstallKey, SystemTime::now(), key)? {
+    let install_key = match data.load(Kept::InstallKey, now.wall, key)? {
         Loaded::Fine(key) => Some(key),
         Loaded::Missing | Loaded::SetAside => None,
     };
@@ -54,32 +90,160 @@ fn start(config: &Config, data: &Data) -> Result<Start, files::Error> {
         Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
         _ => None,
     };
-    Ok(Start::new(Settings {
+    let (mut deny, mut events) = (None, Vec::new());
+    if let Some(key) = install_key.clone() {
+        let an_hour = marks_an_hour(config.budget.queries, config.budget.connections);
+        let key = Key { key, made: false };
+        let (set, missing) = Deny::open(data.clone(), key, an_hour, now)?;
+        (deny, events) = (Some(set), missing);
+    }
+    let mut start = Start::new(Settings {
         install_key,
         tunnel,
         budget: config.budget,
-    }))
+    });
+    if let Some(deny) = &deny {
+        let pieces = deny.pieces();
+        let mut bytes = Wiped::with_capacity(pieces.bytes());
+        pieces.iter().for_each(|piece| bytes.push(piece));
+        start.set(Part::Denied, bytes);
+    }
+    Ok((start, deny, events))
 }
 
-/// The log, which outlives the crawler. There is no store yet, so it is also all that the crawler's messages reach.
+/// Where the crawler's messages end: the log, which outlives the crawler, and the do-not-fetch set. There is no store yet.
 #[derive(Clone)]
-struct Shared(Arc<Mutex<Log>>);
+struct Desk(Arc<Mutex<Inside>>);
 
-impl Shared {
-    fn new(log: Log) -> Self {
-        Self(Arc::new(Mutex::new(log)))
+struct Inside {
+    log: Log,
+    deny: Option<Deny>,
+    began: Instant,
+    stopper: Stopper,
+    /// Running time of the first save that failed since the last one that did not.
+    failing: Option<Duration>,
+    /// Why Sift ends: refusals could not be saved for too long.
+    failed: Option<files::Error>,
+}
+
+impl Desk {
+    fn new(log: Log, stopper: Stopper) -> Self {
+        Self(Arc::new(Mutex::new(Inside {
+            log,
+            deny: None,
+            began: Instant::now(),
+            stopper,
+            failing: None,
+            failed: None,
+        })))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> Option<T> {
+        self.0.lock().ok().map(|mut inside| f(&mut inside))
     }
 
     fn write(&self, event: Event) {
-        if let Ok(mut log) = self.0.lock() {
-            log.write(event, SystemTime::now());
+        self.with(|inside| inside.log.write(event, SystemTime::now()));
+    }
+
+    fn now(&self) -> Now {
+        Now {
+            wall: SystemTime::now(),
+            running: self
+                .with(|inside| inside.began.elapsed())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Saves what waits, until the other end of `over` is gone.
+    fn save_until(&self, over: &Receiver<()>, every: Duration) {
+        while over.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+            self.save(self.now(), Deny::tick);
+        }
+    }
+
+    /// What is refused has to be remembered. If it cannot be for a minute, the crawler stops, and Sift with it (SPEC 4.9).
+    /// Until then the marks are held in memory, here and by the crawler. `how` says whether it saved anything.
+    fn save(&self, now: Now, how: impl FnOnce(&mut Deny, Now) -> Result<bool, files::Error>) {
+        self.with(
+            |inside| match inside.deny.as_mut().map(|deny| how(deny, now)) {
+                None | Some(Ok(false)) => {}
+                Some(Ok(true)) => {
+                    if inside.failing.take().is_some() {
+                        inside.log.write(Event::SavedAgain(Kept::Deny), now.wall);
+                    }
+                }
+                Some(Err(e)) => {
+                    let since = *inside.failing.get_or_insert_with(|| {
+                        let kind = match e {
+                            files::Error::Io(_, kind) => kind,
+                            _ => io::ErrorKind::Other,
+                        };
+                        let event = Event::NotSaved(Kept::Deny, kind);
+                        inside.log.write(event, now.wall);
+                        now.running
+                    });
+                    if inside.failed.is_none() && now.running.saturating_sub(since) >= PATIENCE {
+                        inside.failed = Some(e);
+                        inside.stopper.stop();
+                    }
+                }
+            },
+        );
+    }
+
+    /// The last commit. What it cannot save within `limit` is lost, and that is an error.
+    fn save_all(&self, limit: Duration, began: Instant) {
+        let mut why = None;
+        let saved = keep_trying(
+            limit,
+            || began.elapsed(),
+            thread::sleep,
+            || {
+                why = None;
+                self.save(self.now(), |deny, now| {
+                    let done = deny.commit(now);
+                    why = done.clone().err();
+                    done.map(|()| true)
+                });
+                why.is_none()
+            },
+        );
+        if !saved {
+            self.with(|inside| inside.failed = why);
         }
     }
 }
 
-impl Sink for Shared {
+/// Tries until it works or the time is up, and at least once.
+fn keep_trying(
+    limit: Duration,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if attempt() {
+            return true;
+        }
+        if elapsed() + PAUSE > limit {
+            return false;
+        }
+        sleep(PAUSE);
+    }
+}
+
+impl Sink for Desk {
     fn record(&mut self, _: Record) {}
-    fn refused(&mut self, _: Mark) {}
+    fn refused(&mut self, mark: Mark) {
+        let now = self.now();
+        self.with(|inside| {
+            let deny = inside.deny.as_mut();
+            if let Some(event) = deny.and_then(|deny| deny.refused(&mark, now.running)) {
+                inside.log.write(event, now.wall);
+            }
+        });
+    }
     fn count(&mut self, _: Counter, _: u32) {}
     fn event(&mut self, event: pipe::Event) {
         self.write(Event::Crawler(event));
@@ -87,7 +251,9 @@ impl Sink for Shared {
     fn events_lost(&mut self, number: u64) {
         self.write(Event::CrawlerCutShort(number));
     }
-    fn finish(&mut self) {}
+    fn finish(&mut self, limit: Duration) {
+        self.save_all(limit, Instant::now());
+    }
 }
 
 #[cfg(test)]

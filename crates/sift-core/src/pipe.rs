@@ -261,12 +261,14 @@ closed! {
 }
 
 impl Part {
-    /// The longest this part may be. Rule set: SPEC 13. The two sets: over a hundred million entries (SPEC 4.4).
+    /// The longest this part may be. Rule set: SPEC 13. The stored-hash filter: over a hundred million
+    /// entries. The do-not-fetch set: what `sift-store` can make (SPEC 4.4).
     pub fn cap(self) -> usize {
         match self {
             Self::Rules => 4 << 20,
             Self::Nodes => 16 << 20,
-            Self::Stored | Self::Denied => 1 << 30,
+            Self::Stored => 1 << 30,
+            Self::Denied => 64 << 20,
         }
     }
 }

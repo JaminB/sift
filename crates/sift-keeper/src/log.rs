@@ -35,6 +35,22 @@ pub enum Event {
     /// The file holds a secret and others can open it.
     Loose(Kept),
     NotSaved(Kept, io::ErrorKind),
+    /// After that.
+    SavedAgain(Kept),
+    /// There was a key and no `deny.bin`.
+    DenyMissing,
+    /// The last write to `deny.bin` was cut off.
+    DenyCutOff,
+    /// Marks that had been saved are gone from `deny.bin`.
+    DenyLost,
+    /// Far more new marks came in a day than a filter should bring.
+    DenyMany,
+    /// The keeper's own marks go into a set that is full.
+    DenyCrowded,
+    /// More new marks came from the crawler than its budget can bring.
+    DenyTooFast,
+    /// The do-not-fetch set takes no more marks from the crawler for now.
+    DenyFull,
     /// The crawler says so.
     Crawler(pipe::Event),
     /// The crawler said more than the log takes from it.
@@ -60,6 +76,28 @@ impl fmt::Display for Event {
             }
             Event::Loose(k) => write!(f, "{} can be opened by other accounts", k.name()),
             Event::NotSaved(k, kind) => write!(f, "{} could not be saved: {kind}", k.name()),
+            Event::SavedAgain(k) => write!(f, "{} is saved again", k.name()),
+            Event::DenyMissing => f.write_str(
+                "there was no deny.bin beside install.key: what was declined before may be fetched again",
+            ),
+            Event::DenyCutOff => f.write_str(
+                "the last write to deny.bin was cut off: what it held may be fetched again",
+            ),
+            Event::DenyLost => f.write_str(
+                "deny.bin has lost what was saved in it: some torrents may be fetched again",
+            ),
+            Event::DenyMany => f.write_str(
+                "the crawler declined more than half of what it can have fetched in a day: the rules may be too broad, or the crawler is not what it was",
+            ),
+            Event::DenyCrowded => f.write_str(
+                "deny.bin holds more than it was made for: more torrents will be passed over by mistake",
+            ),
+            Event::DenyTooFast => f.write_str(
+                "the crawler declined more torrents than it can have fetched: not all are remembered",
+            ),
+            Event::DenyFull => {
+                f.write_str("deny.bin is full: what is declined from now on may be fetched again")
+            }
             Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
             Event::Crawler(pipe::Event::WayOutLost) => {
                 f.write_str("the way out is lost: nothing is sent")

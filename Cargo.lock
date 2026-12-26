@@ -210,6 +210,8 @@ dependencies = [
 name = "sift-net"
 version = "0.0.1"
 dependencies = [
+ "sha1",
+ "sha2",
  "sift-net",
  "sift-wire",
  "tokio",

@@ -22,7 +22,13 @@ const IMPURE: [&str; 10] = [
     "sift-keeper",
 ];
 /// Never named in the source of a pure crate. Plain data such as `Ipv4Addr` and `Duration` is fine.
-const OUTSIDE: [&str; 9] = [
+const OUTSIDE: [&str; 14] = [
+    // Everything of `std` at once, or under another name, would hide the rest
+    "std::*",
+    "std as",
+    "std::io",
+    "std::thread",
+    "tokio",
     "std::fs",
     "std::process",
     "std::env",
@@ -108,8 +114,55 @@ fn outside(source: &str) -> Option<&'static str> {
     names(source, &OUTSIDE)
 }
 
-/// The first of `words` that stands in `source` as a word of its own.
+/// `source`, and after it a line for each path that its `use` lines import: in `use std::{fs, io::{self, Read}}` nobody
+/// would find `std::fs`.
+fn with_imports(source: &str) -> String {
+    let code: String = source
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let mut out = format!("{source}\n");
+    for (at, _) in code.match_indices("use ") {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        if !code[..at].ends_with(word) {
+            let tree = code[at + 4..].split(';').next().unwrap_or_default();
+            // One space at most, so that `a as b` stays
+            let tree: Vec<_> = tree.split_whitespace().collect();
+            import("", &tree.join(" "), &mut out);
+        }
+    }
+    out
+}
+
+fn import(before: &str, tree: &str, out: &mut String) {
+    let tree = tree.trim();
+    let Some((path, group)) = tree.split_once('{') else {
+        // `std::{self as s}` is `std as s`
+        let whole = format!("{before}{tree}");
+        out.push_str(&whole.replace("::self", ""));
+        out.push('\n');
+        return;
+    };
+    let before = format!("{before}{}", path.trim());
+    let group = group.trim_end().strip_suffix('}').unwrap_or(group);
+    let (mut depth, mut from) = (0, 0);
+    for (at, c) in group.char_indices().chain([(group.len(), ',')]) {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            ',' if depth == 0 || at == group.len() => {
+                import(&before, &group[from..at], out);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The first of `words` that stands in `source`, or in what it imports, as a word of its own.
 fn names(source: &str, words: &[&'static str]) -> Option<&'static str> {
+    let source = with_imports(source);
     words.iter().copied().find(|w| {
         source.match_indices(w).any(|(at, _)| {
             let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -170,6 +223,69 @@ fn pure_crates_touch_nothing_outside() {
     }
 }
 
+/// The crates that run inside the crawler, whose standard output is the pipe to the keeper. What a stranger sent must not
+/// be printed anywhere, and a file must not be written by them (SPEC 3, 4.1).
+const IN_THE_CRAWLER: [&str; 5] = [
+    "sift-wire",
+    "sift-core",
+    "sift-filter",
+    "sift-net",
+    "sift-crawler",
+];
+const PRINTS_OR_WRITES: [&str; 10] = [
+    "std::*",
+    "std as",
+    "println",
+    "print",
+    "eprintln",
+    "eprint",
+    "dbg",
+    "stderr",
+    // Nobody gets at a file without one of these two. `File` itself is also a file in a torrent
+    "std::fs",
+    "tokio::fs",
+];
+
+#[test]
+fn nothing_in_the_crawler_prints_or_writes_a_file() {
+    let all = crates();
+    for name in IN_THE_CRAWLER {
+        let mut files = Vec::new();
+        sources(&all[name].join("src"), &mut files);
+        for f in files.iter().filter(|f| !f.ends_with("tests.rs")) {
+            // Prose may name them
+            let code: String = read(f)
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(|l| [l, "\n"])
+                .collect();
+            assert_eq!(names(&code, &PRINTS_OR_WRITES), None, "{}", f.display());
+        }
+    }
+}
+
+/// Bytes become a `Mark` in one place, where the keeper reads one that the crawler computed. Anywhere else it could be a
+/// hash that was never keyed (SPEC 4.4).
+#[test]
+fn a_mark_is_made_of_bytes_only_on_the_pipe() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-core"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let lines: Vec<_> = files.iter().flat_map(|f| bytes_to_mark(&read(f))).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
+/// The lines that offer or use the way from bytes to a mark, beside the computation itself.
+fn bytes_to_mark(source: &str) -> Vec<String> {
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| l.contains("from_pipe(") || l.contains("for Mark") && !l.contains("Debug"))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
 const SOCKETS: [&str; 13] = [
     "UdpSocket",
@@ -187,12 +303,16 @@ const SOCKETS: [&str; 13] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 4] = [
+const MAY_OPEN_SOCKETS: [&str; 6] = [
+    // Starts the crawler, which is `sift` itself
+    "sift-keeper/src/crawler.rs",
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
+    // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
+    "sift/tests/processes.rs",
     // Holds these very names
     "sift/tests/workspace.rs",
 ];
@@ -709,6 +829,7 @@ fn hidden_sends(source: &str) -> usize {
 
 /// Whether a file uses the private module that writes bencode. `lib.rs` only declares it.
 fn names_the_writer(source: &str) -> bool {
+    let source = with_imports(source);
     source.contains("encode::Out") || source.contains("crate::encode") || source.contains("Out::")
 }
 
@@ -870,12 +991,50 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
+    let printing = |s| names(s, &PRINTS_OR_WRITES);
+    assert_eq!(printing("eprintln!(\"{name}\")"), Some("eprintln"));
+    assert_eq!(printing("std::fs::write(p, b)"), Some("std::fs"));
+    assert_eq!(printing("use std::{fmt, fs::File};"), Some("std::fs"));
+    assert_eq!(printing("footprint, File, profile"), None);
+
+    assert_eq!(bytes_to_mark("impl From<[u8; 32]> for Mark {").len(), 1);
+    assert_eq!(bytes_to_mark("Mark::from_pipe(b)\nMark::of(k, h)").len(), 1);
+
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
     assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));
     assert_eq!(socket("SocketAddrV4, SimStream"), None);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
+    for (source, want) in [
+        ("use std::{fs, io};\nfs::write(p, b)", "std::io"),
+        ("use std::{fmt, fs};", "std::fs"),
+        (
+            "use std::{\n    fmt::{self, Debug},\n    fs as f,\n};",
+            "std::fs",
+        ),
+        (
+            "pub(crate) use std::{collections::{BTreeMap, BTreeSet}, thread::{self, sleep}};",
+            "std::thread",
+        ),
+        ("use {core::fmt, std::{process}};", "std::process"),
+        ("use ::std::{env};", "std::env"),
+        ("use std::*;", "std::*"),
+        ("use std::{self as s};\ns::fs::write(p, b)", "std as"),
+        ("use std as s;", "std as"),
+        ("fn f() { use std::{fs}; }", "std::fs"),
+    ] {
+        assert_eq!(outside(source), Some(want), "{source}");
+    }
+    assert_eq!(
+        outside("use std::{fmt, net::{IpAddr}};\nuse crate::{io, fs};"),
+        None
+    );
+    assert_eq!(
+        printing("use std::{fs, fmt};\nfs::write(p, b)"),
+        Some("std::fs")
+    );
+    assert!(names_the_writer("use crate::{encode as e};\ne::Out"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));
     assert_eq!(outside("std::net::Ipv4Addr, Duration, Instantly"), None);
 }

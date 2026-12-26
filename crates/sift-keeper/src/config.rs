@@ -95,18 +95,8 @@ pub enum Egress {
     },
 }
 
-/// The budgets of SPEC 8.4, none over its hard maximum.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Budget {
-    /// UDP queries a second, once risen.
-    pub queries: u32,
-    pub connections: u32,
-    pub metadata_bytes: u64,
-    /// Queries for one hash beyond the node that named it.
-    pub lookups: u32,
-    /// Never over `metadata_bytes`.
-    pub info_dict_bytes: u64,
-}
+/// The budgets of SPEC 8.4 as the crawler gets them. From here none is over its hard maximum.
+pub use sift_core::pipe::Budget;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Api {

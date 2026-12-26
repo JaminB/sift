@@ -1,9 +1,14 @@
 //! Which addresses from the network may be contacted (SPEC 12).
 //!
 //! A DHT node chooses the nodes and peers Sift is told about, so without this check it could aim Sift at a router, a
-//! printer or this machine. A [`Contact`] can only be made by [`Filter::allow`], and only a `Contact` can be sent to.
+//! printer or this machine. A [`Contact`] can only be made by [`Filter::allow`], and only a `Contact` may be the
+//! destination of a packet to a node or peer. What the owner configured (a tunnel's endpoint, its DNS) is no contact and
+//! needs a type of its own: those addresses are often private.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddrV4},
+};
 
 /// The first address and prefix length of every range that is no ordinary address on the public internet: IANA's
 /// IPv4 special-purpose registry, multicast (224/4) and what is reserved (240/4, broadcast included).
@@ -29,14 +34,14 @@ const REFUSED: [(Ipv4Addr, u32); 18] = [
 ];
 
 /// Whether this is an ordinary address on the public internet.
-pub fn public(ip: Ipv4Addr) -> bool {
+fn public(ip: Ipv4Addr) -> bool {
     !REFUSED
         .iter()
         .any(|(first, prefix)| (ip.to_bits() ^ first.to_bits()) >> (32 - prefix) == 0)
 }
 
 /// The address of a node or peer that may be contacted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Contact(SocketAddrV4);
 
 impl Contact {
@@ -45,8 +50,16 @@ impl Contact {
     }
 }
 
-/// Decides what may be contacted. Every parser that reads an address takes one.
-#[derive(Debug, Clone, Default)]
+impl fmt::Debug for Contact {
+    /// Without the address: none may reach a log (SPEC 11).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Contact")
+    }
+}
+
+/// Decides what may be contacted. Every parser that reads an address takes one. It has no default, so leaving out this
+/// machine's own addresses is something a caller has to write down.
+#[derive(Clone)]
 pub struct Filter {
     own: Vec<Ipv4Addr>,
 }

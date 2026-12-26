@@ -134,7 +134,7 @@ fn port_zero_and_own_addresses_are_refused() {
     assert!(filter.allow(SocketAddrV4::new(near, 6881)).is_some());
     assert!(filter.allow(SocketAddrV4::new(near, 0)).is_none());
     assert!(filter.allow(SocketAddrV4::new(own, 6881)).is_none());
-    let open = Filter::default();
+    let open = Filter::new(vec![]);
     assert!(open.allow(SocketAddrV4::new(own, 6881)).is_some());
     assert!(
         open.allow(SocketAddrV4::new(ip("10.0.0.1"), 6881))
@@ -144,18 +144,24 @@ fn port_zero_and_own_addresses_are_refused() {
 
 #[test]
 fn the_compact_form_is_in_network_order() {
-    let c = Filter::default()
+    let c = Filter::new(vec![])
         .compact(&[185, 10, 20, 30, 0x1a, 0xe1])
         .unwrap();
     assert_eq!(c.addr(), "185.10.20.30:6881".parse().unwrap());
     assert!(
-        Filter::default()
+        Filter::new(vec![])
             .compact(&[192, 168, 1, 1, 0x1a, 0xe1])
             .is_none()
     );
     assert!(
-        Filter::default()
+        Filter::new(vec![])
             .compact(&[185, 10, 20, 30, 0, 0])
             .is_none()
     );
+}
+
+#[test]
+fn debug_shows_no_address() {
+    let c = Filter::new(vec![]).compact(&[185, 10, 20, 30, 0x1a, 0xe1]);
+    assert_eq!(format!("{c:?}"), "Some(Contact)");
 }

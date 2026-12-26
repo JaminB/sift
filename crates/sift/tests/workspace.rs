@@ -165,6 +165,41 @@ fn pure_crates_touch_nothing_outside() {
     }
 }
 
+/// A second way to make a `Contact` would be a way around the address filter.
+#[test]
+fn a_contact_is_made_only_by_the_filter() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-wire"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let makers: Vec<_> = files.iter().map(|f| contact_makers(&read(f))).collect();
+    assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
+}
+
+/// The lines that make a `Contact`, or promise to.
+fn contact_makers(source: &str) -> Vec<String> {
+    let mut derive = "";
+    let mut out = Vec::new();
+    for l in source
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//"))
+    {
+        let built = l.contains("Contact(") && !l.starts_with("pub struct Contact(");
+        let promised = l.contains("for Contact") && !l.contains("fmt::Debug for");
+        let derived = l.starts_with("pub struct Contact(")
+            && ["Default", "Deserialize", "From"]
+                .iter()
+                .any(|d| derive.contains(d));
+        if built || promised || derived {
+            out.push(l.to_owned());
+        }
+        if l.starts_with("#[derive") {
+            derive = l;
+        }
+    }
+    out
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]
@@ -215,6 +250,18 @@ fn the_scans_see_what_they_look_for() {
 
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
+
+    let contact = |s| contact_makers(s).len();
+    assert_eq!(
+        contact("#[derive(Clone)]\npub struct Contact(SocketAddrV4);"),
+        0
+    );
+    assert_eq!(
+        contact("#[derive(Default)]\npub struct Contact(SocketAddrV4);"),
+        1
+    );
+    assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
+    assert_eq!(contact("let c = Contact(addr);"), 1);
 
     assert_eq!(outside("use std::fs;"), Some("std::fs"));
     assert_eq!(outside("std::time::Instant::now()"), Some("Instant"));

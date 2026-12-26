@@ -7,31 +7,51 @@ use crate::{
     log::Event,
 };
 use sift_core::mark::{InstallKey, Mark};
-use sift_store::deny::{Bad, Entry, Hourly, Pieces, SLOTS, Set, Slots};
+use sift_store::deny::{Bad, Clock, Entry, Pieces, Quota, SLOTS, Set, Slots, many_a_day};
 use std::{
+    fmt,
     fs::File,
     io::{self, Write},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// How long marks wait to be written together. Each write costs the disk a few pages and a sync, however few marks there
+/// are. A crash loses the marks of this time, and those torrents are fetched, and refused, once more.
+const TOGETHER: Duration = Duration::from_secs(10);
+
+/// The time of day, which may be wrong, and the time since the keeper started, which only goes on.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    pub wall: SystemTime,
+    pub running: Duration,
+}
 
 /// Reads the key, or makes it of `fresh`: 32 bytes from the system's random numbers, used at the first start only.
 ///
 /// With a list there and no key this is an error (`KeyGone`). A new key would make every mark meaningless, and what was
 /// refused would be fetched again.
-pub fn install_key(data: &Data, now: SystemTime, fresh: [u8; 32]) -> Result<InstallKey, Error> {
+pub fn install_key(data: &Data, now: SystemTime, fresh: [u8; 32]) -> Result<Key, Error> {
     let parse = |bytes: &[u8]| bytes.try_into().ok().map(InstallKey::new);
     match data.load(Kept::InstallKey, now, parse)? {
-        Loaded::Fine(key) => Ok(key),
+        Loaded::Fine(key) => Ok(Key { key, made: false }),
         Loaded::Missing | Loaded::SetAside => {
             data.save(Kept::InstallKey, |f| f.write_all(&fresh))?;
-            Ok(InstallKey::new(fresh))
+            let key = InstallKey::new(fresh);
+            Ok(Key { key, made: true })
         }
     }
 }
 
+/// What [`install_key`] found or made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub key: InstallKey,
+    /// This is a first start, so no list is missing.
+    pub made: bool,
+}
+
 /// The do-not-fetch set and its file. The keeper alone has one.
-#[derive(Debug)]
 pub struct Deny {
     data: Arc<Data>,
     key: InstallKey,
@@ -40,27 +60,51 @@ pub struct Deny {
     slots: Option<Slots>,
     /// In `set` and not yet in the file. Empty while there are no `slots`.
     pending: Vec<Entry>,
-    hourly: Hourly,
-    /// The log was told in this hour that marks are not taken.
-    told: bool,
+    clock: Clock,
+    /// Running time of the last commit that went well.
+    written: Duration,
+    hour: Quota,
+    day: Quota,
+    /// Marks of the keeper's own went past what this generation was made for, and the log was told.
+    crowded: bool,
+}
+
+impl fmt::Debug for Deny {
+    /// Without a number: how many marks wait says how many torrents were just refused.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Deny")
+    }
 }
 
 impl Deny {
-    /// Reads the list, or begins one when there is none. A list that is there and cannot be read is never an empty one.
+    /// Reads the list, or begins one when there is none. A list that is there and cannot be read or written is an error and
+    /// never an empty list. The events are for the log and for whoever started Sift: marks are gone, but it can go on.
+    ///
     /// `an_hour` limits what [`refused`](Deny::refused) takes; `sift_store::deny::marks_an_hour` says how many.
     pub fn open(
         data: Arc<Data>,
-        key: InstallKey,
+        key: Key,
         an_hour: u32,
-        now: SystemTime,
-    ) -> Result<Deny, Error> {
+        now: Now,
+    ) -> Result<(Deny, Vec<Event>), Error> {
+        let Key { key, made } = key;
         let mut bad = None;
-        let loaded = data.load(Kept::Deny, now, |bytes| {
+        let loaded = data.load(Kept::Deny, now.wall, |bytes| {
             Set::read(bytes, &key).map_err(|why| bad = Some(why)).ok()
         });
+        let mut events = Vec::new();
         let (set, slots) = match loaded {
-            Ok(Loaded::Fine(found)) => (found.set, (!found.torn).then_some(found.slots)),
-            Ok(Loaded::Missing | Loaded::SetAside) => (Set::new(secs(now)), None),
+            Ok(Loaded::Fine(found)) => {
+                // Better known now than at the first refusal
+                drop(data.reopen(Kept::Deny)?);
+                events.extend(found.torn.then_some(Event::DenyCutOff));
+                events.extend(found.lost.then_some(Event::DenyLost));
+                (found.set, events.is_empty().then_some(found.slots))
+            }
+            Ok(Loaded::Missing | Loaded::SetAside) => {
+                events.extend((!made).then_some(Event::DenyMissing));
+                (Set::new(secs(now.wall)), None)
+            }
             Err(Error::Unreadable(name)) if bad == Some(Bad::OtherKey) => {
                 return Err(Error::OtherKey(name));
             }
@@ -72,57 +116,83 @@ impl Deny {
             set,
             slots,
             pending: Vec::new(),
-            hourly: Hourly::new(an_hour),
-            told: false,
+            clock: Clock::default(),
+            written: now.running,
+            hour: Quota::new(an_hour, 3600),
+            day: Quota::new(many_a_day(an_hour), 86_400),
+            crowded: false,
         };
-        // Whether the file can be written is better known before the first refusal
         deny.commit(now)?;
-        Ok(deny)
+        Ok((deny, events))
     }
 
     /// Adds a mark the crawler sent, unless it sent more than its budget can bring or the set is full. The crawler may be in
-    /// other hands, and a set with too many marks bars good torrents. A mark not taken costs little: that torrent is
-    /// fetched once more, and the filter refuses it once more.
+    /// other hands, and each mark bars a torrent. One that is not taken is fetched, and refused, again: at once after the
+    /// next start, or once a week while the crawler finds the set full.
     ///
-    /// Gives what to write into the log, once an hour. It says nothing about how many.
+    /// Gives what to write into the log. It says nothing about how many.
     #[must_use]
-    pub fn refused(&mut self, mark: &Mark, now: SystemTime) -> Option<Event> {
-        if self.hourly.turn(secs(now)) {
-            self.told = false;
-        }
+    pub fn refused(&mut self, mark: &Mark, running: Duration) -> Option<Event> {
+        let running = running.as_secs();
         if self.holds(mark) {
             return None;
         }
-        let Some(event) = not_taken(self.set.full(), &mut self.hourly) else {
-            self.add(mark);
-            return None;
-        };
-        (!std::mem::replace(&mut self.told, true)).then_some(event)
+        if let Some(event) = not_taken(self.set.full(), &mut self.hour, running) {
+            return self.hour.tell(running).then_some(event);
+        }
+        self.insert(mark);
+        let many = !self.day.take(running) && self.day.tell(running);
+        many.then_some(Event::DenyMany)
     }
 
     /// Adds a mark of the keeper's own, from a report, an operator's list or a new rule set. Always: the crawler's filter
     /// might let that torrent pass. Held from now on, durable after the next [`commit`](Deny::commit).
-    pub fn add(&mut self, mark: &Mark) {
+    ///
+    /// Gives what to write into the log when the set gets more than it was made for: once a generation and run.
+    #[must_use]
+    pub fn add(&mut self, mark: &Mark) -> Option<Event> {
+        let full = self.set.full();
+        if !self.insert(mark) || !full || self.crowded {
+            return None;
+        }
+        self.crowded = true;
+        Some(Event::DenyCrowded)
+    }
+
+    fn insert(&mut self, mark: &Mark) -> bool {
         let entry = mark.into();
-        if self.set.insert(entry) && self.slots.is_some() {
+        let new = self.set.insert(entry);
+        if new && self.slots.is_some() {
             self.pending.push(entry);
             if self.pending.len() > SLOTS {
                 self.write_anew();
             }
         }
+        new
     }
 
     pub fn holds(&self, mark: &Mark) -> bool {
         self.set.holds(mark.into())
     }
 
-    /// Makes what was added durable, and begins a new generation when it is time. To be called every second or so.
+    /// To be called every second or so: a [`commit`](Deny::commit) when the last one is 10 s old or did not go well.
+    pub fn tick(&mut self, now: Now) -> Result<(), Error> {
+        if self.slots.is_some() && now.running.saturating_sub(self.written) < TOGETHER {
+            return Ok(());
+        }
+        self.commit(now)
+    }
+
+    /// Makes what was added durable, and begins a new generation when it is time. For the end of a run, and after a report.
     ///
     /// After an error the marks are still held here and the next call tries again, but a restart would forget them, so
     /// the caller has to stop the crawl until it works. On a full disk marks still go into the slots.
-    pub fn commit(&mut self, now: SystemTime) -> Result<(), Error> {
+    pub fn commit(&mut self, now: Now) -> Result<(), Error> {
+        let wall = secs(now.wall);
+        let aged = self.clock.steady(wall, now.running.as_secs()) && self.set.age(wall);
+        self.crowded &= !aged;
         // What went wrong with the slots will show again, or is over, when the file is written anew
-        if self.set.age(secs(now)) || !self.append().unwrap_or(false) {
+        if aged || !self.append().unwrap_or(false) {
             self.write_anew();
         }
         if self.slots.is_none() {
@@ -133,6 +203,7 @@ impl Deny {
             })?;
             self.slots = slots;
         }
+        self.written = now.running;
         Ok(())
     }
 
@@ -170,10 +241,10 @@ impl Deny {
 }
 
 /// Why the crawler's next mark is not taken, if it is not.
-fn not_taken(full: bool, hourly: &mut Hourly) -> Option<Event> {
+fn not_taken(full: bool, hour: &mut Quota, running: u64) -> Option<Event> {
     if full {
         Some(Event::DenyFull)
-    } else if !hourly.take() {
+    } else if !hour.take(running) {
         Some(Event::DenyTooFast)
     } else {
         None

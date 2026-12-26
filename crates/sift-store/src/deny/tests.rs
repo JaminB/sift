@@ -61,7 +61,7 @@ fn holds(set: &Set, mut which: std::ops::Range<u64>) -> bool {
 #[test]
 fn an_empty_set_holds_nothing_and_comes_back() {
     let (bytes, _) = written(&Set::new(NOW));
-    assert_eq!(bytes.len(), 16 + 16 + 1 + 9 + 32 + SLOTS * SLOT);
+    assert_eq!(bytes.len(), 16 + 16 + 1 + 9 + 32 + 16 + SLOTS * SLOT);
     let found = read(&bytes).unwrap();
     assert!(!found.torn && (0..1000).all(|n| !found.set.holds(entry(n))));
     assert_eq!(found.slots.room(), SLOTS);
@@ -133,14 +133,14 @@ fn growth_stops_at_a_size_that_is_still_read() {
 #[test]
 fn a_full_view_takes_what_the_keeper_sends_only() {
     let mut view = View(Set::new(NOW));
-    view.refused(&mark(1));
+    assert!(view.refused(&mark(1)));
     assert!(view.holds(&mark(1)) && !view.0.full());
     let slabs = |n| Slab {
         entries: u64::MAX,
         bits: vec![0; Slab::bytes(n)],
     };
     view.0.generations[0].slabs = (0..SLABS).map(slabs).collect();
-    view.refused(&mark(2));
+    assert!(!view.refused(&mark(2)));
     view.learn(&mark(3));
     assert!(!view.holds(&mark(2)) && view.holds(&mark(3)));
 }
@@ -198,14 +198,38 @@ fn marks_an_hour_follow_the_smaller_budget() {
 }
 
 #[test]
-fn an_hour_takes_so_many_and_no_more() {
-    let mut h = Hourly::new(2);
-    assert!(h.turn(NOW) && !h.turn(NOW + 3599));
-    assert!(h.take() && h.take() && !h.take() && !h.take());
-    assert!(h.turn(NOW + 3600) && h.take());
-    // Set back by a year, the clock must not end it for a year
-    assert!(h.turn(NOW - 365 * DAY) && h.take() && h.take() && !h.take());
-    assert!(!Hourly::new(0).take());
+fn a_quota_takes_so_many_in_its_time_and_no_more() {
+    let mut q = Quota::new(2, 3600);
+    assert!(q.take(5) && q.take(3599) && !q.take(3599));
+    // Said once
+    assert!(q.tell(3599) && !q.tell(3599));
+    assert!(q.take(3600) && q.tell(3600));
+    assert!(q.take(7199) && !q.take(7199) && !q.tell(7199));
+    assert!(q.take(7200));
+    assert!(!Quota::new(0, 3600).take(0));
+    assert_eq!(format!("{q:?}"), "Quota");
+}
+
+#[test]
+fn half_of_what_a_day_can_bring_is_many() {
+    assert_eq!(many_a_day(marks_an_hour(200, 128)), 216_000);
+    assert_eq!(many_a_day(u32::MAX), u32::MAX);
+}
+
+#[test]
+fn a_time_counts_after_an_even_hour() {
+    let mut c = Clock::default();
+    assert!(!c.steady(NOW, 0) && !c.steady(NOW + 3599, 3599));
+    // A little off, as a clock that is being adjusted
+    assert!(c.steady(NOW + 3660, 3600) && c.steady(NOW + 3700, 3700));
+    for jump in [NOW + 3761, NOW - DAY, NOW + 400 * DAY] {
+        let mut c = Clock::default();
+        c.steady(NOW, 0);
+        assert!(c.steady(NOW + 3600, 3600));
+        assert!(!c.steady(jump, 3700), "{jump}");
+        assert!(!c.steady(jump + 3599, 7299) && c.steady(jump + 3600, 7300));
+    }
+    assert!(!c.steady(u64::MAX, 4000) && !c.steady(0, u64::MAX));
 }
 
 /// Added on the first day of a generation, in the middle and on the last.
@@ -352,8 +376,8 @@ fn a_changed_byte_is_noticed() {
     let slots = bytes.len() - SLOTS * SLOT;
     // The first in the slots that may count as a write that was cut off
     let window = slots + (990 - BATCH) * SLOT;
-    let head = (0..60).chain(slots - 32..slots);
-    let spread = (0..40).map(|n| 60 + random(n) as usize % (slots - 60));
+    let head = (0..60).chain(slots - 48..slots - 16);
+    let spread = (0..40).map(|n| 60 + random(n) as usize % (slots - 76));
     let in_slots = (0..100).map(|n| slots + random(n) as usize % (window - slots));
     let empty = [slots + 2000 * SLOT, bytes.len() - 1];
     for at in head.chain(spread).chain(in_slots).chain(empty) {
@@ -367,6 +391,13 @@ fn a_changed_byte_is_noticed() {
     bytes[window - 1] ^= 0x10;
     assert_eq!(read(&bytes).unwrap_err(), Bad::Damaged);
     bytes[window - 1] ^= 0x10;
+    // The count: as if it was being written when it was cut off
+    for at in slots - 16..slots {
+        bytes[at] ^= 0x10;
+        let found = read(&bytes).unwrap();
+        assert!(found.torn && !found.lost && holds(&found.set, 0..1000));
+        bytes[at] ^= 0x10;
+    }
     // From here on it cannot be told from a write that was cut off
     bytes[window] ^= 0x10;
     let found = read(&bytes).unwrap();
@@ -409,14 +440,25 @@ fn slots_know_their_file_and_their_end() {
     let (other, _) = written(&Set::new(NOW));
     assert!(!slots.belong_to(&mut Cursor::new(other)).unwrap());
     let mut same_length = bytes.clone();
-    let at = bytes.len() - SLOTS * SLOT - 1;
+    let at = bytes.len() - SLOTS * SLOT - 17;
     same_length[at] ^= 1;
     assert!(!slots.belong_to(&mut Cursor::new(same_length)).unwrap());
+
+    // An older copy of the same file, and one that another Sift wrote on
+    let (older, mut slots_older) = self::file(std::slice::from_ref(&(10..12)));
+    let mut newer = Cursor::new(older.clone());
+    append(&mut slots_older, &mut newer, 12..13);
+    assert!(slots_older.belong_to(&mut newer).unwrap());
+    assert!(!slots_older.belong_to(&mut Cursor::new(&older)).unwrap());
+    let known = read(&older).unwrap().slots;
+    assert!(known.belong_to(&mut Cursor::new(older)).unwrap());
+    assert!(!known.belong_to(&mut newer).unwrap());
 
     let mut file = Cursor::new(bytes);
     let all = 100..100 + SLOTS as u64;
     append(&mut slots, &mut file, all.clone());
     assert_eq!(slots.room(), 0);
+    assert!(slots.belong_to(&mut file).unwrap());
     let full = file.get_ref().clone();
     let more = slots.append(&key(), &[entry(1)], &mut file, |_| Ok(()));
     assert_eq!(more.unwrap_err().kind(), io::ErrorKind::StorageFull);
@@ -447,6 +489,62 @@ fn every_batch_is_synced_before_the_next() {
         |_| Err(io::ErrorKind::Other.into()),
     );
     assert!(failed.is_err());
+    // And its marks do not count as written
+    assert_eq!(slots.room(), SLOTS - 600);
+}
+
+/// The count is written before the marks, so after a crash it is never ahead of what is there.
+#[test]
+fn marks_that_are_gone_from_the_end_are_noticed() {
+    let (mut bytes, _) = file(&[10..500, 500..503]);
+    let slots = bytes.len() - SLOTS * SLOT;
+    let mut keep = |n: usize| {
+        bytes[slots + n * SLOT..].fill(0);
+        let found = read(&bytes).unwrap();
+        assert!(holds(&found.set, 0..10 + n as u64));
+        (found.torn, found.lost)
+    };
+    assert_eq!(keep(493), (false, false));
+    // The last write: as if it never reached the disk
+    assert_eq!(keep(490), (false, false));
+    assert_eq!(keep(489), (false, true));
+    assert_eq!(keep(0), (false, true));
+}
+
+/// Were a mark to set other bits than it did in an older version, none in an old file would be found. The numbers were
+/// computed by another program (Python), from the description of the format.
+#[test]
+fn the_bits_and_the_bytes_never_change() {
+    let e = Entry(std::array::from_fn(|n| n as u8));
+    let bits = |bytes| -> Vec<_> {
+        let place = |(at, bit): (usize, u8)| at * 8 + bit.trailing_zeros() as usize;
+        e.bits(bytes).map(place).collect()
+    };
+    let small = [
+        131_328, 789_001, 1_446_674, 2_104_347, 2_762_020, 3_419_693, 4_077_366, 4_735_039,
+        5_392_712, 6_050_385, 6_708_058,
+    ];
+    let large = [
+        50_462_976, 34_343_433, 18_223_890, 2_104_347, 53_093_668, 36_974_125, 20_854_582,
+        4_735_039, 55_724_360, 39_604_817, 23_485_274,
+    ];
+    assert_eq!(bits(2 << 20), small);
+    assert_eq!(bits(8 << 20), large);
+
+    let mut set = Set::new(NOW);
+    set.insert(e);
+    let (bytes, mut slots) = written(&set);
+    let mut file = Cursor::new(bytes);
+    let second = Entry(std::array::from_fn(|n| 100 + n as u8));
+    slots
+        .append(&key(), &[second], &mut file, |_| Ok(()))
+        .unwrap();
+    let digest = key().seal("a digest for this test only", &[file.get_ref()]);
+    let digest: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        digest,
+        "3775b7eac32d0f2b8f93e90aee1289950599e435f349befb147bb915661ca259"
+    );
 }
 
 /// SPEC 3: from the pipe or the file, the bytes are the same.
@@ -458,7 +556,7 @@ fn the_view_holds_what_it_was_given_and_what_it_learns() {
     let mut view = View::read(&bytes[..], &key()).unwrap();
     assert!(view.holds(&mark(1)) && !view.holds(&mark(2)));
     view.learn(&mark(2));
-    view.refused(&mark(3));
+    assert!(view.refused(&mark(3)));
     assert!((1..4).all(|n| view.holds(&mark(n))) && !view.holds(&mark(4)));
     assert_eq!(View::read(&b""[..], &key()).unwrap_err(), Bad::Damaged);
 }
@@ -470,7 +568,7 @@ fn nothing_is_shown() {
     let view = View::read(&bytes[..], &key()).unwrap();
     assert_eq!(
         format!("{found:?} {slots:?} {view:?} {:?}", entry(1)),
-        "Found { set: Set, slots: Slots, torn: false } Slots View(Set) Entry"
+        "Found { set: Set, slots: Slots, torn: false, lost: false } Slots View(Set) Entry"
     );
 }
 

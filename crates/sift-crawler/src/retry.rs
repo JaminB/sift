@@ -1,4 +1,6 @@
-//! Torrents nobody gave us, and when each may be tried again (SPEC 4.4). In memory only. None of them was refused.
+//! Torrents nobody gave us, and when each may be tried again (SPEC 4.4). In memory only.
+//!
+//! Refused torrents are here only while the do-not-fetch set is full, so that they are not fetched at every sighting.
 //!
 //! A failed round is one in which no peer handed over the info dict: none was found, none answered, or one claimed a size
 //! over the limit, which is only its word.
@@ -8,7 +10,8 @@
 use sift_core::mark::Mark;
 use std::{fmt, time::Duration};
 
-/// Places that share a row. With 2^19 rows there are 4.2 million in 16 MiB.
+/// Places that share a row. With 2^19 rows there are 4.2 million in 16 MiB. Each torrent has two rows to go to, and takes the
+/// emptier one: with one, many rows would be full long before the table is.
 const ROW: usize = 8;
 const ROWS: usize = 1 << 19;
 
@@ -53,16 +56,23 @@ impl Failed {
         }
     }
 
+    /// Nothing, or nothing any more.
+    fn free(self, hour: u32) -> bool {
+        self.rounds() == 0 || hour >= self.hour() + FORGET_HOURS
+    }
+
     fn is(self, print: u32, hour: u32) -> bool {
-        self.rounds() > 0 && self.print() == print && hour < self.hour() + FORGET_HOURS
+        !self.free(hour) && self.print() == print
     }
 }
 
 /// Every time given is the time since the crawler started, from a clock that never goes back.
 ///
-/// With the table full, another torrent is taken for one in here once in 8,192 times. It then waits up to a week, or
-/// counts as having failed before. When a row is full, the entry whose wait ends first makes room: that torrent may be
-/// tried sooner than it should be.
+/// With the table full, another torrent is taken for one in here once in 4,096 times. It then waits up to a week, or
+/// counts as having failed before.
+///
+/// It works for up to 4 million torrents that nobody gives us. With more, the entry whose wait ends first makes room for
+/// each new one, so many are forgotten before their second round, and are tried at every sighting.
 pub struct Retry {
     rows: Vec<[Failed; ROW]>,
     /// The hour that counts as 0.
@@ -95,25 +105,46 @@ impl Retry {
         self.count(place(mark), now);
     }
 
-    fn may(&self, (row, print): (usize, u32), now: Duration) -> bool {
+    /// For a torrent the filter refused when the do-not-fetch set had no room: not again for a week.
+    pub fn refused(&mut self, mark: &Mark, now: Duration) {
+        (0..3).for_each(|_| self.failed(mark, now));
+    }
+
+    fn may(&self, (rows, print): Place, now: Duration) -> bool {
         let Some(hour) = self.hour(now) else {
             return true;
         };
-        !self.rows[row]
+        !rows
             .iter()
+            .flat_map(|r| &self.rows[*r])
             .any(|f| f.is(print, hour) && hour < f.until())
     }
 
-    fn count(&mut self, (row, print): (usize, u32), now: Duration) {
+    fn count(&mut self, (rows, print): Place, now: Duration) {
         let hour = self.hour(now).unwrap_or_else(|| {
             self.rows.fill([Failed(0); ROW]);
             self.from = hours(now);
             0
         });
-        let row = &mut self.rows[row];
-        if let Some(f) = row.iter_mut().find(|f| f.is(print, hour)) {
-            *f = Failed::new(print, hour, (f.rounds() + 1).min(3));
-        } else if let Some(f) = row.iter_mut().min_by_key(|f| f.until()) {
+        for row in rows {
+            if let Some(f) = self.rows[row].iter_mut().find(|f| f.is(print, hour)) {
+                *f = Failed::new(print, hour, (f.rounds() + 1).min(3));
+                return;
+            }
+        }
+        // The more free places the better; with none, the wait that ends first
+        let free = |row: usize| self.rows[row].iter().filter(|f| f.free(hour)).count();
+        let first = |row: usize| self.rows[row].iter().map(|f| f.until()).min();
+        let [a, b] = rows;
+        let row = match (free(a), free(b)) {
+            (0, 0) if first(b) < first(a) => b,
+            (in_a, in_b) if in_b > in_a => b,
+            _ => a,
+        };
+        let place = self.rows[row]
+            .iter_mut()
+            .min_by_key(|f| (!f.free(hour), f.until()));
+        if let Some(f) = place {
             *f = Failed::new(print, hour, 1);
         }
     }
@@ -125,12 +156,16 @@ impl Retry {
     }
 }
 
-/// The row and the print, from a part of the mark that the do-not-fetch set does not use.
-fn place(mark: &Mark) -> (usize, u32) {
+/// The two rows and the print.
+type Place = ([usize; 2], u32);
+
+/// From a part of the mark that the do-not-fetch set does not use, so that being wrong there says nothing here.
+fn place(mark: &Mark) -> Place {
     let mut tail = [0; 8];
     tail.copy_from_slice(&mark.bytes()[24..]);
     let n = u64::from_le_bytes(tail);
-    ((n >> 16) as usize % ROWS, n as u32 & 0xffff)
+    let row = |shift: u32| (n >> shift) as usize % ROWS;
+    ([row(16), row(40)], n as u32 & 0xffff)
 }
 
 fn hours(now: Duration) -> u64 {

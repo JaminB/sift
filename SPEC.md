@@ -244,34 +244,56 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
 
 * It cannot be listed, and no entry records a reason. Someone holding the file, the key and a candidate hash
   can learn only "this install declined that hash for some reason", and roughly when: which generation, and for the
-  latest marks, up to 16,384, their order. So whoever has both files can test a whole list of hashes against them.
-  Without the key a list of hashes is no help. The key and the set lie in one folder; the key guards a copy of the set
-  alone.
+  latest marks, up to 65,536, their order. So whoever has both files can test a whole list of hashes against them.
+  Without the key a list of hashes is no help, but the file still shows when each generation began, how many marks are
+  in each, how many came since it was last written anew, and so roughly how many torrents were refused. The key and the
+  set lie in one folder; the key guards a copy of the set alone.
 * Sized at 16 bits per entry, in filters that double: 1 million entries, then 2, then 4. That is 7.3 million in a
   generation and 14 MiB, about a fifth of what 5 torrents a second come to in 90 days. A full filter is wrong for
   0.05% of other hashes, so a full generation for about 0.14% and four of them for about 0.5% [EST]: that share of
   acceptable torrents is skipped until the generation drops out. The whole set is at most 56 MiB, in each process.
 * **What the crawler may add.** The keeper takes at most as many new marks an hour as the budget brings torrents at the
-  targets of 8.5, all of them refused (18,000 at the defaults), and none once the generation is full. A crawler that was
-  taken over could otherwise bar most good torrents. The log says so, once an hour. An honest crawler loses little: a
-  refused torrent whose mark was not taken is fetched, and refused, once more. Marks of the keeper's own (report,
-  refuse-list, new rules) are always taken.
+  targets of 8.5, all of them refused (18,000 at the defaults), and none once the generation is full. The log says so,
+  once an hour. Marks of the keeper's own (report, refuse-list, new rules) are always taken; the log says when they go
+  past what the generation was made for.
+* **What this does not stop.** The keeper cannot check a refusal, since a mark says nothing about its torrent. So a
+  crawler that was taken over can bar torrents it chooses, at 18,000 an hour up to 7.3 million in a generation, which takes
+  17 days. The 0.5% above are the good torrents barred by accident, not a bound on this. The log says once a day when a
+  day brings more than 216,000 new marks, half of what the budget could fetch. The set is made for a fifth. A crawler
+  that stays below the line needs 34 days and is noticed only when the generation is full. To undo it, stop Sift and
+  delete `deny.bin`; everything refused is then fetched, and refused, once more.
+* **A mark that is not taken** because the generation is full goes to the crawler's retry filter (below) for 7 days, so
+  that torrent is fetched, and refused, about once a week and not at every sighting. A mark over the hourly limit is still
+  in the crawler's own copy until its next start.
 * Generations: a new filter every 90 days, the oldest of four dropped, so a rule that was too broad stops
   costing anything within a year. A refused torrent met again after that is fetched, and refused, once more. This is
-  so for every reason: marks that stayed longer for one reason would give that reason away. A clock that is wrong ends
-  one generation at most, and a clock from before 2026 none.
-* **The file.** Whole filters under a keyed seal, then room for 16,384 new marks, each shortened to 16 bytes with a
-  keyed check. A mark goes into the next free place and is synced within the keeper's group commit; when the room is
-  full the file is written anew (11). Its length never changes in between, so a shorter file is damaged. A crash loses at
-  most the marks of the last commit. Damage in the last 256 marks looks like such a crash, and those marks are dropped.
+  so for every reason: marks that stayed longer for one reason would give that reason away.
+* **A wrong clock.** A time of day counts only after it went on evenly for an hour of running time; a jump of more than a
+  minute in either direction starts that hour again. So a machine without a battery, whose clock is wrong at each start
+  and corrected soon after, ends no generation by it. A wrong time that stays for over an hour ends one at most, and one from
+  before 2026 none. A Sift that never runs for an hour at a time ends none either and remembers for longer.
+* **The file.** Whole filters under a keyed seal, a count, then room for 65,536 new marks, each shortened to 16 bytes with
+  a keyed check. New marks go into the next free places together, every 10 seconds and at the end of a run; when the room
+  is full the file is written anew (11). Its length never changes in between, so a shorter file is damaged. A crash loses
+  the marks of the last 10 seconds, and those torrents are fetched, and refused, once more. Damage in the last 256 marks
+  looks like such a crash, and those marks are dropped. The count says how many marks were safe before the last write, so
+  marks that are gone from the end are noticed. In both cases, and when the file is missing beside its key, Sift starts and
+  the log says so. An older copy put back while Sift was not running is not noticed.
+* **What it costs the disk.** At most 8,640 syncs a day of a few pages each. The file is written anew every 65,536
+  marks: at 5 a second, every torrent refused, 6.6 times a day, which is 0.4 GB for a full set of 56 MiB [EST]. At one in
+  five it is a fifth of that.
 * **The crawler's view** is a copy in memory, built from the pieces that come through the pipe. The crawler adds its own
   refusals to it at once; a mark only the keeper knows of (report, refuse-list, new rules) is sent to it. The file is not
   mapped into memory: that needs `unsafe`, and a file cut short by another program would end the process.
 * **Unreachable hashes are not in this set.** Most fetches fail because no peer answers (8.1), so they would
   fill it and keep good torrents out for months. They go to a separate in-memory retry filter: no attempt
   for 24 hours after 2 failed rounds, then 7 days after each one that follows. It is never written to disk. It forgets a
-  torrent 14 days after its last failed round. It is a table of fixed size (16 MiB, 4.2 million torrents); a full one
-  takes a torrent for another about once in 8,000 times, which only delays it, and lets go of the shortest waits first.
+  torrent 14 days after its last failed round. It is a table of fixed size (16 MiB, 4.2 million torrents) in which each
+  torrent has two rows to go to; a full one takes a torrent for another about once in 4,096 times, which only delays it.
+  **Its limit is 4 million such torrents within two weeks.** Up to there a model gives about the failed rounds that the
+  waits allow, 6.8 a second at 4 million. Beyond it, the shortest waits are let go first, so most newcomers are forgotten
+  before their second round and tried at every sighting: at 5 million the model gives 50 to 170 rounds a second instead of
+  8 [EST]. The budget still holds, but is spent on dead torrents. M1 measures how many there are (18).
 * **A size over the limit that a peer only claims** is no refusal: any peer could bar any torrent that way. It ends
   the connection and counts as a failed round, so a torrent that really is too large goes to the retry filter too and
   is not tried without end.
@@ -1095,8 +1117,8 @@ second, then says so and leaves it. A link that leads nowhere counts as that, no
 not mounted is no first start.
 
 `install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
-written only after they were read, or found missing, in the same run. With the key there and no list, Sift cannot tell a
-deleted list from a first start and begins an empty one. A secret file is made owner-only in the call that
+written only after they were read, or found missing, in the same run. With the key there and no list, Sift says so in the
+log and begins an empty one: the list was deleted, or the first start was cut off between the two files. A secret file is made owner-only in the call that
 creates it. One that another account can open is refused and left where it is; the system's administrators do not count, as
 they can read everything. Deleting a refused `endpoint.json` is safe and makes a new token; deleting `install.key` is not.
 

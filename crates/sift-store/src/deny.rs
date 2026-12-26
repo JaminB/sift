@@ -10,11 +10,14 @@
 //!
 //! ```text
 //! magic, 16 bytes | which key, 16 | generations, 1 | each: began, 8; slabs, 1; entries of each slab, 8
-//! the slabs' bits | a seal over all of the above, 32 | 16,384 slots of 24: a shortened mark, 16; its check, 8
+//! the slabs' bits | a seal over all of the above, 32 | how many slots were filled before the last write, 8; its check, 8
+//! 65,536 slots of 24: a shortened mark, 16; its check, 8
 //! ```
 //!
 //! A new mark goes into the next empty slot. The slots are there from the start, so the file never changes its length: a
 //! shorter one is damaged, whatever cut it. When the slots are full the file is written anew with all marks in the filters.
+//!
+//! What is not noticed: an older copy of the file put back while Sift does not run, since everything in it was once true.
 //!
 //! Comparisons take no constant time. A stranger can neither choose a mark nor time a look-up, and whoever can change the
 //! file can also delete it.
@@ -28,6 +31,7 @@ use std::{
 const MAGIC: &[u8; 16] = b"sift deny.bin 1\n";
 const WHICH_KEY: &str = "sift deny.bin: the key it was made with";
 const WHOLE: &str = "sift deny.bin: all of it but the slots";
+const COUNT: &str = "sift deny.bin: how many slots were filled";
 const ONE: &str = "sift deny.bin: one mark in a slot";
 
 /// A new generation begins after this long, in seconds.
@@ -47,9 +51,10 @@ const SLABS: usize = 3;
 pub const MAX_BYTES: usize = 64 << 20;
 
 const SLOT: usize = 24;
-static EMPTY: [u8; SLOTS * SLOT] = [0; SLOTS * SLOT];
-/// Marks added before the file is written anew.
-pub const SLOTS: usize = 16_384;
+/// Marks added before the file is written anew, all 56 MiB of it when the set is full.
+pub const SLOTS: usize = 65_536;
+/// Empty slots are written in pieces, so that the program does not carry all of them.
+static EMPTY: [u8; SLOTS * SLOT / 64] = [0; SLOTS * SLOT / 64];
 /// Marks written at once, and so the most of one `append` that a crash can leave in doubt.
 pub const BATCH: usize = 256;
 
@@ -169,8 +174,10 @@ pub enum Bad {
 pub struct Found {
     pub set: Set,
     pub slots: Slots,
-    /// The last write was cut off. The slots can take no more, so the file has to be written anew.
+    /// The last write was cut off. Like `lost`, this means that the file has to be written anew.
     pub torn: bool,
+    /// Marks that were durable once are not there any more.
+    pub lost: bool,
 }
 
 impl Set {
@@ -201,7 +208,7 @@ impl Set {
         self.generations.last().is_some_and(Generation::full)
     }
 
-    /// Begins a new generation when it is time, and says so.
+    /// Begins a new generation when it is time, and says so. Only for a time that [`Clock::steady`] trusts.
     ///
     /// Only ever one, however far the clock went: a clock set wrong must not empty the set. So a Sift that was off for
     /// long remembers for longer.
@@ -240,10 +247,12 @@ impl Set {
         let mut sealing = key.sealing(WHOLE);
         sealing.add(&head);
         slabs.iter().for_each(|s| sealing.add(s));
+        let seal = sealing.done();
         Pieces {
             head,
             slabs,
-            seal: sealing.done(),
+            seal,
+            count: count(key, &seal, 0),
         }
     }
 
@@ -253,11 +262,10 @@ impl Set {
         for piece in pieces.iter() {
             out.write_all(piece)?;
         }
-        Ok(Slots {
-            at: (pieces.bytes() - EMPTY.len()) as u64,
-            seal: pieces.seal,
-            used: 0,
-        })
+        Ok(Slots::new(
+            (pieces.bytes() - SLOTS * SLOT) as u64,
+            pieces.seal,
+        ))
     }
 
     /// Reads what `write` wrote and the slots filled since, up to the end. A reader that fails counts as one that ends too
@@ -292,23 +300,32 @@ impl Set {
         }
         let Sealed { bytes, sealing, at } = rest;
         let mut end = Vec::new();
-        let most = 32 + EMPTY.len();
+        let most = 32 + 16 + SLOTS * SLOT;
         let read = bytes.take(most as u64 + 1).read_to_end(&mut end);
         let (seal, filled) = end.split_first_chunk::<32>().ok_or(Bad::Damaged)?;
         if read.is_err() || end.len() != most || *seal != sealing.done() {
             return Err(Bad::Damaged);
         }
-        let mut slots = Slots {
-            at: at + 32,
-            seal: *seal,
-            used: 0,
-        };
-        let (found, torn) = slots.read(key, filled)?;
+        let (counted, filled) = filled.split_at(16);
+        let mut slots = Slots::new(at + 32 + 16, *seal);
+        let (found, cut_off) = slots.read(key, filled)?;
+        let mut n = [0; 8];
+        n.copy_from_slice(&counted[..8]);
+        let n = u64::from_le_bytes(n);
+        // One whose check does not fit was being written when it was cut off
+        let fits = count(key, seal, n) == *counted;
+        let torn = cut_off || !fits;
+        let lost = fits && (slots.used as u64) < n;
         let mut set = Self { generations };
         for e in found {
             set.insert(e);
         }
-        Ok(Found { set, slots, torn })
+        Ok(Found {
+            set,
+            slots,
+            torn,
+            lost,
+        })
     }
 }
 
@@ -317,13 +334,19 @@ pub struct Pieces<'a> {
     head: Vec<u8>,
     slabs: Vec<&'a [u8]>,
     seal: [u8; 32],
+    count: [u8; 16],
 }
 
 impl Pieces<'_> {
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         let slabs = self.slabs.iter().copied();
-        let end = [&self.seal[..], &EMPTY[..]];
-        [&self.head[..]].into_iter().chain(slabs).chain(end)
+        let end = [&self.seal[..], &self.count[..]];
+        let slots = std::iter::repeat_n(&EMPTY[..], 64);
+        [&self.head[..]]
+            .into_iter()
+            .chain(slabs)
+            .chain(end)
+            .chain(slots)
     }
 
     /// All of them together.
@@ -342,6 +365,16 @@ fn which(key: &InstallKey) -> [u8; 16] {
     let mut short = [0; 16];
     short.copy_from_slice(&key.seal(WHICH_KEY, &[])[..16]);
     short
+}
+
+/// A number of slots and its check.
+fn count(key: &InstallKey, seal: &[u8; 32], slots: u64) -> [u8; 16] {
+    let slots = slots.to_le_bytes();
+    let check = key.seal(COUNT, &[seal, &slots]);
+    let mut out = [0; 16];
+    out[..8].copy_from_slice(&slots);
+    out[8..].copy_from_slice(&check[..8]);
+    out
 }
 
 /// Bytes that are sealed as they are read.
@@ -384,6 +417,8 @@ pub struct Slots {
     at: u64,
     seal: [u8; 32],
     used: usize,
+    /// The last one filled.
+    last: [u8; SLOT],
 }
 
 impl fmt::Debug for Slots {
@@ -393,22 +428,45 @@ impl fmt::Debug for Slots {
 }
 
 impl Slots {
+    fn new(at: u64, seal: [u8; 32]) -> Self {
+        Self {
+            at,
+            seal,
+            used: 0,
+            last: [0; SLOT],
+        }
+    }
+
     pub fn room(&self) -> usize {
         SLOTS - self.used
     }
 
-    /// Whether the file is still the one these slots belong to. Another program may have put an older one in its place.
+    /// Whether the file is still the one these slots belong to: the same seal, our last mark in its slot and nothing after
+    /// it. Another program may have put an older copy in its place.
     pub fn belong_to(&self, file: &mut (impl Read + Seek)) -> io::Result<bool> {
         if file.seek(SeekFrom::End(0))? != self.at + (SLOTS * SLOT) as u64 {
             return Ok(false);
         }
         let mut seal = [0; 32];
-        file.seek(SeekFrom::Start(self.at - 32))?;
+        file.seek(SeekFrom::Start(self.at - 48))?;
         file.read_exact(&mut seal)?;
-        Ok(seal == self.seal)
+        let mut same = seal == self.seal;
+        let last = self.used.checked_sub(1).map(|nth| (nth, self.last));
+        let next = (self.used < SLOTS).then_some((self.used, [0; SLOT]));
+        for (nth, ours) in last.into_iter().chain(next) {
+            let mut slot = [0; SLOT];
+            file.seek(SeekFrom::Start(self.place(nth)))?;
+            file.read_exact(&mut slot)?;
+            same &= slot == ours;
+        }
+        Ok(same)
     }
 
-    /// Fills the next slots. `sync` runs after every [`BATCH`] of them and has to make them durable: reading relies on it
+    fn place(&self, nth: usize) -> u64 {
+        self.at + (nth * SLOT) as u64
+    }
+
+    /// Fills the next slots, and first writes down how many were durable before. `sync` runs after every [`BATCH`] of them and has to make them durable: reading relies on it
     /// to tell a write that was cut off from damage. After an error the file has to be written anew.
     pub fn append<F: Write + Seek>(
         &mut self,
@@ -420,16 +478,21 @@ impl Slots {
         if entries.len() > self.room() {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        if !entries.is_empty() {
+            file.seek(SeekFrom::Start(self.at - 16))?;
+            file.write_all(&count(key, &self.seal, self.used as u64))?;
+        }
         for batch in entries.chunks(BATCH) {
             let mut bytes = Vec::with_capacity(batch.len() * SLOT);
             for (nth, e) in (self.used..).zip(batch) {
                 bytes.extend(e.0);
                 bytes.extend(self.check(key, nth, &e.0));
             }
-            file.seek(SeekFrom::Start(self.at + (self.used * SLOT) as u64))?;
+            file.seek(SeekFrom::Start(self.place(self.used)))?;
             file.write_all(&bytes)?;
             sync(file)?;
             self.used += batch.len();
+            self.last.copy_from_slice(&bytes[bytes.len() - SLOT..]);
         }
         Ok(())
     }
@@ -450,6 +513,9 @@ impl Slots {
             .iter()
             .rposition(|s| *s != [0; SLOT])
             .map_or(0, |last| last + 1);
+        if let Some(last) = slots[..self.used].last() {
+            self.last = *last;
+        }
         let mut found = Vec::new();
         let mut torn = false;
         for (nth, slot) in slots[..self.used].iter().enumerate() {
@@ -475,44 +541,96 @@ const CONNECT_SECONDS_EACH: u64 = 10 * 2;
 /// The most new marks the keeper takes from the crawler in an hour: as many as there would be torrents if the budget were
 /// used up at the targets of SPEC 8.5, with every single one refused.
 ///
-/// A crawler that was taken over could otherwise fill the set until it bars most good torrents.
+/// This bounds how many torrents a crawler that was taken over can bar, not which: it can send the mark of any hash.
 pub fn marks_an_hour(queries_a_second: u32, connections: u32) -> u32 {
     let by_packets = u64::from(queries_a_second) * 3600 / PACKETS_EACH;
     let by_connects = u64::from(connections) * 3600 / CONNECT_SECONDS_EACH;
     by_packets.min(by_connects).try_into().unwrap_or(u32::MAX)
 }
 
-/// Counts the marks of one hour.
-#[derive(Debug)]
-pub struct Hourly {
-    most: u32,
-    began: u64,
-    taken: u32,
+/// The new marks of a day that are worth a line in the log: half of all the torrents the budget can bring.
+///
+/// The set is made for a fifth of them. What share the filter refuses is not known before M3, so the line is drawn well
+/// above that, where more than every second torrent would have to be refused all day at full speed.
+pub fn many_a_day(an_hour: u32) -> u32 {
+    an_hour.saturating_mul(12)
 }
 
-impl Hourly {
-    pub fn new(most: u32) -> Self {
+/// So many within some seconds of running time, counted anew after that.
+pub struct Quota {
+    most: u32,
+    seconds: u64,
+    began: u64,
+    taken: u32,
+    told: bool,
+}
+
+impl Quota {
+    pub fn new(most: u32, seconds: u64) -> Self {
         Self {
             most,
+            seconds,
             began: 0,
             taken: 0,
+            told: false,
         }
     }
 
-    /// Whether another hour has begun. A clock that was set back begins one too.
-    pub fn turn(&mut self, now: u64) -> bool {
-        let new = now < self.began || now - self.began >= 3600;
-        if new {
-            (self.began, self.taken) = (now, 0);
+    fn turn(&mut self, running: u64) {
+        if running.saturating_sub(self.began) >= self.seconds {
+            (self.began, self.taken, self.told) = (running, 0, false);
         }
-        new
     }
 
     /// Takes one more, if there is one left.
-    pub fn take(&mut self) -> bool {
+    pub fn take(&mut self, running: u64) -> bool {
+        self.turn(running);
         let left = self.taken < self.most;
         self.taken += u32::from(left);
         left
+    }
+
+    /// Whether this is the first time it is asked within these seconds: for a line in the log.
+    pub fn tell(&mut self, running: u64) -> bool {
+        self.turn(running);
+        !std::mem::replace(&mut self.told, true)
+    }
+}
+
+impl fmt::Debug for Quota {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Quota")
+    }
+}
+
+/// Whether to believe the time of day.
+///
+/// A machine without a battery starts with a wrong one, which the network corrects a little later. Were both believed, every
+/// start could end a generation, and four starts would empty the set.
+#[derive(Debug, Default)]
+pub struct Clock {
+    last: Option<(u64, u64)>,
+    /// The running time at which it last jumped.
+    since: u64,
+}
+
+impl Clock {
+    /// How long a time of day must have gone on evenly, in seconds of running time. The first one counts as a jump.
+    pub const STEADY: u64 = 3600;
+    /// What is no jump, in seconds.
+    const SLACK: u64 = 60;
+
+    /// To be told both times whenever they are looked at. `running` never goes back.
+    pub fn steady(&mut self, now: u64, running: u64) -> bool {
+        let even = self.last.is_some_and(|(then, ran)| {
+            let expected = then.saturating_add(running.saturating_sub(ran));
+            now.abs_diff(expected) <= Self::SLACK
+        });
+        if !even {
+            self.since = running;
+        }
+        self.last = Some((now, running));
+        running.saturating_sub(self.since) >= Self::STEADY
     }
 }
 
@@ -536,11 +654,15 @@ impl View {
         self.0.holds(mark.into())
     }
 
-    /// Adds a torrent the filter just refused. Not when the set is full: it is then fetched, and refused, once more.
-    pub fn refused(&mut self, mark: &Mark) {
-        if !self.0.full() {
+    /// Adds a torrent the filter just refused. `false` when the set is full: the mark then has to go to the retry filter,
+    /// which keeps it for a week. Without that the torrent would be fetched at every sighting.
+    #[must_use]
+    pub fn refused(&mut self, mark: &Mark) -> bool {
+        let room = !self.0.full();
+        if room {
             self.0.insert(mark.into());
         }
+        room
     }
 
     /// Adds a mark the keeper sent, full or not. The filter may not know why that torrent has to stay out.

@@ -24,14 +24,43 @@ fn data(dir: &Dir) -> Arc<Data> {
     Arc::new(Data::open(&dir.0).unwrap())
 }
 
+/// This day, after so many seconds of running.
+fn at(n: u64, running: u64) -> Now {
+    Now {
+        wall: day(n) + Duration::from_secs(running),
+        running: Duration::from_secs(running),
+    }
+}
+
+fn secs_of(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
 /// As at a start.
+fn start_at(data: &Arc<Data>, now: Now) -> Result<(Deny, Vec<Event>), Error> {
+    let key = install_key(data, now.wall, FRESH)?;
+    Deny::open(data.clone(), key, 100, now)
+}
+
 fn start(data: &Arc<Data>) -> Result<Deny, Error> {
-    let key = install_key(data, day(0), FRESH)?;
-    Deny::open(data.clone(), key, 100, day(0))
+    start_at(data, at(0, 0)).map(|(deny, _)| deny)
+}
+
+/// Commits on this day until its time counts.
+fn an_hour_on(deny: &mut Deny, n: u64, running: &mut u64) {
+    for _ in 0..2 {
+        deny.commit(at(n, *running)).unwrap();
+        *running += 3600;
+    }
 }
 
 fn list(dir: &Dir) -> PathBuf {
     dir.0.join("deny.bin")
+}
+
+/// Where what the log would say does not matter.
+fn add(deny: &mut Deny, n: u32) {
+    let _ = deny.add(&mark(n));
 }
 
 fn all_there(deny: &Deny, mut which: std::ops::Range<u32>) -> bool {
@@ -44,13 +73,14 @@ fn a_first_start_makes_both_files_and_the_next_reads_them() {
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
     assert_eq!(dir.names(), ["deny.bin", "install.key", "sift.lock"]);
-    deny.add(&mark(1));
+    assert_eq!(deny.add(&mark(1)), None);
     assert!(deny.holds(&mark(1)) && !deny.holds(&mark(2)));
-    deny.commit(day(0)).unwrap();
+    deny.commit(at(0, 0)).unwrap();
     drop(deny);
     // The key that is there is taken, not the new one
     let key = install_key(&data, day(0), [8; 32]).unwrap();
-    assert_eq!(key, InstallKey::new(FRESH));
+    assert_eq!(key.key, InstallKey::new(FRESH));
+    assert!(!key.made);
     let deny = start(&data).unwrap();
     assert!(deny.holds(&mark(1)) && !deny.holds(&mark(2)));
 }
@@ -60,12 +90,12 @@ fn a_mark_is_durable_after_the_commit_and_not_before() {
     let dir = Dir::new("deny-commit");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    deny.add(&mark(1));
-    deny.commit(day(0)).unwrap();
+    assert_eq!(deny.add(&mark(1)), None);
+    deny.commit(at(0, 0)).unwrap();
     let len = fs::metadata(list(&dir)).unwrap().len();
-    deny.add(&mark(2));
+    assert_eq!(deny.add(&mark(2)), None);
     assert!(!start(&data).unwrap().holds(&mark(2)));
-    deny.commit(day(0)).unwrap();
+    deny.commit(at(0, 0)).unwrap();
     assert!(all_there(&start(&data).unwrap(), 1..3));
     // In place, so no space is needed
     assert_eq!(fs::metadata(list(&dir)).unwrap().len(), len);
@@ -80,16 +110,16 @@ fn the_file_is_written_anew_when_the_slots_are_full() {
     let len = || fs::metadata(list(&dir)).unwrap().len();
     let small = len();
     let (a, b) = (SLOTS as u32 - 5, SLOTS as u32 + 5);
-    (0..a).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (0..a).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     assert_eq!(len(), small);
-    (a..b).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (a..b).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     assert!(len() > small && all_there(&start(&data).unwrap(), 0..b));
     let c = b + SLOTS as u32 + 10;
-    (b..c).for_each(|n| deny.add(&mark(n)));
+    (b..c).for_each(|n| add(&mut deny, n));
     assert!(deny.pending.is_empty() && deny.slots.is_none());
-    deny.commit(day(0)).unwrap();
+    deny.commit(at(0, 0)).unwrap();
     assert!(all_there(&start(&data).unwrap(), 0..c));
 }
 
@@ -98,19 +128,146 @@ fn a_new_generation_is_written_at_once() {
     let dir = Dir::new("deny-age");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    deny.add(&mark(1));
+    assert_eq!(deny.add(&mark(1)), None);
     let period = PERIOD / 86_400;
+    let mut running = 0;
+    let changed = || fs::metadata(list(&dir)).unwrap().modified().unwrap();
     for n in 1..=3 {
-        deny.commit(day(n * period)).unwrap();
+        an_hour_on(&mut deny, n * period, &mut running);
         // Not at the next, which has nothing to do
-        let before = fs::metadata(list(&dir)).unwrap().modified().unwrap();
-        deny.commit(day(n * period + 1)).unwrap();
-        let after = fs::metadata(list(&dir)).unwrap().modified().unwrap();
-        assert_eq!(before, after);
+        let before = changed();
+        deny.commit(at(n * period, running)).unwrap();
+        assert_eq!(before, changed());
     }
     assert!(start(&data).unwrap().holds(&mark(1)));
-    deny.commit(day(4 * period)).unwrap();
+    an_hour_on(&mut deny, 4 * period, &mut running);
     assert!(!start(&data).unwrap().holds(&mark(1)));
+}
+
+/// A machine whose battery is empty: each start has the date of its firmware or one far ahead, and the network corrects it.
+#[test]
+fn a_clock_that_jumps_at_every_start_ends_no_generation() {
+    let dir = Dir::new("deny-jumps");
+    let data = data(&dir);
+    let mut deny = start(&data).unwrap();
+    assert_eq!(deny.add(&mark(1)), None);
+    deny.commit(at(0, 0)).unwrap();
+    drop(deny);
+    let firmware = Now {
+        // In May 2026
+        wall: UNIX_EPOCH + secs_of(1_780_000_000),
+        running: secs_of(0),
+    };
+    for wrong in [firmware, at(4000, 0)] {
+        for n in 0..6 {
+            let (mut deny, events) = start_at(&data, wrong).unwrap();
+            assert_eq!(events, []);
+            assert_eq!(deny.add(&mark(10 + n)), None);
+            deny.commit(at(1, 30)).unwrap();
+            deny.commit(at(1, 3629)).unwrap();
+            assert!(deny.holds(&mark(1)));
+            // An hour of the right time, in which 90 days have not passed
+            deny.commit(at(1, 3700)).unwrap();
+        }
+    }
+    // Back and forth within one run
+    let mut deny = start(&data).unwrap();
+    for n in 1..20 {
+        deny.commit(at(n % 2 * 4000, n * 3000)).unwrap();
+    }
+    drop(deny);
+    // Were a generation gone each time, three more would have ended it. None was, so all four are needed
+    let mut deny = start(&data).unwrap();
+    let mut running = 0;
+    for n in 1..=3 {
+        an_hour_on(&mut deny, n * 91, &mut running);
+        assert!(deny.holds(&mark(1)), "{n}");
+    }
+    an_hour_on(&mut deny, 4 * 91, &mut running);
+    assert!(!deny.holds(&mark(1)));
+}
+
+#[test]
+fn marks_wait_ten_seconds_to_be_written_together() {
+    let dir = Dir::new("deny-tick");
+    let data = data(&dir);
+    let mut deny = start(&data).unwrap();
+    let saved = |n| start(&data).unwrap().holds(&mark(n));
+    assert_eq!(deny.add(&mark(1)), None);
+    deny.tick(at(0, 9)).unwrap();
+    assert!(!saved(1));
+    deny.tick(at(0, 10)).unwrap();
+    assert!(saved(1));
+    assert_eq!(deny.add(&mark(2)), None);
+    deny.tick(at(0, 19)).unwrap();
+    assert!(!saved(2));
+    // Full slots do not wait
+    (10..11 + SLOTS as u32).for_each(|n| add(&mut deny, n));
+    deny.tick(at(0, 19)).unwrap();
+    assert!(saved(2));
+}
+
+/// Sift starts, and says that marks are gone.
+#[test]
+fn a_start_tells_what_is_missing() {
+    let dir = Dir::new("deny-events");
+    let data = data(&dir);
+    let events = || start_at(&data, at(0, 0)).unwrap().1;
+    // A first start misses nothing
+    assert_eq!(events(), []);
+    assert_eq!(events(), []);
+    fs::remove_file(list(&dir)).unwrap();
+    assert_eq!(events(), [Event::DenyMissing]);
+    assert_eq!(events(), []);
+
+    let mut deny = start(&data).unwrap();
+    for n in 0..3 {
+        assert_eq!(deny.add(&mark(n)), None);
+        deny.commit(at(0, 0)).unwrap();
+    }
+    drop(deny);
+    let good = fs::read(list(&dir)).unwrap();
+    let slots = good.len() - SLOTS * 24;
+    let zeroed = |from: usize| {
+        let mut bad = good.clone();
+        bad[slots + from..].fill(0);
+        fs::write(list(&dir), &bad).unwrap();
+    };
+    zeroed(2 * 24 + 5);
+    assert_eq!(events(), [Event::DenyCutOff]);
+    // Mended
+    assert_eq!(events(), []);
+    zeroed(24);
+    assert_eq!(events(), [Event::DenyLost]);
+    assert_eq!(events(), []);
+    assert!(start(&data).unwrap().holds(&mark(0)));
+}
+
+#[test]
+fn a_list_that_cannot_be_written_stops_the_start() {
+    let dir = Dir::new("deny-read-only");
+    let data = data(&dir);
+    // A first start that cannot make its list
+    fs::create_dir_all(dir.0.join("deny.bin.tmp").join("plum")).unwrap();
+    assert!(matches!(start(&data), Err(Error::Io("deny.bin", _))));
+    fs::remove_dir_all(dir.0.join("deny.bin.tmp")).unwrap();
+    drop(start(&data).unwrap());
+
+    let writable = fs::metadata(list(&dir)).unwrap().permissions();
+    let mut locked = writable.clone();
+    locked.set_readonly(true);
+    fs::set_permissions(list(&dir), locked).unwrap();
+    let failed = start(&data);
+    fs::set_permissions(list(&dir), writable).unwrap();
+    assert!(matches!(failed, Err(Error::Io("deny.bin", _))));
+    assert!(start(&data).is_ok());
+}
+
+/// No test sees whether bytes reached the disk, so this one looks at the source.
+#[test]
+fn marks_are_synced() {
+    let source = include_str!("../deny.rs");
+    assert!(source.contains("&self.pending, &mut file, File::sync_data)"));
 }
 
 /// SPEC 4.9: every one of these stops the crawler, changes nothing on the disk and never counts as an empty list.
@@ -119,8 +276,8 @@ fn a_list_that_cannot_be_read_stops_sift() {
     let dir = Dir::new("deny-closed");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    (0..1000).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (0..1000).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     drop(deny);
     let good = fs::read(list(&dir)).unwrap();
     let damaged = Error::Unreadable("deny.bin");
@@ -188,10 +345,10 @@ fn a_write_that_was_cut_off_is_mended_at_the_next_start() {
     let dir = Dir::new("deny-torn");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    (0..BATCH as u32).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
-    (300..303).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (0..BATCH as u32).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
+    (300..303).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     drop(deny);
     let mut torn = fs::read(list(&dir)).unwrap();
     let end = torn.iter().rposition(|b| *b != 0).unwrap();
@@ -214,12 +371,12 @@ fn a_file_swapped_while_running_costs_no_mark() {
     let mut deny = start(&data).unwrap();
     let old = fs::read(list(&dir)).unwrap();
     // Written anew, so that the old one is another file
-    (0..=SLOTS as u32).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (0..=SLOTS as u32).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     let mut next = SLOTS as u32 + 1;
     let mut check = |deny: &mut Deny| {
-        deny.add(&mark(next));
-        deny.commit(day(0)).unwrap();
+        assert_eq!(deny.add(&mark(next)), None);
+        deny.commit(at(0, 0)).unwrap();
         next += 1;
         assert!(all_there(&start(&data).unwrap(), 0..next));
     };
@@ -239,15 +396,15 @@ fn marks_that_could_not_be_saved_are_kept_and_tried_again() {
     let mut deny = start(&data).unwrap();
     fs::remove_file(list(&dir)).unwrap();
     fs::create_dir(list(&dir)).unwrap();
-    deny.add(&mark(1));
+    assert_eq!(deny.add(&mark(1)), None);
     for _ in 0..2 {
-        let failed = deny.commit(day(0));
+        let failed = deny.commit(at(0, 0));
         assert!(matches!(failed, Err(Error::Io("deny.bin", _))));
     }
-    deny.add(&mark(2));
+    assert_eq!(deny.add(&mark(2)), None);
     assert!(all_there(&deny, 1..3));
     fs::remove_dir(list(&dir)).unwrap();
-    deny.commit(day(0)).unwrap();
+    deny.commit(at(0, 0)).unwrap();
     assert!(all_there(&start(&data).unwrap(), 1..3));
 }
 
@@ -259,8 +416,8 @@ fn an_old_temporary_file_is_in_nobodys_way() {
     drop(start(&data).unwrap());
     fs::write(dir.0.join("deny.bin.tmp"), "plum").unwrap();
     let mut deny = start(&data).unwrap();
-    (0..=SLOTS as u32).for_each(|n| deny.add(&mark(n)));
-    deny.commit(day(0)).unwrap();
+    (0..=SLOTS as u32).for_each(|n| add(&mut deny, n));
+    deny.commit(at(0, 0)).unwrap();
     assert_eq!(dir.names(), ["deny.bin", "install.key", "sift.lock"]);
 }
 
@@ -269,7 +426,7 @@ fn the_crawler_gets_a_copy_with_everything_in_it() {
     let dir = Dir::new("deny-copy");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    (0..5).for_each(|n| deny.add(&mark(n)));
+    (0..5).for_each(|n| add(&mut deny, n));
     let mut bytes = Vec::new();
     // Before any commit too
     deny.pieces().iter().for_each(|p| bytes.extend(p));
@@ -296,6 +453,10 @@ fn full_list() -> Vec<u8> {
     bytes.resize(bytes.len() + (14 << 20), 0);
     let seal = key.seal("sift deny.bin: all of it but the slots", &[&bytes]);
     bytes.extend(seal);
+    let count = [0; 8];
+    bytes.extend(count);
+    let label = "sift deny.bin: how many slots were filled";
+    bytes.extend(&key.seal(label, &[&seal, &count])[..8]);
     bytes.resize(bytes.len() + SLOTS * 24, 0);
     bytes
 }
@@ -307,21 +468,45 @@ fn a_full_list_takes_only_marks_of_the_keepers_own() {
     install_key(&data, day(0), FRESH).unwrap();
     fs::write(list(&dir), full_list()).unwrap();
     let mut deny = start(&data).unwrap();
-    assert_eq!(deny.refused(&mark(1), day(0)), Some(Event::DenyFull));
-    deny.add(&mark(2));
-    assert!(!deny.holds(&mark(1)) && deny.holds(&mark(2)));
+    let running = secs_of;
+    assert_eq!(deny.refused(&mark(1), running(0)), Some(Event::DenyFull));
+    assert_eq!(deny.refused(&mark(1), running(3599)), None);
+    assert_eq!(deny.refused(&mark(1), running(3600)), Some(Event::DenyFull));
+    // Once, and not for a mark that was there
+    assert_eq!(deny.add(&mark(2)), Some(Event::DenyCrowded));
+    assert_eq!(deny.add(&mark(2)), None);
+    assert_eq!(deny.add(&mark(3)), None);
+    assert!(!deny.holds(&mark(1)) && deny.holds(&mark(2)) && deny.holds(&mark(3)));
     // Until the next generation
-    deny.commit(day(90)).unwrap();
-    assert_eq!(deny.refused(&mark(1), day(90)), None);
-    assert!(all_there(&deny, 1..3));
+    an_hour_on(&mut deny, 90, &mut 0);
+    assert_eq!(deny.refused(&mark(1), running(3601)), None);
+    assert!(all_there(&deny, 1..4) && !deny.crowded);
 }
 
 #[test]
 fn why_a_mark_is_not_taken() {
-    let mut hourly = Hourly::new(1);
-    assert_eq!(not_taken(true, &mut hourly), Some(Event::DenyFull));
-    assert_eq!(not_taken(false, &mut hourly), None);
-    assert_eq!(not_taken(false, &mut hourly), Some(Event::DenyTooFast));
+    let mut hour = Quota::new(1, 3600);
+    assert_eq!(not_taken(true, &mut hour, 0), Some(Event::DenyFull));
+    assert_eq!(not_taken(false, &mut hour, 0), None);
+    assert_eq!(not_taken(false, &mut hour, 0), Some(Event::DenyTooFast));
+}
+
+/// Never over the limit of an hour, and still far more than a filter should bring.
+#[test]
+fn many_marks_in_a_day_are_told_once() {
+    let dir = Dir::new("deny-daily");
+    let data = data(&dir);
+    let mut deny = start(&data).unwrap();
+    let mut told = Vec::new();
+    for hour in 0..48u32 {
+        // 12 hours of 100 are the most that is not told
+        for n in 0..60 {
+            let event = deny.refused(&mark(hour * 60 + n), secs_of(u64::from(hour) * 3600));
+            told.extend(event.map(|e| (hour, n, e)));
+        }
+    }
+    let many = Event::DenyMany;
+    assert_eq!(told, [(20, 0, many), (44, 0, many)]);
 }
 
 /// A crawler that was taken over sends marks as fast as it can.
@@ -330,7 +515,7 @@ fn the_crawler_adds_so_many_marks_an_hour() {
     let dir = Dir::new("deny-hourly");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    let later = |s| day(0) + Duration::from_secs(s);
+    let later = secs_of;
     assert!((0..100).all(|n| deny.refused(&mark(n), later(n.into())).is_none()));
     // One that is held already does not count
     assert_eq!(deny.refused(&mark(5), later(200)), None);
@@ -343,7 +528,7 @@ fn the_crawler_adds_so_many_marks_an_hour() {
     assert!(all_there(&deny, 0..100));
     assert!(!deny.holds(&mark(100)) && !deny.holds(&mark(101)));
     // The keeper's own are not held back
-    deny.add(&mark(102));
+    assert_eq!(deny.add(&mark(102)), None);
     assert!(deny.holds(&mark(102)));
     assert_eq!(deny.refused(&mark(100), later(3600)), None);
     assert!(deny.holds(&mark(100)));
@@ -357,9 +542,8 @@ fn nothing_is_shown() {
     let dir = Dir::new("deny-debug");
     let data = data(&dir);
     let mut deny = start(&data).unwrap();
-    deny.add(&mark(1));
-    let shown = format!("{deny:?}");
-    assert!(shown.contains("key: InstallKey, set: Set, slots: Some(Slots), pending: [Entry]"));
+    assert_eq!(deny.add(&mark(1)), None);
+    assert_eq!(format!("{deny:?}"), "Deny");
 }
 
 /// The numbers in issue #33: `cargo test --release -p sift-keeper -- --ignored --nocapture ten_million`.
@@ -377,16 +561,16 @@ fn ten_million() {
     };
     let mut deny = start(&data).unwrap();
     timed("10 million marks computed and added", &mut || {
-        (0..N / 2).for_each(|n| deny.add(&mark(n)));
+        (0..N / 2).for_each(|n| add(&mut deny, n));
         assert!(deny.set.age(secs(day(90))));
-        (N / 2..N).for_each(|n| deny.add(&mark(n)));
+        (N / 2..N).for_each(|n| add(&mut deny, n));
     });
-    timed("written anew", &mut || deny.commit(day(90)).unwrap());
+    timed("written anew", &mut || deny.commit(at(90, 0)).unwrap());
     timed("100 commits of 5 marks", &mut || {
         for n in 0..500 {
-            deny.add(&mark(N + n));
+            assert_eq!(deny.add(&mark(N + n)), None);
             if n % 5 == 4 {
-                deny.commit(day(90)).unwrap();
+                deny.commit(at(90, 0)).unwrap();
             }
         }
     });

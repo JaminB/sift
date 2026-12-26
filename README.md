@@ -26,6 +26,17 @@ metadata and lets you search it on your own machine.
 The targets are at least 5 torrents a second in 256 MB of memory, and searches under 20 ms across 10 million
 torrents. These are goals to be measured, not results.
 
+## See the network
+
+Sift draws what it hears. Every node and every torrent is a grain, and the same grains sort themselves into
+different pictures: how the network is spread, how a lookup falls towards its target, which address blocks are
+crowded, how the whole thing swells and drains over a day. No packet is ever sent just to draw one.
+
+![Four plates in black grains on yellow: hashes falling through a sieve, nodes in rings around a target, nodes by IPv4 address, and torrents in daily layers](design/plates.png)
+
+*A design study with simulated data.* [DESIGN.md](DESIGN.md) explains the look; open
+[design/concept.html](design/concept.html) in a browser to try it.
+
 ## Related
 
 Sift is a separate project that takes its working rules from the bridge of

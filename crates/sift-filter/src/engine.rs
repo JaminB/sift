@@ -25,9 +25,8 @@ use crate::{
 };
 use std::{fmt, mem, sync::Arc};
 
-/// How much work one torrent may take, in steps of about half a nanosecond on a desktop of 2024. Counted and not
-/// timed, so that every machine says the same of the same torrent. Measured, see SPEC 4.2: 100,000 files with names of
-/// 64 bytes take about a third of it.
+/// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
+/// same torrent. NOT MEASURED YET: a placeholder until the costs below are.
 pub const BUDGET: u64 = 1_500_000_000;
 
 /// What a string costs before any of it is read.
@@ -41,7 +40,8 @@ const LOOK_UP: u64 = 200;
 const MAX_DEPTH: usize = 64;
 /// `name` and `name.utf-8`.
 const MAX_NAMES: usize = 2;
-const WAYS: usize = 4;
+/// In how many ways a program may show a string, as the parser finds them.
+pub const WAYS: usize = 5;
 
 /// Where a string stood. As `sift_core::info::Place` has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -105,7 +105,7 @@ impl Engine {
         }
     }
 
-    /// Reads one string in the four ways that a program may show it: way by way, a whole path is read as one.
+    /// Reads one string in all the ways that a program may show it: way by way, a whole path is read as one.
     pub fn read(&mut self, place: Place, ways: [&[u8]; WAYS]) {
         self.begun = true;
         if self.refused || mem::replace(&mut self.reading, true) {

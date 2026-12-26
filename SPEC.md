@@ -289,21 +289,72 @@ would be a directory of the material.
 
 Decision: one **do-not-fetch set** for every reason a torrent is not stored (always-on filter, adult filter,
 over a cap once fetched and verified, malformed, operator refuse-list, user report). It is a Bloom filter over
-`HMAC(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
+`HMAC-SHA256(install_key, info-hash)`, where `install_key` is 32 bytes from the OS RNG in an owner-only file.
 
 * **Both hashes are marked**, the SHA-1 of the info dict and its SHA-256 truncated to 20 bytes, whatever kind of
   torrent it is and whatever it was refused for. A hybrid is found under either, and would otherwise come back under the
   other one; a dict that could not be parsed does not say whether it is a hybrid.
 * It cannot be listed, and no entry records a reason. Someone holding the file, the key and a candidate hash
-  can learn only "this install declined that hash for some reason".
-* Sized at 14 bits per entry: about 0.1% false positives in one full generation, so up to about 0.5% with four
-  full ones [EST]: that share of acceptable torrents is skipped until the generation drops out. 175 MB per 100
-  million entries [EST].
+  can learn only "this install declined that hash for some reason", and roughly when: which generation, and for the
+  latest marks, up to 65,536, their order. So whoever has both files can test a whole list of hashes against them.
+  Without the key a list of hashes is no help, but the file still shows when each generation began, how many marks are
+  in each, how many came since it was last written anew, and so roughly how many torrents were refused. The key and the
+  set lie in one folder; the key guards a copy of the set alone.
+* Sized at 16 bits per entry, in filters that double: 1 million entries, then 2, then 4. That is 7.3 million in a
+  generation and 14 MiB, about a fifth of what 5 torrents a second come to in 90 days. A full filter is wrong for
+  0.05% of other hashes, so a full generation for about 0.14% and four of them for about 0.5% [EST]: that share of
+  acceptable torrents is skipped until the generation drops out. The whole set is at most 56 MiB, in each process.
+* **What the crawler may add.** The keeper takes at most as many new marks an hour as the budget brings torrents at the
+  targets of 8.5, all of them refused (18,000 at the defaults), and none once the generation is full. The log says so,
+  once an hour. Marks of the keeper's own (report, refuse-list, new rules) are always taken; the log says when they go
+  past what the generation was made for.
+* **What this does not stop.** The keeper cannot check a refusal, since a mark says nothing about its torrent. So a
+  crawler that was taken over can bar torrents it chooses, at 18,000 an hour up to 7.3 million in a generation, which takes
+  17 days. The 0.5% above are the good torrents barred by accident, not a bound on this. The log says once a day when a
+  day brings more than 216,000 new marks, half of what the budget could fetch. The set is made for a fifth. A crawler
+  that stays below the line needs 34 days and is noticed only when the generation is full. To undo it, stop Sift and
+  delete `deny.bin`; everything refused is then fetched, and refused, once more.
+* **A mark that is not taken** because the generation is full goes to the crawler's retry filter (below) for 7 days, so
+  that torrent is fetched, and refused, about once a week and not at every sighting. A mark over the hourly limit is still
+  in the crawler's own copy until its next start.
 * Generations: a new filter every 90 days, the oldest of four dropped, so a rule that was too broad stops
-  costing anything within a year. A refused torrent met again after that is fetched, and refused, once more.
+  costing anything within a year. A refused torrent met again after that is fetched, and refused, once more. This is
+  so for every reason: marks that stayed longer for one reason would give that reason away.
+* **A wrong clock.** A time of day counts only after it went on evenly for an hour of running time; a jump of more than a
+  minute in either direction starts that hour again. So a machine without a battery, whose clock is wrong at each start
+  and corrected soon after, ends no generation by it. A wrong time that stays for over an hour ends one each time it
+  happens, and one from before 2026 none. **A Sift that never runs for an hour at a time never ages its marks.** Then the
+  set can fill and stay full: at the full rate after 17 days of running time in all. Over two years at that rate it would
+  keep 7.3 of 315 million marks. All later refusals go to the retry filter only, which each start empties, so those torrents
+  are fetched, and refused, again in every run; and no good torrent that is barred by mistake is ever let go.
+* **The file.** Whole filters under a keyed seal, a count, then room for 65,536 new marks, each shortened to 16 bytes with
+  a keyed check. New marks go into the next free places together, every 10 seconds and at the end of a run; when the room
+  is full the file is written anew (11). Its length never changes in between, so a shorter file is damaged. A crash loses
+  the marks of the last 10 seconds and of the time that the write itself takes, and those torrents are fetched, and
+  refused, once more. Damage in the last 256 marks
+  looks like such a crash, and those marks are dropped. The count says how many marks were safe before the last write, so
+  marks that are gone from the end are noticed, but not those of the last write itself. In both cases, and when the file is missing beside its key, Sift starts and
+  the log says so. An older copy put back while Sift was not running is not noticed.
+* **A list that cannot be saved.** Another program may hold the file for a moment, as a backup does. Marks then wait in
+  memory, in the set itself, so they take no more of it, and a new try comes every 5 seconds. After 60 seconds of running
+  time without a success the crawler is stopped and Sift ends with the error. The log has the first failure and the
+  recovery. The commit at the end is tried for 10 seconds, or for one when the system is shutting down.
+* **What it costs the disk.** At most 8,640 syncs a day of a few pages each. The file is written anew every 65,536
+  marks: at 5 a second, every torrent refused, 6.6 times a day, which is 0.4 GB for a full set of 56 MiB [EST]. At one in
+  five it is a fifth of that.
+* **The crawler's view** is a copy in memory, built from the pieces that come through the pipe. The crawler adds its own
+  refusals to it at once; a mark only the keeper knows of (report, refuse-list, new rules) is sent to it. The file is not
+  mapped into memory: that needs `unsafe`, and a file cut short by another program would end the process.
 * **Unreachable hashes are not in this set.** Most fetches fail because no peer answers (8.1), so they would
   fill it and keep good torrents out for months. They go to a separate in-memory retry filter: no attempt
-  for 24 hours after 2 failed rounds, then 7 days. It is never written to disk.
+  for 24 hours after 2 failed rounds, then 7 days after each one that follows. It is never written to disk. It forgets a
+  torrent 14 days after its last failed round. It is a table of fixed size (16 MiB, 4.2 million torrents) in which each
+  torrent has two rows to go to; a full one takes a torrent for another about once in 4,096 times. That mostly only delays it: by a day or a
+  week, and for longer while the other one keeps failing. A restart empties the table.
+  **Its limit is 4 million such torrents within two weeks.** Up to there a model gives about the failed rounds that the
+  waits allow, 6.8 a second at 4 million; the code itself gave 8.4 when it was measured, where the waits allow 6.6. Beyond it, the shortest waits are let go first, so most newcomers are forgotten
+  before their second round and tried at every sighting: at 5 million the model gives 50 to 170 rounds a second instead of
+  8 [EST]. The budget still holds, but is spent on dead torrents. M1 measures how many there are (18).
 * **A size over the limit that a peer only claims** is no refusal: any peer could bar any torrent that way. It ends
   the connection and counts as a failed round, so a torrent that really is too large goes to the retry filter too and
   is not tried without end.
@@ -375,7 +426,7 @@ content in either direction.
 | --- | --- | --- |
 | Rule set missing, unreadable, bad signature, or older than the binary's minimum | does not start | `503 rules` |
 | Re-scan after an update not finished | paused | `503 rules` |
-| `install.key`, the do-not-fetch set or `files.bin` unreadable | does not start; the file is left as it is and never replaced by a guess | allowed |
+| `install.key`, the do-not-fetch set or `files.bin` unreadable; `install.key` missing beside one of the two, or not the one it was made with | does not start; the file is left as it is and never replaced by a guess | allowed |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 ### 4.10 Legal
@@ -624,7 +675,8 @@ Facts and unknowns:
   names are refused.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,000,000 entries. When it is full, sampling waits for entries to expire; none is
+  next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
+  has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
 * The default bootstrap list holds the well-known public bootstrap names; a resolver asked for them learns
@@ -639,8 +691,8 @@ Facts and unknowns:
 * **Read-only flag (BEP 43)** on every query: nodes should not add Sift to their routing tables [SPEC], so
   few strangers are sent to it.
 * **No evasion.** One id and one socket per run: no sybils, no id placement, no rotation to get around a
-  node's limits. Limits are kept by Sift per node address, not per id, and the BEP 51 `interval` survives a
-  restart through the node cache.
+  node's limits. Limits are kept by Sift per address, not per id and not per port (8.4), and the BEP 51 `interval`
+  survives a restart through the node cache.
 * **Source port:** chosen by the OS per run.
 * **Peer id:** 20 random bytes per connection, no client prefix.
 
@@ -728,19 +780,32 @@ so a hash is missed by all its holders with probability about `exp(-20 x Ns / D)
 (holders are `r x Ns / N`, mean `num` is `D x r / N`). `D` = 20 million, `Ns` = 2 million: 86% in six hours,
 98% in twelve. `D` = 40 million: 63%, then 86%. `D` is [UNK].
 
+**The interval table bounds that sweep.** Of 2,000,000 nodes it holds 1,835,008, so at most those are asked in six hours: 84% instead
+of 86% for `D` = 20 million (a table of 1,000,000 would show 63%). Addresses that never answer take places too, for an hour each.
+
 **Peers are the bottleneck.** One author found about 83% of TCP connects never completed and 15% failed at
 the handshake, and more BEP 51 workers raised queries 44% and metadata not at all [SELF]. Another got 840
 successes against 7,942 failures [SELF]. Model: attempts a second = slots / mean time a slot is held. With
 128 slots, a 2 s connect timeout and 1 s for anything that connects: 128 / (0.83 x 2 + 0.17 x 1) = 70
 attempts a second. At the first author's 2% success that is 1.4 torrents a second; at the second's 9.6%,
-6.7. So 5 a second needs 7% of connects to succeed (5 / 70), and the choice of peer matters more than
+6.7. So the 4.7 a second below need 6.7% of connects to succeed (4.7 / 70), and the choice of peer matters more than
 anything else in this section.
 
-**The UDP budget binds first at defaults.** 200 queries a second at 40 per torrent is exactly 5 a second. Per
-resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a share of a sample query per
-candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of 2.75% with no fallback
-lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the one most likely
-to be missed.
+**The UDP budget binds first at defaults.** A budget of 200 queries a second gives about 190 in the mean, since the send rate
+has slower rounds (H4, 8.4; simulated). Per resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a
+share of a sample query per candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of
+2.75% with no fallback lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the
+one most likely to be missed. The ceilings at the defaults [EST]:
+
+| What | At most | From |
+| --- | --- | --- |
+| Queries a second | about 190 | the budget and its slower rounds |
+| New hashes asked about a second | about 170 | 190 / 1.1 |
+| Connections tried a second | about 70 | the slot model above |
+| Info dicts a second | about 4.7 | 190 / 40, which is 2.75% of 170 |
+
+They do not all hold at once. To ask 1,835,008 nodes in six hours takes 85 of the 190 queries, which leaves 105 for
+`get_peers`: with the widest sweep it is about 105 hashes and 2.9 dicts a second.
 
 **A fetch needs three round trips, not more.** Connect; both handshakes sent in one flight and both answers
 back; up to 32 pieces asked for at once (the count follows from `metadata_size`), which is all of a dict up to
@@ -822,11 +887,53 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | Courtesy limit | Value |
 | --- | --- |
 | BEP 51 `interval` | honoured, never under 60 s, kept across restarts |
-| Queries to one node | one every 2 s, and per BEP 51 interval at most one sample request plus one `get_peers` for each hash it returned |
-| Connections to one peer address | 1 at a time; after a failed connect none for 10 minutes; after a failed handshake none for that hash |
+| Queries to one address | one every 2 s, plus up to 1 s at random; and per BEP 51 interval at most one sample request to a node plus one `get_peers` for each hash it returned |
+| Queries to one /24 | one every 0.5 s, plus up to 0.25 s at random |
+| Connections to one address | 1 at a time, and 1 s after each; after one that never came about (refused, too slow, or given up before it connected) none for 10 minutes; after one that did and brought no info dict none for 1 minute, and none for that hash again |
+| Connections to one /24 | 8 at a time, and a place is free 1 s after its connection ended: so at most 8 a second to a network that refuses at once |
+| New connections per second | twice the budget of connections, 300 at most |
 | Attempts per hash | 2 rounds, then the retry filter (4.4): 24 hours, then 7 days |
 
-H1 depends on the per-node limit: a node that returns 20 samples is asked about them over at least 40 s, never in
+A budget over its hard maximum is an error in the config, and the crawler refuses it once more. No key, message or
+environment variable exists for a courtesy limit, and a source scan keeps it so.
+
+**Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
+a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
+rest after a failure, the hash that is not tried again) give an address four places, by port modulo 4: two nodes behind one router are mostly told apart,
+and an address with every port is worth four.
+
+**Per /24.** 250 hostile nodes in one would each be asked every 2 s, 125 queries a second. With the limit they get two, 1%
+of the default budget. An honest /24 with a hundred nodes needs a tenth of one a second. Someone with many /24s still
+gets that much for each.
+
+**No answer to a sample request.** From an address and port that answered before in this run it counts as the longest
+interval, 6 hours: the node may have answered, and the answer been lost. From any other it counts as 1 hour. Most of those are no nodes, and four
+packets to made-up ports would otherwise shut out the good node of that address for 6 hours. A node known to answer may
+also be asked while its place is held by nothing but such a silence of another port. What this gives up: a node whose
+very first answer is lost may be asked again after an hour, though it wanted six. An interval that is missing, negative or enormous is
+read as 6 hours, and one under 60 s as 60 s. Up to a sixteenth is added at random.
+
+**A full table refuses** and never drops an entry whose time is not over. Only the list of (place, hash) that brought no
+dict forgets by itself: it holds the last million at least, a day at 12 a second [EST]. It passes over up to 1 in 200 others.
+
+**The send rate (H4).** The share of nodes that answer says nothing by itself, since most never do. It is compared with the share
+at 0.7 times the rate, which a slower round measures, 5 to 11 rounds after the last one, drawn at random each time. A round has at least 300 queries and 200 answers, or 2,000 queries,
+or 30 s. Clearly fewer answers than expected in two rounds in a row: 0.7 times the rate. If that brings no better share, the nodes have
+changed and not the path, and the new share is the one expected. Otherwise 5 a second more. Under 1 answer in 50 it falls to 5 a
+second and waits there for answers. A lost way out starts over at 25. The pause between two queries is random, from
+none to twice the mean. From second to second the rate shows no period either: in simulation the number sent is never more like itself 15 s to
+2 minutes later than an autocorrelation of 0.1 (with a slower round at every eighth place it was 0.9 after 40 s). A machine that slept catches up on 50 ms at most.
+
+**What the second round costs.** With one bad round as the sign, a way out that fails for 2 s in every 30 held Sift at about 60
+queries a second of 200; with two it is 190. In return more is lost at a real limit before Sift gives way: about 10% of the queries instead of 6% at a
+limit of 100 a second, 5.5% instead of 3% at 300, and 29% instead of 19% at 15, where one step of 5 is a third of the limit. A router that cuts Sift off
+for 20 s at every excess loses 48% instead of 31% [simulated, all of them].
+
+**Metadata in flight** is counted from the promised size, before the first piece is asked for, until the dict is parsed. Dicts
+over 512 KiB get half of the budget at most (one alone may have more), so 16 peers that promise 4 MiB and send nothing
+cannot hold up the others.
+
+H1 depends on the per-address limit: a node that returns 20 samples is asked about them over at least 40 s, never in
 a burst. A flat few-a-minute limit would push most hashes to the lookup fallback, which costs more packets and
 tells more nodes.
 
@@ -859,7 +966,7 @@ withdrawn: it needed 25% success where the best published figure is 9.6%.
 | Time to searchable | half within 2 minutes, 95% within 30 |
 | UDP packets sent per torrent resolved | at most 40 |
 | TCP connects per torrent resolved | at most 10; at most 4 if H2, H3 and H9 hold |
-| Torrents resolved per second, steady, at default budgets (reported, not the goal) | at least 5 |
+| Torrents resolved per second, steady, at default budgets (reported, not the goal) | about 4.7 if 2.75% of candidates resolve, which is the ceiling of 8.1 [EST] |
 | Resident memory after 24 h, both processes together | at most 256 MiB |
 | Search, selective query, 10 M torrents | p50 under 20 ms |
 | Search, a term with 1 M hits, first page | under 100 ms (one author reports about 280 ms with FTS5 [SELF]) |
@@ -892,11 +999,12 @@ Bytes per torrent [EST], to be measured at M2:
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
-= 12 MB; in-flight metadata 64 MiB; index writer 64 MiB. Each process holds a copy of the two sets (3): the keeper to save
-them, the crawler to ask them. So the stored-hash filter takes 2 x 12.5 MB per 10 M torrents and the do-not-fetch set 2 x 17.5 MB per
-10 M refusals. With 10 M of each that is about 240 MB of the 256 MiB target; 100 M refusals alone would take 350 MB and
-break it. Whether the crawler's copy can be shared instead is for the issues that build the sets (#33, #35).
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
+= 12 MB; stored-hash filter 12.5 MB per 10 M torrents, in each process; in-flight metadata 64 MiB; index writer 64 MiB; retry
+filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
+keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
+why there is none. With 10 M torrents and a full set that is about 365 MB, over the 256 MiB target; with 10 M torrents and 10 M
+refusals about 305 MB [EST]. So the target holds for a set that is not near its limit.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
@@ -1165,7 +1273,8 @@ second, then says so and leaves it. A link that leads nowhere counts as that, no
 not mounted is no first start.
 
 `install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
-written only after they were read, or found missing, in the same run. A secret file is made owner-only in the call that
+written only after they were read, or found missing, in the same run. With the key there and no list, Sift says so in the
+log and begins an empty one: the list was deleted, or the first start was cut off between the two files. A secret file is made owner-only in the call that
 creates it. One that another account can open is refused and left where it is; the system's administrators do not count, as
 they can read everything. Deleting a refused `endpoint.json` is safe and makes a new token; deleting `install.key` is not.
 
@@ -1182,6 +1291,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   special-purpose registry (private, loopback, carrier-grade NAT, link-local and the rest), multicast or reserved
   space, port 0, or one of this machine's own addresses are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
   `interval` only slows Sift toward itself.
+* **Nodes that answer only in the slower rounds** of the send rate (8.4) make every other round look like a loss. An attacker
+  whose nodes get a large part of the queries, and who can tell the rounds apart, can hold Sift at about a third of its budget (56 of 200 a second
+  in simulation, where 900 of 1,000 answered in slower rounds and 300 in others). It costs speed only; no limit gets looser.
 * **Peers:** addresses from `get_peers` are filtered the same way, so a DHT node cannot aim Sift at a LAN or
   loopback address. Slow senders hit a stall timer and a total timer. `metadata_size` is checked before any
   request; data past it ends the connection. The hash (SHA-1, or truncated SHA-256) must match before anything is parsed.
@@ -1190,7 +1302,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
 * **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
-  holds follows the bytes that arrived. The budget for metadata in flight (8.4) counts bytes held, not sizes claimed.
+  holds follows the bytes that arrived. The budget for metadata in flight (8.4) does count what was promised, or many
+  fetches could begin and none have room to end; it keeps half for dicts of ordinary size.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.

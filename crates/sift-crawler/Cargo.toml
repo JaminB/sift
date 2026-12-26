@@ -10,11 +10,12 @@ publish.workspace = true
 
 [dependencies]
 sift-core = { path = "../sift-core" }
+sift-wire = { path = "../sift-wire" }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 sift-core = { path = "../sift-core", features = ["testkit"] }
-sift-wire = { path = "../sift-wire" }
+sift-net = { path = "../sift-net", features = ["sim"] }
 
 [lints]
 workspace = true

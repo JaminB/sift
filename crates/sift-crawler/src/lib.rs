@@ -4,7 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
+pub mod courtesy;
+pub mod dial;
+pub mod pace;
 pub mod pipe;
+pub mod queries;
+pub mod retry;
+mod window;
 
 use pipe::{Outbox, Stopping};
 use sift_core::pipe::Start;

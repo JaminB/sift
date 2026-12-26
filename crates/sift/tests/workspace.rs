@@ -253,10 +253,11 @@ fn pure_crates_touch_nothing_outside() {
 
 /// The crates that run inside the crawler, whose standard output is the pipe to the keeper. What a stranger sent must not
 /// be printed anywhere, and a file must not be written by them (SPEC 3, 4.1).
-const IN_THE_CRAWLER: [&str; 5] = [
+const IN_THE_CRAWLER: [&str; 6] = [
     "sift-wire",
     "sift-core",
     "sift-filter",
+    "sift-store",
     "sift-net",
     "sift-crawler",
 ];
@@ -695,6 +696,66 @@ fn copies(source: &str) -> Option<&str> {
         .find(|l| MAKERS.iter().any(|m| l.contains(m)))
 }
 
+/// The files with the courtesy limits, how many of their functions take the budgets, and all that is read from them.
+/// `queries.rs` only hands them on: it is here because it decides which limit a question is held against.
+const COURTESY: [(&str, usize, &str); 3] = [
+    ("courtesy.rs", 0, "nothing"),
+    ("dial.rs", 1, "connections()"),
+    ("queries.rs", 1, "nothing"),
+];
+
+/// Courtesy limits protect other people's machines, so nothing may loosen them (SPEC 8.4). They are private constants, and
+/// what makes the limiters takes no number. Their values are held by a test beside each file.
+#[test]
+fn nothing_loosens_a_courtesy_limit() {
+    let src = crates()["sift-crawler"].join("src");
+    for (file, budgets, reads) in COURTESY {
+        let source = read(&src.join(file));
+        assert_eq!(loosened(&source, budgets, reads), None, "{file}");
+    }
+}
+
+/// The first line that could let a limit come from outside. `budgets` functions may take the budgets, and of them only
+/// `reads` is read.
+fn loosened<'a>(source: &'a str, budgets: usize, reads: &str) -> Option<&'a str> {
+    const OUT: [&str; 17] = [
+        "env",
+        "option_env",
+        "include_str",
+        "include_bytes",
+        "fs",
+        "process",
+        "io",
+        "static",
+        "feature",
+        "cfg",
+        "config",
+        "Config",
+        "OnceLock",
+        "LazyLock",
+        "AtomicU32",
+        "AtomicU64",
+        "unwrap_or_default",
+    ];
+    let mut taken = 0;
+    source
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            !l.starts_with("//") && l != "#[cfg(test)]"
+        })
+        .find(|l| {
+            taken += l.matches("&Budgets").count();
+            let read = l.matches("b.").count() > l.matches(&format!("b.{reads}")).count();
+            let setter = l.contains("pub fn set") || l.contains("pub fn with");
+            names(l, &OUT).is_some()
+                || l.trim_start().starts_with("pub const")
+                || setter
+                || taken > budgets
+                || budgets > 0 && read
+        })
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]
@@ -802,6 +863,26 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
+    let free = |s| loosened(s, 1, "connections()").is_some();
+    assert!(!free("const REST: Duration = Duration::from_secs(600);"));
+    assert!(!free(
+        "pub fn new(b: &Budgets) -> Self {\n most: b.connections() as usize"
+    ));
+    for bad in [
+        "let gap = std::env::var(\"GAP\");",
+        "use std::env::var;",
+        "use std::{\n    env,\n    time::Duration,\n};",
+        "let sample = sample && !std::fs::exists(\"rude\");",
+        "pub const REST: Duration = Duration::from_secs(600);",
+        "static GAP: AtomicU32 = AtomicU32::new(2);",
+        "#[cfg(feature = \"fast\")]",
+        "pub fn set_gap(&mut self, gap: Duration) {",
+        "let rest = b.queries();",
+        "fn a(b: &Budgets)\nfn c(b: &Budgets)",
+    ] {
+        assert!(free(bad), "{bad}");
+    }
+    assert!(loosened("let most = b.connections();", 1, "nothing").is_some());
     for bad in [
         "impl info::Filter for Nothing {",
         "    impl<T> Filter for T {",

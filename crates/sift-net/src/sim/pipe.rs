@@ -22,8 +22,15 @@ const WINDOW: usize = 64 * 1024;
 /// The most one read gives: what one packet carries. A program must not take one read for one message.
 const SEGMENT: u64 = 1380;
 
+/// What came of a write at Sift's end.
+pub(super) enum Wrote<'a> {
+    Bytes(&'a [u8]),
+    /// The connection is broken, and what was sent may end anywhere.
+    Failed,
+}
+
 /// Writes down what Sift sends, unless the way out was lost since the connection opened.
-type Recorder = Box<dyn Fn(&[u8]) -> Result<(), Lost> + Send + Sync>;
+type Recorder = Box<dyn Fn(Wrote) -> Result<(), Lost> + Send + Sync>;
 
 /// One direction.
 pub(super) struct Pipe {
@@ -178,8 +185,16 @@ impl AsyncWrite for SimStream {
     ) -> Poll<io::Result<usize>> {
         let pipe = self.write.clone();
         let mut s = pipe.state();
-        s.check()?;
-        if s.unread || s.ended.is_some() {
+        let broken = s.check().err();
+        if let Some(e) = broken.or_else(|| s.unread.then(|| io::ErrorKind::BrokenPipe.into())) {
+            // The answer changes nothing any more, and the peer's end has no recorder
+            self.recorder
+                .iter()
+                .for_each(|record| _ = record(Wrote::Failed));
+            return Poll::Ready(Err(e));
+        }
+        // Closed by the writer itself: no excuse for half a message
+        if s.ended.is_some() {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if data.is_empty() {
@@ -197,7 +212,7 @@ impl AsyncWrite for SimStream {
             .min(1 + self.rng.below(16 * SEGMENT) as usize);
         // First, and with the pipe held: what is not written down does not leave
         if let Some(record) = &self.recorder {
-            record(&data[..n]).map_err(io::Error::from)?;
+            record(Wrote::Bytes(&data[..n])).map_err(io::Error::from)?;
         }
         let at = Instant::now() + pipe.delay;
         s.parts.push_back((at, data[..n].iter().copied().collect()));
@@ -224,9 +239,14 @@ impl Drop for SimStream {
     fn drop(&mut self) {
         let at = Instant::now() + self.write.delay;
         let mut s = self.write.state();
+        // Whoever closed before it broke has no excuse for half a message
+        let broken = s.broken.is_some() && s.ended.is_none();
         s.ended.get_or_insert(at);
         s.wake();
         drop(s);
+        if broken && let Some(record) = &self.recorder {
+            _ = record(Wrote::Failed);
+        }
         let mut s = self.read.state();
         s.unread = true;
         s.wake();

@@ -3,9 +3,9 @@
 use sift_core::pipe::{Start, stop};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -150,7 +150,7 @@ fn a_crawler_without_a_keeper_ends() {
 #[cfg(unix)]
 #[test]
 fn run_ends_in_order_when_asked() {
-    use std::{io::Read, os::unix::process::CommandExt};
+    use std::os::unix::process::CommandExt;
 
     let home = home("signals");
     for signal in ["-INT", "-TERM", "-HUP"] {
@@ -177,6 +177,113 @@ fn run_ends_in_order_when_asked() {
             assert_eq!(end.status.code(), Some(0), "{signal} {group}: {why}");
         }
     }
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// `sift run`, once it has said what holds its crawler, which it says when the crawler has started. The rest of what it
+/// says has to be kept, or it would write to nobody.
+fn running(home: &Path) -> (Child, BufReader<ChildStdout>) {
+    let mut keeper = run_in(home);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut keeper, 0);
+    let mut keeper = keeper.stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(keeper.stdout.take().unwrap());
+    let said = out.by_ref().lines().map(Result::unwrap);
+    assert!(said.take_while(|l| l != sift_sys::sandbox::WORDS).count() < 9);
+    (keeper, out)
+}
+
+/// The real program in the real sandbox, on every system. A crawler that cannot start would end the keeper before that.
+#[test]
+fn run_says_what_holds_the_crawler() {
+    let home = home("sandbox");
+    let (mut keeper, _out) = running(&home);
+    assert!(keeper.try_wait().unwrap().is_none());
+    keeper.kill().unwrap();
+    keeper.wait().unwrap();
+    let find = |dir: PathBuf| fs::read_to_string(dir.join("sift.log")).ok();
+    let log = [
+        "sift",
+        ".local/share/sift",
+        "Library/Application Support/sift",
+    ]
+    .iter()
+    .find_map(|d| find(home.join(d)));
+    fs::remove_dir_all(&home).unwrap();
+    assert!(log.unwrap().contains("the crawler runs in its sandbox"));
+}
+
+/// The crawler that this keeper started.
+#[cfg(target_os = "linux")]
+fn crawler_of(keeper: u32) -> u32 {
+    let children = fs::read_to_string(format!("/proc/{keeper}/task/{keeper}/children")).unwrap();
+    children.trim().parse().unwrap()
+}
+
+/// Whether a crash leaves a dump depends on how the machine is set up, so this looks at what forbids it on each: the limit
+/// where the kernel writes a file, the owner of its parts where the kernel hands it to a program.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_crawlers_memory_is_nobodys() {
+    use std::os::unix::fs::MetadataExt;
+    let home = home("memory");
+    let (mut keeper, _out) = running(&home);
+    let of = |id: u32, what: &str| PathBuf::from(format!("/proc/{id}/{what}"));
+    let crawler = crawler_of(keeper.id());
+    let owner = fs::metadata(of(crawler, "mem")).unwrap().uid();
+    let limits = fs::read_to_string(of(crawler, "limits")).unwrap();
+    keeper.kill().unwrap();
+    keeper.wait().unwrap();
+    fs::remove_dir_all(&home).unwrap();
+    assert_eq!(owner, 0);
+    let limit = limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max core file size"));
+    let limit: Vec<_> = limit.unwrap().split_whitespace().take(2).collect();
+    assert_eq!(limit, ["0", "0"]);
+}
+
+/// Ctrl+Z reaches only the keeper, and has to halt the crawler with it.
+#[cfg(target_os = "linux")]
+#[test]
+fn ctrl_z_halts_both_and_both_go_on() {
+    let home = home("halt");
+    let (mut keeper, mut out) = running(&home);
+    let id = keeper.id();
+    let crawler = crawler_of(id);
+    // Behind a name in brackets: the state, the parent, the group and the session
+    let stat = |id: u32| {
+        let stat = fs::read_to_string(format!("/proc/{id}/stat")).unwrap();
+        stat.rsplit_once(") ").unwrap().1.to_owned()
+    };
+    let halted = |id: u32| stat(id).starts_with('T');
+    // Of its own, or a terminal would also reach the crawler
+    let session = stat(crawler).split(' ').nth(3).map(str::parse);
+    assert_eq!(session, Some(Ok(crawler)));
+    let both = |want: bool| {
+        let begun = Instant::now();
+        while [id, crawler].map(halted) != [want; 2] {
+            assert!(begun.elapsed() < Duration::from_secs(60), "{want}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let send = |signal: &str| {
+        // As a terminal does: to the group that is in front
+        let sent = Command::new("kill")
+            .args([signal, "--", &format!("-{id}")])
+            .status();
+        assert!(sent.unwrap().success());
+    };
+    both(false);
+    for _ in 0..3 {
+        send("-TSTP");
+        both(true);
+        send("-CONT");
+        both(false);
+    }
+    send("-INT");
+    assert_eq!(keeper.wait().unwrap().code(), Some(0));
+    assert_eq!(out.read_line(&mut String::new()).unwrap(), 0);
     fs::remove_dir_all(&home).unwrap();
 }
 

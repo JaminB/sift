@@ -70,7 +70,7 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
     assert!(ended.to_string().contains("no message"), "{ended}");
 
     let data = Data::open(&places.data).unwrap();
-    let mut log = Shared::new(Log::open(&data).unwrap());
+    let mut log = Shared::new(Log::open(&data).unwrap(), Crawler::default().stopper());
     log.event(pipe::Event::WayOutLost);
     log.events_lost(4);
     log.finish();

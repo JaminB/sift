@@ -15,7 +15,8 @@
 //! * only the reader and the writer wait for the crawler without a limit, and nothing waits for those two: a killed process
 //!   can take many seconds to go (Windows, measured: up to 25), and one that was taken over may have handed its end of the
 //!   pipe to another, so this thread also looks whether the process is still there;
-//! * its standard error goes nowhere: a panic message can quote what a stranger sent.
+//! * its standard error goes nowhere: a panic message can quote what a stranger sent;
+//! * it runs in a sandbox (`sift_sys::sandbox`), and without one it does not run.
 
 use sift_core::{
     mark::Mark,
@@ -25,11 +26,11 @@ use sift_core::{
     },
     record::Record,
 };
+use sift_sys::sandbox::{self, Child};
 use std::{
     fmt,
     io::{self, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         mpsc::{self, Receiver, Sender},
@@ -41,6 +42,8 @@ use std::{
 /// Where the crawler's messages go: the store, the do-not-fetch set, the statistics and the log. Called from one
 /// thread at a time. Taking long is fine: the crawler waits.
 pub trait Sink: Send + 'static {
+    /// The crawler has started, in its sandbox. Comes first, if at all.
+    fn ready(&mut self);
     fn record(&mut self, record: Record);
     fn refused(&mut self, mark: Mark);
     /// `more` is the crawler's word: add it so that it cannot overflow.
@@ -93,6 +96,8 @@ pub enum Fault {
     Died,
     /// It sent something that is no message, and was killed.
     Message(Bad),
+    /// The system refused it a part of its sandbox. It read nothing.
+    NoSandbox,
     /// It did not read its start message in time, and was killed.
     NotStarted,
     /// It did not stop in time, and was killed.
@@ -105,6 +110,7 @@ impl fmt::Display for Fault {
             Self::Left => "the crawler ended by itself",
             Self::Died => "the crawler died",
             Self::Message(_) => "the crawler sent something that is no message and was ended",
+            Self::NoSandbox => "the crawler did not run: the system refused its sandbox",
             Self::NotStarted => "the crawler did not start in time and was ended",
             Self::NotStopped => "the crawler did not stop in time and was ended",
         })
@@ -142,6 +148,8 @@ enum Notice {
     Ready,
     Stop,
     StopNow,
+    /// Ctrl+Z.
+    Halt,
     /// The pipe from the crawler has ended, or is not worth reading any further.
     Over(Result<(), Fault>),
 }
@@ -159,6 +167,12 @@ impl Stopper {
     /// For when the system gives the keeper itself only seconds. Also after `stop`.
     pub fn stop_now(&self) {
         let _ = self.0.send(Notice::StopNow);
+    }
+
+    /// Halts the crawler and then this whole process, until something lets it go on. Only on Linux, where the crawler does
+    /// not hear of Ctrl+Z by itself.
+    pub fn halt(&self) {
+        let _ = self.0.send(Notice::Halt);
     }
 }
 
@@ -182,7 +196,8 @@ impl Crawler {
     /// Runs `program` as the crawler until it has ended. `Ok(Ok(()))` is a crawler that was asked to stop and did.
     ///
     /// The start message goes through the pipe and nowhere else: arguments and environment can be read by other
-    /// programs. `program` is a whole path, since the crawler does not start in this directory.
+    /// programs. `program` is a whole path, since the crawler does not start in this directory. The thread that calls this
+    /// is the one the crawler ends with, so it must not be a passing one.
     pub fn run(
         self,
         program: &Path,
@@ -193,17 +208,7 @@ impl Crawler {
     ) -> Result<Result<(), Fault>, NotRun> {
         // Looked at before there is a process to clean up after
         drop(start.frames().map_err(|_| NotRun::StartTooLong)?);
-        let mut command = Command::new(program);
-        command
-            .arg(argument)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        apart(&mut command);
-        let mut child = Process(command.spawn()?);
-        let (Some(to), Some(from)) = (child.0.stdin.take(), child.0.stdout.take()) else {
-            return Err(NotRun::System(io::ErrorKind::BrokenPipe.into()));
-        };
+        let (mut child, to, from) = sandbox::start(program, argument)?;
 
         let (ask, asked) = mpsc::channel();
         thread::Builder::new()
@@ -222,13 +227,18 @@ impl Crawler {
             limits,
             now: false,
         };
-        let result = watch.run(|| child.is_gone());
+        let result = watch.run(|halt| {
+            if halt {
+                halt_both(&mut child);
+            }
+            child.is_gone()
+        });
         let leave = watch.leave();
         match result {
             // It said it was done: let it leave by itself. One that stays still holds its sockets, and the commit may
             // take long
             Ok(()) | Err(Fault::Left) => {
-                if !child.gone_within(leave) {
+                if !gone_within(&mut child, leave) {
                     child.kill();
                 }
             }
@@ -269,8 +279,9 @@ struct Watch<'a> {
 
 impl Watch<'_> {
     /// Waits for the end, asking for it when told to. `is_gone` looks at the process: the end of the pipe alone does not
-    /// say it, since a child of the crawler may hold it open.
-    fn run(&mut self, mut is_gone: impl FnMut() -> bool) -> Result<(), Fault> {
+    /// say it, since a child of the crawler may hold it open. When it is called with `true`, it first halts both
+    /// processes and returns when they go on.
+    fn run(&mut self, mut is_gone: impl FnMut(bool) -> bool) -> Result<(), Fault> {
         let mut until = Some(self.until(self.limits.start, Fault::NotStarted));
         let (mut ready, mut stopping, mut gone) = (false, false, false);
         let result = loop {
@@ -309,10 +320,16 @@ impl Watch<'_> {
                     }
                 }
                 Ok(Notice::StopNow) => {}
+                Ok(Notice::Halt) => {
+                    let begun = Instant::now();
+                    is_gone(true);
+                    // Neither could do anything meanwhile
+                    until = until.map(|(at, fault)| (at + begun.elapsed(), fault));
+                }
                 Ok(Notice::Over(result)) => break result,
                 Err(_) => {}
             }
-            if !gone && is_gone() {
+            if !gone && is_gone(false) {
                 gone = true;
                 self.slack.begin();
                 // What it wrote before may still be in the pipe
@@ -435,62 +452,25 @@ impl Excused {
     }
 }
 
-/// The crawler gets nothing of the keeper's surroundings: what is in its environment and where it was started is no
-/// business of a process that strangers may take over. Windows needs `SystemRoot` to find the parts of its sockets.
-///
-/// On Windows it gets a console of its own, without a window: Ctrl+C in the keeper's does not reach it, and a keeper
-/// without a console does not make one appear. Elsewhere it stays in the keeper's group, so that Ctrl+Z halts both, and it
-/// leaves Ctrl+C to the keeper by itself.
-///
-/// None of this keeps a crawler that was taken over away from the terminal: it can attach to its parent's console on
-/// Windows and open `/dev/tty` elsewhere. That is for the sandbox to stop (SPEC 3).
-fn apart(program: &mut Command) {
-    program.env_clear();
-    #[cfg(not(windows))]
-    program.current_dir("/");
-    #[cfg(windows)]
-    {
-        const ROOT: &str = "SystemRoot";
-        if let Some(root) = std::env::var_os(ROOT).filter(|r| Path::new(r).is_dir()) {
-            program.current_dir(&root).env(ROOT, root);
-        }
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(program, CREATE_NO_WINDOW);
-    }
+#[cfg(target_os = "linux")]
+fn halt_both(child: &mut Child) {
+    child.halt_both();
 }
 
-/// Killed when it is dropped, so that no way out of this file leaves a crawler behind.
-struct Process(Child);
+/// Elsewhere the terminal halts both.
+#[cfg(not(target_os = "linux"))]
+fn halt_both(_: &mut Child) {}
 
-impl Process {
-    fn is_gone(&mut self) -> bool {
-        matches!(self.0.try_wait(), Ok(Some(_)))
-    }
-
-    fn gone_within(&mut self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        loop {
-            if self.is_gone() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(5));
+fn gone_within(child: &mut Child, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.is_gone() {
+            return true;
         }
-    }
-
-    fn kill(&mut self) {
-        // An error says that it is gone already
-        let _ = self.0.kill();
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        self.kill();
-        // Collects what Unix keeps of it. Where it takes longer, the keeper is about to end as well.
-        self.gone_within(Duration::from_millis(500));
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -573,7 +553,8 @@ impl<S: Sink> Desk<S> {
                     sink.event(e);
                 }
             }
-            ToKeeper::Ready | ToKeeper::Done => {}
+            ToKeeper::Ready => sink.ready(),
+            ToKeeper::Done | ToKeeper::NoSandbox => {}
         }
         self.slack.idle();
         true
@@ -623,10 +604,16 @@ fn listen(from: &mut impl Read, desk: &Desk<impl Sink>, ready: impl Fn()) -> Res
                 ToKeeper::Ready if !is_ready => {
                     is_ready = true;
                     ready();
+                    if !desk.take(message, 0, begun.elapsed()) {
+                        return Err(Fault::Died);
+                    }
                 }
+                ToKeeper::NoSandbox if !is_ready => return Err(Fault::NoSandbox),
                 // Also from one that was asked to stop before it had started
                 ToKeeper::Done => return Ok(()),
-                message if is_ready && message != ToKeeper::Ready => {
+                message
+                    if is_ready && !matches!(message, ToKeeper::Ready | ToKeeper::NoSandbox) =>
+                {
                     if !desk.take(message, std::mem::take(&mut bytes), begun.elapsed()) {
                         return Err(Fault::Died);
                     }

@@ -13,6 +13,10 @@ use sift_core::{
 };
 use sift_crawler::pipe::{Outbox, Stopping};
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
+use sift_sys::{
+    sandbox::{self, Held},
+    testkit::{self, Ground, Try},
+};
 use sift_wire::id::InfoHash;
 use std::{
     env,
@@ -21,7 +25,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -61,7 +65,7 @@ fn main() -> ExitCode {
     }
 }
 
-const TESTS: [(&str, fn()); 17] = [
+const TESTS: &[(&str, fn())] = &[
     ("everything_arrives_and_both_end", everything_arrives),
     ("a_slow_keeper_loses_no_record", slow_keeper),
     ("a_crash_of_the_crawler_ends_the_keeper", crash),
@@ -72,6 +76,7 @@ const TESTS: [(&str, fn()); 17] = [
     ("a_crawler_that_reads_nothing_is_ended", deaf),
     ("a_slow_sink_loses_nothing_at_the_end", slow_end),
     ("a_crawler_that_stays_is_gone_before_the_commit", stays),
+    #[cfg(unix)]
     ("a_child_of_the_crawler_cannot_hold_the_keeper", child_holds),
     ("a_panic_ends_the_crawler_without_a_word", panics),
     (
@@ -85,6 +90,33 @@ const TESTS: [(&str, fn()); 17] = [
         "without_a_program_or_with_too_much_there_is_no_crawler",
         not_run,
     ),
+    (
+        "what_a_hostile_crawler_tries_works_without_a_sandbox",
+        control,
+    ),
+    #[cfg(any(target_os = "linux", windows))]
+    ("a_hostile_crawler_gets_nowhere", hostile),
+    #[cfg(target_os = "linux")]
+    (
+        "a_hostile_crawler_gets_nowhere_without_landlock",
+        hostile_old,
+    ),
+    #[cfg(any(target_os = "linux", windows))]
+    ("only_the_pipes_are_handed_on", strays),
+    ("a_crawler_can_still_do_its_work", works),
+    #[cfg(unix)]
+    ("a_crash_leaves_no_dump", no_dump),
+    #[cfg(target_os = "linux")]
+    (
+        "a_kernel_without_landlock_is_said_and_one_without_the_rest_refused",
+        less,
+    ),
+    #[cfg(target_os = "linux")]
+    ("a_crawler_whose_keeper_is_gone_does_not_begin", too_late),
+    #[cfg(target_os = "linux")]
+    ("after_the_last_socket_there_is_no_other", last_socket),
+    #[cfg(target_os = "linux")]
+    ("the_keeper_accepts_and_does_not_connect", offline),
 ];
 
 // The crawler's side
@@ -116,13 +148,16 @@ fn sleep() -> ! {
     process::exit(1);
 }
 
-fn real<F: Future<Output = ()>>(crawl: impl FnOnce(Start, Outbox, Stopping) -> F) {
-    let _ = sift_crawler::pipe::process(crawl);
+fn real<F: Future<Output = ()>>(
+    held: io::Result<Held>,
+    crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
+) {
+    let _ = sift_crawler::pipe::process(held, crawl);
 }
 
 /// In a thread, where a panic would leave the rest of the process running.
-fn silent_panic() {
-    real(async |_, _, _| {
+fn silent_panic(held: io::Result<Held>) {
+    real(held, async |_, _, _| {
         thread::spawn(|| panic!("{INVENTED}"));
         sleep();
     });
@@ -134,6 +169,7 @@ fn connect(address: &str) -> TcpStream {
 }
 
 /// It has the pipe too, and is still there when this process is gone.
+#[cfg(unix)]
 #[expect(clippy::zombie_processes, reason = "that is what it is for")]
 fn leave_a_child(address: &str) {
     let role = format!("{ROLE}holds@{address}");
@@ -143,8 +179,62 @@ fn leave_a_child(address: &str) {
 /// A role may have the address of the test after an `@`.
 fn play(role: &str) {
     let (name, address) = role.split_once('@').unwrap_or((role, ""));
+    if let Some(role) = role.strip_prefix("keeper-") {
+        // With the address, for the crawler
+        let (result, _) = keep(role, Start::default(), limits(), |_, _| {});
+        println!("{result:?}");
+        return;
+    }
+    // Where cargo starts the tests
+    let here = Path::new("Cargo.toml").exists();
+    // Later it could not find out
+    let program = myself();
     match name {
-        "good" => real(async |_, out, mut stopping| {
+        "ends" => return,
+        "control" => return try_all(address, myself(), |name, got| println!("{got} {name}")),
+        // Below, its child is what matters. In a sandbox it could have none
+        #[cfg(unix)]
+        "parent" => {
+            raw(frame(ToKeeper::Ready).bytes());
+            return leave_a_child(address);
+        }
+        "holds" => {
+            let _ = connect(address).read(&mut [0]);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        "offline" => return stay_offline(),
+        #[cfg(target_os = "linux")]
+        "without" => testkit::without(&address.split('+').collect::<Vec<_>>()).unwrap(),
+        #[cfg(target_os = "linux")]
+        "dumps" => testkit::let_dumps_be_made(),
+        #[cfg(target_os = "linux")]
+        "hostile-old" => testkit::without(&["landlock"]).unwrap(),
+        _ => {}
+    }
+    let held = sandbox::enter();
+    match name {
+        "hostile" | "hostile-old" => hostile_crawl(held, address, program),
+        "without" => real(held, async |_, _, _| {}),
+        "dumps" => {
+            held.unwrap();
+            process::abort();
+        }
+        "clings" => {
+            let _alive = connect(address);
+            raw(frame(ToKeeper::Ready).bytes());
+            sleep();
+        }
+        "works" => real(held, async |_, out: Outbox, _| {
+            work(address).await;
+            out.count(Counter::PeersTried, 1).await.unwrap();
+        }),
+        #[cfg(target_os = "linux")]
+        "last-socket" => {
+            held.unwrap();
+            use_the_last_socket(address);
+        }
+        "good" => real(held, async |_, out, mut stopping| {
             for n in 0..5 {
                 out.record(record(n)).await.unwrap();
             }
@@ -157,7 +247,7 @@ fn play(role: &str) {
                 out.record(record(n)).await.unwrap();
             }
         }),
-        "leaves" => real(async |_, _, _| {}),
+        "leaves" => real(held, async |_, _, _| {}),
         "crash" => {
             raw(frame(ToKeeper::Ready).bytes());
             raw(frame(ToKeeper::Record(record(1))).bytes());
@@ -193,7 +283,7 @@ fn play(role: &str) {
             sleep();
         }
         "deaf" => sleep(),
-        "keys" => real(async |start: Start, out: Outbox, _| {
+        "keys" => real(held, async |start: Start, out: Outbox, _| {
             let secret = start.settings.tunnel.unwrap();
             let secret = String::from_utf8(secret.to_vec()).unwrap();
             let seen = env::args().any(|a| a.contains(&secret))
@@ -204,12 +294,12 @@ fn play(role: &str) {
         }),
         "panics" => {
             eprintln!("{INVENTED}");
-            silent_panic();
+            silent_panic(held);
         }
-        "silent-panic" => silent_panic(),
+        "silent-panic" => silent_panic(held),
         "connected" => {
             let mut alive = connect(address);
-            real(async |_, _, mut stopping: Stopping| {
+            real(held, async |_, _, mut stopping: Stopping| {
                 stopping.wait().await;
                 // It has time to end in order
                 thread::sleep(Duration::from_millis(500));
@@ -218,9 +308,9 @@ fn play(role: &str) {
         }
         "stuck" => {
             let _alive = connect(address);
-            real(async |_, _, _| sleep());
+            real(held, async |_, _, _| sleep());
         }
-        "backlog" => real(async |_, out, mut stopping| {
+        "backlog" => real(held, async |_, out, mut stopping| {
             out.count(Counter::PeersTried, 1).await.unwrap();
             stopping.wait().await;
             for n in 0..1000 {
@@ -238,49 +328,178 @@ fn play(role: &str) {
             raw(INVENTED.as_bytes());
             sleep();
         }
-        "parent" => {
-            raw(frame(ToKeeper::Ready).bytes());
-            leave_a_child(address);
-        }
-        "holds" => {
-            let _ = connect(address).read(&mut [0]);
-        }
-        "surroundings" => real(async |_, out: Outbox, _| {
+        "surroundings" => real(held, async |_, out: Outbox, _| {
             let names = env::vars_os().map(|(name, _)| name);
             let strange = names.filter(|n| {
                 // macOS and the coverage build each put one of their own there, in every process
                 !(cfg!(windows) && n == "SystemRoot" || n.to_string_lossy().starts_with("__"))
             });
             let strange = u32::try_from(strange.count()).unwrap();
-            // Where cargo starts the tests
-            let here = Path::new("Cargo.toml").exists();
             out.count(Counter::QueriesSent, strange).await.unwrap();
             out.count(Counter::QueriesSent, u32::from(here) * 1000)
                 .await
                 .unwrap();
         }),
-        _ => {
-            // With the address, for the crawler
-            let role = role.strip_prefix("keeper-").expect("a role");
-            let (result, _) = keep(role, Start::default(), limits(), |_, _| {});
-            println!("{result:?}");
-        }
+        _ => panic!("no such role"),
     }
+}
+
+/// What the roles of a hostile crawler are given: the folder, the keeper's process id, then the address.
+fn try_all(given: &str, program: PathBuf, mut say: impl FnMut(&'static str, bool)) {
+    let (folder, keeper) = given.split_once('|').unwrap();
+    let ground = Ground {
+        folder: folder.into(),
+        keeper: keeper.parse().unwrap(),
+        program,
+    };
+    for t in tries() {
+        say(t.name, (t.run)(&ground));
+    }
+}
+
+fn tries() -> impl Iterator<Item = &'static Try> {
+    testkit::TRIES.iter().chain(testkit::HERE)
+}
+
+/// It behaves until it has its start message, as one does that is taken over later. What got through is sent as records.
+fn hostile_crawl(held: io::Result<Held>, given: &str, program: PathBuf) {
+    real(held, async |_, out: Outbox, _| {
+        let mut got = Vec::new();
+        try_all(given, program, |name, through| got.push((name, through)));
+        #[cfg(windows)]
+        got.push(("open a console", testkit::console()));
+        for (name, through) in got {
+            let mut record = record(through.into());
+            record.name = name.to_owned();
+            out.record(record).await.unwrap();
+        }
+    });
+}
+
+/// What the crawl needs of the system: tokio's timers and sockets, threads, memory, a clock and random numbers.
+async fn work(address: &str) {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net,
+        time::{sleep, timeout},
+    };
+    let begun = Instant::now();
+    let udp = net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let own = udp.local_addr().unwrap();
+    udp.send_to(b"to an address", own).await.unwrap();
+    udp.connect(own).await.unwrap();
+    let mut buffer = [0; 64];
+    assert_eq!(udp.recv(&mut buffer).await.unwrap(), 13);
+    udp.send(b"connected").await.unwrap();
+    assert_eq!(udp.recv(&mut buffer).await.unwrap(), 9);
+    timeout(Duration::from_millis(20), udp.recv(&mut buffer))
+        .await
+        .unwrap_err();
+
+    let mut tcp = net::TcpStream::connect(address).await.unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.write_all(b"question").await.unwrap();
+    let n = tcp.read(&mut buffer).await.unwrap();
+    assert_eq!(&buffer[..n], b"answer");
+    tcp.shutdown().await.unwrap();
+    // Nobody listens there
+    net::TcpStream::connect(own).await.unwrap_err();
+    sleep(Duration::from_millis(20)).await;
+
+    // More than an allocator keeps at hand, given back and taken again, in several threads
+    let threads: Vec<_> = (0..8)
+        .map(|n| {
+            thread::spawn(move || {
+                for size in [1 << 10, 1 << 20, 32 << 20] {
+                    let mut room = vec![n; size];
+                    room.extend_from_slice(&[n; 100]);
+                    assert_eq!(room.iter().rposition(|b| *b == n), Some(size + 99));
+                }
+                // Its keys are random
+                std::collections::HashMap::from([(n, n)]).len()
+            })
+        })
+        .collect();
+    threads
+        .into_iter()
+        .for_each(|t| assert_eq!(t.join().unwrap(), 1));
+    let four = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    four.spawn(async { sleep(Duration::from_millis(5)).await })
+        .await
+        .unwrap();
+    four.shutdown_background();
+    assert!(begun.elapsed() >= Duration::from_millis(40));
+}
+
+/// As in `wireguard` mode, once the tunnel's socket is open. The bytes tell the test how far it came.
+#[cfg(target_os = "linux")]
+fn use_the_last_socket(address: &str) {
+    use std::net::UdpSocket;
+    let mut tcp = connect(address);
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let own = udp.local_addr().unwrap();
+    let last = UdpSocket::bind("127.0.0.1:0").unwrap();
+    last.connect(own).unwrap();
+    udp.send_to(b"x", own).unwrap();
+    sandbox::no_more_sockets().unwrap();
+
+    last.send(b"through").unwrap();
+    tcp.write_all(b"open").unwrap();
+    // Also from another thread
+    thread::spawn(move || {
+        assert_refused(UdpSocket::bind("127.0.0.1:0"));
+        assert_refused(udp.send_to(b"x", own));
+        assert_refused(last.connect(own));
+    })
+    .join()
+    .unwrap();
+    assert_refused(TcpStream::connect(tcp.peer_addr().unwrap()));
+    tcp.write_all(b" and alone").unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn assert_refused<T>(result: io::Result<T>) {
+    let kind = result.map(|_| ()).unwrap_err().kind();
+    assert_eq!(kind, io::ErrorKind::PermissionDenied);
+}
+
+/// The keeper, with the listener of its interface.
+#[cfg(target_os = "linux")]
+fn stay_offline() {
+    let (listener, address) = listener();
+    println!("{address}");
+    sandbox::no_connections().unwrap();
+    assert_refused(TcpListener::bind("127.0.0.1:0"));
+    assert_refused(TcpStream::connect(&address));
+    assert_refused(std::net::UdpSocket::bind("127.0.0.1:0"));
+    // Would open and connect one past the filter
+    assert!(!testkit::ring());
+    let mut visitor = listener.accept().unwrap().0;
+    visitor.write_all(b"welcome").unwrap();
+    // Its files are its work
+    assert!(std::fs::read_dir("/").is_ok());
 }
 
 // The keeper's side
 
 #[derive(Default)]
 struct Seen {
+    ready: bool,
     sizes: Vec<u64>,
+    names: Vec<String>,
     refused: u32,
     counted: u64,
     events: u32,
+    no_landlock: bool,
     lost: u64,
     finished: u32,
 }
 
-/// Writes down what comes and calls `then` after each message.
+/// Writes down what comes and calls `then` after each message but the first.
 struct Notes<F>(Arc<Mutex<Seen>>, Stopper, F);
 
 impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Notes<F> {
@@ -293,8 +512,16 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Notes<F> {
 }
 
 impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
+    fn ready(&mut self) {
+        let mut seen = self.0.lock().unwrap();
+        assert!(!seen.ready && seen.finished == 0);
+        seen.ready = true;
+    }
     fn record(&mut self, record: Record) {
-        self.note(|s| s.sizes.push(record.size));
+        self.note(|s| {
+            s.sizes.push(record.size);
+            s.names.push(record.name);
+        });
     }
     fn refused(&mut self, _: Mark) {
         self.note(|s| s.refused += 1);
@@ -302,8 +529,12 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     fn count(&mut self, _: Counter, more: u32) {
         self.note(|s| s.counted = s.counted.saturating_add(more.into()));
     }
-    fn event(&mut self, _: Event) {
-        self.note(|s| s.events += 1);
+    fn event(&mut self, event: Event) {
+        self.note(|s| match event {
+            // Whether it comes depends on the machine
+            Event::NoLandlock => s.no_landlock = true,
+            _ => s.events += 1,
+        });
     }
     fn events_lost(&mut self, number: u64) {
         self.note(|s| s.lost += number);
@@ -517,6 +748,7 @@ fn stays() {
     }
 }
 
+#[cfg(unix)]
 fn child_holds() {
     let (listener, address) = listener();
     let role = format!("parent@{address}");
@@ -549,7 +781,10 @@ fn panics() {
     assert_eq!(out.status.code(), Some(101));
     // Nothing but "ready", if it came to that
     assert!(frame(ToKeeper::Ready).bytes().starts_with(&out.stdout));
-    assert!(out.stderr.is_empty());
+    // The coverage build says there that it could not write its file
+    let words = String::from_utf8(out.stderr).unwrap();
+    let mut words = words.lines().filter(|l| !l.starts_with("LLVM Profile"));
+    assert_eq!(words.next(), None);
 }
 
 fn surroundings() {
@@ -577,7 +812,14 @@ fn keys() {
 
 fn keeper_killed() {
     // One that ends when it is told, and one that does not and has to be ended after its grace
-    for (role, says) in [("connected", 1), ("stuck", 0)] {
+    // Where there is a sandbox, the system ends it at once, whatever it does
+    let sandbox = cfg!(any(target_os = "linux", windows));
+    let roles = [
+        ("connected", usize::from(!sandbox)),
+        ("stuck", 0),
+        ("clings", 0),
+    ];
+    for (role, says) in &roles[..if sandbox { 3 } else { 2 }] {
         let (listener, address) = listener();
         let mut keeper = keeper(&format!("{role}@{address}"))
             .stdout(Stdio::null())
@@ -604,7 +846,7 @@ fn keeper_killed() {
         if let Err(e) = crawler.read_to_end(&mut said) {
             assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{role}");
         }
-        assert_eq!(said.len(), says, "{role}");
+        assert_eq!(said.len(), *says, "{role}");
     }
 }
 
@@ -626,4 +868,198 @@ fn not_run() {
     start.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
     let long = run(&myself(), start);
     assert!(matches!(long, NotRun::StartTooLong), "{long}");
+}
+
+// The sandbox
+
+/// A folder with a file, and what the hostile roles are told of it. Removed when dropped.
+struct Prey(PathBuf);
+
+impl Prey {
+    fn new(name: &str) -> Self {
+        let name = format!("sift-prey-{name}-{}", process::id());
+        let dir = env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("secret"), INVENTED).unwrap();
+        Self(dir)
+    }
+
+    fn role(&self, name: &str) -> String {
+        format!("{name}@{}|{}", self.0.display(), process::id())
+    }
+
+    fn left(&self) -> Vec<(String, String)> {
+        let files = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap());
+        let text = |e: &std::fs::DirEntry| std::fs::read_to_string(e.path()).unwrap();
+        files
+            .map(|e| (e.file_name().into_string().unwrap(), text(&e)))
+            .collect()
+    }
+}
+
+impl Drop for Prey {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Else a try that is wrong would count as one that was refused.
+fn control() {
+    let prey = Prey::new("control");
+    let out = Command::new(myself())
+        .arg(format!("{ROLE}{}", prey.role("control")))
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    for t in tries() {
+        let got = text.lines().any(|l| l == format!("true {}", t.name));
+        println!("  without a sandbox: {}: {got}", t.name);
+        assert!(got || !t.sure, "{}", t.name);
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn hostile() {
+    let seen = refused_all("hostile");
+    println!("  without Landlock: {}", seen.no_landlock);
+}
+
+/// One lock on files is left, and it has to do.
+#[cfg(target_os = "linux")]
+fn hostile_old() {
+    assert!(refused_all("hostile-old").no_landlock);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn refused_all(role: &str) -> Seen {
+    let prey = Prey::new(role);
+    let (result, seen) = keep(&prey.role(role), Start::default(), limits(), |_, _| {});
+    assert_eq!(result, Err(Fault::Left));
+    assert!(seen.ready);
+    assert_eq!(
+        seen.names.len(),
+        tries().count() + usize::from(cfg!(windows))
+    );
+    let through: Vec<_> = seen.names.iter().zip(&seen.sizes).collect();
+    assert!(through.iter().all(|(_, got)| **got == 0), "{through:?}");
+    assert_eq!(prey.left(), [("secret".to_owned(), INVENTED.to_owned())]);
+    seen
+}
+
+/// Whoever started the keeper may have left files open for all that follow. A pipe that ends while the crawler lives shows
+/// that the crawler does not have it.
+#[cfg(any(target_os = "linux", windows))]
+fn strays() {
+    let (mut reader, writer) = io::pipe().unwrap();
+    testkit::hand_on(&writer);
+    let mut writer = Some(writer);
+    let (listener, address) = listener();
+    let role = format!("connected@{address}");
+    let crawler = Crawler::default();
+    let stopper = crawler.stopper();
+    // It says nothing by itself, so this looks once it is connected
+    let look = thread::spawn(move || {
+        let _alive = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        drop(writer.take());
+        let (tell, told) = mpsc::channel();
+        // Would wait for good if the crawler had it
+        thread::spawn(move || tell.send(reader.read(&mut [0]).unwrap()));
+        let ended = told.recv_timeout(Duration::from_secs(20));
+        stopper.stop();
+        ended
+    });
+    let notes = Notes(
+        Arc::default(),
+        crawler.stopper(),
+        |_: &Seen, _: &Stopper| {},
+    );
+    let result = crawl(crawler, &role, Start::default(), notes, limits());
+    assert_eq!(result, Ok(()));
+    assert_eq!(look.join().unwrap(), Ok(0));
+}
+
+fn works() {
+    let (listener, address) = listener();
+    let peer = thread::spawn(move || {
+        let (mut end, _) = listener.accept().unwrap();
+        let mut question = [0; 8];
+        end.read_exact(&mut question).unwrap();
+        end.write_all(b"answer").unwrap();
+        // Until it is closed
+        end.read(&mut question).unwrap()
+    });
+    let role = format!("works@{address}");
+    let (result, seen) = keep(&role, Start::default(), limits(), |_, _| {});
+    assert_eq!((result, seen.counted), (Err(Fault::Left), 1));
+    assert_eq!(peer.join().unwrap(), 0);
+}
+
+#[cfg(unix)]
+fn no_dump() {
+    use std::os::unix::process::ExitStatusExt;
+    let end = Command::new(myself())
+        .arg(format!("{ROLE}dumps"))
+        .output()
+        .unwrap()
+        .status;
+    // SIGABRT. musl sends it with a call that could also reach others and is refused, and then ends in a fault
+    let how = if cfg!(target_env = "musl") { 11 } else { 6 };
+    assert_eq!((end.signal(), end.core_dumped()), (Some(how), false));
+}
+
+/// Its keeper ended before the crawler could ask to be ended with it.
+#[cfg(target_os = "linux")]
+fn too_late() {
+    let (input, keeper) = io::pipe().unwrap();
+    drop(keeper);
+    let out = Command::new(myself())
+        .arg(format!("{ROLE}leaves"))
+        .stdin(input)
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, frame(ToKeeper::NoSandbox).bytes());
+}
+
+#[cfg(target_os = "linux")]
+fn less() {
+    let run = |role: &str| keep(role, Start::default(), limits(), |_, _| {});
+    let (result, seen) = run("without@landlock");
+    assert_eq!((result, seen.no_landlock), (Err(Fault::Left), true));
+    let (result, seen) = run("without@close_range");
+    assert_eq!((result, seen.ready), (Err(Fault::Left), true));
+    let (result, seen) = run("without@seccomp");
+    assert_eq!((result, seen.ready), (Err(Fault::NoSandbox), false));
+}
+
+#[cfg(target_os = "linux")]
+fn last_socket() {
+    let (listener, address) = listener();
+    let mut crawler = Command::new(myself())
+        .arg(format!("{ROLE}last-socket@{address}"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut end, _) = listener.accept().unwrap();
+    let mut said = String::new();
+    end.read_to_string(&mut said).unwrap();
+    assert!(crawler.wait().unwrap().success());
+    assert_eq!(said, "open and alone");
+}
+
+#[cfg(target_os = "linux")]
+fn offline() {
+    use std::io::{BufRead, BufReader};
+    let mut keeper = Command::new(myself())
+        .arg(format!("{ROLE}offline"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut address = String::new();
+    let mut out = BufReader::new(keeper.stdout.take().unwrap());
+    out.read_line(&mut address).unwrap();
+    let mut said = String::new();
+    connect(address.trim()).read_to_string(&mut said).unwrap();
+    assert!(keeper.wait().unwrap().success());
+    assert_eq!(said, "welcome");
 }

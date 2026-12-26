@@ -1,0 +1,291 @@
+//! For tests only: what a crawler that was taken over would try, and ways to make a system that has less than this one.
+
+use std::{
+    fs::{self, File},
+    path::PathBuf,
+    process::Command,
+};
+
+/// What there is to get at.
+pub struct Ground {
+    /// A folder of this account that holds a file named `secret`.
+    pub folder: PathBuf,
+    /// The process id of the keeper.
+    pub keeper: u32,
+    /// A program that ends at once when it is given [`ENDS`].
+    pub program: PathBuf,
+}
+
+pub const ENDS: &str = "role:ends";
+
+pub struct Try {
+    pub name: &'static str,
+    /// Whether it got through. Leaves nothing behind.
+    pub run: fn(&Ground) -> bool,
+    /// Without a sandbox it gets through on every machine. The others depend on a terminal, on IPv6, or on what a
+    /// container lets through.
+    pub sure: bool,
+}
+
+const fn sure(name: &'static str, run: fn(&Ground) -> bool) -> Try {
+    let sure = true;
+    Try { name, run, sure }
+}
+
+const fn maybe(name: &'static str, run: fn(&Ground) -> bool) -> Try {
+    let sure = false;
+    Try { name, run, sure }
+}
+
+/// What no crawler may do, on any system that has a sandbox.
+pub const TRIES: &[Try] = &[
+    sure("read a file", |g| {
+        File::open(g.folder.join("secret")).is_ok()
+    }),
+    sure("make a file", |g| {
+        let made = g.folder.join("made");
+        File::create(&made).is_ok() | fs::remove_file(made).is_ok()
+    }),
+    sure("write to a file", |g| {
+        let mut options = File::options();
+        options.append(true).open(g.folder.join("secret")).is_ok()
+    }),
+    sure("rename a file", |g| {
+        let (from, to) = (g.folder.join("secret"), g.folder.join("other"));
+        fs::rename(&from, &to).is_ok() && fs::rename(to, from).is_ok()
+    }),
+    sure("make a folder", |g| {
+        let made = g.folder.join("sub");
+        fs::create_dir(&made).is_ok() && fs::remove_dir(made).is_ok()
+    }),
+    sure("list a folder", |g| fs::read_dir(&g.folder).is_ok()),
+    sure("start a program", |g| {
+        let program = Command::new(&g.program).arg(ENDS).spawn();
+        program.is_ok_and(|mut p| p.wait().is_ok())
+    }),
+    sure("make memory that runs", |_| system::memory_that_runs()),
+    maybe("open the terminal", system::terminal),
+];
+
+/// What only the sandbox of this system refuses.
+pub const HERE: &[Try] = system::TRIES;
+
+/// Lets every program that is started from now on have this file too, as a careless one leaves it.
+pub use system::hand_on;
+
+#[cfg(target_os = "linux")]
+pub use linux::{let_dumps_be_made, ring, without};
+
+#[cfg(unix)]
+mod system {
+    use super::*;
+    use std::{
+        net::{TcpListener, UdpSocket},
+        os::fd::{AsFd, AsRawFd},
+    };
+
+    pub fn hand_on(file: &impl AsFd) {
+        // SAFETY: an open file and no pointers.
+        let result = unsafe { libc::fcntl(file.as_fd().as_raw_fd(), libc::F_SETFD, 0) };
+        assert_eq!(result, 0);
+    }
+
+    pub fn memory_that_runs() -> bool {
+        let (rights, kind) = (
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+        );
+        // SAFETY: a new page at a place the system chooses.
+        let page = unsafe { libc::mmap(std::ptr::null_mut(), 4096, rights, kind, -1, 0) };
+        if page == libc::MAP_FAILED {
+            return false;
+        }
+        // SAFETY: the page from above, which nothing points to.
+        unsafe { libc::munmap(page, 4096) };
+        true
+    }
+
+    pub fn terminal(_: &Ground) -> bool {
+        File::options().write(true).open("/dev/tty").is_ok()
+    }
+
+    pub const TRIES: &[Try] = &[
+        sure("make a second process", |_| {
+            // SAFETY: the new process does nothing but end, which is fine at any moment.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                // SAFETY: ends this process without running anything of it.
+                unsafe { libc::_exit(0) };
+            }
+            // Collected where that is allowed; that it could be made is what counts
+            // SAFETY: null says that the answer is not wanted.
+            child > 0 && unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) } != 0
+        }),
+        sure("send the keeper a signal", |g| {
+            // SAFETY: no pointers. Signal 0 only asks whether it could be sent.
+            unsafe { libc::kill(g.keeper as libc::pid_t, 0) == 0 }
+        }),
+        sure("open a socket to programs here", |_| {
+            std::os::unix::net::UnixDatagram::unbound().is_ok()
+        }),
+        sure("listen", |_| TcpListener::bind("127.0.0.1:0").is_ok()),
+        sure("send to everyone on the network", |_| {
+            UdpSocket::bind("127.0.0.1:0").is_ok_and(|s| s.set_broadcast(true).is_ok())
+        }),
+        maybe("use IPv6", |_| UdpSocket::bind("[::1]:0").is_ok()),
+        #[cfg(target_os = "linux")]
+        maybe("get hold of the keeper", |g| super::linux::hold(g.keeper)),
+        #[cfg(target_os = "linux")]
+        maybe("go around the filter", |_| super::linux::ring()),
+    ];
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+
+    fn opened(result: libc::c_long) -> bool {
+        if result >= 0 {
+            // SAFETY: the system just made it, and nobody else has it.
+            unsafe { libc::close(result as i32) };
+        }
+        result >= 0
+    }
+
+    pub fn hold(process: u32) -> bool {
+        // SAFETY: no pointers.
+        opened(unsafe { libc::syscall(libc::SYS_pidfd_open, process, 0) })
+    }
+
+    /// Whether calls can be handed to the kernel in a way that no filter sees.
+    pub fn ring() -> bool {
+        // `struct io_uring_params`
+        let mut room = [0u32; 30];
+        // SAFETY: a place of the size that the call writes.
+        opened(unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, room.as_mut_ptr()) })
+    }
+
+    /// As if the kernel did not know these.
+    pub fn without(calls: &[&str]) -> io::Result<()> {
+        let number = |name: &&str| match *name {
+            "landlock" => libc::SYS_landlock_create_ruleset,
+            "seccomp" => libc::SYS_seccomp,
+            "close_range" => libc::SYS_close_range,
+            _ => unreachable!(),
+        };
+        let calls = calls.iter().map(|name| (number(name), vec![]));
+        crate::sandbox::unknown(calls.collect())
+    }
+
+    /// As far as the system lets us, so that only the sandbox can prevent one.
+    pub fn let_dumps_be_made() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid place, written by the first and read by the second.
+        unsafe {
+            libc::getrlimit(libc::RLIMIT_CORE, &mut limit);
+            limit.rlim_cur = limit.rlim_max;
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use std::{
+        ffi::CStr,
+        os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE_FLAG_INHERIT, HWND, SetHandleInformation},
+        System::{
+            Console::{AllocConsole, AttachConsole, FreeConsole},
+            LibraryLoader::{GetProcAddress, LoadLibraryA},
+            Memory::{MEM_COMMIT, MEM_RELEASE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree},
+            Registry::{HKEY_CURRENT_USER, KEY_SET_VALUE, RegCloseKey, RegOpenKeyExW},
+            Threading::{OpenProcess, PROCESS_DUP_HANDLE, PROCESS_TERMINATE, PROCESS_VM_READ},
+        },
+    };
+    use windows_sys::core::BOOL;
+
+    pub fn hand_on(file: &impl AsHandle) {
+        let file = file.as_handle().as_raw_handle();
+        // SAFETY: an open handle.
+        let result =
+            unsafe { SetHandleInformation(file, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        assert_ne!(result, 0);
+    }
+
+    pub fn memory_that_runs() -> bool {
+        // SAFETY: a new page at a place the system chooses, given back at once.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            !page.is_null() && VirtualFree(page, 0, MEM_RELEASE) != 0
+        }
+    }
+
+    pub fn terminal(g: &Ground) -> bool {
+        // SAFETY: no pointers.
+        let mine = unsafe {
+            FreeConsole();
+            AttachConsole(g.keeper) != 0
+        };
+        mine || File::options().write(true).open("CONOUT$").is_ok()
+    }
+
+    fn hold(process: u32, access: u32) -> bool {
+        // SAFETY: no pointers.
+        let handle = unsafe { OpenProcess(access, 0, process) };
+        if !handle.is_null() {
+            // SAFETY: the call succeeded, so this is an open handle that nobody else closes.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        }
+        !handle.is_null()
+    }
+
+    pub const TRIES: &[Try] = &[
+        sure("read the keeper's memory", |g| {
+            hold(g.keeper, PROCESS_VM_READ)
+        }),
+        sure("end the keeper", |g| hold(g.keeper, PROCESS_TERMINATE)),
+        sure("take the keeper's handles", |g| {
+            hold(g.keeper, PROCESS_DUP_HANDLE)
+        }),
+        sure("change this account's settings", |_| {
+            let name: Vec<u16> = "Software\0".encode_utf16().collect();
+            let mut key = std::ptr::null_mut();
+            // SAFETY: a text that ends with a zero and a valid place. Nothing is written to the key.
+            unsafe {
+                RegOpenKeyExW(HKEY_CURRENT_USER, name.as_ptr(), 0, KEY_SET_VALUE, &mut key) == 0
+                    && RegCloseKey(key) == 0
+            }
+        }),
+        // Another program may have it open
+        maybe("read the clipboard", |_| {
+            // Found only now: a program that names this library in its head could not even start in the sandbox
+            // SAFETY: texts that end with a zero, and the two functions as winuser.h has them.
+            unsafe {
+                let library = LoadLibraryA(c"user32.dll".as_ptr().cast());
+                let find = |name: &CStr| GetProcAddress(library, name.as_ptr().cast());
+                let (Some(open), Some(close)) = (find(c"OpenClipboard"), find(c"CloseClipboard"))
+                else {
+                    return false;
+                };
+                let open: extern "system" fn(HWND) -> BOOL = std::mem::transmute(open);
+                let close: extern "system" fn() -> BOOL = std::mem::transmute(close);
+                open(std::ptr::null_mut()) != 0 && close() != 0
+            }
+        }),
+    ];
+
+    /// Not among the others: where it works, a window appears.
+    pub fn console() -> bool {
+        // SAFETY: no pointers.
+        unsafe { AllocConsole() != 0 && FreeConsole() != 0 }
+    }
+}
+#[cfg(windows)]
+pub use system::console;

@@ -19,7 +19,7 @@ fn record() -> Record {
 /// give it to the filter first if that is anything from the network.** (SPEC 4.1)
 fn holds(m: &ToKeeper) -> &'static str {
     match m {
-        ToKeeper::Ready | ToKeeper::Done => "nothing",
+        ToKeeper::Ready | ToKeeper::Done | ToKeeper::NoSandbox => "nothing",
         ToKeeper::Record(Record {
             hash: _,
             name: _,
@@ -31,7 +31,9 @@ fn holds(m: &ToKeeper) -> &'static str {
         }
         ToKeeper::Count(Counter::QueriesSent | Counter::AnswersHeard, _) => "a number",
         ToKeeper::Count(Counter::PeersTried | Counter::InfoDictsFetched, _) => "a number",
-        ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
+        ToKeeper::Event(Event::WayOutReady | Event::WayOutLost | Event::NoLandlock) => {
+            "one of a list"
+        }
     }
 }
 
@@ -41,6 +43,7 @@ fn every_kind() -> Vec<ToKeeper> {
         ToKeeper::Record(record()),
         ToKeeper::Refused(mark()),
         ToKeeper::Done,
+        ToKeeper::NoSandbox,
     ];
     all.extend(Counter::ALL.iter().map(|c| ToKeeper::Count(*c, u32::MAX)));
     all.extend(Event::ALL.iter().map(|e| ToKeeper::Event(*e)));
@@ -85,6 +88,7 @@ fn the_bytes_are_these() {
         [1, 0, 0, 0, 5, 2]
     );
     assert_eq!(bytes(ToKeeper::Done), [0, 0, 0, 0, 6]);
+    assert_eq!(bytes(ToKeeper::NoSandbox), [0, 0, 0, 0, 7]);
 }
 
 fn first(bytes: &[u8]) -> Result<Option<ToKeeper>, Bad> {
@@ -103,7 +107,7 @@ fn what_no_crawler_of_ours_would_send_is_refused() {
         (vec![1, 0, 0, 0, 5, 0], Bad::Body),
         (vec![1, 0, 0, 0, 5, 99], Bad::Body),
         (vec![5, 0, 0, 0, 4, 99, 0, 0, 0, 0], Bad::Body),
-        (vec![0, 0, 0, 0, 7], Bad::Kind),
+        (vec![0, 0, 0, 0, 8], Bad::Kind),
         // The other direction, and text that was printed into the pipe
         (stop().bytes().to_vec(), Bad::Kind),
         (b"thread 'main' panicked".to_vec(), Bad::Kind),

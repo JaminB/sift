@@ -11,11 +11,14 @@ publish.workspace = true
 [dependencies]
 sift-crawler = { path = "../sift-crawler" }
 sift-keeper = { path = "../sift-keeper" }
+sift-sys = { path = "../sift-sys" }
 tokio = { version = "1", default-features = false, features = ["rt", "signal"] }
 
 [dev-dependencies]
 sift-core = { path = "../sift-core" }
+sift-sys = { path = "../sift-sys", features = ["testkit"] }
 sift-wire = { path = "../sift-wire" }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

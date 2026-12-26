@@ -25,7 +25,7 @@ fn answer(r: &[u8], after: &[u8]) -> Vec<u8> {
 }
 
 fn read(r: &[u8]) -> Result<Response, Dropped> {
-    match parse(&answer(r, b""), &filter())? {
+    match parse(&answer(r, b""), &filter()).message? {
         Message::Response(tx, r) => {
             assert_eq!(tx, TX);
             Ok(r)
@@ -113,7 +113,7 @@ fn reads_an_answer_to_sample_infohashes() {
     assert_eq!(addr(r.nodes[1].contact), "185.0.0.1:6881".parse().unwrap());
     let s = r.samples.unwrap();
     assert_eq!(s.hashes, [0, 1, 2].map(|x| InfoHash([x; 20])));
-    assert_eq!((s.interval, s.total), (300, Some(4000)));
+    assert_eq!((r.interval, s.total), (300, Some(4000)));
     assert!(r.peers.is_empty() && r.seeds.is_none() && r.downloaders.is_none());
 }
 
@@ -130,29 +130,57 @@ fn reads_an_answer_to_get_peers() {
     // The home address, the IPv6 entry, port 0 and the number are passed over
     let peers: Vec<_> = r.peers.iter().map(|p| addr(*p).to_string()).collect();
     assert_eq!(peers, ["185.1.2.3:6881", "185.1.2.5:1"]);
-    assert_eq!(r.seeds.unwrap()[0], 1);
-    assert_eq!(r.downloaders.unwrap()[0], 2);
+    assert_eq!(r.seeds.unwrap().0[0], 1);
+    assert_eq!(r.downloaders.unwrap().0[0], 2);
     assert!(r.samples.is_none());
 }
 
 #[test]
-fn half_an_entry_drops_the_answer() {
+fn half_a_hash_drops_the_answer() {
     for bad in [
         field("samples", &[0; 19]),
         field("samples", &[0; 41]),
         b"7:samplesi1e".to_vec(),
         b"7:samplesle".to_vec(),
-        field("nodes", &[0; 25]),
-        field("nodes", &[0; 27]),
-        b"5:nodesle".to_vec(),
-        field("values", &[0; 6]),
     ] {
         assert_eq!(read(&bad).err(), Some(Dropped::Malformed));
     }
-    // None is no half
-    let r = read(&[field("nodes", b""), field("samples", b"")].concat()).unwrap();
-    assert!(r.nodes.is_empty());
-    assert!(r.samples.unwrap().hashes.is_empty());
+    assert!(
+        read(&field("samples", b""))
+            .unwrap()
+            .samples
+            .unwrap()
+            .hashes
+            .is_empty()
+    );
+}
+
+#[test]
+fn what_is_no_entry_of_the_other_lists_is_passed_over() {
+    let r = [
+        field("nodes", &[&node_bytes(2)[..], b"x"].concat()),
+        b"6:valuesl5:123456:\xb9\x01\x02\x03\x1a\xe1e".to_vec(),
+    ];
+    let r = read(&r.concat()).unwrap();
+    assert_eq!((r.nodes.len(), r.peers.len()), (2, 1));
+    let r = read(&[&b"5:nodesle"[..], &field("values", &[185; 6])].concat()).unwrap();
+    assert_eq!((r.nodes.len(), r.peers.len()), (0, 0));
+}
+
+#[test]
+fn all_peers_in_one_string() {
+    let count = |len| {
+        let r = [
+            &b"6:valuesl"[..],
+            format!("{len}:").as_bytes(),
+            &vec![185; len],
+            b"e",
+        ]
+        .concat();
+        read(&r).unwrap().peers.len()
+    };
+    assert_eq!([0, 6, 12, 24, 13].map(count), [0, 1, 2, 4, 0]);
+    assert_eq!(count(18), 0);
 }
 
 #[test]
@@ -164,12 +192,13 @@ fn what_is_over_a_limit_is_ignored() {
         r.samples.unwrap().hashes.len()
     };
     assert_eq!((s(20), s(90)), (20, 90));
-    // 100 samples nearly fill a packet, so more than that come only without anything else
-    let packet = answer(&field("samples", &[7; 1920]), b"");
-    assert!(packet.len() <= 2048);
+    // 100 samples do not fit in a packet, so that limit is looked at without one
+    let long = [b"d", &field("samples", &[7; 2020])[..], b"e"].concat();
+    let doc = bencode::parse(&long, &Limits::info(4096)).unwrap();
+    assert_eq!(samples(doc.root()).unwrap().unwrap().hashes.len(), 100);
     let packet = answer(&field("samples", &[7; 2020]), b"");
     let too_large = Dropped::Bencode(bencode::Error::TooLarge);
-    assert_eq!(parse(&packet, &filter()).err(), Some(too_large));
+    assert_eq!(parse(&packet, &filter()).message.err(), Some(too_large));
 }
 
 #[test]
@@ -186,7 +215,7 @@ fn unusable_nodes_do_not_use_up_the_limit() {
 fn an_interval_only_ever_slows_sift_down() {
     let interval = |text: &str| {
         let r = [text.as_bytes(), &field("samples", b"")].concat();
-        read(&r).unwrap().samples.unwrap().interval
+        read(&r).unwrap().interval
     };
     assert_eq!(interval("8:intervali0e"), 0);
     assert_eq!(interval("8:intervali21600e"), 21_600);
@@ -214,25 +243,32 @@ fn blooms_of_another_size_are_ignored() {
 }
 
 #[test]
-fn our_address_and_the_program_of_the_node() {
-    let with = |ip: &[u8], v: &[u8]| {
-        // `ip` sorts before `r`, `v` between `t` and `y`; the reader does not mind the order
-        match parse(
-            &answer(b"", &[field("ip", ip), field("v", v)].concat()),
-            &filter(),
-        ) {
-            Ok(Message::Response(_, r)) => (r.seen_as.map(|s| s.0.to_string()), r.client),
-            other => panic!("{other:?}"),
-        }
+fn our_address_is_read_whatever_else_is_wrong() {
+    let ip = |ip: &[u8], rest: &[u8]| {
+        let packet = [b"d", &field("ip", ip)[..], rest, b"e"].concat();
+        parse(&packet, &filter()).seen_as.map(|s| s.0.to_string())
     };
     let home = Some("192.168.1.7".to_owned());
-    assert_eq!(
-        with(&[192, 168, 1, 7, 0x1a, 0xe1], b"LT\x01\x02"),
-        (home.clone(), Some(*b"LT"))
-    );
-    assert_eq!(with(&[192, 168, 1, 7], b"UT"), (home, Some(*b"UT")));
-    assert_eq!(with(&[1, 2, 3], b"L"), (None, None));
-    assert_eq!(with(&[0; 18], b"\x1b[31m"), (None, None));
+    let refused = b"1:eli203e10:invalid ide1:t4:aaaa1:y1:e";
+    assert_eq!(ip(&[192, 168, 1, 7, 0x1a, 0xe1], refused), home);
+    assert_eq!(ip(&[192, 168, 1, 7], refused), home);
+    assert_eq!(ip(&[192, 168, 1, 7], b"1:rde1:t4:aaaa1:y1:r"), home);
+    assert_eq!(ip(&[192, 168, 1, 7], b""), home);
+    assert_eq!(ip(&[1, 2, 3], refused), None);
+    assert_eq!(ip(&[0; 18], refused), None);
+}
+
+#[test]
+fn the_program_of_the_node() {
+    let v = |v: &[u8]| match parse(&answer(b"", &field("v", v)), &filter()).message {
+        Ok(Message::Response(_, r)) => r.client,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(v(b"LT\x01\x02"), Some(*b"LT"));
+    assert_eq!(v(b"UT"), Some(*b"UT"));
+    for odd in [&b"L"[..], b"", b"\x1b[31m", b"A1xx", b"1Axx"] {
+        assert_eq!(v(odd), None, "{odd:?}");
+    }
 }
 
 #[test]
@@ -246,7 +282,7 @@ fn what_strangers_ask_is_heard_for_its_hash() {
             head.as_bytes(),
         ]
         .concat();
-        match parse(&packet, &filter()) {
+        match parse(&packet, &filter()).message {
             Ok(Message::Query(h)) => h,
             other => panic!("{other:?}"),
         }
@@ -265,7 +301,7 @@ fn what_strangers_ask_is_heard_for_its_hash() {
 fn reads_a_refusal_without_its_text() {
     let e = |inside: &str| {
         let packet = [&b"d1:e"[..], inside.as_bytes(), b"1:t4:aa\x00\xff1:y1:ee"].concat();
-        match parse(&packet, &filter()) {
+        match parse(&packet, &filter()).message {
             Ok(Message::Error(tx, code)) => {
                 assert_eq!(tx, TX);
                 code
@@ -280,7 +316,7 @@ fn reads_a_refusal_without_its_text() {
 
 #[test]
 fn what_is_no_message_is_dropped() {
-    let why = |p: &[u8]| parse(p, &filter()).err();
+    let why = |p: &[u8]| parse(p, &filter()).message.err();
     assert_eq!(why(b""), Some(Dropped::Bencode(bencode::Error::Truncated)));
     assert_eq!(
         why(b"dex"),
@@ -296,11 +332,14 @@ fn what_is_no_message_is_dropped() {
         b"d1:rle1:t4:aaaa1:y1:re",
         b"d1:rd2:id19:abcdefghij012345678e1:t4:aaaa1:y1:re",
         b"d1:rd2:id20:abcdefghij0123456789e1:y1:re",
+        b"d1:eli201ee1:y1:ee",
     ] {
         assert_eq!(why(p), Some(Dropped::Malformed), "{p:?}");
     }
     for t in ["0:", "2:aa", "5:aaaaa"] {
         let p = format!("d1:rd2:id20:abcdefghij0123456789e1:t{t}1:y1:re");
+        assert_eq!(why(p.as_bytes()), Some(Dropped::NotOurs), "{t}");
+        let p = format!("d1:eli201ee1:t{t}1:y1:ee");
         assert_eq!(why(p.as_bytes()), Some(Dropped::NotOurs), "{t}");
     }
 }
@@ -308,14 +347,20 @@ fn what_is_no_message_is_dropped() {
 #[test]
 fn debug_shows_no_address_and_no_hash() {
     let r = [
+        field("BFsd", &[0x42; 256]),
         field("nodes", &node_bytes(1)),
         field("samples", &[0x41; 20]),
     ]
     .concat();
     let packet = answer(&r, &field("ip", &[185, 9, 9, 9]));
-    let text = format!("{:?}", parse(&packet, &filter()).unwrap());
-    assert!(text.contains("Contact") && text.contains("InfoHash") && text.contains("Seen"));
-    for leak in ["185", "65, 65", "AAAA"] {
+    let text = format!("{:?}", parse(&packet, &filter()));
+    assert!(
+        text.contains("Bloom")
+            && text.contains("Contact")
+            && text.contains("InfoHash")
+            && text.contains("Seen")
+    );
+    for leak in ["185", "65, 65", "66, 66", "AAAA"] {
         assert!(!text.contains(leak), "{text}");
     }
 }

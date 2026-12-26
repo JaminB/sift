@@ -6,7 +6,8 @@
 
 use crate::{
     addr::{Contact, Filter},
-    bencode::{self, Limits, Out, Value},
+    bencode::{self, Limits, Value},
+    encode::Out,
     id::{InfoHash, NodeId},
 };
 use std::{fmt, net::Ipv4Addr};
@@ -62,6 +63,15 @@ impl Query {
     }
 }
 
+/// What one packet held.
+#[derive(Debug)]
+pub struct Packet {
+    /// Our address as the sender saw it (BEP 42), whatever else is wrong with the packet: a node that refuses Sift's
+    /// random id says it in the error. For the owner's `egress.forbid` guard only, never stored or logged.
+    pub seen_as: Option<Seen>,
+    pub message: Result<Message, Dropped>,
+}
+
 /// A packet that was understood. Whether an answer belongs to a question of ours, and came from the address asked, is
 /// for the caller to check: nothing in here may be used before that.
 #[derive(Debug)]
@@ -84,14 +94,22 @@ pub struct Response {
     pub peers: Vec<Contact>,
     pub seeds: Option<Box<Bloom>>,
     pub downloaders: Option<Box<Bloom>>,
-    /// Our address as this node saw it (BEP 42). For the owner's `egress.forbid` guard only: never stored or logged.
-    pub seen_as: Option<Seen>,
+    /// Seconds before this node may be asked for samples again: the longest when it did not say, or said it twice.
+    pub interval: u32,
     /// The two letters its program names itself with, when they are two letters.
     pub client: Option<[u8; 2]>,
 }
 
 /// One of the bloom filters of BEP 33: 2,048 bits that count addresses. A claim like any other.
-pub type Bloom = [u8; 256];
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bloom(pub [u8; 256]);
+
+impl fmt::Debug for Bloom {
+    /// Without the bits: a known address can be looked up in them.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Bloom")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node {
@@ -102,10 +120,8 @@ pub struct Node {
 /// The answer to `sample_infohashes`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Samples {
-    /// At most [`MAX_SAMPLES`].
+    /// At most [`MAX_SAMPLES`], which is more than fit in the packets Sift accepts.
     pub hashes: Vec<InfoHash>,
-    /// Seconds before this node may be asked again. The longest when the node did not say.
-    pub interval: u32,
     /// How many hashes the node says it holds.
     pub total: Option<u64>,
 }
@@ -131,16 +147,33 @@ pub enum Dropped {
     NotOurs,
 }
 
-/// Reads one packet. Nothing is kept of a packet with one bad list in it: whoever sends half an entry is broken or
-/// trying something.
-pub fn parse(packet: &[u8], filter: &Filter) -> Result<Message, Dropped> {
-    let doc = bencode::parse(packet, &Limits::PACKET).map_err(Dropped::Bencode)?;
-    let root = doc.root();
+/// Reads one packet. Samples that are not whole hashes drop it (SPEC 12); of the other lists, what is no usable entry
+/// is passed over.
+pub fn parse(packet: &[u8], filter: &Filter) -> Packet {
+    let doc = match bencode::parse(packet, &Limits::PACKET) {
+        Ok(doc) => doc,
+        Err(e) => {
+            return Packet {
+                seen_as: None,
+                message: Err(Dropped::Bencode(e)),
+            };
+        }
+    };
+    Packet {
+        seen_as: text(doc.root(), b"ip").and_then(seen_as),
+        message: message(doc.root(), doc.strict_keys(), filter),
+    }
+}
+
+fn message(root: Value, strict_keys: bool, filter: &Filter) -> Result<Message, Dropped> {
     match text(root, b"y") {
         Some(b"r") => {
             let tx = our_tx(root)?;
             let r = root.get(b"r").ok_or(Dropped::Malformed)?;
-            Ok(Message::Response(tx, response(root, r, filter)?))
+            Ok(Message::Response(
+                tx,
+                response(root, r, strict_keys, filter)?,
+            ))
         }
         Some(b"e") => {
             let tx = our_tx(root)?;
@@ -161,25 +194,33 @@ pub fn parse(packet: &[u8], filter: &Filter) -> Result<Message, Dropped> {
     }
 }
 
-fn response(root: Value, r: Value, filter: &Filter) -> Result<Response, Dropped> {
+fn response(
+    root: Value,
+    r: Value,
+    strict_keys: bool,
+    filter: &Filter,
+) -> Result<Response, Dropped> {
     let id = text(r, b"id").and_then(exactly).ok_or(Dropped::Malformed)?;
+    let bloom = |key| Some(Box::new(Bloom(exactly(text(r, key)?)?)));
     Ok(Response {
         id: NodeId(id),
-        nodes: nodes(r, filter)?,
+        nodes: nodes(r, filter),
         samples: samples(r)?,
-        peers: peers(r, filter)?,
-        seeds: text(r, b"BFsd").and_then(exactly).map(Box::new),
-        downloaders: text(r, b"BFpe").and_then(exactly).map(Box::new),
-        seen_as: text(root, b"ip").and_then(seen_as),
+        interval: if strict_keys {
+            interval(r)
+        } else {
+            MAX_INTERVAL
+        },
+        peers: peers(r, filter),
+        seeds: bloom(b"BFsd"),
+        downloaders: bloom(b"BFpe"),
         client: text(root, b"v").and_then(client),
     })
 }
 
 /// Compact node info: an id, then an address.
-fn nodes(r: Value, filter: &Filter) -> Result<Vec<Node>, Dropped> {
-    let (entries, []) = string(r, b"nodes")?.as_chunks::<26>() else {
-        return Err(Dropped::Malformed);
-    };
+fn nodes(r: Value, filter: &Filter) -> Vec<Node> {
+    let (entries, _) = text(r, b"nodes").unwrap_or_default().as_chunks::<26>();
     let usable = entries.iter().filter_map(|e| {
         let (id, addr) = e.split_first_chunk::<20>()?;
         Some(Node {
@@ -187,26 +228,22 @@ fn nodes(r: Value, filter: &Filter) -> Result<Vec<Node>, Dropped> {
             contact: filter.compact(addr.first_chunk()?)?,
         })
     });
-    Ok(usable.take(MAX_NODES).collect())
+    usable.take(MAX_NODES).collect()
 }
 
 fn samples(r: Value) -> Result<Option<Samples>, Dropped> {
-    if r.get(b"samples").is_none() {
+    let Some(value) = r.get(b"samples") else {
         return Ok(None);
-    }
-    let (hashes, []) = string(r, b"samples")?.as_chunks::<20>() else {
+    };
+    let (hashes, []) = value.bytes().ok_or(Dropped::Malformed)?.as_chunks::<20>() else {
         return Err(Dropped::Malformed);
     };
-    let interval = r.get(b"interval").and_then(|v| v.int());
     Ok(Some(Samples {
         hashes: hashes
             .iter()
             .take(MAX_SAMPLES)
             .map(|h| InfoHash(*h))
             .collect(),
-        interval: interval
-            .and_then(|n| u32::try_from(n).ok())
-            .map_or(MAX_INTERVAL, |n| n.min(MAX_INTERVAL)),
         total: r
             .get(b"num")
             .and_then(|v| v.int())
@@ -214,23 +251,26 @@ fn samples(r: Value) -> Result<Option<Samples>, Dropped> {
     }))
 }
 
-/// Peers come as a list of strings. An entry of another length is another address family's and is passed over.
-fn peers(r: Value, filter: &Filter) -> Result<Vec<Contact>, Dropped> {
-    let Some(values) = r.get(b"values") else {
-        return Ok(Vec::new());
-    };
-    let values = values.list().ok_or(Dropped::Malformed)?;
-    Ok(values
-        .filter_map(|v| filter.compact(&exactly(v.bytes()?)?))
-        .collect())
+fn interval(r: Value) -> u32 {
+    r.get(b"interval")
+        .and_then(|v| v.int())
+        .and_then(|n| u32::try_from(n).ok())
+        .map_or(MAX_INTERVAL, |n| n.min(MAX_INTERVAL))
 }
 
-/// The string under `key`, empty when there is none.
-fn string<'a>(r: Value<'_, 'a>, key: &[u8]) -> Result<&'a [u8], Dropped> {
-    match r.get(key) {
-        None => Ok(b""),
-        Some(v) => v.bytes().ok_or(Dropped::Malformed),
-    }
+/// Peers come as a list of 6-byte strings. The first DHT client puts them all in one string instead; 18 bytes are left
+/// out there, since that is one IPv6 peer.
+fn peers(r: Value, filter: &Filter) -> Vec<Contact> {
+    let Some(values) = r.get(b"values").and_then(|v| v.list()) else {
+        return Vec::new();
+    };
+    let strings: Vec<&[u8]> = values.filter_map(|v| v.bytes()).collect();
+    let entries: Vec<&[u8]> = match strings[..] {
+        [one] if one.len() % 6 == 0 && one.len() != 18 => one.chunks(6).collect(),
+        _ => strings,
+    };
+    let entries = entries.into_iter().filter_map(exactly);
+    entries.filter_map(|e| filter.compact(&e)).collect()
 }
 
 fn our_tx(root: Value) -> Result<Tx, Dropped> {

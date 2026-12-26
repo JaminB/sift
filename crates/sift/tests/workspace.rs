@@ -200,6 +200,45 @@ fn contact_makers(source: &str) -> Vec<String> {
     out
 }
 
+/// Sift asks and never answers: only the encoder of its three queries writes a message to a node.
+#[test]
+fn only_a_query_is_ever_written() {
+    let krpc = read(&crates()["sift-wire"].join("src/krpc.rs"));
+    assert_eq!(outside_encode(&krpc), 0);
+    for (name, dir) in crates() {
+        assert!(
+            !testkit_in_the_program(&read(&dir.join("Cargo.toml"))),
+            "{name}"
+        );
+    }
+}
+
+/// How often something is written outside `Query::encode`.
+fn outside_encode(source: &str) -> usize {
+    let (before, rest) = source
+        .split_once("pub fn encode(&self, own: &NodeId, tx: Tx)")
+        .expect("the encoder");
+    let (_, after) = rest.split_once("\n    }\n}\n").expect("its end");
+    (before.to_owned() + after).matches("Out::").count()
+}
+
+/// The feature that lets the simulator answer may be asked for by tests, or passed on by another such feature.
+fn testkit_in_the_program(manifest: &str) -> bool {
+    let mut table = "";
+    manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|l| {
+            if l.starts_with('[') {
+                table = l;
+            }
+            l.contains("testkit")
+                && !table.starts_with("[dev-dependencies")
+                && table != "[features]"
+        })
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]
@@ -250,6 +289,18 @@ fn the_scans_see_what_they_look_for() {
 
     assert!(inline_tests("#[cfg(test)]\nmod tests {\n"));
     assert!(!inline_tests("#[cfg(test)]\nmod tests;\n"));
+
+    let encoder = "pub fn encode(&self, own: &NodeId, tx: Tx) {\nOut::Int(1)\n    }\n}\n";
+    assert_eq!(outside_encode(encoder), 0);
+    assert_eq!(
+        outside_encode(&format!("{encoder}fn pong() {{ Out::Int(1) }}")),
+        1
+    );
+    let on = "sift-wire = { path = \"x\", features = [\"testkit\"] }";
+    assert!(testkit_in_the_program(&format!("[dependencies]\n{on}")));
+    assert!(!testkit_in_the_program(&format!(
+        "[dev-dependencies]\n{on}"
+    )));
 
     let contact = |s| contact_makers(s).len();
     assert_eq!(

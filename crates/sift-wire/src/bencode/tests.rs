@@ -1,4 +1,6 @@
 use super::*;
+use crate::encode::Out;
+use std::borrow::Cow;
 
 const L: Limits = Limits {
     bytes: 1 << 20,

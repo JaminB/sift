@@ -315,7 +315,8 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
 
 fn limits() -> Limits {
     Limits {
-        start: Duration::from_secs(20),
+        // Windows was seen to take over 30 s for a program that had just been built
+        start: Duration::from_secs(90),
         stop: Duration::from_secs(20),
         stop_now: Duration::from_secs(20),
     }

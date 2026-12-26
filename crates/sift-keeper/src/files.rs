@@ -153,7 +153,7 @@ pub struct Data {
     dir: PathBuf,
     /// The system lets go of it when the process ends, however it ends. The file itself stays: removing it would let two
     /// instances hold two different files of one name.
-    _lock: File,
+    lock: File,
     /// A bit for each file whose content, or absence, is known in this run.
     known: AtomicU8,
 }
@@ -176,7 +176,7 @@ impl Data {
         match lock.try_lock() {
             Ok(()) => Ok(Data {
                 dir: dir.to_owned(),
-                _lock: lock,
+                lock,
                 known: AtomicU8::new(0),
             }),
             Err(TryLockError::WouldBlock) => Err(Error::Busy),
@@ -269,6 +269,16 @@ impl Data {
             return Err(Error::NotRead(file.name()));
         }
         Ok(())
+    }
+}
+
+/// Closing the file is not enough: the lock goes only when the last process that has the open file closes it. A crawler
+/// that is being started has it until its program runs, and on macOS one that could not be started has it for a moment
+/// after the keeper was told so. The next start of Sift would be refused then.
+impl Drop for Data {
+    fn drop(&mut self) {
+        // If this fails, closing the file is what is left
+        let _ = self.lock.unlock();
     }
 }
 

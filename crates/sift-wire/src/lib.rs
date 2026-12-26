@@ -4,3 +4,9 @@
 
 pub mod addr;
 pub mod bencode;
+#[cfg(not(feature = "testkit"))]
+mod encode;
+#[cfg(feature = "testkit")]
+pub mod encode;
+pub mod id;
+pub mod krpc;

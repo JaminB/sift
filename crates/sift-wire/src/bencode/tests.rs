@@ -38,6 +38,7 @@ fn integers() {
         b"i-9223372036854775809e",
         b"i99999999999999999999999999999999e",
         b"ixxx",
+        b"i999999999999999999999",
     ] {
         assert_eq!(err(bad), Some(Error::BadInteger), "{bad:?}");
     }
@@ -76,7 +77,14 @@ fn what_is_no_value() {
     for cut in [&b"l"[..], b"d", b"li1e", b"d1:ai1e", b"lle", b"d1:a"] {
         assert_eq!(err(cut), Some(Error::Truncated), "{cut:?}");
     }
-    for key in [&b"di1ei2ee"[..], b"dlei1ee", b"d1:ae", b"d1:a1:b1:ce"] {
+    for key in [
+        &b"di1ei2ee"[..],
+        b"dlei1ee",
+        b"dlee",
+        b"ddee",
+        b"d1:ae",
+        b"d1:a1:b1:ce",
+    ] {
         assert_eq!(err(key), Some(Error::BadKey), "{key:?}");
     }
     for more in [&b"i1ei2e"[..], b"lee", b"0:x", b"de\n"] {
@@ -146,6 +154,9 @@ fn odd_key_order_is_read_and_reported() {
     assert!(!strict(b"d1:ai1e1:ai2ee"));
     assert!(!strict(b"d1:ad1:zi1e1:yi1eee"));
     assert!(!strict(b"d1:ad1:zi1ee1:ai1ee"));
+    // One wrong pair is not forgotten, and each key is held against the one before it
+    assert!(!strict(b"d1:b0:1:a0:1:c0:e"));
+    assert!(!strict(b"d1:a0:1:c0:1:b0:e"));
     let doc = parse(b"d1:ai1e1:ai2ee", &L).unwrap();
     assert_eq!(doc.root().get(b"a").unwrap().int(), Some(1));
     assert_eq!(doc.root().dict().unwrap().count(), 2);
@@ -214,10 +225,74 @@ fn a_prefix_leaves_the_rest_alone() {
 }
 
 #[test]
+fn a_wrong_value_is_named_even_when_the_rest_is_cut() {
+    let four = Limits { bytes: 4, ..L };
+    assert_eq!(
+        parse_prefix(b"i01eXXXX", &four).err(),
+        Some(Error::BadInteger)
+    );
+    assert_eq!(parse(b"i1eXXXX", &four).err(), Some(Error::TooLarge));
+}
+
+/// `depth` lists in each other.
+fn nested(depth: usize) -> Vec<u8> {
+    [vec![b'l'; depth], vec![b'e'; depth]].concat()
+}
+
+#[test]
+fn a_packet_fits_and_no_more() {
+    let string = |len: usize| Out::bytes(&vec![b'x'; len]).encode();
+    let e = |d: &[u8]| parse(d, &Limits::PACKET).err();
+    assert_eq!((string(2043).len(), e(&string(2043))), (2048, None));
+    assert_eq!(e(&string(2044)), Some(Error::TooLarge));
+    assert_eq!(e(&nested(8)), None);
+    assert_eq!(e(&nested(9)), Some(Error::TooDeep));
+    // As many values as 2,048 bytes can hold
+    assert_eq!(e(&[&b"l"[..], &b"0:".repeat(1023), b"e"].concat()), None);
+}
+
+#[test]
+fn an_info_dict_fits_and_no_more() {
+    let e = |d: &[u8], bytes| parse(d, &Limits::info(bytes)).err();
+    let long = Out::bytes(&[b'x'; 5000]).encode();
+    assert_eq!(e(&long, long.len()), None);
+    assert_eq!(e(&long, long.len() - 1), Some(Error::TooLarge));
+    assert_eq!(e(&nested(64), 4096), None);
+    assert_eq!(e(&nested(65), 4096), Some(Error::TooDeep));
+    // 600 bytes allow 264 values
+    assert_eq!(
+        e(&[&b"l"[..], &b"0:".repeat(263), b"e"].concat(), 600),
+        None
+    );
+    assert_eq!(
+        e(&[&b"l"[..], &b"0:".repeat(264), b"e"].concat(), 600),
+        Some(Error::TooManyItems)
+    );
+}
+
+/// The densest torrent the other limits of SPEC 13 allow: many files, long paths, one-byte names, both spellings.
+#[test]
+fn a_dense_torrent_is_not_refused() {
+    let path = || Out::List((0..7).map(|_| Out::bytes(b"a")).collect());
+    let files = (0..20_000)
+        .map(|_| {
+            Out::dict([
+                (b"length", Out::Int(1)),
+                (b"path", path()),
+                (b"path.utf-8", path()),
+            ])
+        })
+        .collect();
+    let data = Out::dict([(b"files", Out::List(files))]).encode();
+    assert_eq!(parse(&data, &Limits::info(data.len())).err(), None);
+}
+
+#[test]
 fn debug_never_shows_the_content() {
     let doc = parse(b"5:quokk", &L).unwrap();
     assert_eq!(format!("{:?}", doc.root()), "Bytes of 7 bytes");
-    assert!(!format!("{doc:?}").contains("quokk"));
+    assert_eq!(format!("{doc:?}"), "Bytes of 7 bytes");
+    assert_eq!(format!("{:?}", Out::bytes(b"quokk")), "7 bytes to write");
 }
 
 #[test]

@@ -18,27 +18,27 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// One DHT packet (SPEC 13).
+    /// One DHT packet (SPEC 13). No more values fit in 2,048 bytes, so the last number only says so.
     pub const PACKET: Limits = Limits {
         bytes: 2048,
         depth: 8,
         items: 1024,
     };
 
-    /// An info dictionary of at most `bytes` (SPEC 13). 100,000 files with 7 path components each fit in the items; a
-    /// torrent of 4 MiB made of nothing but tiny values does not, and would cost 32 MiB if it did.
+    /// An info dictionary of at most `bytes` (SPEC 13). One value for every three bytes: any torrent inside the other
+    /// limits fits, and one made of nothing but the smallest values does not. At 4 MiB that is at most 32 MiB held.
     pub const fn info(bytes: usize) -> Limits {
         Limits {
             bytes,
             depth: 64,
-            items: 1_500_000,
+            items: bytes / 3 + 64,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The input ends inside a value.
+    /// The input ends inside a value. What came before may already be wrong: more bytes need not help.
     Truncated,
     TooLarge,
     TooDeep,
@@ -91,7 +91,6 @@ struct Node {
 }
 
 /// A checked input.
-#[derive(Debug)]
 pub struct Doc<'a> {
     data: &'a [u8],
     nodes: Vec<Node>,
@@ -312,7 +311,7 @@ fn string_head(data: &[u8]) -> Result<(usize, usize), Error> {
     for (n, byte) in data.iter().enumerate() {
         match byte {
             b':' if n > 0 => {
-                let len = usize::try_from(len).map_err(|_| Error::BadLength)?;
+                let len = usize::try_from(len).map_err(|_| Error::Truncated)?;
                 return Ok((n + 1, len));
             }
             b'0'..=b'9' if n < 10 && !(n == 1 && data[0] == b'0') => {
@@ -333,6 +332,12 @@ impl<'a> Doc<'a> {
     /// way, but two programs may read a repeated key differently: do not show one value where another could be meant.
     pub fn strict_keys(&self) -> bool {
         self.strict_keys
+    }
+}
+
+impl fmt::Debug for Doc<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.root().fmt(f)
     }
 }
 
@@ -436,7 +441,7 @@ impl<'d, 'a> Iterator for Entries<'d, 'a> {
 }
 
 /// A value to write. A dictionary is a sorted map, so what is written always has its keys in order and none twice.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Out<'a> {
     Int(i64),
     Bytes(Cow<'a, [u8]>),
@@ -482,6 +487,13 @@ impl<'a> Out<'a> {
                 out.push(b'e');
             }
         }
+    }
+}
+
+impl fmt::Debug for Out<'_> {
+    /// As for [`Value`]: a hash or a target is content too.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes to write", self.encode().len())
     }
 }
 

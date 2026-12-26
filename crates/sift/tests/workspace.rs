@@ -490,6 +490,8 @@ fn only_the_filter_clears_a_torrent() {
             made.extend(makers(&source).into_iter().map(|l| (file.clone(), l)));
         }
     }
+    // Each system lists a directory in an order of its own. The lines of one file stay as they are
+    made.sort_by(|a, b| a.0.cmp(&b.0));
     let allowed = MAKERS.map(|(f, l)| (f.to_owned(), l.to_owned()));
     assert_eq!(made, allowed);
 }

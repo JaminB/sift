@@ -147,6 +147,7 @@ dependencies = [
 name = "sift"
 version = "0.0.1"
 dependencies = [
+ "sift-crawler",
  "sift-keeper",
 ]
 
@@ -157,6 +158,11 @@ version = "0.0.1"
 [[package]]
 name = "sift-crawler"
 version = "0.0.1"
+dependencies = [
+ "sift-net",
+ "sift-wire",
+ "tokio",
+]
 
 [[package]]
 name = "sift-filter"

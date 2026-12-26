@@ -436,6 +436,55 @@ fn copies(source: &str) -> Option<&str> {
         .find(|l| MAKERS.iter().any(|m| l.contains(m)))
 }
 
+/// The files with the courtesy limits, and all they may take from outside: of the budgets only the number of connections.
+const COURTESY: [(&str, usize); 2] = [("courtesy.rs", 0), ("dial.rs", 1)];
+
+/// Courtesy limits protect other people's machines, so nothing may loosen them (SPEC 8.4). They are private constants, and
+/// what makes the limiters takes no number. Their values are held by a test beside each file.
+#[test]
+fn nothing_loosens_a_courtesy_limit() {
+    let src = crates()["sift-crawler"].join("src");
+    for (file, budgets) in COURTESY {
+        let source = read(&src.join(file));
+        assert_eq!(loosened(&source, budgets), None, "{file}");
+    }
+}
+
+/// The first line that could let a limit come from outside. `budgets` functions may take the budgets.
+fn loosened(source: &str, budgets: usize) -> Option<&str> {
+    const OUT: [&str; 12] = [
+        "env",
+        "option_env",
+        "static",
+        "feature",
+        "cfg",
+        "config",
+        "Config",
+        "OnceLock",
+        "LazyLock",
+        "AtomicU32",
+        "AtomicU64",
+        "unwrap_or_default",
+    ];
+    let mut taken = 0;
+    source
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            !l.starts_with("//") && !l.starts_with("use ") && l != "#[cfg(test)]"
+        })
+        .find(|l| {
+            taken += l.matches("&Budgets").count();
+            let read = l.matches("b.").count() > l.matches("b.connections()").count();
+            let setter = l.contains("pub fn set") || l.contains("pub fn with");
+            names(l, &OUT).is_some()
+                || l.trim_start().starts_with("pub const")
+                || setter
+                || taken > budgets
+                || budgets > 0 && read
+        })
+}
+
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
 /// let a PR pass the gate by adding test lines instead of covering anything.
 #[test]
@@ -542,6 +591,23 @@ fn the_scans_see_what_they_look_for() {
     );
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
+
+    let free = |s| loosened(s, 1).is_some();
+    assert!(!free("const REST: Duration = Duration::from_secs(600);"));
+    assert!(!free(
+        "pub fn new(b: &Budgets) -> Self {\n most: b.connections() as usize"
+    ));
+    for bad in [
+        "let gap = std::env::var(\"GAP\");",
+        "pub const REST: Duration = Duration::from_secs(600);",
+        "static GAP: AtomicU32 = AtomicU32::new(2);",
+        "#[cfg(feature = \"fast\")]",
+        "pub fn set_gap(&mut self, gap: Duration) {",
+        "let rest = b.queries();",
+        "fn a(b: &Budgets)\nfn c(b: &Budgets)",
+    ] {
+        assert!(free(bad), "{bad}");
+    }
 
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));

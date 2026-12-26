@@ -548,7 +548,7 @@ Facts and unknowns:
   names are refused.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,000,000 entries. When it is full, sampling waits for entries to expire; none is
+  next-allowed time and when it was first heard, up to 1,000,000 entries. An address has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
 * The default bootstrap list holds the well-known public bootstrap names; a resolver asked for them learns
@@ -563,8 +563,8 @@ Facts and unknowns:
 * **Read-only flag (BEP 43)** on every query: nodes should not add Sift to their routing tables [SPEC], so
   few strangers are sent to it.
 * **No evasion.** One id and one socket per run: no sybils, no id placement, no rotation to get around a
-  node's limits. Limits are kept by Sift per node address, not per id, and the BEP 51 `interval` survives a
-  restart through the node cache.
+  node's limits. Limits are kept by Sift per address, not per id and not per port (8.4), and the BEP 51 `interval`
+  survives a restart through the node cache.
 * **Source port:** chosen by the OS per run.
 * **Peer id:** 20 random bytes per connection, no client prefix.
 
@@ -733,11 +733,43 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | Courtesy limit | Value |
 | --- | --- |
 | BEP 51 `interval` | honoured, never under 60 s, kept across restarts |
-| Queries to one node | one every 2 s, and per BEP 51 interval at most one sample request plus one `get_peers` for each hash it returned |
-| Connections to one peer address | 1 at a time; after a failed connect none for 10 minutes; after a failed handshake none for that hash |
+| Queries to one address | one every 2 s, plus up to 1 s at random; and per BEP 51 interval at most one sample request to a node plus one `get_peers` for each hash it returned |
+| Queries to one /24 | one every 0.5 s, plus up to 0.25 s at random |
+| Connections to one address | 1 at a time, and 1 s after each; after a failed connect none for 10 minutes; after one that brought no info dict none for 1 minute, and none for that hash again |
+| Connections to one /24 | 8 at a time |
+| New connections per second | twice the budget of connections, 300 at most |
 | Attempts per hash | 2 rounds, then the retry filter (4.4): 24 hours, then 7 days |
 
-H1 depends on the per-node limit: a node that returns 20 samples is asked about them over at least 40 s, never in
+A budget over its hard maximum is an error in the config, and the crawler refuses it once more. No key, message or
+environment variable exists for a courtesy limit, and a source scan keeps it so.
+
+**Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
+a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
+rest after a failure) give an address four places, by port modulo 4: two nodes behind one router are mostly told apart,
+and an address with every port is worth four.
+
+**Per /24.** 250 hostile nodes in one would each be asked every 2 s, 125 queries a second. With the limit they get two, 1%
+of the default budget. An honest /24 with a hundred nodes needs a tenth of one a second. Someone with many /24s still
+gets that much for each.
+
+**No answer to a sample request** counts as the longest interval, 6 hours: the node may have answered. An interval that is
+missing, negative or enormous is read as 6 hours too, and one under 60 s as 60 s. Up to a sixteenth is added at random.
+
+**A full table refuses** and never drops an entry whose time is not over. Only the list of (address, hash) that brought no
+dict forgets by itself: it holds the last million at least, a day at 12 a second [EST]. It passes over up to 1 in 200 others.
+
+**The send rate (H4).** The share of nodes that answer says nothing by itself, since most never do. It is compared with the share
+at 0.7 times the rate, which every eighth round measures. A round has at least 300 queries and 200 answers, or 2,000 queries,
+or 30 s. Clearly fewer answers than expected: 0.7 times the rate. If that brings no better share, the nodes have
+changed and not the path, and the new share is the one expected. Otherwise 5 a second more. Under 1 answer in 50 it falls to 5 a
+second and waits there for answers. A lost way out starts over at 25. The pause between two queries is random, from
+none to twice the mean, so no clock can be seen in it. A machine that slept catches up on 50 ms at most.
+
+**Metadata in flight** is counted from the promised size, before the first piece is asked for, until the dict is parsed. Dicts
+over 512 KiB get half of the budget at most (one alone may have more), so 16 peers that promise 4 MiB and send nothing
+cannot hold up the others.
+
+H1 depends on the per-address limit: a node that returns 20 samples is asked about them over at least 40 s, never in
 a burst. A flat few-a-minute limit would push most hashes to the lookup fallback, which costs more packets and
 tells more nodes.
 
@@ -803,7 +835,7 @@ Bytes per torrent [EST], to be measured at M2:
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 entries, 27 MB; failed peers 4 MB and those at rest 4 MB; candidates 10 MB; peer reputation 500,000 x 24 B
 = 12 MB; stored-hash filter 12.5 MB per 10 M; in-flight metadata 64 MiB; index writer 64 MiB; the
 do-not-fetch set is memory-mapped.
 
@@ -1099,7 +1131,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
 * **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
-  holds follows the bytes that arrived. The budget for metadata in flight (8.4) counts bytes held, not sizes claimed.
+  holds follows the bytes that arrived. The budget for metadata in flight (8.4) does count what was promised, or many
+  fetches could begin and none have room to end; it keeps half for dicts of ordinary size.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.

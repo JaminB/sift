@@ -11,5 +11,8 @@ publish.workspace = true
 [dependencies]
 sift-keeper = { path = "../sift-keeper" }
 
+[dev-dependencies]
+sift-crawler = { path = "../sift-crawler" }
+
 [lints]
 workspace = true

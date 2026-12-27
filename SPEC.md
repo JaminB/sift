@@ -41,7 +41,7 @@ Main decisions:
 | --- | --- |
 | Protocol code | Sift's own minimal KRPC, BEP 10 and BEP 9 client. No BitTorrent library: a full client announces, answers and exchanges peers, and Sift must be able to prove it does not |
 | DHT role | One node, one socket, read-only (BEP 43), a random node id per run, never rotated within a run |
-| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `interface`, `socks5` or `direct`, chosen explicitly; unset means no network; loss of the egress stops all sending |
+| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `socks5` or `direct`, chosen explicitly; `interface` comes later; unset means no network; loss of the egress stops all sending |
 | Processes | two: one holds the sockets and cannot write a file, one holds the files and cannot open a connection (3) |
 | Address family | IPv4 only in v1; no IPv6 socket is opened |
 | Filter | Rule set compiled to keyed hashes, signed, built in plus updates; refusal remembered only in a keyed probabilistic set shared by every refusal reason |
@@ -138,33 +138,73 @@ store before it shows it (4.6); whether it also filters what comes out of the pi
 Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
 
-If either process ends, so does the other. A keeper that is gone, however it went, closes the pipe, and the crawler
-then has 5 s to end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to
-stop has 10 s and is then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
+If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
+Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
+end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is
+then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
 to 1,024 messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it
 ends the keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays is
 killed before the last commit, so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
 error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
-abort that could leave a memory dump. A crash of another kind can still leave one, if the system is set to keep them
-(for the sandbox to rule out).
+abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the crawler does not hear the terminal, the keeper
+halts it and lets it go on.
 
-What the split does not do until there is a sandbox (the next list):
+What the split does not do:
 
-* A crawler that was taken over can still write to the terminal Sift was started from: it can attach to its parent's
-  console on Windows and open `/dev/tty` elsewhere. Sift gives it neither.
 * Not everything is wiped (4.1, rule 4). Wiped are the frames both sides write, the parts of the start message, and a
   record that proves too long for the pipe. Not wiped are what each side has just read from the pipe, the `install.key` in
   use, a record that was sent, and copies on the stack. Out of reach are pages the system moves to its swap file, and a
-  memory dump that someone asks for (`SIGQUIT`, a debugger).
+  memory dump that a debugger or the system's administrator takes.
 
-What the OS enforces is per system and shown in `sift status`:
+**The sandbox.** The crawler is treated as if a stranger already ran it. It keeps its two pipes, sockets, memory, threads, a
+clock and random numbers. What the OS enforces is per system. The keeper says it in one line when the crawler has started, and
+`sift status` will. All of it is in place before the crawler reads the start message, so before the first byte from
+the network. None of it needs administrator rights, and none of it changes anything outside of the two processes.
 
-* Linux: after start-up each process sets `no_new_privs`, a seccomp filter, and Landlock where the kernel has
-  it. The crawler loses file creation and writing; the keeper loses `socket` and `connect`. In `wireguard` mode
-  the crawler also loses `socket`, `connect` and any send that names an address, so its one connected socket is
-  the only way out [HYP: at M1 a test tries each call and must fail].
-* macOS and Windows: a sandbox profile, and a restricted token with a job object, are candidates [UNK, never
-  run]. Until proven there, the split is by code only, and status says "not enforced by the OS".
+| | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Open, make, change or list a file | refused twice: Landlock with no exception, and a filter that knows only the system calls the crawler needs | refused for this account's files, and writing to nearly everything: a restricted token at low integrity (exceptions below) | not enforced by the OS |
+| Start a program or a process | refused | refused: a job of one process, and a policy | not enforced |
+| The terminal | refused; a session of its own | refused: no console, and none to be had | not enforced |
+| The keeper: its memory, handles, a signal | refused | refused | not enforced |
+| Outlive the keeper | killed with it, as is one that is halted | the job ends with its last handle, which only the keeper has | not enforced; one that behaves ends after 5 s |
+| Files the keeper was started with | closed | not handed on | not closed |
+| Memory dump of a crash | none | asked not to report it; a machine set up to keep dumps was not tried | none |
+| Sockets | IPv4, UDP and TCP, to any address; no listening, no broadcast, no joining of multicast groups, no sockets of the Unix kind | not limited | not limited |
+| Memory that runs as code | refused | refused | not enforced |
+| Windows, clipboard, input | none | refused in the kernel | not enforced |
+
+* **`wireguard` mode, Linux:** once its one socket is open the crawler also gives up `socket`, `connect`, `bind` and any
+  send that names an address, so that socket is the only way out. Tested, and to be called by whoever opens the tunnel in
+  the crawler.
+* **To whom, Linux:** a filter cannot see an address. In every other mode a crawler that was taken over can connect to a
+  program that listens on this machine, Sift's own interface included, and send datagrams to a multicast address where
+  the machine has a route for it.
+* **The keeper, Linux:** when the crawler has started, the keeper gives up `socket`, `connect`, `bind`, `sendmsg`,
+  `sendmmsg`, `sendto` with an address, and `io_uring`, and on x86-64 every call by the numbers of x32, a second
+  way to make the same calls that a filter by number would miss. A listener it holds goes on accepting. So the order is fixed:
+  every socket of the keeper is bound and listening before the crawler starts. On the other systems the keeper is not
+  held, but the same order goes for them, and the split forbids it to connect there too: whatever Sift fetches,
+  rules and updates included (6.7), goes through the crawler's way out.
+* **A part that is missing.** Without Landlock (an old kernel, a container that refuses it) Sift starts and says so on
+  the terminal and in the log: the filter refuses the same calls. Every other part is needed: when the system refuses one,
+  or on Windows does not confirm the ones it can be asked about, there is no crawler and Sift ends with a word. A warning
+  would be read once and left at that.
+* **What the filter does not know fails** with `EPERM` and does not end the process, so that a missing call is found. The
+  one exception is a call made the way programs for 32 bits make it: that ends the process.
+  Memory use, processor time and holes in the kernel itself are not held.
+* **Not held on Windows:** reading what every account may read, which is much of `C:\Windows` and often whole drives beside
+  `C:`; reading and writing on a volume without permissions (FAT, exFAT), by reasoning and not tried;
+  writing to what is itself marked as of low integrity and open to all users, since low integrity protects only what is
+  above it, by reasoning and not tried; listening, and
+  connecting to this machine; making named pipes and listing them. It cannot open another program's pipe that has the
+  access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
+  AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
+  work without a packet leaving the machine.
+* **A keeper that something halts** without its notice (`SIGSTOP`, a debugger) keeps its pipe open, and the crawler goes on.
+* There is no limit on the number of processes on Linux (`RLIMIT_NPROC`): it counts all that the account runs. The filter
+  lets a thread be made and never a process.
+* macOS: a sandbox profile is a candidate [UNK, never run] (issue 71). Until then status says "not enforced by the OS".
 
 The cost is one more process. It is taken because what it protects are the first two goals. A third process
 for parsing was rejected: Sift's own crates forbid `unsafe` (16.1), so it would add copying for little.
@@ -683,9 +723,25 @@ heard of, or near one, which would tell a node what Sift is interested in, and n
 | --- | --- | --- |
 | unset | No socket is opened except the loopback API. `sift setup` and `sift doctor` list interfaces without sending anything | by definition |
 | `wireguard` | Sift is the tunnel client. `sift setup` imports a WireGuard config the owner got from a provider or their own server (Sift ships no tunnel and no account). The crawler opens one UDP socket, connected to the endpoint's address, and runs a WireGuard implementation and a TCP/IP stack in its own memory. Needs no admin rights and no system VPN | By construction: every packet of 6.2 is built inside the tunnel, and with no handshake nothing can be encrypted, so nothing is sent. No route, firewall or interface state is involved. On Linux the kernel also refuses the crawler any other socket (3). The endpoint must be an address. A config that names a host is refused, with the words to look the address up by hand: Sift never uses the system resolver (6.5) |
-| `interface` | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
-| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket |
-| `direct` | The default route, the owner's own address | Requires `egress.i_understand = "my address is visible"` |
+| `interface` (not in v1) | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
+| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket. That rests on the code and its tests: the system does not refuse other sockets here (3) |
+| `direct` | The default route: the owner's own address, or that of a VPN the system runs | Requires `egress.i_understand = "my address is visible"`. It does not fail closed: when the system's VPN drops, the system may send from the owner's own address before Sift sees it ("A VPN of the system", below) |
+
+Decided by the owner on 2026-12-27: v1 ships `wireguard`, `socks5` and `direct`. `interface` waits until someone needs it.
+
+**A VPN of the system.** In `direct` mode Sift looks at the machine's own interfaces and routes for signs of a VPN. It sends
+nothing for it and asks no service what its address is.
+
+* The interface shows a sign for `wireguard`, `socks5` and a VPN that was seen, with words that say which. If none was
+  seen in `direct` mode, it says that the owner's address is visible, and names `wireguard` and `socks5`.
+* Seeing one is a guess [HYP]: a VPN can look like any network card, and a tunnel can carry something other than the default
+  route. So the words are "a VPN seems to be on", never that the owner is hidden, anonymous or protected.
+* If a VPN was seen and is gone, Sift stops sending and says so, until it is back or the owner says to go on. This lowers the
+  risk and does not remove it, since packets can leave between two looks.
+
+**A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
+contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
+Mote measures: how many of them relay UDP, without which nothing can be crawled.
 
 Facts and unknowns:
 
@@ -1453,7 +1509,12 @@ loopback, so an accidental public send fails the build.
   of honest torrents with every signal they get. The labels on every ending of the list; a gated magnet refused without
   `ack`; the hidden count; no output containing "safe".
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
-  Linux each process tries the calls it gave up and must fail.
+  Linux and Windows a hostile crawler, started by the real keeper, tries what it gave up and must fail. The same tries
+  without a sandbox must succeed, or a try that is wrong would pass. The terminal, IPv6, `io_uring`, `pidfd_open` and the
+  clipboard are not there on every machine: where one fails without a sandbox too, the test says "not shown here", and its
+  refusal in the sandbox proves nothing there. So the two filters are also run in the test itself, over the calls they have
+  to refuse and to let through, whatever the kernel at hand allows. The crawl's own needs (sockets, timers, threads,
+  memory) are exercised in the same sandbox, and kernels that lack Landlock or the filter are imitated.
 * **Simulated DHT, in process:** the `Transport` simulator, no sockets, paused tokio time, seeded. Node
   behaviours: honest, as the program it claims to be (one gives only filters for `scrape`, one never looks at it), without
   BEP 51 in three ways (nodes, an error, silence), silent, slow, wrong transaction id, wrong source, giant or malformed answers, private
@@ -1548,7 +1609,7 @@ the packet table or the filter's order says so in its description.
 
 tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, blake3, socket2, rand,
 hyper with rustls over the `Transport` (rule and program updates only, so they too go through the tunnel), an Ed25519 verifier (aws-lc-rs, as Mote), boringtun and
-smoltcp (6.4), and on Linux the seccompiler and landlock crates. No BitTorrent
+smoltcp (6.4), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
 or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
 The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
 `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
@@ -1564,9 +1625,9 @@ of its own.
 | M3 | First live run, by the owner, through a tunnel, with the real rule set in place | 24 h run; every measure in 8.5 published and the coverage targets set; `Ns`, the share of torrents with a file identity and H1 to H6 and H9 to H12 decided; plate counts recorded from the first hour, so their history starts there |
 | M4 | API, malware signals and marks, families, saved searches, hash import, stats | API and malware tests, the must-not-mark cases included; a second program finds and queries Sift through `endpoint.json` |
 | M5 | Interface: search, results with portraits, first start, status, and the first seven plates | the rules of 10.1 tested; each plate compared by hand with the raw counts behind it; the tide kept or dropped on evidence |
-| M6 | Release pipeline, `sift update`, rule updates, docs | a signed release installed and updated by hand on Windows and Linux |
+| M6 | Release pipeline, `sift update`, rule updates, docs, the `socks5` egress | a signed release installed and updated by hand on Windows and Linux |
 | M7 | The benchmark (8.10) | run twice, published with its scripts, whatever it shows |
-| Later | Mote hook, Torznab, IPv6, encrypted peers, other egress modes as 21.14 decides, OS sandbox on macOS and Windows | each by its own decision |
+| Later | Mote hook, Torznab, IPv6, encrypted peers, the `interface` egress, a finder for free proxies (6.4), OS sandbox on macOS | each by its own decision |
 
 ## 19. Risks
 
@@ -1577,7 +1638,7 @@ of its own.
 | The rule set leaks or is reversed | accepted and stated (4.3) |
 | The tunnel stack fails under load or has a flaw a hostile peer can reach | M1 load test; fuzzing; it runs in the crawler, which cannot write a file; `forbid` guard; namespace advice |
 | boringtun is being restructured upstream | pinned release; GotaTun as the alternative (21.13) |
-| The sandbox is unproven outside Linux | status says what is enforced; the split holds by code meanwhile |
+| There is no sandbox on macOS, and the one on Windows leaves files that every account may read | Sift says what is enforced; the split holds by code meanwhile |
 | A malware mark is wrong, or is used to smear a good torrent | marks move only with the exact file; a program under its own title is never "suspicious" for the company it keeps; must-not-mark tests; words say "signs", never a verdict |
 | The always-on list is small | said plainly (4.8); adult drop; report route; 4.11 if it proves worth building |
 | "Fastest" is claimed without evidence | 8.10 is the only source of a comparison |
@@ -1592,7 +1653,7 @@ of its own.
 ## 20. Claims not verified
 
 * Per-OS interface binding. That boringtun and smoltcp carry Sift's load, and every [HYP] of 6.4.
-* The seccomp and Landlock arrangement of section 3, and any sandbox on macOS or Windows.
+* Any sandbox on macOS; the one on Windows with a socket to another machine, and the one on Linux with a whole crawl (3).
 * How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
   from bytes, by the BEPs; none was compared with a torrent that another program made.
 * `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
@@ -1621,8 +1682,8 @@ code" label); and that trackers stay out entirely.
 
 Still open (13 to 16 are new in draft 4):
 
-5. **Offer `direct` egress?** Recommendation: yes, behind the typed acknowledgement, because a VPN-only
-   machine or namespace needs it.
+5. **Offer `direct` egress?** Decided 2026-12-27: yes, behind the typed acknowledgement, with a sign that says whether a
+   VPN of the system was seen (6.4).
 6. **Torznab?** Recommendation: after v1, off by default.
 7. **Use the MagnetDB dataset (CC BY 4.0) for benchmarks?** It holds real names of the kind Sift filters.
    Recommendation: synthetic data for CI; MagnetDB only locally, only through the ingest filter, never
@@ -1637,8 +1698,8 @@ Still open (13 to 16 are new in draft 4):
     crawler hides, how much it has not found.
 13. **WireGuard code:** boringtun (BSD-3-Clause, upstream in flux) or GotaTun (audited, MPL-2.0, needing an
     exception to the permissive-only rule)? Recommendation: boringtun pinned for M1; decide on M1's evidence.
-14. **Keep `interface` and `socks5` for v1?** Recommendation: ship `wireguard` and `direct`; add the others
-    when someone needs them and they are proven.
+14. **Which egress modes ship in v1?** Decided 2026-12-27: `wireguard`, `socks5` and `direct`. `interface` comes when someone
+    needs it and it is proven.
 15. **Refusal by file identity (4.11):** build it if M3's count passes 5%? Recommendation: yes.
 16. **The benchmark's candidates and where it is published.** Recommendation: as in 8.10, in this repository.
 

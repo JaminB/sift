@@ -9,6 +9,9 @@ pub enum Ask {
     /// Windows ends the process 5 s later, whatever it does.
     #[cfg_attr(not(windows), allow(dead_code))]
     Now,
+    /// Ctrl+Z. The crawler is out of reach of the terminal (`sift_sys::sandbox`), so the keeper has to halt it.
+    #[cfg(target_os = "linux")]
+    Halt,
 }
 
 /// Calls `then` for each of them, from a thread of its own. From here on none of them ends the process by itself.
@@ -34,18 +37,18 @@ pub fn each(then: impl Fn(Ask) + Send + 'static) -> io::Result<()> {
 }
 
 macro_rules! signals {
-    ($($name:ident: $of:ty = $new:expr => $ask:expr,)*) => {
-        struct Signals { $($name: $of,)* }
+    ($($(#[$on:meta])* $name:ident: $of:ty = $new:expr => $ask:expr,)*) => {
+        struct Signals { $($(#[$on])* $name: $of,)* }
 
         impl Signals {
             fn new() -> io::Result<Self> {
-                Ok(Self { $($name: $new?,)* })
+                Ok(Self { $($(#[$on])* $name: $new?,)* })
             }
 
             fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Ask> {
                 // One that is not reached because an earlier one came is polled on the next call. Only a call that found
                 // nothing has to have left word with each, and it has.
-                $(if self.$name.poll_recv(cx).is_ready() { return std::task::Poll::Ready($ask); })*
+                $($(#[$on])* if self.$name.poll_recv(cx).is_ready() { return std::task::Poll::Ready($ask); })*
                 std::task::Poll::Pending
             }
         }
@@ -59,6 +62,9 @@ signals! {
     interrupt: Signal = signal(SignalKind::interrupt()) => Ask::Stop,
     terminate: Signal = signal(SignalKind::terminate()) => Ask::Stop,
     hangup: Signal = signal(SignalKind::hangup()) => Ask::Stop,
+    // SIGTSTP, which has this number on every Linux that Sift is built for
+    #[cfg(target_os = "linux")]
+    halt: Signal = signal(SignalKind::from_raw(20)) => Ask::Halt,
 }
 
 #[cfg(windows)]

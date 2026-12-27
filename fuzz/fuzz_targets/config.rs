@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sift_keeper::config::{Egress, MAX_LIST, parse};
+use sift_keeper::config::{MAX_LIST, parse};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -18,10 +18,6 @@ fuzz_target!(|data: &[u8]| {
             assert!(c.api.port >= 1024 && c.store.max_bytes >= 1 << 30);
             for list in [c.forbid.len(), c.api.origins.len(), c.bootstrap.len()] {
                 assert!(list <= MAX_LIST);
-            }
-            // Only the words themselves turn the owner's own address on
-            if matches!(c.egress, Egress::Direct { .. }) {
-                assert!(text.contains("i_understand"));
             }
         }
         Err(e) => {

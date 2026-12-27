@@ -148,13 +148,17 @@ def start():
         return bytes([kind]) + struct.pack(">H", len(body)) + body
 
     budget = struct.pack("<IIQIQ", 200, 128, 64 << 20, 8, 4 << 20)
-    bare = message(0x81, b"\0\0" + budget)
-    keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + budget)
+    nothing = text(b"") + b"\0"
+    bare = message(0x81, b"\0\0" + nothing + budget)
+    keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + nothing + budget)
+    forbid = b"\2" + bytes([192, 0, 2, 0, 24, 198, 51, 100, 7, 32])
+    direct = message(0x81, b"\0\0" + text(b"my address is visible") + forbid + budget)
     rules = message(0x82, struct.pack("<BI", 0, 10)) + message(0x85, b"zorb ") + message(0x85, b"blick")
     empty = message(0x82, struct.pack("<BI", 3, 0))
     go = message(0x83)
     return {
         "bare": b"\0" + bare + go,
+        "direct": b"\0" + direct + go,
         "whole": b"\6" + keyed + rules + empty + go + message(0x84),
         "twice": b"\6" + bare + empty + empty + rules + rules + go,
         "order": b"\6" + rules + bare + go,
@@ -215,6 +219,7 @@ nodes = ["9.9.9.9:6881", "zorb.example:6881"]
         "whole": whole,
         "tight": b"[budget]\nmetadata_mb = 2\ninfo_dict_mb = 2\n",
         "direct": direct,
+        "escaped": direct.replace(b"i_understand", b'"i_\\u0075nderstand"'),
         "interface": b'[egress]\nmode = "interface"\ninterface = "zorb"\ndns = "192.0.2.1"\n',
         "proxy": b'[egress]\nmode = "socks5"\nproxy = "127.0.0.1:1080"\n[rules]\nauto = false\n[bootstrap]\nnodes = []\n',
     }

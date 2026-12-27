@@ -4,7 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use sift_core::pipe::{
-    Gather, Heard, Part, Start, ToCrawler,
+    Gather, Heard, MAX_FORBID, Part, Start, ToCrawler,
     frame::{Bad, Decoder},
 };
 use sift_fuzz::Input;
@@ -84,6 +84,9 @@ fuzz_target!(|data: &[u8]| {
                 let there = Part::ALL.iter().map(|p| start.part(*p).map(<[u8]>::to_vec));
                 assert!(there.eq(parts(&messages)), "other parts");
             }
+            let settings = &start.settings;
+            assert!(settings.direct.is_none() || settings.tunnel.is_none());
+            assert!(settings.forbid.len() <= MAX_FORBID);
             let again: Vec<_> = start.frames().unwrap().collect();
             let again: Vec<_> = again.iter().flat_map(|f| f.bytes()).copied().collect();
             let (mut all, bad) = hear(&again, again.len());

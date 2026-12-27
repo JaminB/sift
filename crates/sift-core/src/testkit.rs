@@ -17,10 +17,9 @@ pub fn record(name: &str, size: u32) -> Record {
         oddities: Oddities::default(),
         beside: Beside::Same,
     }];
-    Record {
-        single: true,
-        ..torrent(name, files)
-    }
+    let mut r = torrent(name, files);
+    r.single = true;
+    r
 }
 
 /// A torrent of these files, with what follows from them worked out as for a real one.

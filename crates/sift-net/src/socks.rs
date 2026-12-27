@@ -141,6 +141,12 @@ struct Now {
     works: bool,
 }
 
+impl Now {
+    fn open<'a>(&self, from: SocketAddrV4, packet: &'a [u8]) -> Option<(SocketAddrV4, &'a [u8])> {
+        (self.relay?.addr() == from).then(|| socks::open(packet))?
+    }
+}
+
 impl Relayed {
     /// Held only for a moment, and nothing but the gate is locked meanwhile.
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -158,16 +164,15 @@ impl Relayed {
 
     /// What the relay passes on, and from whom as it says. Nothing that came from another address.
     fn open<'a>(&self, from: SocketAddrV4, packet: &'a [u8]) -> Option<(SocketAddrV4, &'a [u8])> {
-        let relay = self.now().relay?;
-        (relay.addr() == from).then(|| socks::open(packet))?
+        self.now().open(from, packet)
     }
 
     /// Sees each datagram as it arrives, also one that nobody else gets to see. True ends all sending.
     fn sees(&self, from: SocketAddrV4, packet: &[u8]) -> bool {
-        let Some((source, data)) = self.open(from, packet) else {
+        let mut now = self.now();
+        let Some((source, data)) = now.open(from, packet) else {
             return false;
         };
-        let mut now = self.now();
         now.waits = None;
         now.works = true;
         drop(now);
@@ -415,7 +420,6 @@ impl Shared {
     }
 
     async fn connect(&self, to: To<'_>) -> io::Result<Stream> {
-        let number = self.turn().number;
         let mut stream = self.system.connect(self.proxy.addr()).await.map_err(|e| {
             // Else it would look as if the peer had refused
             match e.kind() {
@@ -423,6 +427,8 @@ impl Shared {
                 _ => e,
             }
         })?;
+        // Of the relay in use now. A loss from here on breaks the connection, so what is read on it is about this one
+        let number = self.turn().number;
         let asked = async {
             self.greet(&mut stream).await?;
             write_all(&mut stream, &socks::connect(to)).await?;

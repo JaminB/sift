@@ -130,7 +130,7 @@ fn not_here(bound: io::Result<()>, own: IpAddr, server: IpAddr) -> io::Result<()
 
 pub(crate) struct System {
     udp: UdpSocket,
-    /// Held while a datagram is read, last of all locks: at a loss the sender and the bytes are read one after the other.
+    /// Held while a datagram is read and inspected, after all other locks of this file: at a loss the sender and the bytes are read one after the other.
     reading: Mutex<()>,
     inspect: OnceLock<Inspect>,
     gate: Gate,
@@ -305,14 +305,20 @@ impl System {
         let mut errors = 0u32;
         loop {
             let mut into = ReadBuf::new(&mut buffer);
+            let mut ends = false;
             let from = poll_fn(|cx| {
+                // Until it was inspected too: whoever throws away what is unread must not miss the one in between
                 let _alone = self.reading();
-                self.udp.poll_recv_from(cx, &mut into)
+                let from = self.udp.poll_recv_from(cx, &mut into);
+                if let Poll::Ready(Ok(SocketAddr::V4(from))) = from {
+                    ends = self.ends(from, into.filled());
+                }
+                from
             });
             match (from.await, into.filled().len()) {
                 (Ok(SocketAddr::V4(from)), n) => {
                     errors = 0;
-                    if self.ends(from, &buffer[..n]) {
+                    if ends {
                         self.stop();
                     }
                     // What comes in during a loss belongs to questions from before it

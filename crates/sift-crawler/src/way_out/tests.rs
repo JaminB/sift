@@ -211,6 +211,7 @@ fn the_keeper_hears_what_is_wrong_with_a_proxy() {
                 (Trouble::Silent, &[ProxySilent][..]),
                 (Trouble::Silent, &[]),
                 (Trouble::Closed, &[ProxyClosed]),
+                (Trouble::Silent, &[]),
             ] {
                 say.send_replace(Some(wrong));
                 sleep(SEC).await;

@@ -523,7 +523,7 @@ const SOCKET_USES: [&str; 40] = [
     "let sender = socket.peek_sender().map(|from| from.as_socket_ipv4());",
     "match (sender, (&*socket).read(&mut buffer)) {",
     "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
-    "self.udp.poll_recv_from(cx, &mut into)",
+    "let from = self.udp.poll_recv_from(cx, &mut into);",
     "let socket = TcpSocket::new_v4()?;",
     "socket.set_zero_linger()?;",
     "socket.set_nodelay(true)?;",

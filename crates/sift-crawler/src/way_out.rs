@@ -72,7 +72,7 @@ pub async fn report<T: Transport>(
     let mut state = way.state();
     let mut hit = way.hit();
     let mut said = None;
-    let mut told = None;
+    let mut told = Vec::new();
     // Whether the state changed, also when it is the same again
     let mut news = true;
     loop {
@@ -99,13 +99,13 @@ pub async fn report<T: Transport>(
         let wrong = *trouble.borrow_and_update();
         if now == State::Ready || news {
             // Also when it was there too briefly to be seen
-            told = None;
+            told.clear();
         }
-        if now == State::Lost && wrong != told {
-            told = wrong;
-            if let Some(wrong) = wrong {
-                out.event(why(wrong)).await?;
-            }
+        if let (State::Lost, Some(wrong)) = (now, wrong)
+            && !told.contains(&wrong)
+        {
+            told.push(wrong);
+            out.event(why(wrong)).await?;
         }
         // Whichever comes first: the guard can speak up during a loss too
         let (mut other, mut stopped) = (pin!(state.changed()), pin!(hit.changed()));

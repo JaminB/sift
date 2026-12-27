@@ -418,6 +418,28 @@ fn what_is_forgotten_is_inspected() {
     });
 }
 
+/// Else `forget` could come between the reading and the look, and find nothing.
+#[test]
+fn nothing_else_is_read_until_a_datagram_was_inspected() {
+    live(async {
+        let system = Arc::new(System::open().await.unwrap());
+        let (own, seen) = (Arc::downgrade(&system), Arc::new(Mutex::new(Vec::new())));
+        let tell = seen.clone();
+        system.inspect(Box::new(move |_, _| {
+            let system = own.upgrade().unwrap();
+            let held = system.reading.try_lock().is_err();
+            tell.lock().unwrap().push(held);
+            false
+        }));
+        system.ready();
+        let (node, _) = node().await;
+        let from = system.udp.local_addr().unwrap();
+        node.send_to(b"yes", from).await.unwrap();
+        assert_eq!(system.recv().await.1, b"yes");
+        assert_eq!(*seen.lock().unwrap(), [true]);
+    });
+}
+
 #[test]
 fn a_build_for_tests_reaches_this_machine_only() {
     let outside = SocketAddrV4::new([192, 0, 2, 1].into(), 9);

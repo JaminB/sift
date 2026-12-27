@@ -178,6 +178,9 @@ fn torrents_made_to_deceive() {
         // Words of programs do not help a name that has all signs of a release, and are words of titles too
         ("The Game 2011 1080p BluRay x264", vec![("play.exe", M)], vec![(InsteadOfMedia, 60)]),
         ("Glass Road 2011 1080p BluRay x264 Player.exe", vec![("Glass Road 2011 1080p BluRay x264 Player.exe", M)], vec![(InsteadOfMedia, 60)]),
+        // A year that begins a name is its title, and "Opus" a word like others: one sign is left
+        ("1923 1080p", vec![("Quill.exe", M)], vec![]),
+        ("Opus Lantern 1080p", vec![("Quill.exe", M)], vec![]),
         ("Quill BluRay Ripper 2011 x264", vec![("Quill.exe", M)], vec![]),
         ("Quill 1080p x264 AAC Capture 2011", vec![("Quill.exe", M)], vec![]),
         // Only the largest file has such a name: it has to be the one that runs, or to be no media
@@ -245,6 +248,7 @@ fn torrents_made_to_deceive() {
         ("Tide", vec![("a.zip", G), ("password.txt", M + 1)], vec![]),
         ("Tide", vec![("a.zip", M), ("a.mkv", M + 1), ("password.txt", 0)], vec![]),
         ("Tide", vec![("a.iso", G), ("password.txt", K)], vec![]),
+        ("Tide", vec![("password.txt", 0)], vec![]),
         // An empty file runs nothing
         ("Tide.mp3.exe", vec![("Tide.mp3.exe", 0)], vec![]),
     ];

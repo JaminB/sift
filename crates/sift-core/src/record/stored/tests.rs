@@ -197,6 +197,25 @@ fn both_parts_have_an_end() {
     assert!(back(&s).is_none());
 }
 
+/// The count of identities stands in front of them, and memory is taken by it.
+#[test]
+fn no_memory_for_identities_that_are_not_there() {
+    let r = testkit::record("ab", 7);
+    assert!(r.identities.is_empty());
+    let s = r.to_store().unwrap();
+    assert_eq!(s.head.last(), Some(&0));
+    for count in [identity::MAX_IDENTITIES as u64 + 1, 1 << 40, u64::MAX] {
+        let mut w = Writer::default();
+        w.raw(&s.head[..s.head.len() - 1]);
+        number(&mut w, count);
+        let bad = Stored {
+            head: w.0.to_vec(),
+            list: s.list.clone(),
+        };
+        assert!(back(&bad).is_none());
+    }
+}
+
 /// Paths of 900 bytes take 904 here and 914 on the pipe. What comes back from the store has to fit there too.
 #[test]
 fn what_is_read_back_fits_the_pipe() {

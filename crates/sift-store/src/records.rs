@@ -28,8 +28,12 @@
 //! **Ids** count up and are never used again. The index learns of new torrents by the id it has come to.
 //!
 //! **What is read back is not believed.** Each value has a short seal over its id and its bytes, and a record is held to
-//! everything that one from the pipe is held to. redb itself trusts a file that was closed well. What does not fit is
-//! [`Fault::Damaged`], and never half a record.
+//! everything that one from the pipe is held to. What does not fit is [`Fault::Damaged`], and never half a record.
+//!
+//! **Damage does not hold up the rest.** A torrent whose rows cannot be read can still be deleted: it goes by its id. When it
+//! is met again it is stored anew, and a new file leaves it out. redb itself trusts a file that was closed well and can
+//! panic at one that was changed since. That panic is caught ([`survived`]) and is damage like any other, after which
+//! the file is closed and has to be opened again. When it runs out of stack, which it can too, the process ends.
 //!
 //! Nothing here opens a file. The keeper hands over something that can be read and written ([`Backend`]).
 
@@ -41,16 +45,19 @@ pub mod testkit;
 
 pub use read::{Claim, Shelf, Snapshot};
 pub use redb::{BackendError, StorageBackend as Backend, backends::FileBackend};
-pub use renew::{make, renew};
+pub use renew::{Left, make, renew};
 
-use pack::Packer;
-use redb::{Database, ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 use sift_core::{
+    caught::caught,
     identity::Print,
     record::{Hashes, Record, Stored},
 };
 use sift_wire::id::InfoHash;
-use std::{collections::BTreeMap, fmt, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+};
 
 /// The form of all that is below, `Record::to_store`, the title key and the dictionary. Any change to one of them that an
 /// older Sift could not read, or that makes other bytes of the same torrent, needs the next number and a step in `renew`.
@@ -215,6 +222,16 @@ macro_rules! faults {
 }
 faults!(StorageError TableError TransactionError CommitError DatabaseError);
 
+/// Runs what works with redb. `None` if that panicked: what it worked with is then in no known state and is not used again.
+/// Only what is redb's may be in here, and all of the store's work with it is.
+fn survived<T>(work: impl FnOnce() -> T) -> Option<T> {
+    caught(work)
+}
+
+fn guarded<T>(work: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
+    survived(work).unwrap_or(Err(Fault::Damaged))
+}
+
 /// The file, whatever it is made of.
 #[derive(Debug)]
 pub(crate) struct Disk(pub Box<dyn Backend>);
@@ -349,6 +366,8 @@ enum Change {
     Add(Box<New>),
     Sight(InfoHash, Sighting, u64),
     Delete(InfoHash),
+    /// The same by its id.
+    Drop(Id),
     Indexed(Mark),
 }
 
@@ -372,6 +391,9 @@ pub struct Done {
     /// Records that share one of their hashes with a stored torrent and not the other. Both cannot be true, and the one
     /// that was first stays.
     pub clashes: u32,
+    /// Torrents and numbers of sightings that could not be read any more. A torrent goes when it is deleted or met again,
+    /// and its numbers begin anew.
+    pub damaged: u32,
 }
 
 impl Done {
@@ -383,6 +405,7 @@ impl Done {
             unknown: self.unknown + more.unknown,
             deleted: self.deleted + more.deleted,
             clashes: self.clashes + more.clashes,
+            damaged: self.damaged + more.damaged,
         }
     }
 }
@@ -400,7 +423,6 @@ pub enum Not {
 pub struct Store {
     shelf: Shelf,
     opener: Opener,
-    packer: Packer,
     waiting: Vec<Change>,
     bytes: usize,
     /// How many of `waiting` were in a try that went wrong at its very end.
@@ -421,10 +443,15 @@ impl fmt::Debug for Store {
 
 impl Store {
     /// Opens a store that is there. [`make`] makes one, and [`renew`] one out of an older.
-    pub fn open(mut opener: Opener) -> Result<Self, Fault> {
+    pub fn open(opener: Opener) -> Result<Self, Fault> {
+        guarded(|| Self::opened(opener))
+    }
+
+    fn opened(mut opener: Opener) -> Result<Self, Fault> {
         let db = open(opener()?)?;
         let batch = {
-            let tx = begin(&db)?;
+            // Only reads: a table that is missing would else be made, and a newer Sift's store written to
+            let tx = db.begin_read()?;
             let meta = tx.open_table(META)?;
             match number(&meta, META_SCHEMA)? {
                 SCHEMA => {}
@@ -447,7 +474,6 @@ impl Store {
         Ok(Self {
             shelf: Shelf::new(db),
             opener,
-            packer: Packer::new()?,
             waiting: Vec::new(),
             bytes: 0,
             tried: 0,
@@ -471,7 +497,7 @@ impl Store {
         let new = New {
             hashes: record.hashes,
             head: stored.head,
-            list: self.packer.pack(stored.list),
+            list: pack::pack(&stored.list),
             title: record.derived.guesses.title_key(),
             prints: prints(record),
             sighting,
@@ -495,6 +521,11 @@ impl Store {
         self.push(Change::Delete(hash));
     }
 
+    /// The same by its id: for whoever goes through all torrents and meets one that cannot be read, so has no hash of it.
+    pub fn delete_id(&mut self, id: Id) {
+        self.push(Change::Drop(id));
+    }
+
     /// The index has everything up to there.
     pub fn indexed(&mut self, mark: Mark) {
         self.push(Change::Indexed(mark));
@@ -512,9 +543,9 @@ impl Store {
         self.waiting.push(change);
     }
 
-    /// Whether anything waits for a commit.
+    /// Whether there is something to do for a commit: something waits, or the file was closed after trouble.
     pub fn waits(&self) -> bool {
-        !self.waiting.is_empty()
+        !self.waiting.is_empty() || !self.shelf.is_open()
     }
 
     /// Makes all that waits durable, or nothing of it.
@@ -522,7 +553,7 @@ impl Store {
     /// After an error it still waits here, and the next call opens the file and tries again. Until then nobody can read.
     /// The numbers are of all that became durable since the last call that went well.
     pub fn commit(&mut self) -> Result<Done, Fault> {
-        if self.waiting.is_empty() && self.shelf.is_open() {
+        if !self.waits() {
             return Ok(Done::default());
         }
         let done = self.try_commit();
@@ -632,6 +663,18 @@ struct Writing<'t> {
     next: u64,
     change: u64,
     used: u64,
+    /// Torrents that could not be read and are gone. Which rows of `hashes`, `titles` and `prints` lead to them nobody
+    /// knows, so these tables are looked through once at the end, for all of them together.
+    gone: BTreeSet<u64>,
+}
+
+/// What a hash leads to.
+enum Found {
+    Nothing,
+    /// A record that has this hash.
+    Torrent(u64),
+    /// One that cannot be read, or none.
+    Unreadable(u64),
 }
 
 impl<'t> Writing<'t> {
@@ -649,6 +692,7 @@ impl<'t> Writing<'t> {
             titles: tx.open_table(TITLES)?,
             prints: tx.open_table(PRINTS)?,
             changed: tx.open_table(CHANGED)?,
+            gone: BTreeSet::new(),
         })
     }
 
@@ -658,13 +702,15 @@ impl<'t> Writing<'t> {
             match change {
                 Change::Add(new) => self.add(new, &mut done)?,
                 Change::Sight(hash, sighting, at) => {
-                    let id = self.hashes.get(&hash.0)?.map(|id| id.value());
-                    match id {
-                        Some(id) => self.sight(id, *sighting, *at, &mut done)?,
-                        None => done.unknown += 1,
+                    match self.find(hash)? {
+                        Found::Torrent(id) => self.sight(id, *sighting, *at, &mut done)?,
+                        Found::Nothing => done.unknown += 1,
+                        // It goes when it is met again or a new file is written
+                        Found::Unreadable(_) => done.damaged += 1,
                     }
                 }
                 Change::Delete(hash) => self.delete(hash, &mut done)?,
+                Change::Drop(id) => self.delete_id(id.0, &mut done)?,
                 Change::Indexed(mark) => {
                     if mark.store == number(&self.meta, META_STORE)? {
                         self.changed.retain(|_, change| change >= mark.change)?;
@@ -672,6 +718,22 @@ impl<'t> Writing<'t> {
                 }
             }
         }
+        self.sweep()?;
+        self.numbers(batch)?;
+        Ok(done)
+    }
+
+    /// Takes these torrents out of a file that is being written.
+    fn without(mut self, ids: &BTreeSet<u64>) -> Result<(), Fault> {
+        for id in ids {
+            let record = self.record(*id)?.ok_or(Fault::Damaged)?;
+            self.remove(*id, &record)?;
+        }
+        let batch = number(&self.meta, META_BATCH)?;
+        self.numbers(batch)
+    }
+
+    fn numbers(&mut self, batch: u64) -> Result<(), Fault> {
         for (name, n) in [
             (META_NEXT, self.next),
             (META_CHANGE, self.change),
@@ -680,35 +742,65 @@ impl<'t> Writing<'t> {
         ] {
             self.meta.insert(name, n)?;
         }
-        Ok(done)
+        Ok(())
+    }
+
+    /// Follows a hash to its torrent, and looks whether that one has it. If it is another's, the row was wrong, and the
+    /// right torrent is looked for among all of them. That takes long, and once for each such row.
+    fn find(&mut self, hash: &InfoHash) -> Result<Found, Fault> {
+        let row = self.hashes.get(&hash.0)?.map(|id| id.value());
+        let Some(id) = row.filter(|id| !self.gone.contains(id)) else {
+            return Ok(Found::Nothing);
+        };
+        match read::hashes(&self.records, id)? {
+            Some(hashes) if has(&hashes, hash) => return Ok(Found::Torrent(id)),
+            Some(_) => {}
+            None => return Ok(Found::Unreadable(id)),
+        }
+        for row in self.records.iter()? {
+            let (id, row) = row?;
+            if pack::hashes(id.value(), row.value()).is_some_and(|h| has(&h, hash)) {
+                self.hashes.insert(&hash.0, id.value())?;
+                return Ok(Found::Torrent(id.value()));
+            }
+        }
+        self.hashes.remove(&hash.0)?;
+        Ok(Found::Nothing)
     }
 
     fn add(&mut self, new: &New, done: &mut Done) -> Result<(), Fault> {
-        let both = [Some(new.hashes.key()), new.hashes.other()];
-        let mut there = Vec::new();
-        for hash in both.iter().flatten() {
-            there.extend(self.hashes.get(&hash.0)?.map(|id| id.value()));
-        }
-        if let Some(id) = there.first().copied() {
-            if self.record(id)?.hashes == new.hashes {
-                return self.sight(id, new.sighting, new.at, done);
+        for hash in both(&new.hashes) {
+            let id = match self.find(&hash)? {
+                Found::Nothing => continue,
+                Found::Torrent(id) | Found::Unreadable(id) => id,
+            };
+            match self.record(id)? {
+                Some(there) if there.hashes == new.hashes => {
+                    // The other hash can have led elsewhere
+                    for hash in both(&new.hashes) {
+                        self.hashes.insert(&hash.0, id)?;
+                    }
+                    return self.sight(id, new.sighting, new.at, done);
+                }
+                Some(_) => {
+                    done.clashes += 1;
+                    return Ok(());
+                }
+                None => self.remove_unread(id, done)?,
             }
-            done.clashes += 1;
-            return Ok(());
         }
         let id = self.next;
         self.next += 1;
         let record = pack::record(id, new.title, &new.head);
         let list = pack::list(id, &new.list);
         let seen = pack::seen(id, &Seen::new(new.sighting, new.at));
-        self.used += room(
-            &record,
-            &list,
-            both.iter().flatten().count(),
-            new.title,
-            new.prints.len(),
-        );
-        for hash in both.iter().flatten() {
+        let rows = Rows {
+            hashes: both(&new.hashes).count(),
+            titles: new.title.iter().count(),
+            prints: new.prints.len(),
+        };
+        self.used += in_order(record.len(), list.len()) + rows.room();
+        for hash in both(&new.hashes) {
             self.hashes.insert(&hash.0, id)?;
         }
         self.records.insert(id, &record[..])?;
@@ -724,13 +816,23 @@ impl<'t> Writing<'t> {
         Ok(())
     }
 
-    fn record(&self, id: u64) -> Result<Record, Fault> {
-        read::record(&self.records, &self.lists, id)?.ok_or(Fault::Damaged)
+    /// `None` for one that cannot be read, or is not there.
+    fn record(&self, id: u64) -> Result<Option<Record>, Fault> {
+        readable(read::record(&self.records, &self.lists, id)).map(Option::flatten)
     }
 
     fn sight(&mut self, id: u64, s: Sighting, at: u64, done: &mut Done) -> Result<(), Fault> {
-        let mut seen = read::seen(&self.seen, id)?.ok_or(Fault::Damaged)?;
-        seen.add(s, at);
+        let seen = match readable(read::seen(&self.seen, id))? {
+            Some(Some(mut seen)) => {
+                seen.add(s, at);
+                seen
+            }
+            // Numbers are no reason to hold up what else waits. They begin anew
+            other => {
+                done.damaged += u32::from(other.is_none());
+                Seen::new(s, at)
+            }
+        };
         self.seen.insert(id, &pack::seen(id, &seen)[..])?;
         self.note(id)?;
         done.sighted += 1;
@@ -738,40 +840,96 @@ impl<'t> Writing<'t> {
     }
 
     fn delete(&mut self, hash: &InfoHash, done: &mut Done) -> Result<(), Fault> {
-        let Some(id) = self.hashes.get(&hash.0)?.map(|id| id.value()) else {
-            return Ok(());
+        let id = match self.find(hash)? {
+            Found::Nothing => return Ok(()),
+            Found::Torrent(id) | Found::Unreadable(id) => id,
         };
-        let record = self.record(id)?;
-        let both = [Some(record.hashes.key()), record.hashes.other()];
-        // A hash that leads to a torrent which does not have it
-        if !both.contains(&Some(*hash)) {
-            return Err(Fault::Damaged);
+        self.take_out(id, done)
+    }
+
+    /// Nothing for an id that has no record, so that a second time does no harm.
+    fn delete_id(&mut self, id: u64, done: &mut Done) -> Result<(), Fault> {
+        let there = self.records.get(id)?.is_some();
+        if there {
+            self.take_out(id, done)?;
         }
-        let prints = prints(&record);
-        let row = self.records.remove(id)?.ok_or(Fault::Damaged)?;
-        let list = self.lists.remove(id)?.ok_or(Fault::Damaged)?;
-        let (title, _) = pack::open_record(id, row.value()).ok_or(Fault::Damaged)?;
-        let less = room(
-            row.value(),
-            list.value(),
-            both.iter().flatten().count(),
-            title,
-            prints.len(),
-        );
-        drop((row, list));
-        self.used = self.used.saturating_sub(less);
-        for hash in both.iter().flatten() {
-            self.hashes.remove(&hash.0)?;
+        Ok(())
+    }
+
+    fn take_out(&mut self, id: u64, done: &mut Done) -> Result<(), Fault> {
+        match self.record(id)? {
+            Some(record) => self.remove(id, &record)?,
+            None => self.remove_unread(id, done)?,
         }
-        self.seen.remove(id)?;
+        done.deleted += 1;
+        Ok(())
+    }
+
+    /// Takes a torrent out of every table.
+    fn remove(&mut self, id: u64, record: &Record) -> Result<(), Fault> {
+        let title = self.remove_rows(id)?;
+        let mut rows = Rows::default();
+        for hash in both(&record.hashes) {
+            // Only its own: another can have the hash as well in a file that was damaged
+            let own = self.hashes.get(&hash.0)?.is_some_and(|h| h.value() == id);
+            if own {
+                self.hashes.remove(&hash.0)?;
+            }
+            rows.hashes += 1;
+        }
         if let Some(title) = &title {
             self.titles.remove(&with_id(title, id))?;
+            rows.titles += 1;
         }
-        for (identity, _) in &prints {
+        for (identity, _) in &prints(record) {
             self.prints.remove(&with_id(identity, id))?;
+            rows.prints += 1;
         }
-        self.note(id)?;
-        done.deleted += 1;
+        self.used = self.used.saturating_sub(rows.room());
+        self.note(id)
+    }
+
+    /// The same for one that cannot be read. A torrent that has to go must go, sound or not.
+    fn remove_unread(&mut self, id: u64, done: &mut Done) -> Result<(), Fault> {
+        self.remove_rows(id)?;
+        self.gone.insert(id);
+        done.damaged += 1;
+        self.note(id)
+    }
+
+    /// The rows by the id. Gives the key of the title, if that can still be read.
+    fn remove_rows(&mut self, id: u64) -> Result<Option<[u8; 16]>, Fault> {
+        let mut len = [0, 0];
+        let mut title = None;
+        if let Some(row) = self.records.remove(id)? {
+            len[0] = row.value().len();
+            title = pack::open_record(id, row.value()).and_then(|(title, _)| title);
+        }
+        if let Some(row) = self.lists.remove(id)? {
+            len[1] = row.value().len();
+        }
+        self.seen.remove(id)?;
+        self.used = self.used.saturating_sub(in_order(len[0], len[1]));
+        Ok(title)
+    }
+
+    fn sweep(&mut self) -> Result<(), Fault> {
+        let gone = &self.gone;
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let mut rows = Rows::default();
+        let stays = |id: u64, n: &mut usize| {
+            let goes = gone.contains(&id);
+            *n += usize::from(goes);
+            !goes
+        };
+        self.hashes.retain(|_, id| stays(id, &mut rows.hashes))?;
+        self.titles
+            .retain(|key, ()| stays(read::id_of(key), &mut rows.titles))?;
+        self.prints
+            .retain(|key, _| stays(read::id_of(key), &mut rows.prints))?;
+        self.used = self.used.saturating_sub(rows.room());
         Ok(())
     }
 
@@ -783,17 +941,48 @@ impl<'t> Writing<'t> {
     }
 }
 
+/// What a read gave, with `None` for a row that is damaged. Trouble with the disk stays trouble.
+fn readable<T>(read: Result<T, Fault>) -> Result<Option<T>, Fault> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(Fault::Damaged) => Ok(None),
+        Err(fault) => Err(fault),
+    }
+}
+
+/// What a torrent is found under, each once: a crawler that was taken over can send two that are the same.
+fn both(hashes: &Hashes) -> impl Iterator<Item = InfoHash> + use<> {
+    let key = hashes.key();
+    [Some(key), hashes.other().filter(|other| *other != key)]
+        .into_iter()
+        .flatten()
+}
+
+fn has(hashes: &Hashes, hash: &InfoHash) -> bool {
+    both(hashes).any(|own| own == *hash)
+}
+
 /// About how many bytes of the file a torrent takes, free places within pages included. redb can only say what is in use
 /// by reading the whole file. Held to what it says then by a test.
-fn room(record: &[u8], list: &[u8], hashes: usize, title: Option<[u8; 16]>, prints: usize) -> u64 {
-    // Rows that come in the order of their ids fill the pages
-    let in_order = [record.len(), SEEN_ROW, list.len()]
-        .map(row)
-        .iter()
-        .sum::<usize>();
-    // Others leave a third of each free
-    let anywhere = 28 * hashes + 24 * usize::from(title.is_some()) + 26 * prints;
-    (in_order + anywhere * 3 / 2) as u64
+///
+/// These are the rows that come in the order of their ids, which fill the pages.
+fn in_order(record: usize, list: usize) -> u64 {
+    [record, SEEN_ROW, list].map(row).iter().sum::<usize>() as u64
+}
+
+/// Rows by something else than an id.
+#[derive(Default)]
+struct Rows {
+    hashes: usize,
+    titles: usize,
+    prints: usize,
+}
+
+impl Rows {
+    /// They leave a third of each page free.
+    fn room(&self) -> u64 {
+        ((28 * self.hashes + 24 * self.titles + 26 * self.prints) * 3 / 2) as u64
+    }
 }
 
 const SEEN_ROW: usize = 20;

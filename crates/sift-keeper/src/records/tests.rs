@@ -2,7 +2,6 @@ use super::*;
 use crate::files::tests::{Dir, loosen};
 
 use sift_core::{record::Hashes, testkit};
-use sift_store::records::Id;
 use std::{
     collections::BTreeMap,
     env,
@@ -264,7 +263,8 @@ fn a_deletion_is_told_once_the_old_file_is_gone() {
     // Something that cannot be removed as a file
     let old = dir.0.join("store.redb.old");
     fs::create_dir(&old).unwrap();
-    records.delete(hash(1));
+    // By its id, as when it cannot be read
+    records.delete_id(Id(0));
     assert!(records.commit(at(1)).is_err());
     assert!(records.compact(at(2)).is_err());
     fs::remove_dir(&old).unwrap();
@@ -273,7 +273,7 @@ fn a_deletion_is_told_once_the_old_file_is_gone() {
     assert_eq!(records.commit(at(8)), Ok(Done::default()));
     records.delete(hash(1));
     add(&mut records, 2);
-    assert_eq!(records.compact(at(9)).unwrap().added, 1);
+    assert_eq!(records.compact(at(9)).unwrap().0.added, 1);
 }
 
 const FOLDER: &str = "SIFT_TEST_STORE";
@@ -383,4 +383,94 @@ fn works_until_it_is_killed() {
         records.commit(at(0)).unwrap();
         println!("saved {n}");
     }
+}
+
+/// The copy that an upgrade left is the only one that is whole then.
+#[test]
+fn the_old_file_stays_when_the_store_does_not_open() {
+    let dir = Dir::new("the_old_file_stays_when_the_st-1");
+    drop(open(&dir).unwrap());
+    let old = dir.0.join("store.redb.old");
+    fs::write(&old, b"the one before").unwrap();
+    let good = fs::read(dir.0.join(NAME)).unwrap();
+    fs::write(dir.0.join(NAME), b"no store").unwrap();
+    assert_eq!(open(&dir).err(), Some(Error::Unreadable(NAME)));
+    assert!(old.exists());
+    fs::write(dir.0.join(NAME), good).unwrap();
+    assert!(open(&dir).is_ok() && !old.exists());
+}
+
+#[test]
+fn a_compaction_that_went_wrong_says_so() {
+    let dir = Dir::new("a_compaction_that_went_wrong_s-1");
+    let (mut records, _) = open(&dir).unwrap();
+    add(&mut records, 1);
+    // Something that cannot be removed as a file
+    let old = dir.0.join("store.redb.old");
+    fs::create_dir(&old).unwrap();
+    assert!(records.compact(at(1)).is_err());
+    assert_eq!(held(&records).len(), 1);
+    fs::remove_dir(&old).unwrap();
+    // The torrent was committed the first time, and is told now
+    let (done, left) = records.compact(at(2)).unwrap();
+    assert_eq!((done.added, left), (1, Left::default()));
+}
+
+/// Another program that holds the whole file, as some that make copies do. redb would wait for it without an end.
+#[test]
+fn a_file_that_another_holds_is_not_waited_for_without_an_end() {
+    let dir = Dir::new("a_file_that_another_holds_is_n-1");
+    drop(open(&dir).unwrap());
+    let other = File::open(dir.0.join(NAME)).unwrap();
+    other.lock().unwrap();
+    let began = std::time::Instant::now();
+    let found = open(&dir).map(drop);
+    // Only Windows keeps others out by such a lock. Elsewhere it is one of another kind, or the same one
+    if cfg!(windows) || found.is_err() {
+        let busy = Err(Error::Io(NAME, io::ErrorKind::ResourceBusy));
+        assert_eq!(found, busy);
+    }
+    assert!(began.elapsed() < Duration::from_secs(10));
+    drop(other);
+    assert!(open(&dir).is_ok());
+}
+
+/// After the file grew, a look a second writes the zeros on Windows.
+#[test]
+fn zeros_are_written_between_commits() {
+    let dir = Dir::new("zeros_are_written_between_comm-1");
+    let (mut records, _) = open(&dir).unwrap();
+    // Too little to take 4 MB
+    let ahead = |records: &Records| records.write_ahead().unwrap();
+    while ahead(&records) > 0 {}
+    for n in 0..4_000 {
+        add(&mut records, n);
+    }
+    records.commit(at(1)).unwrap();
+    // Too soon for a commit
+    assert_eq!(records.tick(at(2)), Ok(None));
+    let before = held(&records);
+    let left = ahead(&records);
+    assert!(left <= ZEROS);
+    while ahead(&records) > 0 {}
+    drop(records);
+    let (records, _) = open(&dir).unwrap();
+    assert_eq!(held(&records), before);
+}
+
+/// No test sees whether bytes reached the disk, so this one looks at the source.
+#[test]
+fn a_new_file_and_its_name_are_synced() {
+    let source = include_str!("../records.rs");
+    let body = |of: &str| {
+        let from = source.find(of).unwrap();
+        &source[from..][..source[from..].find("\n    }\n").unwrap()]
+    };
+    let write = body("fn write_new<T>(");
+    assert!(write.find("fill(Box::new").unwrap() < write.find("f.sync_all()").unwrap());
+    let rename = body("fn rename(");
+    assert!(rename.find("files::rename(").unwrap() < rename.find("self.sync()").unwrap());
+    assert!(body("fn sync(").contains("files::sync_folder(dir)"));
+    // Every name that is put in place goes through it
+    assert_eq!(source.matches("files::rename(").count(), 1);
 }

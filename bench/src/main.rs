@@ -431,7 +431,6 @@ fn main() -> R<()> {
             let (what, rest) = rest.split_first().ok_or(USAGE)?;
             part(what, &options(rest)?)
         }
-        "dictionary" => store::dictionary(Path::new(rest.first().ok_or(USAGE)?)),
         "store" => {
             let o = options(rest)?;
             let _alone = alone(&o.data, "run.lock")?;

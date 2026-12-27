@@ -1,4 +1,4 @@
-//! The store of Sift itself (issue #35), and the dictionary it compresses file lists with.
+//! The store of Sift itself (issue #35).
 
 use crate::{
     Options, R,
@@ -23,57 +23,6 @@ use std::{
     },
     time::Instant,
 };
-
-/// Lists the dictionary is trained with, and the most that is taken of one.
-const SAMPLES: u64 = 20_000;
-const OF_ONE: usize = 16 << 10;
-const DICTIONARY: usize = 16 << 10;
-
-/// Writes the dictionary of `crates/sift-store/src/records/paths.dict`: trained with the file lists of invented torrents
-/// (see `generate.rs`), and with nothing else. The same bytes come out each time.
-pub fn dictionary(to: &Path) -> R<()> {
-    let shape = Shape {
-        seed: 35,
-        count: SAMPLES,
-        unique: 0.05,
-        mean: 33.0,
-    };
-    let lists: Vec<_> = (0..SAMPLES)
-        .map(|n| {
-            let mut list = sound(&shape, n).to_store().expect("a sound record").list;
-            list.truncate(OF_ONE);
-            list
-        })
-        .collect();
-    // How others would do, on torrents that none was trained with
-    let fresh = Shape { seed: 36, ..shape };
-    let fresh: Vec<_> = (0..5_000)
-        .filter_map(|n| sound(&fresh, n).to_store())
-        .map(|s| s.list)
-        .collect();
-    let plain: usize = fresh.iter().map(Vec::len).sum();
-    println!("a list has {} bytes", plain / fresh.len());
-    for size in [0, DICTIONARY, 32 << 10, 64 << 10, 112 << 10] {
-        let dictionary = match size {
-            0 => Vec::new(),
-            size => zstd::dict::from_samples(&lists, size)?,
-        };
-        for level in [1, 3, 9] {
-            let mut zip = zstd::bulk::Compressor::with_dictionary(level, &dictionary)?;
-            let start = Instant::now();
-            let mut sum = 0;
-            for list in &fresh {
-                sum += zip.compress(list)?.len().min(list.len());
-            }
-            let (each, us) = (sum / fresh.len(), ms(start) * 1e3 / fresh.len() as f64);
-            println!("dictionary of {size}, level {level}: {each} bytes, {us:.0} us");
-        }
-        if size == DICTIONARY {
-            std::fs::write(to, dictionary)?;
-        }
-    }
-    Ok(())
-}
 
 /// A torrent as Sift would store it. Its files have the identities that `generate.rs` guesses at.
 fn sound(shape: &Shape, n: u64) -> Record {

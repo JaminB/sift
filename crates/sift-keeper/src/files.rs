@@ -147,6 +147,10 @@ impl fmt::Display for Error {
                     _ => "Make it yours alone",
                 })
             }
+            Error::Unreadable(name @ "store.redb") => write!(
+                f,
+                "{name} is damaged; it was left as it is. Put a copy of it back if there is one, or move it away: Sift then begins a new store and learns the torrents again"
+            ),
             Error::Unreadable(name) => write!(f, "{name} is damaged; it was left as it is"),
             Error::Newer(name) => write!(
                 f,

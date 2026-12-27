@@ -1,4 +1,4 @@
-# A workspace of its own: neither these crates nor the C compiler that SQLite and zstd need reach Sift.
+# A workspace of its own: these crates do not reach Sift, nor do the C libraries of SQLite and zstd.
 # Run: cargo run --release --manifest-path bench/Cargo.toml -- all   (see src/main.rs)
 [package]
 name = "sift-bench"

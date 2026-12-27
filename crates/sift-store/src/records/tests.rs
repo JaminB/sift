@@ -1,16 +1,12 @@
 use super::*;
-use redb::{ReadableDatabase, ReadableTableMetadata};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTableMetadata, TableHandle};
 use sift_core::{
     code::Beside,
     identity::Identity,
     record::{Attributes, File, V2Hash},
     testkit,
 };
-use std::{
-    collections::BTreeSet,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 /// 2027, in seconds.
 pub(super) const NOW: u64 = 1_800_000_000;
@@ -238,7 +234,7 @@ pub(super) fn torrent(n: u64) -> Record {
     let mut hash = [0; 32];
     hash.chunks_mut(8)
         .for_each(|part| part.copy_from_slice(&rng.next().to_le_bytes()));
-    let (v1, v2) = (InfoHash(hash[..20].try_into().unwrap()), V2Hash(hash));
+    let (v1, v2) = (InfoHash(hash[12..].try_into().unwrap()), V2Hash(hash));
     if rng.below(4) == 0 {
         let mut r = testkit::record(&format!("{name}.mkv"), 1 + rng.next() as u32 / 2);
         r.hashes = Hashes::V1(v1);
@@ -379,7 +375,10 @@ type Tables = (
 
 impl Snapshot {
     fn tables(&self) -> Result<Tables, Fault> {
-        let tx = &self.tx;
+        self.read(Self::tables_of)
+    }
+
+    fn tables_of(tx: &ReadTransaction) -> Result<Tables, Fault> {
         let (mut hashes, mut titles, mut marks) = Tables::default().into_three();
         for row in tx.open_table(HASHES)?.iter()? {
             let (hash, id) = row?;
@@ -421,7 +420,6 @@ fn work(seed: u64, commits: usize) -> Vec<(Vec<Change>, Model)> {
     let mut rng = Rng(seed);
     let mut model = Model::default();
     let mut out = vec![(Vec::new(), model.clone())];
-    let mut packer = Packer::new().unwrap();
     for n in 0..commits {
         let mut changes = Vec::new();
         for _ in 0..1 + rng.below(6) {
@@ -436,7 +434,7 @@ fn work(seed: u64, commits: usize) -> Vec<(Vec<Change>, Model)> {
             match rng.below(6) {
                 0..=2 => {
                     model.add(&one, s, at);
-                    changes.push(adding(&mut packer, &one, s, at));
+                    changes.push(adding(&one, s, at));
                 }
                 3 | 4 => {
                     let hash = one.hashes.other().unwrap_or(one.hashes.key());
@@ -461,12 +459,10 @@ fn work(seed: u64, commits: usize) -> Vec<(Vec<Change>, Model)> {
     out
 }
 
-fn adding(packer: &mut Packer, r: &Record, sighting: Sighting, at: u64) -> Change {
+fn adding(r: &Record, sighting: Sighting, at: u64) -> Change {
     let ram = empty();
     let mut store = open_at(&ram);
-    std::mem::swap(&mut store.packer, packer);
     store.add(r, sighting, at).unwrap();
-    std::mem::swap(&mut store.packer, packer);
     store.waiting.pop().unwrap()
 }
 
@@ -495,6 +491,7 @@ impl Clone for Change {
             }
             Change::Sight(h, s, at) => Change::Sight(*h, *s, *at),
             Change::Delete(h) => Change::Delete(*h),
+            Change::Drop(id) => Change::Drop(*id),
             Change::Indexed(m) => Change::Indexed(*m),
         }
     }
@@ -1136,7 +1133,7 @@ fn an_index_catches_up_from_its_mark() {
             _ => {
                 let rows = |s: &Store| {
                     let s = s.shelf().snapshot().unwrap();
-                    s.tx.open_table(CHANGED).unwrap().len().unwrap()
+                    s.read(|tx| Ok(tx.open_table(CHANGED)?.len()?)).unwrap()
                 };
                 let had = rows(&store);
                 store.indexed(Mark::read(&index.mark.unwrap().bytes()).unwrap());
@@ -1227,10 +1224,28 @@ fn sample() -> (Vec<u8>, Model) {
     (ram.bytes(), model)
 }
 
-/// Reads all of it. `None` for a panic of redb, which ends the process.
-fn outcome(bytes: Vec<u8>) -> Option<Result<Model, Fault>> {
-    let read = || all(&Store::open(Ram::of(bytes).opener())?.shelf());
-    catch_unwind(AssertUnwindSafe(read)).ok()
+/// Reads all of it. A panic of redb is damage.
+fn outcome(bytes: Vec<u8>) -> Result<Model, Fault> {
+    all(&Store::open(Ram::of(bytes).opener())?.shelf())
+}
+
+/// Changes the tables behind the store's back.
+fn change(ram: &Ram, work: impl FnOnce(&WriteTransaction)) {
+    let db = open(ram.disk()).unwrap();
+    let tx = db.begin_write().unwrap();
+    work(&tx);
+    tx.commit().unwrap();
+    db.close().unwrap();
+}
+
+/// Flips a bit in the row of a torrent.
+pub(super) fn spoil(ram: &Ram, table: TableDefinition<u64, &'static [u8]>, id: u64) {
+    change(ram, |tx| {
+        let mut table = tx.open_table(table).unwrap();
+        let mut row = table.get(id).unwrap().unwrap().value().to_vec();
+        row[3] ^= 1;
+        table.insert(id, &row[..]).unwrap();
+    });
 }
 
 /// The file with a bit, a byte or a sector changed, another place for each `n`.
@@ -1251,11 +1266,11 @@ const DAMAGES: usize = 1_500;
 const FROM: &str = "SIFT_TEST_DAMAGE_FROM";
 
 /// No record comes out of a damaged file that was not put in. It is refused, nothing of the damage mattered, or the process
-/// ends: redb trusts a file that was closed well, and can panic or run out of stack at one that was changed since. So this
-/// runs in processes of its own, each up to the first damage that ends it.
+/// ends: redb trusts a file that was closed well, and can run out of stack at one that was changed since. Its panics are
+/// caught. So this runs in processes of its own, each up to the first damage that ends it.
 #[test]
 fn a_damaged_file_is_never_half_read() {
-    let (mut fine, mut refused, mut ended) = (0, 0, 0);
+    let (mut fine, mut refused, mut ended, mut caught) = (0, 0, 0, 0);
     let mut from = 0;
     while from < DAMAGES {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1272,6 +1287,7 @@ fn a_damaged_file_is_never_half_read() {
         assert!(!out.contains("WRONG"), "{out}");
         let count = |word| out.matches(word).count();
         let (f, r) = (count("<fine>"), count("<refused>"));
+        caught += count("<caught>");
         fine += f;
         refused += r;
         from += f + r;
@@ -1280,8 +1296,11 @@ fn a_damaged_file_is_never_half_read() {
             from += 1;
         }
     }
-    println!("{fine} without harm, {refused} refused, {ended} ended by redb");
-    assert!(refused > 100 && fine > 100 && ended < DAMAGES / 10);
+    println!(
+        "{fine} without harm, {refused} refused, {caught} panics caught, {ended} ended by redb"
+    );
+    assert!(caught > 0);
+    assert!(refused > 100 && fine > 100 && ended < DAMAGES / 50);
 }
 
 #[test]
@@ -1290,13 +1309,18 @@ fn reads_damaged_files() {
     let Ok(from) = std::env::var(FROM) else {
         return;
     };
-    // As in Sift, where a panic ends the process
-    std::panic::set_hook(Box::new(|_| std::process::exit(101)));
+    // As in Sift, where any other panic ends the process
+    std::panic::set_hook(Box::new(|_| {
+        if !sift_core::caught::excused() {
+            std::process::exit(101);
+        }
+        println!("<caught>");
+    }));
     let (bytes, model) = sample();
     for n in from.parse().unwrap()..DAMAGES {
         match outcome(damaged(&bytes, n)) {
-            Some(Ok(found)) if found == model => println!("<fine>"),
-            Some(Err(Fault::Damaged)) => println!("<refused>"),
+            Ok(found) if found == model => println!("<fine>"),
+            Err(Fault::Damaged) => println!("<refused>"),
             _ => println!("WRONG {n}"),
         }
     }
@@ -1311,7 +1335,7 @@ fn a_check_finds_all_damage_that_matters() {
     for n in 0..DAMAGES {
         let ram = Ram::of(damaged(&bytes, n));
         match open_checked(ram.disk()).map(drop) {
-            Ok(()) => assert_eq!(outcome(ram.bytes()), Some(Ok(model.clone())), "{n}"),
+            Ok(()) => assert_eq!(outcome(ram.bytes()), Ok(model.clone()), "{n}"),
             Err(fault) => {
                 assert_eq!(fault, Fault::Damaged, "{n}");
                 refused += 1;
@@ -1334,13 +1358,10 @@ fn a_file_that_was_cut_off_or_is_something_else_is_refused() {
         bytes.len() - 1,
     ] {
         let found = outcome(bytes[..len].to_vec());
-        assert!(
-            matches!(found, Some(Err(Fault::Damaged)) | None),
-            "{len} {found:?}"
-        );
+        assert_eq!(found, Err(Fault::Damaged), "{len}");
     }
     for other in [vec![0; 100_000], b"a text of the owner's".to_vec()] {
-        assert_eq!(outcome(other), Some(Err(Fault::Damaged)));
+        assert_eq!(outcome(other), Err(Fault::Damaged));
     }
     // A file of redb that is no store of Sift
     let ram = Ram::default();
@@ -1349,7 +1370,7 @@ fn a_file_that_was_cut_off_or_is_something_else_is_refused() {
         .unwrap()
         .close()
         .unwrap();
-    assert_eq!(outcome(ram.bytes()), Some(Err(Fault::Damaged)));
+    assert_eq!(outcome(ram.bytes()), Err(Fault::Damaged));
 }
 
 #[test]
@@ -1421,8 +1442,8 @@ fn faults_say_little_and_debug_nothing() {
     store.commit().unwrap();
     let shelf = store.shelf();
     let snapshot = shelf.snapshot().unwrap();
-    let said = format!("{store:?} {shelf:?} {snapshot:?} {:?}", store.packer);
-    assert_eq!(said, "Store Shelf Snapshot Packer");
+    let said = format!("{store:?} {shelf:?} {snapshot:?}");
+    assert_eq!(said, "Store Shelf Snapshot");
     for (fault, words) in [
         (Fault::Damaged, "damaged"),
         (Fault::Newer, "written by a newer Sift"),
@@ -1468,11 +1489,215 @@ fn nothing_is_deleted_by_a_hash_that_is_not_its_own() {
     db.close().unwrap();
     let mut store = open_at(&ram);
     store.delete(stray);
-    assert_eq!(store.commit(), Err(Fault::Damaged));
-    drop(store);
-    let store = open_at(&ram);
+    assert_eq!(store.commit(), Ok(Done::default()));
     let snapshot = store.shelf().snapshot().unwrap();
     assert!(snapshot.record(Id(0)).unwrap().is_some());
+    assert_eq!(snapshot.id(&stray), Ok(None));
+}
+
+/// A torrent whose rows cannot be read can go, comes back when it is met again, and holds up nothing else.
+#[test]
+fn one_damaged_torrent_holds_up_nothing() {
+    let (bytes, model) = sample();
+    let (bad, hash) = (torrent(4), torrent(4).hashes.key());
+    for table in [RECORDS, LISTS, SEEN] {
+        let numbers = table.name() == "seen";
+        let spoilt = || {
+            let ram = Ram::of(bytes.clone());
+            spoil(&ram, table, 4);
+            let store = open_at(&ram);
+            (ram, store)
+        };
+        // Deleted, with one that is sound
+        let (_ram, mut store) = spoilt();
+        store.delete(hash);
+        store.delete(torrent(5).hashes.key());
+        let done = store.commit().unwrap();
+        assert_eq!((done.deleted, done.damaged), (2, u32::from(!numbers)));
+        let mut left = model.clone();
+        left.delete(hash);
+        left.delete(torrent(5).hashes.key());
+        assert_eq!(all(&store.shelf()).unwrap(), left);
+        // By its id, as by who has no hash of it. A second time and one that was never there do nothing
+        let (_ram, mut store) = spoilt();
+        for id in [4, 5, 4, 99] {
+            store.delete_id(Id(id));
+        }
+        assert_eq!(store.commit(), Ok(done));
+        assert_eq!(all(&store.shelf()).unwrap(), left);
+        // Met again
+        let (_ram, mut store) = spoilt();
+        store.add(&bad, ONCE, NOW + 5).unwrap();
+        store.add(&torrent(900), ONCE, NOW).unwrap();
+        let done = store.commit().unwrap();
+        assert_eq!(done.damaged, 1);
+        let found = all(&store.shelf()).unwrap();
+        let id = found.find(hash).unwrap();
+        assert_eq!(id, if numbers { 4 } else { 60 });
+        assert!(found.there[&id].0 == bad);
+        assert_eq!((found.there[&id].1.times, found.there.len()), (1, 61));
+        // Seen again. Without its record nobody can say what was seen
+        let (_ram, mut store) = spoilt();
+        store.sight(hash, ONCE, NOW + 5).unwrap();
+        store.sight(torrent(5).hashes.key(), ONCE, NOW).unwrap();
+        let done = store.commit().unwrap();
+        let of_records = table.name() == "records";
+        assert_eq!(done.sighted, if of_records { 1 } else { 2 });
+        assert_eq!(done.damaged, u32::from(table.name() != "lists"));
+        // Taken out, the other one's bytes are counted as before
+        let used = |store: &Store| store.shelf().snapshot().unwrap().used().unwrap();
+        let (_ram, mut store) = spoilt();
+        for n in 0..60 {
+            store.delete(torrent(n).hashes.key());
+        }
+        assert_eq!(store.commit().unwrap().deleted, 60);
+        assert_eq!(used(&store), 0);
+    }
+}
+
+/// An index has to hear that a torrent went, sound or not.
+#[test]
+fn an_index_hears_of_a_damaged_torrent_that_went() {
+    let (bytes, _) = sample();
+    let ram = Ram::of(bytes);
+    let mark = open_at(&ram).shelf().snapshot().unwrap().mark().unwrap();
+    spoil(&ram, LISTS, 4);
+    let new = Ram::default();
+    renew(ram.disk(), new.disk()).unwrap();
+    let mut store = open_at(&ram);
+    store.delete(torrent(4).hashes.key());
+    store.commit().unwrap();
+    for store in [store, open_at(&new)] {
+        let s = store.shelf().snapshot().unwrap();
+        assert_eq!(s.changed(&mark, None, 9), Ok(Some(vec![Id(4)])));
+        assert_eq!(s.record(Id(4)), Ok(None));
+    }
+}
+
+#[test]
+fn a_table_that_is_missing_is_damage() {
+    let (bytes, _) = sample();
+    let gone = |work: &dyn Fn(&WriteTransaction) -> bool| {
+        let ram = Ram::of(bytes.clone());
+        change(&ram, |tx| assert!(work(tx)));
+        assert_eq!(Store::open(ram.opener()).err(), Some(Fault::Damaged));
+        assert_eq!(
+            renew(ram.disk(), Ram::default().disk()),
+            Err(Fault::Damaged)
+        );
+    };
+    gone(&|tx| tx.delete_table(META).unwrap());
+    gone(&|tx| tx.delete_table(HASHES).unwrap());
+    gone(&|tx| tx.delete_table(RECORDS).unwrap());
+    gone(&|tx| tx.delete_table(LISTS).unwrap());
+    gone(&|tx| tx.delete_table(SEEN).unwrap());
+    gone(&|tx| tx.delete_table(TITLES).unwrap());
+    gone(&|tx| tx.delete_table(PRINTS).unwrap());
+    gone(&|tx| tx.delete_table(CHANGED).unwrap());
+    for name in [
+        META_SCHEMA,
+        META_STORE,
+        META_NEXT,
+        META_CHANGE,
+        META_USED,
+        META_BATCH,
+    ] {
+        let ram = Ram::of(bytes.clone());
+        change(&ram, |tx| {
+            tx.open_table(META).unwrap().remove(name).unwrap();
+        });
+        assert_eq!(Store::open(ram.opener()).err(), Some(Fault::Damaged));
+    }
+}
+
+/// Rows that lead to another torrent, or to none, are not believed by who reads, are put right by who writes, and do not
+/// get into a new file.
+#[test]
+fn a_row_that_leads_elsewhere_is_not_followed() {
+    let (bytes, model) = sample();
+    let ram = Ram::of(bytes);
+    let (three, nowhere) = (torrent(3).hashes.key(), InfoHash([1; 20]));
+    let main = model
+        .there
+        .iter()
+        .find(|(_, (r, _))| prints(r).iter().any(|(p, main)| *main && p[0] < 3))
+        .unwrap();
+    let print = prints(&main.1.0)
+        .into_iter()
+        .find(|(p, main)| *main && p[0] < 3);
+    change(&ram, |tx| {
+        let mut hashes = tx.open_table(HASHES).unwrap();
+        hashes.insert(&three.0, 9).unwrap();
+        hashes.insert(&nowhere.0, 999).unwrap();
+        let mut titles = tx.open_table(TITLES).unwrap();
+        titles.insert(&with_id(&[1; 16], 999), ()).unwrap();
+        titles.insert(&with_id(&[2; 16], 9), ()).unwrap();
+        let other = model.there.keys().rev().find(|id| {
+            let (r, _) = &model.there[id];
+            prints(r).iter().all(|(p, _)| *p != print.unwrap().0)
+        });
+        let key = with_id(&print.unwrap().0, *other.unwrap());
+        tx.open_table(PRINTS).unwrap().insert(&key, true).unwrap();
+    });
+    let mut store = open_at(&ram);
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!(s.id(&three), Err(Fault::Damaged));
+    assert_eq!(s.id(&nowhere), Err(Fault::Damaged));
+    assert_eq!(s.titled(&[1; 16], 9), Err(Fault::Damaged));
+    assert_eq!(s.titled(&[2; 16], 9), Err(Fault::Damaged));
+    assert_eq!(s.same_main_file(Id(*main.0), 99), Err(Fault::Damaged));
+    drop(s);
+    // All of it is made anew from the torrents
+    let new = Ram::default();
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+    assert_eq!(all(&open_at(&new).shelf()).unwrap(), model);
+    // The right torrent is found again
+    store.sight(three, ONCE, NOW).unwrap();
+    store.sight(nowhere, ONCE, NOW).unwrap();
+    let done = store.commit().unwrap();
+    assert_eq!((done.sighted, done.damaged, done.clashes), (1, 1, 0));
+    assert_eq!(
+        store.shelf().snapshot().unwrap().id(&three),
+        Ok(Some(Id(3)))
+    );
+}
+
+/// A panic of redb is damage, and nobody goes on with what it left behind.
+#[test]
+fn after_a_panic_the_file_is_opened_anew() {
+    let (bytes, model) = sample();
+    let ram = Ram::of(bytes);
+    let mut store = open_at(&ram);
+    let shelf = store.shelf();
+    let before = shelf.snapshot().unwrap();
+    assert!(!store.waits());
+    let closed = Err(Fault::Io(io::ErrorKind::NotConnected));
+    for n in 0..2 {
+        let said: Result<(), _> = match n {
+            0 => before.read(|_| panic!("wanted")),
+            _ => shelf.with(|| panic!("not asked"), |_| panic!("wanted")),
+        };
+        assert_eq!(said, Err(Fault::Damaged));
+        assert_eq!(shelf.snapshot().map(drop), closed);
+        assert!(before.count().is_err());
+        // Something to do, although nothing was added
+        assert!(store.waits());
+        assert_eq!(store.commit(), Ok(Done::default()));
+        assert_eq!(all(&shelf).unwrap(), model);
+        assert!(!store.waits());
+    }
+    // While it is opened
+    shelf.close();
+    let said: Result<(), _> = shelf.with(|| panic!("wanted"), |_| Ok(()));
+    assert_eq!((said, store.waits()), (Err(Fault::Damaged), true));
+    let opener: Opener = Box::new(|| panic!("wanted"));
+    assert_eq!(Store::open(opener).err(), Some(Fault::Damaged));
+}
+
+/// SPEC 8.4 counts on it.
+#[test]
+fn redb_gets_no_more_memory_than_was_said() {
+    assert_eq!(CACHE, 16 << 20);
 }
 
 /// A torrent that is seen again while the index writes its commit stays noted when the index says that it is done.
@@ -1497,4 +1722,22 @@ fn what_changed_after_the_mark_is_not_forgotten() {
     let s = store.shelf().snapshot().unwrap();
     assert_eq!(s.changed(&mark, None, 0), Ok(Some(vec![])));
     assert_eq!(s.changed(&mark, None, 1), Ok(Some(vec![Id(0)])));
+}
+
+/// No torrent has the same hash twice, but one can be sent.
+#[test]
+fn a_hash_that_is_there_twice_counts_once() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    let mut r = torrent(1);
+    r.hashes = Hashes::Hybrid(InfoHash([7; 20]), V2Hash([7; 32]));
+    store.add(&r, ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    let new = Ram::default();
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+    let mut store = open_at(&new);
+    store.delete(r.hashes.key());
+    store.commit().unwrap();
+    let snapshot = store.shelf().snapshot().unwrap();
+    assert_eq!((snapshot.count(), snapshot.used()), (Ok(0), Ok(0)));
 }

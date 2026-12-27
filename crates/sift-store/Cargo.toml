@@ -9,13 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# For the lists of files. All of it is Rust
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
 # The 0.10 line, as in sift-core
 sha2 = { version = "0.10.8", default-features = false }
 sift-core = { path = "../sift-core" }
 sift-wire = { path = "../sift-wire" }
-# For the lists of files. It is the C library, built with the compiler that ring needs too
-zstd = { version = "0.13.6", default-features = false }
 
 # For tests of other crates only: a store of an older Sift. A release build with it does not compile
 [features]

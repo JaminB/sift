@@ -20,7 +20,8 @@ and that row decides nothing. A tight spread is no proof either: another program
 turn looks like a slow engine. So the table also has the load with each tenth taken from its best round, the CPU time and
 the bytes written, and of a warm question its quickest answer. The other times are too long if the machine is busy.
 
-This is a workspace of its own: none of its crates, and no C compiler, reach Sift.
+This is a workspace of its own: Tantivy, SQLite, zstd and the rest that is only here do not reach Sift. SQLite and zstd are
+what it needs the C compiler for. Sift itself needs one for ring, which seals the packets of the tunnel.
 
 | Option | Usual | |
 | --- | --- | --- |
@@ -69,6 +70,5 @@ at the top of `src/sqlite.rs` and `src/tantive.rs`.
 
 ## The store of Sift itself (issue #35)
 
-`cargo run --release --manifest-path bench/Cargo.toml -- dictionary FILE` trains the dictionary for file lists again; it has to be the bytes of
-`crates/sift-store/src/records/paths.dict`. `cargo run --release --manifest-path bench/Cargo.toml -- store --torrents 100000 --floor 20` fills a store through
+`cargo run --release --manifest-path bench/Cargo.toml -- store --torrents 100000 --floor 20` fills a store through
 `sift-store` as the keeper would, times commits, a start after a kill and a rewrite, and prints what each table takes.

@@ -2,26 +2,10 @@
 //!
 //! The seal is against accidents only: a damaged page, a row under another id. Whoever can write the file can make one.
 
-use super::{Fault, Peers, Seen};
+use super::{Peers, Seen};
+use miniz_oxide::{deflate::compress_to_vec, inflate::decompress_slice_iter_to_slice};
 use sha2::{Digest, Sha256};
-use sift_core::record::MAX_LIST;
-use std::{fmt, sync::LazyLock};
-use zstd::{
-    bulk::{Compressor, Decompressor},
-    dict::{DecoderDictionary, EncoderDictionary},
-    zstd_safe::get_frame_content_size,
-};
-
-/// What the lists of most torrents have in common. **Made from invented names only**, by `sift-bench dictionary` out of
-/// `bench/src/generate.rs`. It belongs to the schema: with another one no list in the file could be read.
-pub(super) const DICTIONARY: &[u8] = include_bytes!("paths.dict");
-/// 5 torrents a second leave time for more than the usual 3.
-const LEVEL: i32 = 9;
-
-static PACKING: LazyLock<EncoderDictionary<'static>> =
-    LazyLock::new(|| EncoderDictionary::copy(DICTIONARY, LEVEL));
-static UNPACKING: LazyLock<DecoderDictionary<'static>> =
-    LazyLock::new(|| DecoderDictionary::copy(DICTIONARY));
+use sift_core::record::{Hashes, MAX_LIST, Stored};
 
 const SEAL: usize = 4;
 
@@ -70,13 +54,14 @@ pub(super) fn open_record(id: u64, bytes: &[u8]) -> Option<(Option<[u8; 16]>, &[
     }
 }
 
-pub(super) fn list(id: u64, packed: &[u8]) -> Vec<u8> {
-    sealed(Row::List, id, packed.to_vec())
+/// Whose record a row is.
+pub(super) fn hashes(id: u64, bytes: &[u8]) -> Option<Hashes> {
+    let (_, head) = open_record(id, bytes)?;
+    Stored::hashes(head)
 }
 
-/// Without unpacking it.
-pub(super) fn list_is_whole(id: u64, bytes: &[u8]) -> bool {
-    unsealed(Row::List, id, bytes).is_some()
+pub(super) fn list(id: u64, packed: &[u8]) -> Vec<u8> {
+    sealed(Row::List, id, packed.to_vec())
 }
 
 pub(super) fn seen(id: u64, seen: &Seen) -> Vec<u8> {
@@ -130,63 +115,47 @@ pub(super) fn open_seen(id: u64, bytes: &[u8]) -> Option<Seen> {
     })
 }
 
-/// Compresses lists, one after the other.
-pub(super) struct Packer(Compressor<'static>);
-
-impl fmt::Debug for Packer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Packer")
-    }
-}
-
 const PLAIN: u8 = 0;
-const ZSTD: u8 = 1;
+const DEFLATE: u8 = 1;
+/// 5 torrents a second leave time for it. The highest, 10, gave the same sizes.
+const LEVEL: u8 = 9;
 
-impl Packer {
-    pub fn new() -> Result<Self, Fault> {
-        let mut zip = Compressor::with_prepared_dictionary(&PACKING)?;
-        // The seal finds damage, and the schema says which dictionary it is
-        use zstd::zstd_safe::CParameter::{ChecksumFlag, DictIdFlag};
-        zip.set_parameter(ChecksumFlag(false))?;
-        zip.set_parameter(DictIdFlag(false))?;
-        Ok(Self(zip))
-    }
+/// Bytes that say how long an unpacked list is, less one. They cannot say more than the limit.
+const LEN: usize = 3;
+const _: () = assert!(MAX_LIST == 1 << (8 * LEN));
 
-    /// Leaves it as it is where compressing gains nothing, as for a single file.
-    pub fn pack(&mut self, list: Vec<u8>) -> Vec<u8> {
-        let (kind, body) = match self.0.compress(&list) {
-            Ok(packed) if packed.len() < list.len() => (ZSTD, packed),
-            _ => (PLAIN, list),
-        };
-        let mut out = Vec::with_capacity(1 + body.len());
-        out.push(kind);
-        out.extend(body);
-        out
+/// Compresses a list. It stays as it is where that gains nothing, as for a single file.
+pub(super) fn pack(list: &[u8]) -> Vec<u8> {
+    let zipped = compress_to_vec(list, LEVEL);
+    let (kind, len, body) = match list.len() {
+        n if n <= MAX_LIST && zipped.len() + LEN < n => {
+            (DEFLATE, (n - 1).to_le_bytes(), &zipped[..])
+        }
+        _ => (PLAIN, [0; 8], list),
+    };
+    let mut out = Vec::with_capacity(1 + LEN + body.len());
+    out.push(kind);
+    if kind == DEFLATE {
+        out.extend(&len[..LEN]);
     }
+    out.extend(body);
+    out
 }
 
-/// Unpacks lists. Each says in front how long it is, and that is held to the limit before any memory is taken for it.
-pub(super) struct Unpacker(Decompressor<'static>);
-
-impl Unpacker {
-    pub fn new() -> Result<Self, Fault> {
-        Ok(Self(Decompressor::with_prepared_dictionary(&UNPACKING)?))
-    }
-
-    pub fn list(&mut self, id: u64, bytes: &[u8]) -> Option<Vec<u8>> {
-        let (kind, body) = unsealed(Row::List, id, bytes)?.split_first()?;
-        match *kind {
-            PLAIN => (body.len() <= MAX_LIST).then(|| body.to_vec()),
-            ZSTD => {
-                let len = usize::try_from(get_frame_content_size(body).ok()??).ok()?;
-                if len > MAX_LIST {
-                    return None;
-                }
-                let list = self.0.decompress(body, len).ok()?;
-                (list.len() == len).then_some(list)
-            }
-            _ => None,
+/// Unpacks a list into the memory it says it needs, which is no more than the limit, and into no more than that.
+pub(super) fn open_list(id: u64, bytes: &[u8]) -> Option<Vec<u8>> {
+    let (kind, body) = unsealed(Row::List, id, bytes)?.split_first()?;
+    match *kind {
+        PLAIN => (body.len() <= MAX_LIST).then(|| body.to_vec()),
+        DEFLATE => {
+            let (len, body) = body.split_first_chunk::<LEN>()?;
+            let len = 1 + len.iter().rev().fold(0, |n, b| n << 8 | usize::from(*b));
+            let mut list = vec![0; len];
+            // Raw deflate: the seal has found any damage
+            let there = decompress_slice_iter_to_slice(&mut list, [body].into_iter(), false, true);
+            (there == Ok(len)).then_some(list)
         }
+        _ => None,
     }
 }
 

@@ -1,9 +1,10 @@
 use super::*;
 use crate::records::{
-    Seen,
-    tests::{Model, NOW, ONCE, Ram, all, empty, open_at, torrent},
+    Id, Seen,
+    tests::{Model, NOW, ONCE, Ram, all, empty, open_at, spoil, torrent},
 };
 use crate::records::{open, testkit::BEFORE};
+use redb::TableHandle;
 
 /// What both fixtures hold.
 fn model() -> Model {
@@ -64,11 +65,11 @@ fn before(ram: &Ram) {
 }
 
 /// Files as they were written on 2026-12-27, compressed. `made_anew` writes them, and is run once for each schema.
-const OLD: &[u8] = include_bytes!("tests/schema-0.redb.zst");
-const FIRST: &[u8] = include_bytes!("tests/schema-1.redb.zst");
+const OLD: &[u8] = include_bytes!("tests/schema-0.redb.deflate");
+const FIRST: &[u8] = include_bytes!("tests/schema-1.redb.deflate");
 
 fn unpacked(fixture: &[u8]) -> Ram {
-    Ram::of(zstd::bulk::decompress(fixture, 64 << 20).unwrap())
+    Ram::of(miniz_oxide::inflate::decompress_to_vec(fixture).unwrap())
 }
 
 #[test]
@@ -78,14 +79,14 @@ fn made_anew() {
     let write = |name: &str, ram: &Ram| {
         std::fs::write(
             dir.join(name),
-            zstd::bulk::compress(&ram.bytes(), 19).unwrap(),
+            miniz_oxide::deflate::compress_to_vec(&ram.bytes(), 10),
         )
         .unwrap();
     };
     let ram = store();
-    write("schema-1.redb.zst", &ram);
+    write("schema-1.redb.deflate", &ram);
     before(&ram);
-    write("schema-0.redb.zst", &ram);
+    write("schema-0.redb.deflate", &ram);
 }
 
 /// Whoever changes the form of anything in the file finds out here, and has to raise the schema.
@@ -103,7 +104,7 @@ fn a_file_of_an_older_schema_becomes_a_new_one() {
         Some(Fault::Older)
     );
     let new = Ram::default();
-    renew(old.disk(), new.disk()).unwrap();
+    assert_eq!(renew(old.disk(), new.disk()), Ok(Left::default()));
     let store = open_at(&new);
     assert_eq!(all(&store.shelf()).unwrap(), model());
     // An index goes on from where it was
@@ -122,25 +123,93 @@ fn a_file_of_an_older_schema_becomes_a_new_one() {
     );
 }
 
+/// What cannot be read is left out and counted. The rest is whole, and so are the tables that lead to it.
 #[test]
 fn damage_does_not_get_into_a_new_file() {
     for table in [RECORDS, LISTS, SEEN] {
         let ram = store();
-        let db = open(ram.disk()).unwrap();
-        let tx = begin(&db).unwrap();
-        {
-            let mut table = tx.open_table(table).unwrap();
-            let mut row = table.get(4).unwrap().unwrap().value().to_vec();
-            row[2] ^= 1;
-            table.insert(4, &row[..]).unwrap();
+        spoil(&ram, table, 4);
+        spoil(&ram, table, 11);
+        let new = Ram::default();
+        let left = renew(ram.disk(), new.disk()).unwrap();
+        let mut model = model();
+        let shelf = open_at(&new).shelf();
+        if table.name() == "seen" {
+            assert_eq!((left.torrents, left.sightings), (0, 2));
+            let s = shelf.snapshot().unwrap();
+            assert!(s.seen(Id(4)) == Ok(None) && s.record(Id(4)).unwrap().is_some());
+            // They begin anew
+            let mut store = open_at(&new);
+            for n in [4, 11] {
+                store.sight(torrent(n).hashes.key(), ONCE, NOW + n).unwrap();
+            }
+            assert_eq!(store.commit().unwrap().damaged, 0);
+            assert_eq!(all(&store.shelf()).unwrap(), model);
+        } else {
+            assert_eq!((left.torrents, left.sightings), (2, 0));
+            model.there.remove(&4);
+            model.there.remove(&11);
+            assert_eq!(all(&shelf).unwrap(), model);
         }
-        tx.commit().unwrap();
-        db.close().unwrap();
-        assert_eq!(
-            renew(ram.disk(), Ram::default().disk()),
-            Err(Fault::Damaged)
-        );
     }
+}
+
+/// redb holds its pages to checksums only when it is told to. A key that was changed has no seal.
+#[test]
+fn a_page_that_is_damaged_is_refused() {
+    let ram = store();
+    let key = torrent(7).derived.guesses.title_key().unwrap();
+    let mut bytes = ram.bytes();
+    let places: Vec<_> = (0..bytes.len() - 16)
+        .filter(|at| bytes[*at..][..16] == key)
+        .collect();
+    assert!(!places.is_empty());
+    places.iter().for_each(|at| bytes[at + 9] ^= 1);
+    let bad = Ram::of(bytes);
+    // An ordinary start does not look
+    assert!(crate::records::Store::open(bad.opener()).is_ok());
+    assert_eq!(
+        renew(bad.disk(), Ram::default().disk()),
+        Err(Fault::Damaged)
+    );
+}
+
+/// A row of `hashes` that got lost has a torrent stored twice. The first one stays.
+#[test]
+fn a_torrent_that_is_there_twice_is_there_once_afterwards() {
+    let ram = store();
+    let twice = (0..29)
+        .find(|n| torrent(*n).hashes.other().is_some())
+        .unwrap();
+    let db = open(ram.disk()).unwrap();
+    let tx = db.begin_write().unwrap();
+    for hash in both(&torrent(twice).hashes) {
+        tx.open_table(HASHES).unwrap().remove(&hash.0).unwrap();
+    }
+    tx.commit().unwrap();
+    db.close().unwrap();
+    let mut store = open_at(&ram);
+    store.add(&torrent(twice), ONCE, NOW).unwrap();
+    assert_eq!(store.commit().unwrap().added, 1);
+    drop(store);
+    let new = Ram::default();
+    let left = renew(ram.disk(), new.disk()).unwrap();
+    assert_eq!((left.torrents, left.sightings), (1, 0));
+    let store = open_at(&new);
+    let mut model = model();
+    model.next += 1;
+    assert_eq!(all(&store.shelf()).unwrap(), model);
+}
+
+/// The count of bytes is made anew from what is there, by the same rule.
+#[test]
+fn the_bytes_in_use_are_the_same_afterwards() {
+    let ram = store();
+    let new = Ram::default();
+    renew(ram.disk(), new.disk()).unwrap();
+    let used = |ram: &Ram| open_at(ram).shelf().snapshot().unwrap().used().unwrap();
+    assert!(used(&ram) > 5_000);
+    assert_eq!(used(&new), used(&ram));
 }
 
 /// What SPEC 4.5 says of deleted torrents: their bytes can stay in the file, and are gone from a new one.

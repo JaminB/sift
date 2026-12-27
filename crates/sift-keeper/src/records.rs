@@ -4,15 +4,19 @@
 //! written and is worth nothing, and `store.redb.old`, the file of an older Sift, which stays until the next start that goes
 //! well. A torrent that is deleted takes that one along: the old file has it too.
 
+mod disk;
+
 use crate::{
     deny::Now,
     files::{self, Data, Error},
     log::Event,
     saving,
 };
+use disk::{Ahead, Disk};
 use sift_core::record::Record;
 use sift_store::records::{
-    Backend, Done, Fault, FileBackend, Mark, Not, Opener, Shelf, Sighting, Store, make, renew,
+    Backend, Done, Fault, FileBackend, Id, Left, Mark, Not, Opener, Shelf, Sighting, Store, make,
+    renew,
 };
 use sift_sys::owner_only;
 use sift_wire::id::InfoHash;
@@ -21,13 +25,16 @@ use std::{
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// How long records wait to be written together. A crash loses this much, and those torrents are met again.
 const TOGETHER: Duration = Duration::from_secs(10);
 const NAME: &str = "store.redb";
+/// Zeros written behind the store at each look, about every second. After it doubles to 1 GiB that takes two minutes, and at
+/// 5 torrents a second redb writes far behind for the first time some hours later.
+const ZEROS: usize = 4 << 20;
 
 /// The files of a store.
 #[derive(Clone)]
@@ -47,8 +54,8 @@ impl Paths {
     }
 
     /// The store itself, as it is there and only if it is the owner's alone.
-    fn open(&self) -> Result<Box<dyn Backend>, Error> {
-        files::patient(|| {
+    fn open(&self) -> Result<Disk, Error> {
+        let file = files::patient(|| {
             // Asked first, since opening a named pipe would wait for ever
             let what = fs::metadata(&self.now).map_err(files::io(NAME))?;
             if !what.is_file() {
@@ -58,34 +65,39 @@ impl Paths {
             let file = open.read(true).write(true).open(&self.now);
             let file = file.map_err(files::io(NAME))?;
             files::owners_alone(owner_only::is(&file), NAME)?;
-            Ok(Box::new(FileBackend::new(file)) as Box<dyn Backend>)
-        })
+            Ok(file)
+        })?;
+        Disk::open(file).map_err(files::io(NAME))
     }
 
-    fn opener(&self) -> Opener {
-        let paths = self.clone();
+    /// `ahead` is for the file that is open.
+    fn opener(&self, ahead: &Arc<Mutex<Ahead>>) -> Opener {
+        let (paths, ahead) = (self.clone(), ahead.clone());
         Box::new(move || {
-            paths.open().map_err(|e| match e {
+            let disk = paths.open().map_err(|e| match e {
                 Error::Io(_, kind) => kind.into(),
                 Error::Loose(_) => io::ErrorKind::PermissionDenied.into(),
-                _ => io::ErrorKind::InvalidData.into(),
-            })
+                _ => io::Error::from(io::ErrorKind::InvalidData),
+            })?;
+            *ahead.lock().unwrap_or_else(PoisonError::into_inner) = disk.ahead();
+            Ok(Box::new(disk) as Box<dyn Backend>)
         })
     }
 
     /// Has `fill` write a new file, whole or not at all, and leaves it under its own name.
-    fn write_new(
+    fn write_new<T>(
         &self,
-        fill: impl FnOnce(Box<dyn Backend>) -> Result<(), Fault>,
-    ) -> Result<(), Error> {
+        fill: impl FnOnce(Box<dyn Backend>) -> Result<T, Fault>,
+    ) -> Result<T, Error> {
         remove(&self.new)?;
         let written = (|| {
             let file = files::create_owned(&self.new, NAME)?;
-            fill(Box::new(FileBackend::new(file))).map_err(error)?;
+            let said = fill(Box::new(FileBackend::new(file))).map_err(error)?;
             // The length of the file too, which redb leaves to the system
             let mut open = OpenOptions::new();
             let file = open.write(true).open(&self.new);
-            file.and_then(|f| f.sync_all()).map_err(files::io(NAME))
+            file.and_then(|f| f.sync_all()).map_err(files::io(NAME))?;
+            Ok(said)
         })();
         if written.is_err() {
             let _ = remove(&self.new);
@@ -121,6 +133,7 @@ fn error(fault: Fault) -> Error {
 /// The record store and its files. The keeper alone has one.
 pub struct Records {
     store: Store,
+    ahead: Arc<Mutex<Ahead>>,
     paths: Paths,
     /// The folder is held for as long as this lives.
     _place: Arc<Data>,
@@ -164,14 +177,18 @@ impl Records {
         }
         // What is wrong with the file itself is said better here than by the store
         drop(paths.open()?);
-        let store = match Store::open(paths.opener()) {
+        let ahead = Arc::default();
+        let store = match Store::open(paths.opener(&ahead)) {
             Err(Fault::Older) => {
                 let old = paths.open()?;
-                paths.write_new(|new| renew(old, new))?;
+                let left = paths.write_new(|new| renew(Box::new(old), new))?;
                 paths.rename(&paths.now, &paths.old)?;
                 paths.rename(&paths.new, &paths.now)?;
                 events.push(Event::StoreUpgraded);
-                Store::open(paths.opener())
+                if left != Left::default() {
+                    events.push(Event::StoreLeftOut(left.torrents, left.sightings));
+                }
+                Store::open(paths.opener(&ahead))
             }
             opened => {
                 if opened.is_ok() {
@@ -182,6 +199,7 @@ impl Records {
         };
         let records = Records {
             store: store.map_err(error)?,
+            ahead,
             paths,
             _place: place,
             tried: now.running,
@@ -213,6 +231,12 @@ impl Records {
         self.forget_old = true;
     }
 
+    /// The same by its id, for a torrent that cannot be read.
+    pub fn delete_id(&mut self, id: Id) {
+        self.store.delete_id(id);
+        self.forget_old = true;
+    }
+
     /// The index has everything up to there.
     pub fn indexed(&mut self, mark: Mark) {
         self.store.indexed(mark);
@@ -225,13 +249,26 @@ impl Records {
 
     /// To be called every second or so: a [`commit`](Records::commit) when the last one is 10 s old, or 5 s if it went
     /// wrong. `None` if it is not time yet or nothing waits.
+    ///
+    /// Between commits it writes zeros ahead on Windows. Elsewhere a file has room only for what was written, so this would
+    /// take it for nothing.
     pub fn tick(&mut self, now: Now) -> Result<Option<Done>, Error> {
+        if cfg!(windows) && !self.failed {
+            // What is wrong with the disk the next commit finds as well
+            let _ = self.write_ahead();
+        }
         let since = now.running.saturating_sub(self.tried);
         let idle = !self.failed && !self.store.waits();
         if idle || !saving::due(self.failed, since, TOGETHER) {
             return Ok(None);
         }
         self.commit(now).map(Some)
+    }
+
+    fn write_ahead(&self) -> Result<usize, Fault> {
+        let ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
+        let done = ahead.fill(ZEROS);
+        done.map_err(|_| Fault::Io(io::ErrorKind::Other))
     }
 
     /// Makes all that waits durable. For the end of a run, after a report, and when something was `Not::Full`.
@@ -251,21 +288,23 @@ impl Records {
     }
 
     /// Writes the store anew, with nothing left of what was deleted, and gives the room back to the disk. Needs as much room
-    /// again as is in use. Until it is done nobody can read, and what is added waits.
-    pub fn compact(&mut self, now: Now) -> Result<Done, Error> {
+    /// again as is in use. Until it is done nobody can read, and what is added waits. Torrents that cannot be read are left
+    /// out, and it says how many.
+    pub fn compact(&mut self, now: Now) -> Result<(Done, Left), Error> {
         self.untold = self.commit(now)?;
         let paths = &self.paths;
         let written = self.store.closed_for(|| {
             let old = paths.open()?;
-            paths.write_new(|new| renew(old, new))?;
+            let left = paths.write_new(|new| renew(Box::new(old), new))?;
             paths.rename(&paths.new, &paths.now)?;
-            remove(&paths.old)
+            remove(&paths.old)?;
+            Ok(left)
         });
         // Also when that went wrong: the store is then the one it was
         self.failed = true;
         self.store.commit().map_err(error)?;
         self.failed = false;
-        written.map(|()| std::mem::take(&mut self.untold))
+        written.map(|left| (std::mem::take(&mut self.untold), left))
     }
 
     /// Bytes in use, which `store.max_gb` limits. The file is longer.

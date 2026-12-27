@@ -2,13 +2,13 @@
 
 use super::{
     CHANGED, Fault, HASHES, Id, LISTS, META, META_CHANGE, META_NEXT, META_STORE, META_USED, Mark,
-    PRINTS, RECORDS, SEEN, Seen, TITLES, number, pack, short, with_id,
+    PRINTS, RECORDS, SEEN, Seen, TITLES, guarded, has, number, pack, short, survived, with_id,
 };
 use crate::known::Known;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use sift_core::{
     identity::{Print, contradict},
-    record::Record,
+    record::{Hashes, Record},
 };
 use sift_wire::id::InfoHash;
 use std::{
@@ -16,9 +16,19 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
-/// The open file, shared by the writer and all who read. It is closed for a moment after trouble with the disk.
+/// The open file, shared by the writer and all who read. It is closed after trouble with the disk or with what stands in
+/// the file, until the writer opens it again.
 #[derive(Clone)]
-pub struct Shelf(Arc<RwLock<Option<Database>>>);
+pub struct Shelf(Arc<RwLock<Option<Open>>>);
+
+/// Closing works with the file as well.
+struct Open(Option<Database>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let _ = survived(|| drop(self.0.take()));
+    }
+}
 
 impl fmt::Debug for Shelf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -28,7 +38,7 @@ impl fmt::Debug for Shelf {
 
 impl Shelf {
     pub(super) fn new(db: Database) -> Self {
-        Self(Arc::new(RwLock::new(Some(db))))
+        Self(Arc::new(RwLock::new(Some(Open(Some(db))))))
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -50,19 +60,38 @@ impl Shelf {
         {
             let mut there = self.0.write().unwrap_or_else(PoisonError::into_inner);
             if there.is_none() {
-                *there = Some(open()?);
+                *there = Some(Open(Some(guarded(open)?)));
             }
         }
         // Others read while this goes on
-        let there = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        work(there.as_ref().ok_or(CLOSED)?)
+        self.look(work)
     }
 
     /// The store as the last commit left it.
     pub fn snapshot(&self) -> Result<Snapshot, Fault> {
-        let there = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        let tx = there.as_ref().ok_or(CLOSED)?.begin_read()?;
-        Ok(Snapshot { tx })
+        let tx = self.look(|db| Ok(db.begin_read()?))?;
+        Ok(Snapshot {
+            tx: Some(tx),
+            shelf: self.clone(),
+        })
+    }
+
+    /// After a panic the file is closed: what redb holds of it is not used on.
+    fn look<T>(&self, work: impl FnOnce(&Database) -> Result<T, Fault>) -> Result<T, Fault> {
+        let done = {
+            let there = self.0.read().unwrap_or_else(PoisonError::into_inner);
+            let db = there.as_ref().and_then(|open| open.0.as_ref());
+            let db = db.ok_or(CLOSED)?;
+            survived(|| work(db))
+        };
+        self.or_closed(done)
+    }
+
+    fn or_closed<T>(&self, done: Option<Result<T, Fault>>) -> Result<T, Fault> {
+        done.unwrap_or_else(|| {
+            self.close();
+            Err(Fault::Damaged)
+        })
     }
 }
 
@@ -70,7 +99,14 @@ const CLOSED: Fault = Fault::Io(std::io::ErrorKind::NotConnected);
 
 /// One state of the store.
 pub struct Snapshot {
-    pub(super) tx: ReadTransaction,
+    tx: Option<ReadTransaction>,
+    shelf: Shelf,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = survived(|| drop(self.tx.take()));
+    }
 }
 
 impl fmt::Debug for Snapshot {
@@ -100,7 +136,7 @@ pub(super) fn record(
     let list = lists.get(id)?.ok_or(Fault::Damaged)?;
     let read = || {
         let (_, head) = pack::open_record(id, row.value())?;
-        let list = pack::Unpacker::new().ok()?.list(id, list.value())?;
+        let list = pack::open_list(id, list.value())?;
         Record::from_store(head, &list)
     };
     read().ok_or(Fault::Damaged).map(Some)
@@ -118,59 +154,84 @@ pub(super) fn seen(
         .map(Some)
 }
 
+/// The hashes of the record under this id. `None` when it cannot be read or is not there.
+pub(super) fn hashes(
+    records: &impl ReadableTable<u64, &'static [u8]>,
+    id: u64,
+) -> Result<Option<Hashes>, Fault> {
+    let row = records.get(id)?;
+    Ok(row.and_then(|row| pack::hashes(id, row.value())))
+}
+
+/// All look-ups that lead to a torrent look whether it is the right one. A row that leads elsewhere is damage.
 impl Snapshot {
+    pub(super) fn read<T>(
+        &self,
+        work: impl FnOnce(&ReadTransaction) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        let tx = self.tx.as_ref().ok_or(CLOSED)?;
+        self.shelf.or_closed(survived(|| work(tx)))
+    }
+
     /// Which torrent has this hash, as SHA-1 or as the front of a SHA-256.
     pub fn id(&self, hash: &InfoHash) -> Result<Option<Id>, Fault> {
-        let table = self.tx.open_table(HASHES)?;
-        let found = table.get(&hash.0)?;
-        Ok(found.map(|id| Id(id.value())))
+        self.read(|tx| {
+            let Some(id) = tx.open_table(HASHES)?.get(&hash.0)?.map(|id| id.value()) else {
+                return Ok(None);
+            };
+            match hashes(&tx.open_table(RECORDS)?, id)? {
+                Some(theirs) if has(&theirs, hash) => Ok(Some(Id(id))),
+                _ => Err(Fault::Damaged),
+            }
+        })
     }
 
     pub fn record(&self, id: Id) -> Result<Option<Record>, Fault> {
-        record(
-            &self.tx.open_table(RECORDS)?,
-            &self.tx.open_table(LISTS)?,
-            id.0,
-        )
+        self.read(|tx| record(&tx.open_table(RECORDS)?, &tx.open_table(LISTS)?, id.0))
     }
 
+    /// `None` also for a torrent whose numbers were damaged and left out of a new file, until it is seen again.
     pub fn seen(&self, id: Id) -> Result<Option<Seen>, Fault> {
-        seen(&self.tx.open_table(SEEN)?, id.0)
+        self.read(|tx| seen(&tx.open_table(SEEN)?, id.0))
     }
 
     /// How many torrents there are.
     pub fn count(&self) -> Result<u64, Fault> {
-        Ok(self.tx.open_table(RECORDS)?.len()?)
+        self.read(|tx| Ok(tx.open_table(RECORDS)?.len()?))
     }
 
     /// About how many bytes of the file are in use. The file is longer: redb doubles it up to 4 GiB, then adds 4 GiB at a
     /// time, and what was deleted is used again.
     pub fn used(&self) -> Result<u64, Fault> {
-        number(&self.tx.open_table(META)?, META_USED)
+        self.read(|tx| number(&tx.open_table(META)?, META_USED))
     }
 
     /// The ids from this one on, at most so many. To go through all torrents, new ones for the index among them.
     pub fn ids(&self, from: Id, most: usize) -> Result<Vec<Id>, Fault> {
-        let table = self.tx.open_table(RECORDS)?;
-        let rows = table.range(from.0..)?.take(most);
-        rows.map(|row| Ok(Id(row?.0.value()))).collect()
+        self.read(|tx| {
+            let table = tx.open_table(RECORDS)?;
+            let rows = table.range(from.0..)?.take(most);
+            rows.map(|row| Ok(Id(row?.0.value()))).collect()
+        })
     }
 
     /// The torrents that claim a file with this identity, the oldest first, at most so many.
     pub fn claims(&self, identity: &Print, most: usize) -> Result<Vec<Claim>, Fault> {
         let key = short(identity);
         let (first, last): ([u8; 25], _) = (with_id(&key, 0), with_id(&key, u64::MAX));
-        let table = self.tx.open_table(PRINTS)?;
-        let rows = table.range(&first..=&last)?.take(most);
-        rows.map(|row| {
-            let (key, main) = row?;
-            let id = Id(id_of(key.value()));
-            Ok(Claim {
-                id,
-                main: main.value(),
+        self.read(|tx| {
+            let table = tx.open_table(PRINTS)?;
+            let rows = table.range(&first..=&last)?.take(most);
+            rows.map(|row| {
+                let (key, main) = row?;
+                let id = Id(id_of(key.value()));
+                Ok(Claim {
+                    id,
+                    main: main.value(),
+                })
             })
+            .collect()
         })
-        .collect()
     }
 
     /// The torrents that say they have the same main file as this one: its family (SPEC 8.7). At most so many claims are
@@ -213,18 +274,30 @@ impl Snapshot {
     /// so many. Candidates for a likely family or an odd one out: other seasons and other works of that name are among them.
     pub fn titled(&self, key: &[u8; 16], most: usize) -> Result<Vec<Id>, Fault> {
         let (first, last): ([u8; 24], _) = (with_id(key, 0), with_id(key, u64::MAX));
-        let table = self.tx.open_table(TITLES)?;
-        let rows = table.range(&first..=&last)?.take(most);
-        rows.map(|row| Ok(Id(id_of(row?.0.value())))).collect()
+        self.read(|tx| {
+            let (table, records) = (tx.open_table(TITLES)?, tx.open_table(RECORDS)?);
+            let rows = table.range(&first..=&last)?.take(most);
+            rows.map(|row| {
+                let id = id_of(row?.0.value());
+                let own = records.get(id)?.is_some_and(|row| {
+                    let title = pack::open_record(id, row.value()).and_then(|(title, _)| title);
+                    title.as_ref() == Some(key)
+                });
+                own.then_some(Id(id)).ok_or(Fault::Damaged)
+            })
+            .collect()
+        })
     }
 
     /// What an index that has all of this state notes in its own commit.
     pub fn mark(&self) -> Result<Mark, Fault> {
-        let meta = self.tx.open_table(META)?;
-        Ok(Mark {
-            store: number(&meta, META_STORE)?,
-            next: number(&meta, META_NEXT)?,
-            change: number(&meta, META_CHANGE)?,
+        self.read(|tx| {
+            let meta = tx.open_table(META)?;
+            Ok(Mark {
+                store: number(&meta, META_STORE)?,
+                next: number(&meta, META_NEXT)?,
+                change: number(&meta, META_CHANGE)?,
+            })
         })
     }
 
@@ -247,32 +320,36 @@ impl Snapshot {
         if from >= since.next || most == 0 {
             return Ok(Some(Vec::new()));
         }
-        let mut out = Vec::new();
-        for row in self.tx.open_table(CHANGED)?.range(from..since.next)? {
-            let (id, change) = row?;
-            if change.value() >= since.change {
-                out.push(Id(id.value()));
+        self.read(|tx| {
+            let mut out = Vec::new();
+            for row in tx.open_table(CHANGED)?.range(from..since.next)? {
+                let (id, change) = row?;
+                if change.value() >= since.change {
+                    out.push(Id(id.value()));
+                }
+                if out.len() >= most {
+                    break;
+                }
             }
-            if out.len() >= most {
-                break;
-            }
-        }
-        Ok(Some(out))
+            Ok(Some(out))
+        })
     }
 
     /// All hashes in the form the crawler gets them. `salt` is drawn anew for each run: which other hashes the filter is
     /// wrong for then changes from run to run.
     pub fn known(&self, salt: [u64; 2]) -> Result<Known, Fault> {
-        let table = self.tx.open_table(HASHES)?;
-        let mut known = Known::new(salt, table.len()?);
-        for row in table.iter()? {
-            known.insert(&InfoHash(*row?.0.value()));
-        }
-        Ok(known)
+        self.read(|tx| {
+            let table = tx.open_table(HASHES)?;
+            let mut known = Known::new(salt, table.len()?);
+            for row in table.iter()? {
+                known.insert(&InfoHash(*row?.0.value()));
+            }
+            Ok(known)
+        })
     }
 }
 
 /// The id at the end of a key.
-fn id_of(key: &[u8]) -> u64 {
+pub(super) fn id_of(key: &[u8]) -> u64 {
     key.last_chunk().map_or(0, |id| u64::from_be_bytes(*id))
 }

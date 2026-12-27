@@ -17,7 +17,7 @@ use crate::{
         MAX_RECORD,
         frame::{Reader, Writer},
     },
-    text::is_clean,
+    text::{Oddities, is_clean},
 };
 use sift_wire::id::InfoHash;
 use std::fmt;
@@ -40,6 +40,26 @@ impl fmt::Debug for Stored {
 
 /// Stands behind each path. No cleaned path holds one.
 const END: u8 = b'\n';
+
+impl Stored {
+    /// The hashes that stand in a head, without reading the rest: enough to see whose record it is.
+    pub fn hashes(head: &[u8]) -> Option<Hashes> {
+        front(&mut Reader::new(head)).map(|(_, _, hashes)| hashes)
+    }
+}
+
+/// What a head begins with: single, private, which texts there are, halves that differ; the oddities; the hashes.
+fn front(r: &mut Reader) -> Option<([bool; 6], Oddities, Hashes)> {
+    let [single, private, a, b, c, halves_differ, d, e] = flags(r.u8()?)?;
+    let oddities = oddities(r.u8()?)?;
+    let hashes = match [d, e] {
+        [false, false] => Hashes::V1(InfoHash(r.array()?)),
+        [true, false] => Hashes::V2(V2Hash(r.array()?)),
+        [false, true] => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
+        [true, true] => return None,
+    };
+    Some(([single, private, a, b, c, halves_differ], oddities, hashes))
+}
 
 impl Record {
     /// `None` for one that could not be read back, which neither the parser nor the pipe can make.
@@ -110,18 +130,8 @@ impl Record {
 
     /// `None` for whatever [`to_store`](Self::to_store) could not have written.
     pub fn from_store(head: &[u8], list: &[u8]) -> Option<Self> {
-        if head.len() > HEAD_BYTES {
-            return None;
-        }
         let r = &mut Reader::new(head);
-        let [single, private, a, b, c, halves_differ, d, e] = flags(r.u8()?)?;
-        let oddities = oddities(r.u8()?)?;
-        let hashes = match [d, e] {
-            [false, false] => Hashes::V1(InfoHash(r.array()?)),
-            [true, false] => Hashes::V2(V2Hash(r.array()?)),
-            [false, true] => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
-            [true, true] => return None,
-        };
+        let ([single, private, a, b, c, halves_differ], oddities, hashes) = front(r)?;
         let [padding, similar, collections, dict_size] = [(); 4].map(|()| small(r));
         let (piece_length, piece_count) = (take(r)?, take(r)?);
         let name = cleaned(r, MAX_NAME)?;
@@ -214,10 +224,7 @@ fn read_list(list: &[u8], only: Option<&String>) -> Option<Vec<File>> {
     }
     let r = &mut Reader::new(list);
     let count = usize::try_from(take(r)?).ok()?;
-    // A length of one byte at least, the marks, and the end of a path: no memory for files that are not there
-    let least = 1 + MARKS + usize::from(only.is_none());
-    if !(1..=MAX_FILES).contains(&count) || count > r.left() / least || only.is_some() && count > 1
-    {
+    if !(1..=MAX_FILES).contains(&count) || only.is_some() && count > 1 {
         return None;
     }
     let lengths: Vec<_> = (0..count).map(|_| take(r)).collect::<Option<_>>()?;

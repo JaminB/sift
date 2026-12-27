@@ -989,8 +989,9 @@ fn one_file_knows_boringtun() {
 /// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
 /// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
 /// would have no types that keep an address or a refused name out.
-const STORE: [(&str, &str); 4] = [
+const STORE: [(&str, &str); 5] = [
     ("sift-keeper/src/records.rs", "sift_store::records"),
+    ("sift-keeper/src/records/disk.rs", "sift_store::records"),
     ("sift-store/src/records.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
@@ -1397,19 +1398,21 @@ const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> R
 
 /// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
 /// it leaves is one that nobody thought of.
-const PANICS: [(&str, &str); 7] = [
+const PANICS: [(&str, &str); 8] = [
     ("sift-core/src/caught.rs", "catch_unwind"),
     ("sift-crawler/src/pipe.rs", "set_hook"),
     ("sift-filter/src/sieve.rs", "caught("),
     ("sift-keeper/src/run.rs", "set_hook"),
     // Ends the rule compiler without the message, which can quote a rule
     ("sift-rules/src/main.rs", "set_hook"),
+    // redb's, at a file that something else has changed
+    ("sift-store/src/records.rs", "caught("),
     ("sift/tests/processes.rs", "catch_unwind"),
     ("sift/tests/processes.rs", "caught("),
 ];
 
 #[test]
-fn only_a_panic_of_the_filter_is_survived() {
+fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
     let mut found = Vec::new();
     for dir in crates().values() {
         for f in shipped_sources(dir) {
@@ -1431,6 +1434,16 @@ fn only_a_panic_of_the_filter_is_survived() {
     let of = |name: &str, file: &str| read(&crates()[name].join("src").join(file));
     let sieve = of("sift-filter", "sieve.rs");
     assert_eq!(functions(&sieve, "torrent.filter("), [SIEVED]);
+    assert_eq!(
+        functions(&of("sift-store", "records.rs"), "caught("),
+        [SURVIVED]
+    );
+    let reading = of("sift-store", "records/read.rs");
+    assert!(closes_after_a_panic(&reading));
+    let careless = reading.replacen("self.close();", "", 1);
+    assert!(!closes_after_a_panic(&careless));
+    let past = reading.replacen("self.read(|tx|", "Some(&self.tx).map(|tx|", 1);
+    assert!(!closes_after_a_panic(&past));
     // Both hooks ask before they let one go on, and `main` begins with the keeper's
     for (name, file) in [("sift-crawler", "pipe.rs"), ("sift-keeper", "run.rs")] {
         assert_eq!(of(name, file).matches("caught::excused()").count(), 1);
@@ -1440,6 +1453,23 @@ fn only_a_panic_of_the_filter_is_survived() {
     // A release that aborts would not come to any of this
     let manifest = read(&root().join("Cargo.toml"));
     assert!(unwinds(&manifest));
+}
+
+/// The one way through redb for all that works with the store.
+const SURVIVED: &str = "fn survived<T>(work: impl FnOnce() -> T) -> Option<T> { caught(work) }";
+
+/// Whether whoever reads goes through that way only, and the file is closed when something panicked there.
+fn closes_after_a_panic(reading: &str) -> bool {
+    let code = code(reading);
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    // In `read` and when it is dropped, and the file itself in `look` and when it is dropped
+    words.matches("self.tx").count() == 2
+        && words.matches("open.0").count() == 1
+        && words.contains("let _ = survived(|| drop(self.tx.take()));")
+        && words.contains("let _ = survived(|| drop(self.0.take()));")
+        && words.contains("self.shelf.or_closed(survived(|| work(tx)))")
+        && words.contains("survived(|| work(db)) }; self.or_closed(done)")
+        && words.contains("done.unwrap_or_else(|| { self.close(); Err(Fault::Damaged) })")
 }
 
 fn stops_a_panic(source: &str) -> Vec<&'static str> {

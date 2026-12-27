@@ -22,6 +22,11 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 [policy."getrandom:0.2.17"]
 audit-as-crates-io = true
 
+[[exemptions.adler2]]
+version = "2.0.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read, but that it forbids unsafe code was seen. Exempted because miniz_oxide needs it, for a checksum that Sift does not use."
+
 [[exemptions.aead]]
 version = "0.5.2"
 criteria = "safe-to-deploy"
@@ -172,6 +177,11 @@ version = "0.4.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's locks need it. Mozilla and the Bytecode Alliance trust the publisher of most of these, or audited earlier versions."
 
+[[exemptions.miniz_oxide]]
+version = "0.9.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us. Read was only the function that unpacks into a buffer of fixed length, and seen that the crate forbids unsafe code; how it packs and unpacks was not read. Exempted because the store packs lists of files with it (SPEC 8.6). Sift hands it only what stands under a seal, and says the length beforehand."
+
 [[exemptions.mio]]
 version = "1.2.6"
 criteria = "safe-to-deploy"
@@ -201,11 +211,6 @@ notes = "Not audited by us and not read; exempted because boringtun's locks need
 version = "0.2.19"
 criteria = "safe-to-deploy"
 notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
-
-[[exemptions.pkg-config]]
-version = "0.3.34"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because the build script of zstd-sys needs it. It runs when Sift is built, and nothing of it is in Sift."
 
 [[exemptions.poly1305]]
 version = "0.8.0"
@@ -441,18 +446,3 @@ notes = "Not audited by us and not read; exempted because x25519-dalek and borin
 version = "1.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because x25519-dalek and boringtun wipe keys with it."
-
-[[exemptions.zstd]]
-version = "0.13.6"
-criteria = "safe-to-deploy"
-notes = "Not audited by us; its bulk interface was looked at, the rest was not read. Exempted because the store compresses lists of files with it (SPEC 8.6)."
-
-[[exemptions.zstd-safe]]
-version = "7.4.2"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because zstd needs it."
-
-[[exemptions.zstd-sys]]
-version = "2.2.1+zstd.1.6.0"
-criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because zstd needs it. It holds the C library zstd 1.6.0 and builds it with a build script. Sift hands it only what Sift compressed, under a seal and with the length looked at first (SPEC 8.6)."

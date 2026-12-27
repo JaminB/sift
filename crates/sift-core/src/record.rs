@@ -396,8 +396,8 @@ impl File {
             control,
         };
         let beside = Beside::from_byte(beside)?;
-        let good = path.len() <= MAX_PATH
-            && oddities.fit(path)
+        // Which also holds the whole of it to `MAX_PATH`
+        let good = oddities.fit(path)
             && beside.fits(code::by_name(path, executable))
             && path.split('/').count() <= MAX_DEPTH
             && path.split('/').all(|part| is_clean(part, MAX_COMPONENT));

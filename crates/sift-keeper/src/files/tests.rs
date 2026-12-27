@@ -566,6 +566,10 @@ fn errors_are_plain_words() {
             "deny.bin is damaged; it was left as it is",
         ),
         (
+            Error::Unreadable("store.redb"),
+            "store.redb is damaged; it was left as it is. Put a copy of it back if there is one, or move it away: Sift then begins a new store and learns the torrents again",
+        ),
+        (
             Error::Exists("install.key"),
             "install.key is there already and is never replaced",
         ),

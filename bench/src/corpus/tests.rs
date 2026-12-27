@@ -33,7 +33,7 @@ fn a_torrent_comes_back_from_its_bytes() {
 #[test]
 fn reading_can_begin_in_the_middle() {
     let dir = std::env::temp_dir().join(format!("sift-bench-{}", std::process::id()));
-    make(&dir, shape(12_000)).unwrap();
+    make(&dir, shape(12_000), 0).unwrap();
     let all: Vec<_> = read(&dir, 0).unwrap().flatten().collect();
     assert_eq!(all.len(), 12_000);
     let some: Vec<_> = read(&dir, 5_000).unwrap().flatten().collect();
@@ -44,5 +44,15 @@ fn reading_can_begin_in_the_middle() {
     let mut unzip = dictionary(&dir).unwrap().unzip().unwrap();
     let list = unzip(&all[9].files).unwrap();
     assert_eq!(paths(&list).count() as u64, all[9].facts.files);
+
+    // Cut off in the head of a chunk, and in the chunk
+    let whole = std::fs::read(dir.join("torrents")).unwrap();
+    let second = HEAD as usize + u64::from_le_bytes(whole[..8].try_into().unwrap()) as usize;
+    for (cut, fine) in [(second, true), (second + 8, false), (second + 99, false)] {
+        std::fs::write(dir.join("torrents"), &whole[..cut]).unwrap();
+        let read = std::panic::catch_unwind(|| read(&dir, 0).unwrap().count());
+        assert_eq!(read.is_ok(), fine, "{cut}");
+    }
+    assert!(make(&dir, shape(12_000), u64::MAX).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }

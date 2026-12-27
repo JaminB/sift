@@ -14,6 +14,8 @@ use std::fmt::Write;
 
 #[derive(Serialize, Deserialize)]
 pub struct Run {
+    /// The machine, the program and its settings.
+    pub by: String,
     pub kind: Kind,
     pub load: Load,
     pub ask: Ask,
@@ -63,8 +65,10 @@ impl Row {
     fn holds(&self, most: f64) -> Option<bool> {
         let below = self.ratios().iter().filter(|r| **r <= most).count();
         match below {
+            // Nothing to compare says nothing
+            _ if self.ratios().is_empty() => None,
             0 => Some(false),
-            n if n == self.values[0].len() => Some(true),
+            n if n == self.ratios().len() => Some(true),
             _ => None,
         }
     }
@@ -313,12 +317,12 @@ pub fn same_answers(runs: &[Run]) -> R<usize> {
     Ok(first.ask.answers.len())
 }
 
-pub fn write(runs: &[Run], about: &About, count: u64, machine: &str) -> R<String> {
+pub fn write(runs: &[Run], about: &About, count: u64) -> R<String> {
     let same = same_answers(runs)?;
     let rows = rows(runs, count);
     let mut out = String::new();
     let of = |k| runs.iter().filter(|r| r.kind == k).count();
-    writeln!(out, "{machine}\n")?;
+    writeln!(out, "{}\n", runs[0].by)?;
     writeln!(
         out,
         "{count} torrents, {:.1} files each on average, {} at most; seed {}, unique {}, mean {}. Rounds: {}. \
@@ -341,7 +345,7 @@ pub fn write(runs: &[Run], about: &About, count: u64, machine: &str) -> R<String
         about.key_bytes as f64 / per,
         about.text_bytes as f64 / per,
     )?;
-    write!(out, "Matches of a question, p50 and most:")?;
+    write!(out, "Matches of a question, p50 and p95:")?;
     for (class, m) in &runs[0].ask.matches {
         write!(out, " {class:?} {} / {};", m.p50, m.p95)?;
     }
@@ -460,5 +464,7 @@ mod tests {
         disk.values[1] = vec![10.0; 3];
         disk.of = Counts::Disk;
         assert_eq!(disk.judged(), Some(false));
+        disk.values = [vec![1.0], Vec::new()];
+        assert_eq!(disk.judged(), None);
     }
 }

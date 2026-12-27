@@ -119,6 +119,7 @@ impl Shape {
     }
 
     pub fn item(&self, n: u64, zip: &mut impl FnMut(&[u8]) -> Vec<u8>) -> Item {
+        assert!(n < self.count, "first seen after the last of them");
         let mut rng = Rng::new(!self.seed, n);
         let of = if n > 100 && rng.chance(0.2) {
             rng.below(n)

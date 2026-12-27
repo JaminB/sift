@@ -13,6 +13,7 @@ use crate::{
     R,
     corpus::{self, Class, Query},
     engine::{Kind, NAME_WEIGHT, PAGE, boost},
+    measure,
     parts::{Place, of_class, rounds},
     sqlite::matching,
 };
@@ -50,6 +51,7 @@ pub fn variants(p: &Place) -> R<()> {
     db.execute_batch(TABLES)?;
     let mut lifts = Vec::new();
     for batch in p.batches(0, p.count, 20_000)? {
+        measure::room(p.db, p.floor)?;
         let tx = db.transaction()?;
         for i in &batch {
             let id = i.id as i64;

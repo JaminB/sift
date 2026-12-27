@@ -26,7 +26,7 @@ fn folder(name: &str) -> Folder {
         unique: 0.05,
         mean: 5.0,
     };
-    corpus::make(&dir.0, shape).unwrap();
+    corpus::make(&dir.0, shape, 0).unwrap();
     dir
 }
 

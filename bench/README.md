@@ -10,8 +10,9 @@ cargo run --release --manifest-path bench/Cargo.toml -- all --data bench/data
 
 makes a million torrents, runs both engines in three rounds, checks that they answer alike, and prints the table (also in
 `bench/data/report.md`). It needs a C compiler, about 9 GB of disk (6 GB with `--compact no`), and an hour or more. It
-stops before the disk has less than 20 GB free (`--floor`). A round whose results are in `bench/data/results` is not
-repeated, so an interrupted run goes on where it was. Delete `bench/data` afterwards.
+stops when it finds less than 20 GB free (`--floor`). It looks before each part and now and then in between, so leave room
+for what is written until the next look: the last part alone writes everything twice more. A round whose results are in
+`bench/data/results` is not repeated, so an interrupted run goes on where it was, with the same program and settings only. Delete `bench/data` afterwards.
 
 In a round the engines take turns part by part, and who goes first changes. The table compares only within a round and
 shows the middle ratio with the least and the most. Where the rounds fall on both sides of the limit it says "not clear",
@@ -31,7 +32,7 @@ This is a workspace of its own: none of its crates, and no C compiler, reach Sif
 | `--seconds` | 12 | the longest that one kind of question is asked |
 | `--quiet` | 100 | wait up to two minutes before each part until the machine is less busy than this, in percent |
 | `--compact` | yes | `no` leaves out the last part, which only the first round has: it needs room for everything twice more |
-| `--floor` | 20 | GB that stay free |
+| `--floor` | 20 | GB free under which it stops at the next look |
 
 ## What is done, in this order
 
@@ -39,7 +40,7 @@ Each part is a process of its own.
 
 1. **Load:** all torrents, 20,000 to a durable commit, then wait until nothing is merged or moved any more.
 2. **Ask:** 40 questions of each of six kinds, a page of 25 with its records read from the store. Cold (opened anew,
-   the files dropped from the system's cache), warm, and while 100 torrents a second come in. Then every match of every
+   the files dropped from the system's cache, for which Linux needs GNU `dd`; without it the part fails), warm, and while 100 torrents a second come in. Then every match of every
    question is counted and compared between the engines, and so is the order of the pages sorted by date.
 3. **Steady:** 10,000 new torrents, 25 to a durable commit, as a crawler makes them at 5 a second in 5 seconds; without
    waiting between them. Tantivy commits its index at every sixth. Then 10,000 torrents met again, 1,000 deleted.

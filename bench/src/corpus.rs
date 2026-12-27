@@ -1,13 +1,13 @@
 //! The torrents as the engines get them, made once and kept in a file, so that both read the same bytes in the same order
 //! and neither is timed while names are invented.
 
-use crate::{R, generate::Shape, words};
+use crate::{R, generate::Shape, measure, words};
 use serde::{Deserialize, Serialize};
 use sift_core::record::{File as Listed, Hashes, Record};
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
 };
@@ -208,6 +208,8 @@ pub type Unzip = Box<dyn FnMut(&[u8]) -> R<Vec<u8>> + Send>;
 pub struct Dictionary(Arc<Vec<u8>>);
 
 const LEVEL: i32 = 3;
+/// Lists the dictionary is trained with.
+const SAMPLES: u64 = 4_000;
 const LONGEST_LIST: usize = 64 << 20;
 
 impl Dictionary {
@@ -215,10 +217,11 @@ impl Dictionary {
         // Not the torrents of the run itself, but ones like them
         let shape = Shape {
             seed: shape.seed ^ 0x5a57_d1c7,
+            count: shape.count.max(SAMPLES),
             ..shape
         };
         let mut lists = Vec::new();
-        for n in 0..4_000 {
+        for n in 0..SAMPLES {
             shape.item(n, &mut |list| {
                 lists.push(list[..list.len().min(16 << 10)].to_vec());
                 Vec::new()
@@ -324,7 +327,8 @@ fn decode(id: u64, from: &mut &[u8]) -> Item {
 }
 
 /// Makes `count` torrents and what is to be asked about them.
-pub fn make(dir: &Path, shape: Shape) -> R<()> {
+/// Stops when the disk has less than `floor` bytes free.
+pub fn make(dir: &Path, shape: Shape, floor: u64) -> R<()> {
     let count = shape.count;
     std::fs::create_dir_all(dir)?;
     let dictionary = Dictionary::train(shape)?;
@@ -349,6 +353,7 @@ pub fn make(dir: &Path, shape: Shape) -> R<()> {
     let threads = std::thread::available_parallelism()?.get().min(8) as u64;
     let mut start = 0;
     while start < count {
+        measure::room(dir, floor)?;
         let chunks: Vec<(Vec<u8>, Vec<Item>)> = std::thread::scope(|s| {
             let workers: Vec<_> = (0..threads)
                 .map(|t| start + t * CHUNK)
@@ -503,7 +508,7 @@ pub fn dictionary(dir: &Path) -> R<Dictionary> {
     Ok(Dictionary(Arc::new(std::fs::read(dir.join("dictionary"))?)))
 }
 
-/// The torrents in their order.
+/// The torrents in their order. It panics when the file is damaged or cut off, so that nobody takes a part for the whole.
 pub struct Reading {
     from: BufReader<File>,
     next: u64,
@@ -529,8 +534,11 @@ const HEAD: i64 = 24;
 impl Reading {
     /// Of the next chunk: its bytes, its torrents, and its bytes when it is unpacked.
     fn head(&mut self) -> Option<[u64; 3]> {
+        if self.from.fill_buf().expect("a file to read").is_empty() {
+            return None;
+        }
         let mut head = [0; HEAD as usize];
-        self.from.read_exact(&mut head).ok()?;
+        self.from.read_exact(&mut head).expect("a whole file");
         Some([0, 8, 16].map(|at| u64::from_le_bytes(head[at..at + 8].try_into().expect("8 bytes"))))
     }
 }

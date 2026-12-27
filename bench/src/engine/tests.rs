@@ -41,7 +41,7 @@ fn both_engines_answer_alike_after_every_kind_of_change() {
         unique: 0.05,
         mean: 12.0,
     };
-    corpus::make(&dir.0, shape).unwrap();
+    corpus::make(&dir.0, shape, 0).unwrap();
     let questions = corpus::about(&dir.0).unwrap().queries;
     let items: Vec<_> = corpus::read(&dir.0, 0).unwrap().flatten().collect();
     let sighted: Vec<_> = (0..200)

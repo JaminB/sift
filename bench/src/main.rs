@@ -19,6 +19,7 @@ use generate::Shape;
 use parts::{MORE, Place};
 use report::Run;
 use std::{
+    fs::File,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -128,7 +129,7 @@ impl Options {
             };
         }
         eprintln!("making {} torrents", s.count);
-        corpus::make(&self.corpus(), s)
+        corpus::make(&self.corpus(), s, self.floor * measure::GB)
     }
 
     fn part(&self, what: &str, kind: Kind) -> R<Command> {
@@ -200,6 +201,7 @@ impl Options {
         for (kind, ((((load, ask), steady), kills), shrink)) in order.into_iter().zip(parts) {
             clear(&self.db(kind))?;
             let result = Run {
+                by: self.by()?,
                 kind,
                 load,
                 ask,
@@ -231,18 +233,19 @@ impl Options {
     fn report(&self) -> R<()> {
         let mut runs: Vec<Run> = Vec::new();
         for round in 1..=self.rounds {
-            for kind in Kind::ALL {
-                if let Ok(bytes) = std::fs::read(self.result(kind, round)) {
+            // One engine alone has nothing to be compared with
+            if self.has(round) {
+                for kind in Kind::ALL {
+                    let bytes = std::fs::read(self.result(kind, round))?;
                     runs.push(serde_json::from_slice(&bytes)?);
                 }
             }
         }
-        let text = report::write(
-            &runs,
-            &corpus::about(&self.corpus())?,
-            self.count,
-            &machine(),
-        )?;
+        if runs.iter().any(|r| r.by != runs[0].by) {
+            return Err(OTHERS.into());
+        }
+        let about = corpus::about(&self.corpus())?;
+        let text = report::write(&runs, &about, about.torrents - MORE)?;
         std::fs::write(self.data.join("report.md"), &text)?;
         println!("{text}");
         Ok(())
@@ -267,12 +270,40 @@ impl Options {
         Kind::ALL.iter().try_for_each(|k| clear(&self.db(*k)))
     }
 
+    fn has(&self, round: u64) -> bool {
+        Kind::ALL.iter().all(|k| self.result(*k, round).exists())
+    }
+
+    /// What a result depends on, besides the torrents.
+    fn by(&self) -> R<String> {
+        let program = std::fs::read(std::env::current_exe()?)?;
+        let mut hash = std::hash::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hash, &program);
+        Ok(format!(
+            "{} Program {:016x}, {} torrents, {} kills, {} s a kind of question, less than {} % busy.",
+            machine(),
+            std::hash::Hasher::finish(&hash),
+            self.count,
+            self.kills,
+            self.seconds,
+            self.quiet
+        ))
+    }
+
     /// Rounds whose results are there are not repeated.
     fn all(&self) -> R<()> {
+        if self.seconds == 0 {
+            return Err("no time to ask anything".into());
+        }
         self.make()?;
+        let by = self.by()?;
         for round in 1..=self.rounds {
-            if !Kind::ALL.iter().all(|k| self.result(*k, round).exists()) {
+            if !self.has(round) {
                 self.round(round)?;
+            }
+            let first = std::fs::read(self.result(Kind::Sqlite, round))?;
+            if serde_json::from_slice::<Run>(&first)?.by != by {
+                return Err(OTHERS.into());
             }
         }
         self.report()
@@ -309,6 +340,22 @@ fn calm(most: f32) -> f32 {
     }
 }
 
+const OTHERS: &str =
+    "there are results of another program or other settings: delete them or name another folder";
+
+/// Nobody else gets this until the file is dropped. A process that was killed may hold it a moment longer.
+fn alone(data: &Path, name: &str) -> R<File> {
+    std::fs::create_dir_all(data)?;
+    let file = File::create(data.join(name))?;
+    for _ in 0..100 {
+        if file.try_lock().is_ok() {
+            return Ok(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(format!("another run uses {}", data.display()).into())
+}
+
 fn clear(dir: &Path) -> R<()> {
     if dir.exists() {
         std::fs::remove_dir_all(dir)?;
@@ -332,6 +379,7 @@ fn machine() -> String {
 
 fn part(what: &str, o: &Options) -> R<()> {
     let kind = o.engine.ok_or(USAGE)?;
+    let _alone = alone(&o.data, "part.lock")?;
     let (corpus, db) = (o.corpus(), o.db(kind));
     let place = Place {
         corpus: &corpus,
@@ -342,13 +390,20 @@ fn part(what: &str, o: &Options) -> R<()> {
         long: std::time::Duration::from_secs(o.seconds),
         compact: o.compact,
     };
+    std::fs::create_dir_all(&db)?;
+    place.room()?;
     let said = match what {
         "load" => serde_json::to_string(&parts::load(&place)?)?,
         "ask" => serde_json::to_string(&parts::ask(&place)?)?,
         "steady" => serde_json::to_string(&parts::steady(&place)?)?,
         "recover" => serde_json::to_string(&crash::recover(&place, o.said)?)?,
         "shrink" => serde_json::to_string(&parts::shrink(&place)?)?,
-        "crash" => return crash::crash(&place),
+        "crash" => {
+            // Not the code of a process that was killed
+            let e = crash::crash(&place).expect_err("it works until it is killed");
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
         _ => return Err(USAGE.into()),
     };
     println!("{said}");
@@ -359,10 +414,18 @@ fn main() -> R<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (what, rest) = args.split_first().ok_or(USAGE)?;
     match what.as_str() {
-        "all" => options(rest)?.all(),
-        "make" => options(rest)?.make(),
-        "report" => options(rest)?.report(),
-        "variants" => options(rest)?.variants(),
+        "all" | "make" | "report" | "variants" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            // Nor may a part still work that an earlier run left behind
+            drop(alone(&o.data, "part.lock")?);
+            match what.as_str() {
+                "all" => o.all(),
+                "make" => o.make(),
+                "report" => o.report(),
+                _ => o.variants(),
+            }
+        }
         "part" => {
             let (what, rest) = rest.split_first().ok_or(USAGE)?;
             part(what, &options(rest)?)

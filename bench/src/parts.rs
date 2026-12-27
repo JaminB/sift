@@ -6,7 +6,7 @@ use crate::{
     corpus::{self, Class, Item, Query},
     engine::{Engine, Kind, Room, Search, Sighting},
     generate::NOW,
-    measure::{self, Cost, GB, Meter, Times, times},
+    measure::{self, Cost, Meter, Times, times},
     words::Rng,
 };
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ pub struct Place<'p> {
     pub kind: Kind,
     /// Torrents loaded before anything is asked. The corpus has more, for what comes after.
     pub count: u64,
-    /// Never fewer free bytes than this.
+    /// Stop when a look finds fewer free bytes than this.
     pub floor: u64,
     /// The longest that one kind of question is asked.
     pub long: Duration,
@@ -50,25 +50,24 @@ impl Place<'_> {
         self.kind.open(self.db, corpus::dictionary(self.corpus)?)
     }
 
-    fn room(&self) -> R<()> {
-        let free = measure::free(self.db)?;
-        if free < self.floor {
-            return Err(format!("only {} GB free: stopped", free / GB).into());
-        }
-        Ok(())
+    pub fn room(&self) -> R<()> {
+        measure::room(self.db, self.floor)
     }
 
     /// The torrents from `from` to before `to`, `size` at a time, read by a thread of their own.
+    /// All of them, or it panics, but for a `to` of `u64::MAX`: up to the last one.
     pub fn batches(&self, from: u64, to: u64, size: usize) -> R<impl Iterator<Item = Vec<Item>>> {
         let reading = corpus::read(self.corpus, from)?;
         let (send, receive) = sync_channel(1);
-        std::thread::spawn(move || {
+        let mut worker = Some(std::thread::spawn(move || {
             let mut batch = Vec::with_capacity(size);
+            let mut next = from;
             for item in reading
                 .flatten()
                 .skip_while(|i| i.id < from)
                 .take_while(|i| i.id < to)
             {
+                next = item.id + 1;
                 batch.push(item);
                 if batch.len() == size && send.send(std::mem::take(&mut batch)).is_err() {
                     return;
@@ -77,8 +76,17 @@ impl Place<'_> {
             if !batch.is_empty() {
                 let _ = send.send(batch);
             }
-        });
-        Ok(receive.into_iter())
+            assert!(to == u64::MAX || next == to, "too few torrents");
+        }));
+        Ok(std::iter::from_fn(move || {
+            let batch = receive.recv().ok();
+            if batch.is_none()
+                && let Some(worker) = worker.take()
+            {
+                worker.join().expect("the torrents can be read");
+            }
+            batch
+        }))
     }
 }
 
@@ -192,6 +200,9 @@ pub fn rounds<'q>(
 }
 
 pub fn ask(p: &Place) -> R<Ask> {
+    if p.long.is_zero() {
+        return Err("no time to ask anything".into());
+    }
     let queries = corpus::about(p.corpus)?.queries;
     let mut out = Ask::default();
     let (mut cold, mut warm) = (Vec::new(), Vec::new());
@@ -349,6 +360,7 @@ pub fn steady(p: &Place) -> R<Steady> {
     let took = start.elapsed().as_secs_f64();
     let cost = meter.stop();
 
+    p.room()?;
     let mut rng = Rng::new(11, 11);
     let meter = Meter::start()?;
     let start = Instant::now();
@@ -367,6 +379,7 @@ pub fn steady(p: &Place) -> R<Steady> {
     let sight = start.elapsed().as_secs_f64();
     let sighted = meter.stop();
 
+    p.room()?;
     // Spread over all, none twice
     let gone: Vec<_> = (0..GONE).map(|n| n * (from / GONE) + 3).collect();
     let start = Instant::now();
@@ -399,7 +412,6 @@ pub struct Shrink {
 }
 
 pub fn shrink(p: &Place) -> R<Option<Shrink>> {
-    p.room()?;
     if !p.compact {
         return Ok(None);
     }
@@ -407,11 +419,12 @@ pub fn shrink(p: &Place) -> R<Option<Shrink>> {
     let start = Instant::now();
     db.purge()?;
     let purge_s = start.elapsed().as_secs_f64();
+    p.room()?;
     let start = Instant::now();
     db.compact()?;
     let compact_s = start.elapsed().as_secs_f64();
     db.check()?;
-    let torrents = db.next()? - GONE;
+    let torrents = db.numbers(0)?.len() as u64;
     drop(db);
     Ok(Some(Shrink {
         torrents,

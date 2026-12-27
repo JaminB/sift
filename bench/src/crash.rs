@@ -133,7 +133,11 @@ pub fn kill(mut crash: std::process::Command, rng: &mut Rng) -> R<Said> {
     }
     std::thread::sleep(Duration::from_millis(rng.from(100, 1_500)));
     child.kill()?;
-    child.wait()?;
+    // One that ended by itself has a code of its own: see `main`
+    let killed = if cfg!(windows) { Some(1) } else { None };
+    if child.wait()?.code() != killed {
+        return Err("it ended by itself before it was killed".into());
+    }
     // Everything it said before it died was on the disk
     for line in lines {
         steps = line?.parse()?;

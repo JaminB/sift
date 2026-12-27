@@ -146,9 +146,24 @@ pub fn kinds(dir: &Path) -> R<impl Iterator<Item = (String, u64)>> {
     Ok(all.filter_map(move |f| Some((kind(&f)?, f.metadata().ok()?.len()))))
 }
 
-/// Free bytes on the volume of `dir`.
-pub fn free(dir: &Path) -> R<u64> {
-    let dir = std::path::absolute(dir)?;
+/// An error when the disk has less than this free. It is a look at one moment: what is written until the next is not seen.
+pub fn room(dir: &Path, floor: u64) -> R<()> {
+    let free = free(dir)?;
+    if free < floor {
+        return Err(format!("only {} GB free: stopped", free / GB).into());
+    }
+    Ok(())
+}
+
+/// Free bytes on the volume of `dir`, which must be there.
+fn free(dir: &Path) -> R<u64> {
+    // Where a link leads to counts
+    let dir = std::fs::canonicalize(dir)?;
+    // Windows gives `\\?\C:\`, and its disks are `C:\`
+    let dir = dir
+        .to_str()
+        .and_then(|d| d.strip_prefix(r"\\?\"))
+        .map_or(dir.clone(), PathBuf::from);
     let disks = Disks::new_with_refreshed_list();
     let mut on: Vec<_> = disks
         .iter()
@@ -176,17 +191,20 @@ fn evict_file(file: &Path) -> R<()> {
     Ok(())
 }
 
-/// GNU's `dd` asks the kernel to drop it. Where there is none, the "cold" numbers are warm ones.
+/// GNU's `dd` asks the kernel to drop it. Without it there would be warm times under the name of cold ones.
 #[cfg(not(windows))]
 fn evict_file(file: &Path) -> R<()> {
     File::open(file)?.sync_all()?;
     let mut of = std::ffi::OsString::from("of=");
     of.push(file);
-    let _ = std::process::Command::new("dd")
+    let done = std::process::Command::new("dd")
         .arg(of)
         .args(["oflag=nocache", "conv=notrunc,fdatasync", "count=0"])
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()?;
+    if !done.success() {
+        return Err("no GNU dd to take files out of the cache".into());
+    }
     Ok(())
 }
 

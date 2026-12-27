@@ -2003,10 +2003,6 @@ const WAIVERS: [(&str, &str); 43] = [
         "sift-net/src/https/tests/real/tests.rs",
         "assert_eq!(broken.faults[0].rule, Rule::Stranger);",
     ),
-    (
-        "sift-net/src/sim/dht/tests.rs",
-        "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
-    ),
     // What the web server of the tests has to find
     ("sift-net/src/https/tests.rs", "emission::Rule,"),
     (
@@ -2016,6 +2012,10 @@ const WAIVERS: [(&str, &str); 43] = [
     (
         "sift-net/src/https/tests.rs",
         "(goodbye, Some(Rule::TlsRecord)),",
+    ),
+    (
+        "sift-net/src/sim/dht/tests.rs",
+        "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
     ),
     // Known hashes and fixed ids: the form of each message is still checked
     ("sift-net/src/sim/dht/tests.rs", "Rule::Unheard,"),

@@ -126,9 +126,9 @@ pub fn says_what_it_sees() {
     ];
     let mut lines = out.by_ref().lines().map(Result::unwrap);
     let sign = lines.find_map(|l| signs.iter().position(|sign| l.starts_with(sign)));
-    let held = (sign != Some(0)).then(|| lines.next().unwrap());
-    if let Some(held) = held {
-        assert!(held.starts_with("a VPN was seen before and is not seen now"));
+    if sign != Some(0) {
+        // Other threads say something too, and it can come between
+        assert!(lines.any(|l| l.starts_with("a VPN was seen before and is not seen now")));
         // What `sift go-on` does. The keeper has given up its connections by now, and looks all the same
         fs::remove_file(home.0.join("data/vpn.seen")).unwrap();
         assert!(lines.any(|l| l == "Sift goes on without the VPN that was seen before"));

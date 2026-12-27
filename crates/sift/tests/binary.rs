@@ -266,7 +266,7 @@ fn go_on_takes_away_that_a_vpn_was_seen() {
     assert!(first.status.success() && second.status.success() && !there);
     let said = |out: &[u8]| String::from_utf8_lossy(out).into_owned();
     assert!(said(&first.stdout).contains("your address"));
-    assert!(said(&second.stdout).starts_with("Nothing was held back"));
+    assert!(said(&second.stdout).starts_with("There was nothing"));
     assert_eq!(nowhere.status.code(), Some(1));
     assert!(said(&nowhere.stderr).contains("does not say where"));
 }

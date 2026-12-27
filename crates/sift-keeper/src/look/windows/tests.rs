@@ -21,10 +21,22 @@ fn way(first: [u8; 4], bits: u8, interface: u32, cost: u32) -> Way {
     }
 }
 
-const COSTS: [(u32, u32); 4] = [(1, 75), (4, 25), (9, 5), (12, 5000)];
+const fn rule(interface: u32, cost: u32) -> Rule {
+    Rule {
+        interface,
+        cost,
+        no_default: false,
+    }
+}
+
+const RULES: [Rule; 4] = [rule(1, 75), rule(4, 25), rule(9, 5), rule(12, 5000)];
 
 /// Loopback 1, a card 4 with the default route, and `other`, which has index 9.
 fn seen(other: Interface, routes: &[Way]) -> Option<Seen> {
+    by(&RULES, other, routes)
+}
+
+fn by(rules: &[Rule], other: Interface, routes: &[Way]) -> Option<Seen> {
     let cards = [
         card(1, 24, 0, false, "Software Loopback Interface 1"),
         card(4, 6, 0, true, "Очень быстрый сетевой адаптер"),
@@ -38,7 +50,7 @@ fn seen(other: Interface, routes: &[Way]) -> Option<Seen> {
         way([192, 168, 1, 0], 24, 4, 256),
     ];
     let routes = [&home, routes].concat();
-    lists(&cards, &routes, &COSTS).map(|(cards, routes)| look(&cards, &routes))
+    lists(&cards, &routes, rules).map(|(cards, routes)| look(&cards, &routes))
 }
 
 fn wintun() -> Interface {
@@ -65,6 +77,24 @@ fn a_vpn_is_seen_by_its_default_route_or_both_halves() {
         ..wintun()
     };
     assert_eq!(seen(down, &[DEFAULT]), Some(Seen::NotSeen));
+}
+
+/// Windows lists the default route of such a card and does not use it.
+#[test]
+fn a_card_whose_default_routes_are_off_has_only_its_others() {
+    let off = |card| {
+        RULES.map(|rule| Rule {
+            no_default: rule.interface == card,
+            ..rule
+        })
+    };
+    assert_eq!(by(&off(9), wintun(), &[DEFAULT]), Some(Seen::NotSeen));
+    // What a VPN does that lets nothing by it
+    let dear = [way([0; 4], 0, 9, 9000)];
+    assert_eq!(by(&off(4), wintun(), &dear), Some(Seen::On));
+    assert_eq!(seen(wintun(), &dear), Some(Seen::NotSeen));
+    let halves = [way([0; 4], 1, 9, 0), way([128, 0, 0, 0], 1, 9, 0)];
+    assert_eq!(by(&off(9), wintun(), &halves), Some(Seen::On));
 }
 
 /// The route alone says 0 for both.
@@ -94,6 +124,7 @@ fn virtual_cards_are_no_vpn() {
 fn the_kinds_of_cards() {
     for (wire, medium, hardware, about, want) in [
         (6, 0, true, "Kabel", Kind::Plain),
+        (244, 9, false, "", Kind::Plain),
         (71, 16, true, "無線", Kind::Plain),
         (71, 16, false, "Wi-Fi Direct", Kind::Unclear),
         (243, 9, true, "", Kind::Plain),

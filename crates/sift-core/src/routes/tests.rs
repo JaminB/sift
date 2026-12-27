@@ -194,3 +194,43 @@ fn no_list_brings_it_down() {
         .collect();
     assert_eq!(seen(&BOTH, &home(&many)), NotSeen);
 }
+
+/// The addresses below this one, as prefixes.
+fn below(end: u32) -> Vec<Route> {
+    let set = (0..32u8).filter(|bit| end & (1 << bit) != 0);
+    let prefix = |bit: u8| Route {
+        first: Ipv4Addr::from_bits((end >> bit << bit) ^ (1 << bit)),
+        bits: 32 - bit,
+        ..to("0.0.0.0/0", HOME, 0)
+    };
+    set.map(prefix).collect()
+}
+
+#[test]
+fn exactly_half_by_an_ordinary_card_is_enough() {
+    // How many addresses below this one Sift may contact
+    let public = |end: u32| {
+        let refused = REFUSED.iter().map(|(first, bits)| {
+            let first = u64::from(first.to_bits());
+            let last = first + (1 << (32 - bits));
+            last.min(end.into()).saturating_sub(first)
+        });
+        u64::from(end) - refused.sum::<u64>()
+    };
+    // Above 240.0.0.0 there is none
+    let all = public(0xf000_0000);
+    assert_eq!(all % 2, 0);
+    let (mut low, mut high) = (0, u32::MAX);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if public(middle) < all / 2 {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    assert_eq!(public(low), all / 2);
+    let vpn = to("0.0.0.0/0", VPN, 0);
+    assert_eq!(seen(&BOTH, &[below(low), vec![vpn]].concat()), NotSeen);
+    assert_eq!(seen(&BOTH, &[below(low - 1), vec![vpn]].concat()), NotKnown);
+}

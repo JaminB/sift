@@ -13,7 +13,22 @@ const PIECE: usize = 64 << 10;
 pub struct Kernel(File);
 
 impl Kernel {
+    /// The same socket could change cards and routes for whoever may do that, such as root. The kernel asks what the one
+    /// who opened it was allowed as well as the one who writes, so it is opened by a thread that has given up every right.
+    /// The others keep theirs.
     pub fn open() -> io::Result<Self> {
+        std::thread::scope(|scope| {
+            let opener = std::thread::Builder::new().spawn_scoped(scope, || {
+                no_rights()?;
+                Self::open_as_it_is()
+            })?;
+            opener
+                .join()
+                .map_err(|_| io::Error::from(io::ErrorKind::Other))?
+        })
+    }
+
+    pub(super) fn open_as_it_is() -> io::Result<Self> {
         let kind = libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
         // SAFETY: no pointers.
         let socket = unsafe { libc::socket(libc::AF_NETLINK, kind, libc::NETLINK_ROUTE) };
@@ -56,4 +71,17 @@ impl Kernel {
             .then_some(all)
             .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
+}
+
+/// Takes every capability from this thread, and from no other. It is always allowed.
+fn no_rights() -> io::Result<()> {
+    // linux/capability.h: the third version has two sets of 32 bits, each with three numbers
+    let mut head = [0x2008_0522u32, 0];
+    let none = [0u32; 6];
+    // SAFETY: both are as long as the kernel reads for this version, and all it can write is a version into the first.
+    let result = unsafe { libc::syscall(libc::SYS_capset, head.as_mut_ptr(), none.as_ptr()) };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }

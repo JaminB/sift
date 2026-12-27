@@ -37,5 +37,15 @@ pub struct Way {
     pub cost: u32,
 }
 
+/// What Windows does with the IPv4 routes of a card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    pub interface: u32,
+    /// Added to that of each route.
+    pub cost: u32,
+    /// Its default routes are not used.
+    pub no_default: bool,
+}
+
 #[cfg(test)]
 mod tests;

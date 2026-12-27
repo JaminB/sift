@@ -108,7 +108,7 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | | Crawler | Keeper |
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
-| Cannot | create, write or rename a file | connect anywhere, or send a datagram. On Linux it keeps one socket to its own kernel, to read cards and routes (6.4) |
+| Cannot | create, write or rename a file | connect anywhere, or send a datagram. On Linux it keeps one socket to its own kernel, to read cards and routes (6.4). Root, or an account with rights over the network, could change them through such a socket, so it is opened by a thread that has given up all its rights: the kernel then refuses every change, whoever writes |
 | Gets from the other side | at start: rule set, node cache, budgets, tunnel config, the owner's words for `direct` or the proxy with its login (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set; then, in `direct` mode, each second whether packets may leave (6.4) | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
@@ -868,23 +868,33 @@ nothing for it and asks no service what its address is.
   terminal, since a card can be named after its owner or an employer.
 * **The sign.** The terminal and the log say which way out it is, and so will the interface (#35): Sift's own tunnel, the proxy, "a VPN
   seems to be on", "no VPN was seen", or "whether a VPN is on is not known". The last two say that nodes and peers see the owner's
-  address, or may, and name `wireguard` and `socks5`. Seeing one is a guess [HYP], and no word says what it is worth.
-  More than 20 changes in an hour are not told; the state that lasts is.
+  address, or may, and name `wireguard` and `socks5`; the last also says that a VPN Sift cannot tell can go without Sift stopping. Seeing one is a guess [HYP], and no word says what it is worth.
+  After 20 changes in an hour a state is told only once it has lasted a minute, but that a VPN is gone is told at once
+  unless the last thing told says so. So while one comes and goes, "seems to be on" is never the last word.
 * **What counts as on.** Of all the IPv4 addresses that Sift may contact (12), Sift works out how many go into a card
-  that is a tunnel, by the most exact route, then by its cost, and on Linux by the rules that say which table is asked first. At most
+  that is a tunnel, by the most exact route, then by its cost, on Linux by the rules that say which table is asked first, and on Windows without the default routes of a card for which they are switched off. At most
   65,536 may be left out: a VPN always leaves out its own server, and one that leaves out more is not known. No VPN was seen if at
   least half go by an ordinary card. Everything else is not known, as are two routes that nothing tells apart. IPv6 is not
   looked at, because Sift does not use it.
-* **What counts as a tunnel.** Never the name of a card. On Linux what its driver calls itself (`wireguard`, `tun`, `ovpn`, `xfrm`,
+* **What counts as a tunnel.** Never the name of a card. On Linux what its driver calls itself (`wireguard`, `tun`, `ovpn`, `ovpn-dco`, `xfrm`,
   `vti`); on Windows a virtual card that carries bare IP packets, and OpenVPN's older driver by the name it gives itself; on macOS a
   point-to-point card of the kind `utun` and `ipsec` are. **Not known, by design:** PPP, which is a line at home as well as the VPNs built
   into Windows (IKEv2, L2TP, PPTP, SSTP) and many of an office; a virtual switch of Hyper-V with all of the machine behind it; the card of a container. A VPN
   on the router, or on the machine around a virtual one, cannot be seen from inside.
+  **So Sift goes on sending when such a VPN goes**, those built into Windows included: what was never seen as on is not missed.
+* **Rules of Linux that are not followed.** One for some receivers counts for exactly those, and not at all if Sift contacts none
+  of them. One for a sender's address that this machine does not have never counts. Not known is what comes of a rule for a sender's address
+  that it does have, for an account, a port or a protocol, and of one that jumps to another rule.
+* **Where the sign is wrong.** "On", and yet Sift goes around it: a VPN program that leaves out single programs (split tunnelling by
+  program), or a firewall that marks or redirects packets; neither is in the routes. "On", and it leads nowhere: a card whose other end
+  is gone, a network of one's own, or a program on this machine that sends on by the ordinary card, such as a filter for advertising. "No VPN was seen", and there is one: IPsec
+  by policy, which has no card and no route. Nothing Sift reads shows these.
 * **When one was seen and is gone**, or it cannot be told any more, all sending stops and every connection is closed, until it is seen
   again or the owner runs `sift go-on`. That one was seen is kept as an empty file, `vpn.seen`, so it also holds after a restart, or when the machine
   starts before its VPN. `sift go-on` takes the file away, with Sift running or not; the next VPN that is seen brings it
   back. So the word counts for one loss, and there is no setting that turns the stop off. If the file cannot be written, the stop
-  holds until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
+  holds until it can be and `sift go-on` takes it away, or until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
+  That none was seen follows only from a data directory that is there and has no such file. If it is gone or cannot be looked into, the stop holds.
 * **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper that says nothing**
   stops the crawler as a no does: a yes counts for 5 s, and until the first one nothing leaves.
 * **Packets can leave from the owner's own address** between the moment a VPN goes and the stop: up to about 1 s, and up to 5 s if the
@@ -1909,7 +1919,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Proxy: its relay stands / nothing comes back from the relay (6.4) | 10 s / 20 s | the way out is lost |
 | `direct`: the keeper looks for a VPN / its yes counts (6.4) | every 1 s / 5 s | all sending stops |
 | `direct`: addresses that a VPN may leave out (6.4) | 65,536 | not known whether it is on |
-| `direct`: changes of the sign told | 20 an hour | left out; the state that lasts is told later |
+| `direct`: changes of the sign told as they come | 20 an hour | told once the state has lasted 1 minute; that a VPN is gone at once (6.4) |
 | Linux: one list of routes that is read | 8 MiB | not known whether a VPN is on |
 | Proxy: user name, password | 1 to 255 bytes each, one line each | Sift does not start |
 | DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |

@@ -733,6 +733,56 @@ impl Door for Sim {
     }
 }
 
+/// The yes from before the loss still counts for the address from before, and for no other.
+#[test]
+fn a_yes_does_not_outlast_a_loss_that_ends_at_another_address() {
+    crate::sim::run(async {
+        let ends_at = |after: Look| {
+            let sim = Sim::new(5, Link::default(), Mute);
+            let now = tokio::time::Instant::now();
+            let (say, leave) = watch::channel(Some(now));
+            let mut watch = Watch::new(Arc::new(sim.clone()), leave);
+            watch.see(ONE, true, now);
+            assert_eq!(*sim.state().borrow(), State::Ready);
+            watch.see(GONE, false, now);
+            assert_eq!(*sim.state().borrow(), State::Lost);
+            watch.see(after, false, now);
+            let mut states = vec![*sim.state().borrow()];
+            for _ in 0..2 {
+                say.send_replace(Some(now));
+                watch.see(after, true, now);
+                states.push(*sim.state().borrow());
+            }
+            states
+        };
+        assert_eq!(ends_at(ONE), [State::Ready; 3]);
+        assert_eq!(ends_at(OTHER), [State::Lost, State::Lost, State::Ready]);
+    });
+}
+
+/// Is asked twice before it says that there is trouble.
+struct Hesitant;
+
+impl Door for Hesitant {
+    fn ready(&self) {}
+
+    fn lose(&self, _: Option<io::ErrorKind>) {}
+
+    fn trouble(&self) -> impl Future<Output = ()> + Send {
+        tokio::task::yield_now()
+    }
+}
+
+#[test]
+fn a_keeper_that_is_gone_is_not_waited_for_again() {
+    crate::sim::run(async {
+        let begun = tokio::time::Instant::now();
+        let mut watch = Watch::new(Arc::new(Hesitant), once());
+        assert!(!watch.wait().await);
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+    });
+}
+
 struct Mute;
 
 impl World for Mute {

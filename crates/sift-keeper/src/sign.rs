@@ -50,7 +50,7 @@ impl fmt::Display for Sign {
             Self::Proxy => "the way out is the proxy of egress.proxy: nodes and peers see the proxy's address",
             Self::Vpn => "a VPN seems to be on: a guess from this machine's network cards and routes",
             Self::NoVpn => "no VPN was seen that takes all that Sift sends: nodes and peers see your address. egress.mode = \"wireguard\" or \"socks5\" would change that",
-            Self::NotKnown => "whether a VPN is on is not known: nodes and peers may see your address. egress.mode = \"wireguard\" or \"socks5\" would change that",
+            Self::NotKnown => "whether a VPN is on is not known: nodes and peers may see your address, and if there is a VPN and it goes, Sift may not notice and goes on sending. egress.mode = \"wireguard\" or \"socks5\" would change that",
         })
     }
 }
@@ -63,10 +63,12 @@ pub struct Status {
     pub held: bool,
 }
 
-/// So many changes are told in an hour, or a VPN that comes and goes would wash the log away. The last state is told once
-/// there is room again.
+/// So many changes are told in an hour as they come, or a VPN that comes and goes would wash the log away.
 const TOLD: usize = 20;
 const HOUR: Duration = Duration::from_secs(3600);
+/// Beyond that a state is told once it has lasted this long. That a VPN is gone is told at once, unless the last thing
+/// told says so already: while it comes and goes, "seems to be on" is never the last word.
+const LASTS: Duration = Duration::from_secs(60);
 
 /// Remembers in `direct` mode whether a VPN was seen.
 pub struct Memory {
@@ -74,6 +76,8 @@ pub struct Memory {
     /// One was seen, and the file could not be written.
     unsaved: bool,
     told: Option<Status>,
+    /// The last state, and since when.
+    now: Option<(Status, Duration)>,
     times: VecDeque<Duration>,
 }
 
@@ -83,43 +87,55 @@ impl Memory {
             data,
             unsaved: false,
             told: None,
+            now: None,
             times: VecDeque::new(),
         }
     }
 
-    /// After a look. The second value is there when the file could not be written, the first time.
-    pub fn judge(&mut self, sign: Sign) -> (Status, Option<Event>) {
-        let on = sign == Sign::Vpn;
-        let mut failed = None;
-        if self.unsaved || on && !self.data.has(Kept::VpnSeen) {
-            let saved = self.data.save(Kept::VpnSeen, |_| Ok(()));
-            if let (Err(files::Error::Io(_, kind)), false) = (&saved, self.unsaved) {
-                failed = Some(Event::NotSaved(Kept::VpnSeen, *kind));
-            }
-            self.unsaved = saved.is_err();
-        }
-        let held = !on && (self.unsaved || self.data.has(Kept::VpnSeen));
-        (Status { sign, held }, failed)
+    /// After a look. Only a data directory that is there and has no such file says that none was ever seen.
+    pub fn judge(&self, sign: Sign) -> Status {
+        let held =
+            sign != Sign::Vpn && (self.unsaved || self.data.has(Kept::VpnSeen) != Some(false));
+        Status { sign, held }
     }
 
-    /// What there is to tell about it; nothing if it was told or too much was. `now` is running time.
+    /// Writes down that a VPN was seen, if that is still to do. It can take a while, so the crawler hears first. Returns
+    /// what there is to tell when it fails, the first time.
+    pub fn remember(&mut self, sign: Sign) -> Option<Event> {
+        let seen = sign == Sign::Vpn && self.data.has(Kept::VpnSeen) != Some(true);
+        if !seen && !self.unsaved {
+            return None;
+        }
+        let saved = self.data.save(Kept::VpnSeen, |_| Ok(()));
+        let before = std::mem::replace(&mut self.unsaved, saved.is_err());
+        match saved {
+            Err(files::Error::Io(_, kind)) if !before => Some(Event::NotSaved(Kept::VpnSeen, kind)),
+            _ => None,
+        }
+    }
+
+    /// What there is to tell about it; nothing if it was told, or if it is too much for now. To be asked after every look.
+    /// `now` is running time.
     pub fn news(&mut self, status: Status, now: Duration) -> Vec<Event> {
+        let since = match self.now {
+            Some((before, since)) if before == status => since,
+            _ => now,
+        };
+        self.now = Some((status, since));
         if self.told == Some(status) {
             return Vec::new();
         }
-        while self
-            .times
-            .front()
-            .is_some_and(|at| now.saturating_sub(*at) >= HOUR)
-        {
+        let old = |at: &Duration| now.saturating_sub(*at) >= HOUR;
+        while self.times.front().is_some_and(old) {
             self.times.pop_front();
         }
-        if self.times.len() >= TOLD {
+        let was_held = self.told.is_some_and(|told| told.held);
+        let stops = status.held && !was_held;
+        if self.times.len() >= TOLD && !stops && now.saturating_sub(since) < LASTS {
             return Vec::new();
         }
         self.times.push_back(now);
         let before = self.told.replace(status);
-        let was_held = before.is_some_and(|before| before.held);
         let sign = (before.map(|b| b.sign) != Some(status.sign)).then_some(Event::Way(status.sign));
         let held = match (was_held, status.held) {
             (false, true) => Some(Event::VpnGone),
@@ -138,7 +154,8 @@ pub fn go_on(places: Option<Places>) -> Result<&'static str, files::Error> {
         "Sift goes on without the VPN that was seen before. In the mode \"direct\" nodes and peers may then see your \
          address. When a VPN is seen again and goes again, Sift stops again."
     } else {
-        "Nothing was held back: no VPN was seen since you last said this."
+        "There was nothing to take away: vpn.seen is not there. If a Sift that runs has said that it cannot write \
+         vpn.seen, it still holds: say this again once it can, or start it again."
     })
 }
 

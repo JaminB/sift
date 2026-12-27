@@ -68,6 +68,8 @@ fn the_words_promise_nothing() {
             text.contains("your address") && text.contains("wireguard") && text.contains("socks5")
         );
     }
+    // That Sift cannot stop for a VPN it cannot tell
+    assert!(said[4].contains("goes on sending"));
     assert!(said[5].contains("sift go-on"));
 }
 
@@ -85,14 +87,18 @@ fn a_vpn_that_is_gone_holds_until_it_is_back_or_the_owner_goes_on() {
     let data = Arc::new(Data::open(&dir.0).unwrap());
     let mut memory = Memory::new(data.clone());
     let mut held = |sign| {
-        let (status, failed) = memory.judge(sign);
-        assert_eq!((status.sign, failed), (sign, None));
+        let status = memory.judge(sign);
+        assert_eq!((status.sign, memory.remember(sign)), (sign, None));
         status.held
     };
     // Never seen
     assert!(!held(Sign::NoVpn) && !held(Sign::NotKnown));
     // To say it before does nothing
-    assert!(go_on(Some(places(&dir))).unwrap().starts_with("Nothing"));
+    assert!(
+        go_on(Some(places(&dir)))
+            .unwrap()
+            .starts_with("There was nothing")
+    );
     assert!(!held(Sign::Vpn));
     for gone in [Sign::NoVpn, Sign::NotKnown, Sign::NoVpn] {
         assert!(held(gone));
@@ -117,8 +123,8 @@ fn a_vpn_that_is_gone_holds_until_it_is_back_or_the_owner_goes_on() {
     assert!(held(Sign::NoVpn));
 
     // A new start knows it, and the file says nothing else
-    let mut memory = Memory::new(data);
-    assert!(memory.judge(Sign::NoVpn).0.held);
+    let memory = Memory::new(data);
+    assert!(memory.judge(Sign::NoVpn).held);
     assert_eq!(fs::read(dir.0.join("vpn.seen")).unwrap(), b"");
     assert!(go_on(None).is_err());
 }
@@ -130,16 +136,72 @@ fn a_vpn_that_could_not_be_written_down_holds_all_the_same() {
     let mut memory = Memory::new(Arc::new(Data::open(&dir.0).unwrap()));
     let way = dir.0.join("vpn.seen.tmp");
     fs::create_dir(&way).unwrap();
-    let (status, failed) = memory.judge(Sign::Vpn);
-    assert!(!status.held);
+    assert!(!memory.judge(Sign::Vpn).held);
+    let failed = memory.remember(Sign::Vpn);
     assert!(matches!(failed, Some(Event::NotSaved(Kept::VpnSeen, _))));
     // Said once
-    let (status, failed) = memory.judge(Sign::NoVpn);
-    assert!(status.held && failed.is_none());
+    assert!(memory.judge(Sign::NoVpn).held);
+    assert_eq!(memory.remember(Sign::NoVpn), None);
+    // It is not there to be taken away, and that is all this can know
+    let said = go_on(Some(places(&dir))).unwrap();
+    assert!(said.contains("it still holds"));
+    assert!(memory.judge(Sign::NoVpn).held);
     fs::remove_dir(&way).unwrap();
-    assert!(memory.judge(Sign::NoVpn).0.held);
+    assert_eq!(memory.remember(Sign::NoVpn), None);
+    assert!(memory.judge(Sign::NoVpn).held);
     go_on(Some(places(&dir))).unwrap();
-    assert!(!memory.judge(Sign::NoVpn).0.held);
+    assert!(!memory.judge(Sign::NoVpn).held);
+}
+
+/// SPEC 6.4: only a directory that is there and has no such file says that no VPN was ever seen.
+#[test]
+fn what_cannot_be_told_holds() {
+    let dir = Dir::new("sign-gone");
+    let away = dir.0.join("data");
+    let places = || {
+        Some(Places {
+            config: dir.0.join("sift.toml"),
+            data: away.clone(),
+        })
+    };
+    // Windows does not let go of a directory with a lock in it, so this one is not opened as Sift does
+    let memory = Memory::new(Arc::new(Data::nowhere(&away)));
+    assert!(memory.judge(Sign::NoVpn).held && memory.judge(Sign::NotKnown).held);
+    assert!(!memory.judge(Sign::Vpn).held);
+    assert!(go_on(places()).is_err());
+    fs::create_dir(&away).unwrap();
+    assert!(!memory.judge(Sign::NoVpn).held);
+
+    // One that is no file, and one that holds something
+    let seen = away.join("vpn.seen");
+    fs::create_dir(&seen).unwrap();
+    assert!(memory.judge(Sign::NoVpn).held);
+    fs::remove_dir(&seen).unwrap();
+    fs::write(&seen, "plum").unwrap();
+    assert!(memory.judge(Sign::NoVpn).held);
+    fs::remove_file(&seen).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        symlink(dir.0.join("nothing"), &seen).unwrap();
+        assert!(memory.judge(Sign::NoVpn).held);
+        go_on(places()).unwrap();
+        assert!(!memory.judge(Sign::NoVpn).held);
+        // A file that nobody may read, and a directory that nobody may look into. Root may
+        let mode = |path: &std::path::Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fs::write(&seen, "").unwrap();
+        mode(&seen, 0);
+        assert!(memory.judge(Sign::NoVpn).held);
+        fs::remove_file(&seen).unwrap();
+        mode(&away, 0);
+        let hidden = fs::symlink_metadata(&seen).unwrap_err().kind();
+        let held = memory.judge(Sign::NoVpn).held;
+        mode(&away, 0o700);
+        assert_eq!(held, hidden != std::io::ErrorKind::NotFound);
+    }
 }
 
 #[test]
@@ -162,13 +224,38 @@ fn each_change_is_told_once_and_a_flood_is_not() {
     ] {
         assert_eq!(memory.news(status, SEC), want);
     }
-    let told = (0..1000).filter(|n| {
-        let status = if n % 2 == 0 { gone } else { on };
-        !memory.news(status, 2 * SEC).is_empty()
-    });
-    assert_eq!(told.count(), TOLD - 6);
-    // The last state is not lost
-    let mut memory_says = |at| memory.news(gone, at).len();
-    assert_eq!(memory_says(HOUR), 0);
-    assert_eq!(memory_says(HOUR + SEC), 2);
+}
+
+/// It comes and goes, and then stays as it is. What was said last is true again within a minute, and while it goes on the
+/// last word is never that a VPN seems to be on.
+#[test]
+fn the_limit_leaves_no_wrong_last_word() {
+    let dir = Dir::new("sign-last");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let status = |on: bool| Status {
+        sign: if on { Sign::Vpn } else { Sign::NoVpn },
+        held: !on,
+    };
+    for each in [1, 7, 10, 59, 61, 300] {
+        for ends_on in [false, true] {
+            let mut memory = Memory::new(data.clone());
+            let (mut told, mut last, mut lasting) = (0, None, 0);
+            for at in 0..7200u32 {
+                let on = if at < 5400 {
+                    at / each % 2 == 0
+                } else {
+                    ends_on
+                };
+                lasting = if at < 5400 { 0 } else { lasting + 1 };
+                let news = memory.news(status(on), at * SEC);
+                told += u32::from(!news.is_empty() && at < 3600);
+                last = news.last().copied().or(last);
+                let says_on = last == Some(Event::Way(Sign::Vpn));
+                // The next look after it went
+                assert!(on || !says_on, "{each} {at}");
+                assert!(lasting <= 62 || says_on == ends_on, "{each} {at}");
+            }
+            assert!(told <= 80, "{each}: {told}");
+        }
+    }
 }

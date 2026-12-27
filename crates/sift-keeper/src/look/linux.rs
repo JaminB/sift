@@ -3,7 +3,8 @@
 
 use super::{Lists, part};
 use sift_core::routes::{Card, Kind, Route, To};
-use std::net::Ipv4Addr;
+use sift_wire::addr::REFUSED;
+use std::{cmp::Reverse, net::Ipv4Addr};
 
 /// Of one list. A router with every route of the internet has more, and then nothing is known.
 #[cfg(target_os = "linux")]
@@ -113,7 +114,9 @@ fn kind(wire: u16, flags: u32, driver: &[u8]) -> Kind {
         return Kind::Idle;
     }
     match (driver, wire) {
-        (b"wireguard" | b"tun" | b"ovpn", BARE) | (b"xfrm" | b"vti", _) => Kind::Tunnel,
+        (b"wireguard" | b"tun" | b"ovpn" | b"ovpn-dco", BARE) | (b"xfrm" | b"vti", _) => {
+            Kind::Tunnel
+        }
         (b"" | b"bridge" | b"bond" | b"team" | b"vlan" | b"macvlan" | b"ipvlan", ETHERNET) => {
             Kind::Plain
         }
@@ -130,6 +133,48 @@ struct Entry {
     bits: u8,
     cost: u64,
     to: To,
+    /// To this machine itself: these are its own addresses.
+    own: bool,
+}
+
+impl Entry {
+    fn area(&self) -> Area {
+        Area::new(self.first, self.bits)
+    }
+}
+
+/// All addresses that begin with the same bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Area {
+    first: u32,
+    bits: u8,
+}
+
+impl Area {
+    const ALL: Area = Area { first: 0, bits: 0 };
+
+    /// Bits beyond the prefix are dropped, and a longer prefix than there is counts as one address.
+    fn new(first: Ipv4Addr, bits: u8) -> Self {
+        let bits = bits.min(32);
+        let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+        Self {
+            first: first.to_bits() & mask,
+            bits,
+        }
+    }
+
+    fn holds(self, other: Area) -> bool {
+        self.bits <= other.bits && Area::new(other.first.into(), self.bits) == self
+    }
+
+    /// Everything but this: the other half, then the other half of the half that is left, and so on.
+    fn others(self) -> Vec<Area> {
+        let other = |bits| Area {
+            first: Area::new(self.first.into(), bits).first ^ (1 << (32 - u32::from(bits))),
+            bits,
+        };
+        (1..=self.bits).map(other).collect()
+    }
 }
 
 fn entries(body: &[u8]) -> Option<Vec<Entry>> {
@@ -158,6 +203,7 @@ fn entries(body: &[u8]) -> Option<Vec<Entry>> {
         bits,
         cost: number(&about, 6).unwrap_or(0).into(),
         to,
+        own: kind == 2,
     };
     Some(ways.into_iter().map(entry).collect())
 }
@@ -176,13 +222,28 @@ fn cards_of(mut hops: &[u8]) -> Option<Vec<To>> {
 }
 
 /// Adds the routes that this rule brings in for a packet of Sift's, which has no mark and is tied to no card. None if that
-/// depends on something that is not looked at here, such as the account or the address it is sent from.
+/// depends on something that is not looked at here, such as the account.
 fn rule_routes(body: &[u8], turn: u32, entries: &[Entry], all: &mut Vec<Route>) -> Option<()> {
     let [_, to_bits, from_bits, service, table, _, _, action] = part(body, 0)?;
     let not = u32::from_ne_bytes(part(body, 8)?) & 2 != 0;
     let about = attributes(body.get(12..)?)?;
     let mut fits = service == 0;
-    let mut doubt = to_bits != 0 || from_bits != 0;
+    let mut doubt = false;
+    let prefix = |kind, bits| match (bits, about.iter().find(|(k, _)| *k == kind)) {
+        (0, _) => Some(Area::ALL),
+        (_, Some((_, bytes))) => Some(Area::new(part::<4>(bytes, 0)?.into(), bits)),
+        (_, None) => None,
+    };
+    let (to, from) = (prefix(1, to_bits)?, prefix(2, from_bits)?);
+    if from != Area::ALL {
+        // A packet has no sender's address yet when its way is looked up, or one of this machine
+        let own = |e: &Entry| e.own && (from.holds(e.area()) || e.area().holds(from));
+        if entries.iter().any(own) {
+            doubt = true;
+        } else {
+            fits = false;
+        }
+    }
     for (kind, bytes) in &about {
         match kind {
             // The card a packet came in by, and this machine's own come from the loopback
@@ -193,19 +254,27 @@ fn rule_routes(body: &[u8], turn: u32, entries: &[Entry], all: &mut Vec<Route>) 
             // The card it is tied to, and the domain of one
             17 | 19 => fits = false,
             // How the rule is called, and what it does if it fits
-            4 | 6 | 10 | 11 | 14 | 15 | 16 | 18 | 21 => {}
+            1 | 2 | 4 | 6 | 10 | 11 | 14 | 15 | 16 | 18 | 21 => {}
             _ => doubt = true,
         }
     }
     let mark = number(&about, 10).unwrap_or(0) & number(&about, 16).unwrap_or(u32::MAX);
     fits &= mark == 0;
+    let refused = |(first, bits): &(Ipv4Addr, u32)| Area::new(*first, *bits as u8).holds(to);
+    if !not && REFUSED.iter().any(refused) {
+        // Only for addresses that Sift never contacts
+        return Some(());
+    }
     // One thing that surely does not fit is enough
     if doubt && (fits || not) {
         return None;
     }
-    if fits == not {
-        return Some(());
-    }
+    let areas = match (fits, not) {
+        (true, false) => vec![to],
+        (true, true) => to.others(),
+        (false, true) => vec![Area::ALL],
+        (false, false) => return Some(()),
+    };
     match action {
         1 => {
             let table = number(&about, 15).unwrap_or(table.into());
@@ -213,27 +282,48 @@ fn rule_routes(body: &[u8], turn: u32, entries: &[Entry], all: &mut Vec<Route>) 
             let least = number(&about, 14).filter(|bits| *bits <= 32);
             let of = entries.iter().filter(|e| e.table == table);
             let of = of.filter(|e| least.is_none_or(|bits| u32::from(e.bits) > bits));
-            all.extend(of.map(|e| Route {
-                first: e.first,
-                bits: e.bits,
-                turn,
-                cost: e.cost,
-                to: e.to,
-            }));
+            let of: Vec<_> = of.collect();
+            for area in areas {
+                within(area, turn, &of, all);
+            }
         }
         3 => {}
         // The packet is dropped
-        6..=8 => all.push(Route {
-            first: Ipv4Addr::UNSPECIFIED,
-            bits: 0,
+        6..=8 => all.extend(areas.iter().map(|area| Route {
+            first: area.first.into(),
+            bits: area.bits,
             turn,
             cost: 0,
             to: To::Nowhere,
-        }),
+        })),
         // To another rule
         _ => return None,
     }
     Some(())
+}
+
+/// What a table says of the addresses in this area.
+fn within(area: Area, turn: u32, table: &[&Entry], all: &mut Vec<Route>) {
+    let route = |e: &Entry, bits| Route {
+        first: if bits == area.bits {
+            area.first.into()
+        } else {
+            e.first
+        },
+        bits,
+        turn,
+        cost: e.cost,
+        to: e.to,
+    };
+    let inside = table.iter().filter(|e| e.bits > area.bits);
+    let inside = inside.filter(|e| area.holds(e.area()));
+    all.extend(inside.map(|e| route(e, e.bits)));
+    // Of those for the whole area only the most exact ones that cost least count, which cutting them to size would hide
+    let around: Vec<_> = table.iter().filter(|e| e.area().holds(area)).collect();
+    let rank = |e: &Entry| (Reverse(e.bits), e.cost);
+    let best = around.iter().map(|e| rank(e)).min();
+    let around = around.iter().filter(|e| Some(rank(e)) == best);
+    all.extend(around.map(|e| route(e, area.bits)));
 }
 
 #[cfg(test)]

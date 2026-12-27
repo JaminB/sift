@@ -38,6 +38,8 @@ use std::{
 const LOOK: Duration = Duration::from_secs(1);
 /// How long refusals may go unsaved before the crawler has to stop. A backup or a virus scanner holds a file for less.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How long the end waits for what is still to be told of the way out.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 /// Between two tries of the last commit.
 const PAUSE: Duration = Duration::from_millis(250);
 
@@ -103,7 +105,7 @@ pub(crate) fn with_keys(
             let sign = || Sign::of(egress, || looker.look());
             looking.watch_the_way(&no_more, LOOKED, &mut memory, &stopper, sign);
         });
-        // Dropped at the end, also by a panic, so that the other threads end
+        // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
         crawler.run(program, argument, start, desk.clone(), Limits::default())
     });
@@ -231,6 +233,9 @@ impl Desk {
 
     /// Tells the crawler after each look whether packets may leave, and the owner what changed, until the other end of
     /// `over` is gone. Only `direct` needs more than one look: the other ways out are what the config says.
+    ///
+    /// Nothing here waits for the desk, which is busy as long as the disk is, or for the terminal, which the owner can halt:
+    /// the crawler closes everything when it hears nothing for 5 s.
     fn watch_the_way(
         &self,
         over: &Receiver<()>,
@@ -239,18 +244,33 @@ impl Desk {
         stopper: &Stopper,
         mut sign: impl FnMut() -> Option<Sign>,
     ) {
+        let began = Instant::now();
+        let (tell, told) = mpsc::channel();
+        let (telling, end) = mpsc::channel::<()>();
+        let desk = self.clone();
+        // Not waited for longer than a moment: a terminal that is halted would keep Sift from ending
+        thread::spawn(move || {
+            let _telling = telling;
+            told.iter().for_each(|event| desk.tell(event));
+        });
         while let Some(sign) = sign() {
             if matches!(sign, Sign::Tunnel | Sign::Proxy) {
-                return self.tell(Event::Way(sign));
+                let _ = tell.send(Event::Way(sign));
+                break;
             }
-            let (status, failed) = memory.judge(sign);
+            let status = memory.judge(sign);
             stopper.may_leave(!status.held);
-            let news = memory.news(status, self.now().running);
-            failed.into_iter().chain(news).for_each(|e| self.tell(e));
+            let failed = memory.remember(sign);
+            let news = memory.news(status, began.elapsed());
+            failed.into_iter().chain(news).for_each(|event| {
+                let _ = tell.send(event);
+            });
             if over.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
-                return;
+                break;
             }
         }
+        drop(tell);
+        let _ = end.recv_timeout(LAST_WORDS);
     }
 
     /// In the log, and to whoever started Sift.

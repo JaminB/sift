@@ -141,7 +141,8 @@ What was run, where, and what never was. Do not paper over them.
   read only the lists of the machine CI runs on. OpenVPN, Tailscale, Mullvad and every other program, IKEv2 and L2TP, Hyper-V and Docker are only
   invented lists. That a loss stops real packets was tried on `127.0.0.1` with a keeper told to say no, never on a network.
   To try one: `cargo test -p sift-keeper what_is_seen_here -- --ignored --nocapture`.
-* The VPNs built into Windows (PPP) are never seen as on, so losing one stops nothing (SPEC 6.4).
+* The VPNs built into Windows (PPP) are never seen as on, so losing one stops nothing. SPEC 6.4 lists what else the look cannot tell or
+  gets wrong: a VPN that leaves out single programs, IPsec without a card, some rules of Linux.
 * The `socks5` way out (`sift-net/src/socks.rs`) only ever met the proxies its tests make, on `127.0.0.1`: never a program
   others wrote, a paid proxy or a real network, and no capture was taken. How many real proxies name a relay at their own
   address, the only one taken, is not known. In this mode, as in `direct`, nothing but Sift's code keeps the crawler from

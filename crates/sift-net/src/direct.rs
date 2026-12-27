@@ -210,7 +210,8 @@ impl<D: Door> Watch<D> {
     async fn run(mut self, mut look: impl FnMut() -> Look) {
         loop {
             sleep(PAUSE).await;
-            let news = self.wait().await || self.leave.has_changed().unwrap_or(false);
+            // A word from before is found at once
+            let news = self.wait().await;
             self.see(look(), news, Instant::now());
         }
     }

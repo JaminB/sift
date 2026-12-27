@@ -1,5 +1,5 @@
-use super::{Interface, Way};
-use std::{io, net::Ipv4Addr, ptr, slice};
+use super::{Interface, Rule, Way};
+use std::{io, net::Ipv4Addr, ptr};
 use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
@@ -33,22 +33,32 @@ impl<T> Drop for Table<T> {
     }
 }
 
-/// The rows of a table, which begin at `Table` and are `NumEntries` many.
+/// Where each row of a table is; the rows begin at `Table` and are `NumEntries` many. No reference is made to a row, and
+/// none is copied: `windows-sys` has fields of the type `bool` in some, and what is neither 0 nor 1 may not be one.
 macro_rules! rows {
-    ($table:ident) => {
+    ($table:ident) => {{
         // SAFETY: the call that filled it succeeded, and `$table` lives for as long as the rows are looked at.
-        unsafe {
-            let first = (&raw const (*$table.0).Table).cast();
-            slice::from_raw_parts(first, (*$table.0).NumEntries as usize)
-        }
-    };
+        let first = unsafe { &raw const (*$table.0).Table }.cast();
+        // SAFETY: as above.
+        let count = unsafe { (*$table.0).NumEntries };
+        // SAFETY: that many rows follow each other there.
+        (0..count as usize).map(move |n| unsafe { row_at(first, n) })
+    }};
+}
+
+/// # Safety
+/// `first` is the first of more than `n` rows.
+unsafe fn row_at<T>(first: *const T, n: usize) -> *const T {
+    // SAFETY: as above.
+    unsafe { first.add(n) }
 }
 
 pub fn cards() -> io::Result<Vec<Interface>> {
     // SAFETY: a valid place for the answer.
     let table = Table::<MIB_IF_TABLE2>::get(|to| unsafe { GetIfTable2(to) })?;
-    let rows: &[MIB_IF_ROW2] = rows!(table);
-    let card = |row: &MIB_IF_ROW2| {
+    let card = |row: *const MIB_IF_ROW2| {
+        // SAFETY: a row of the table above. It has numbers only, for which every pattern of bits is one.
+        let row = unsafe { &*row };
         let about = row.Description.split(|unit| *unit == 0).next();
         Interface {
             index: row.InterfaceIndex,
@@ -60,7 +70,7 @@ pub fn cards() -> io::Result<Vec<Interface>> {
             about: String::from_utf16_lossy(about.unwrap_or_default()),
         }
     };
-    Ok(rows.iter().map(card).collect())
+    Ok(rows!(table).map(card).collect())
 }
 
 /// The routes for IPv4.
@@ -68,25 +78,44 @@ pub fn routes() -> io::Result<Vec<Way>> {
     // SAFETY: a valid place for the answer.
     let table =
         Table::<MIB_IPFORWARD_TABLE2>::get(|to| unsafe { GetIpForwardTable2(AF_INET, to) })?;
-    let rows: &[MIB_IPFORWARD_ROW2] = rows!(table);
-    let way = |row: &MIB_IPFORWARD_ROW2| {
-        // SAFETY: only routes for IPv4 were asked for, and every pattern of bits is an address.
-        let first = unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr };
+    let way = |row: *const MIB_IPFORWARD_ROW2| {
+        // SAFETY: a row of the table above, and only numbers of it are read. Only routes for IPv4 were asked for, and every
+        // pattern of bits is an address.
+        let (to, interface, cost) = unsafe {
+            (
+                (*row).DestinationPrefix,
+                (*row).InterfaceIndex,
+                (*row).Metric,
+            )
+        };
+        // SAFETY: as above.
+        let first = unsafe { to.Prefix.Ipv4.sin_addr.S_un.S_addr };
         Way {
             first: Ipv4Addr::from(first.to_ne_bytes()),
-            bits: row.DestinationPrefix.PrefixLength,
-            interface: row.InterfaceIndex,
-            cost: row.Metric,
+            bits: to.PrefixLength,
+            interface,
+            cost,
         }
     };
-    Ok(rows.iter().map(way).collect())
+    Ok(rows!(table).map(way).collect())
 }
 
-/// Each card by its index, and what it adds to the cost of its IPv4 routes.
-pub fn costs() -> io::Result<Vec<(u32, u32)>> {
+/// What goes for the IPv4 routes of each card.
+pub fn rules() -> io::Result<Vec<Rule>> {
     // SAFETY: a valid place for the answer.
     let table =
         Table::<MIB_IPINTERFACE_TABLE>::get(|to| unsafe { GetIpInterfaceTable(AF_INET, to) })?;
-    let rows: &[MIB_IPINTERFACE_ROW] = rows!(table);
-    Ok(rows.iter().map(|r| (r.InterfaceIndex, r.Metric)).collect())
+    let rule = |row: *const MIB_IPINTERFACE_ROW| {
+        // SAFETY: a row of the table above. Two numbers are read, and the byte of a `BOOLEAN` as a number.
+        let (interface, cost, no_default) = unsafe {
+            let no_default = (&raw const (*row).DisableDefaultRoutes).cast::<u8>();
+            ((*row).InterfaceIndex, (*row).Metric, no_default.read())
+        };
+        Rule {
+            interface,
+            cost,
+            no_default: no_default != 0,
+        }
+    };
+    Ok(rows!(table).map(rule).collect())
 }

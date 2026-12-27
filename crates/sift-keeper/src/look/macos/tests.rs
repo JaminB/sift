@@ -86,8 +86,10 @@ fn a_vpn_is_seen_by_its_default_route_or_both_halves() {
     let own = a_route(9, UP, 7, &[&address([100, 64, 0, 0]), &LINK, &mask]);
     assert_eq!(seen(utun(), &[home.clone(), own]), Some(Seen::NotSeen));
     // Dropped, switched off, and nothing at all
-    let dropped = [default(9, UP | 8)];
-    assert_eq!(seen(utun(), &dropped), Some(Seen::NotKnown));
+    for drops in [8, 0x1000] {
+        let dropped = [default(9, UP | drops)];
+        assert_eq!(seen(utun(), &dropped), Some(Seen::NotKnown));
+    }
     assert_eq!(
         seen(utun(), &[home, default(9, UP & !1)]),
         Some(Seen::NotSeen)

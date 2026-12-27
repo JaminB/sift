@@ -209,9 +209,10 @@ impl Data {
         &self.dir
     }
 
-    /// Whether there is anything under this name. When that cannot be told, there is.
-    pub fn has(&self, file: Kept) -> bool {
-        there(&self.dir.join(file.name()))
+    /// Whether there is anything under this name, a link to nothing too. None if that cannot be told, as when the whole
+    /// directory is gone.
+    pub fn has(&self, file: Kept) -> Option<bool> {
+        has(&self.dir, file.name())
     }
 
     /// Reads a file and hands it to `parse`, which says `None` to anything it did not write itself.
@@ -327,8 +328,10 @@ const VPN_SEEN: &str = "vpn.seen";
 /// Takes away what says that a VPN was seen, also while Sift runs. False if it was not there.
 pub(crate) fn forget_vpn(dir: &Path) -> Result<bool, Error> {
     let path = dir.join(VPN_SEEN);
-    if !there(&path) {
-        return Ok(false);
+    match has(dir, VPN_SEEN) {
+        Some(true) => {}
+        Some(false) => return Ok(false),
+        None => return Err(Error::Io(VPN_SEEN, io::ErrorKind::NotFound)),
     }
     patient(|| remove(&path).map_err(io(VPN_SEEN)))?;
     sync_folder(dir).map_err(io(VPN_SEEN))?;
@@ -397,6 +400,14 @@ pub(crate) fn owners_alone(answer: io::Result<bool>, name: &'static str) -> Resu
 /// Whether the name is taken, by a link to nothing too. When that cannot be told, it is.
 pub(crate) fn there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn has(dir: &Path, name: &str) -> Option<bool> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && dir.is_dir() => Some(false),
+        Err(_) => None,
+    }
 }
 
 #[derive(Debug)]

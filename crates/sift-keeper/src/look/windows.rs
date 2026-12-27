@@ -2,21 +2,24 @@
 
 use super::Lists;
 use sift_core::routes::{Card, Kind, Route, To};
-use sift_sys::network::{Interface, Way};
+use sift_sys::network::{Interface, Rule, Way};
 
-/// `costs` is what each card adds to its routes. None if a card with a route is missing there.
-pub fn lists(cards: &[Interface], routes: &[Way], costs: &[(u32, u32)]) -> Option<Lists> {
+/// None if a card with a route is missing in `rules`.
+pub fn lists(cards: &[Interface], routes: &[Way], rules: &[Rule]) -> Option<Lists> {
     let route = |way: &Way| {
-        let (_, more) = costs.iter().find(|(card, _)| *card == way.interface)?;
-        Some(Route {
+        let rule = rules.iter().find(|rule| rule.interface == way.interface)?;
+        // Windows does not use it then
+        let idle = way.bits == 0 && rule.no_default;
+        Some((!idle).then(|| Route {
             first: way.first,
             bits: way.bits,
             turn: 0,
-            cost: u64::from(way.cost) + u64::from(*more),
+            cost: u64::from(way.cost) + u64::from(rule.cost),
             to: To::Card(way.interface),
-        })
+        }))
     };
-    let routes = routes.iter().map(route).collect::<Option<_>>()?;
+    let routes: Vec<_> = routes.iter().map(route).collect::<Option<_>>()?;
+    let routes = routes.into_iter().flatten().collect();
     let card = |card: &Interface| Card {
         id: card.index,
         kind: kind(card),

@@ -50,8 +50,8 @@ impl Looker {
 
     #[cfg(windows)]
     fn lists(&mut self) -> Option<Lists> {
-        use sift_sys::network::{cards, costs, routes};
-        windows::lists(&cards().ok()?, &routes().ok()?, &costs().ok()?)
+        use sift_sys::network::{cards, routes, rules};
+        windows::lists(&cards().ok()?, &routes().ok()?, &rules().ok()?)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

@@ -466,3 +466,44 @@ fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
     drop(done);
     assert_eq!(watch(&signs, &over).len(), 1);
 }
+
+/// A disk that takes its time, or a terminal that is halted while something is said: the looks go on, or the crawler would
+/// close everything after 5 s.
+#[test]
+fn a_desk_that_is_busy_does_not_stop_the_looks() {
+    let dir = Dir::new("run-busy");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let crawler = Crawler::default();
+    let desk = Desk::new(Log::open(&data).unwrap(), crawler.stopper());
+    let (done, over) = mpsc::channel();
+    let (looking, stopper) = (desk.clone(), crawler.stopper());
+    let looks = thread::spawn(move || {
+        let (mut memory, mut n) = (Memory::new(data), 0);
+        looking.watch_the_way(
+            &over,
+            Duration::from_millis(1),
+            &mut memory,
+            &stopper,
+            || {
+                n += 1;
+                // Something to tell each time
+                Some(if n % 2 == 0 {
+                    Sign::NoVpn
+                } else {
+                    Sign::NotKnown
+                })
+            },
+        );
+    });
+    let words = desk.with(|_| {
+        let (begun, mut words) = (Instant::now(), 0);
+        while words < 50 && begun.elapsed() < Duration::from_secs(30) {
+            words += crawler.told().len();
+            thread::sleep(Duration::from_millis(5));
+        }
+        words
+    });
+    assert!(words.unwrap() >= 50);
+    drop(done);
+    looks.join().unwrap();
+}

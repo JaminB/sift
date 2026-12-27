@@ -588,3 +588,17 @@ fn errors_are_plain_words() {
     let not_read = Error::NotRead("deny.bin").to_string();
     assert_eq!(not_read, "deny.bin was not read, so it is not replaced");
 }
+
+impl Data {
+    /// Of a directory that need not be there.
+    pub(crate) fn nowhere(dir: &Path) -> Data {
+        let lock = std::env::temp_dir().join(format!("sift-no-lock-{}", std::process::id()));
+        let file = File::create(&lock).unwrap();
+        let _ = fs::remove_file(&lock);
+        Data {
+            dir: dir.to_owned(),
+            lock: file,
+            known: AtomicU8::new(0),
+        }
+    }
+}

@@ -266,8 +266,7 @@ impl Nodes {
                 if hold == Hold::Silence && s.port != port && s.heard.hold() != Hold::Silence =>
             {
                 // Of an entry from before the restart nobody knows the port, so nobody is free of it
-                let hold = if s.port == 0 { Hold::Own } else { Hold::Other };
-                let heard = Heard::new(s.heard.day(), hold);
+                let heard = Heard::new(s.heard.day(), Hold::Other);
                 Sampled { heard, ..s }
             }
             _ => {

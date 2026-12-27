@@ -386,7 +386,10 @@ fn the_silence_of_a_port_that_was_made_up_takes_nothing_from_the_one_that_answer
     assert!(n.knows(good) && n.met(good) && !n.knows(made) && !n.met(made));
     assert!(!n.rests(good, 73 * SEC));
     assert_eq!(n.wait(good, true, n.knows(good), 73 * SEC), None);
-    // The other port has its hour
+    // The other port has its hour, whatever is said of it, and so has everybody else in that place
+    for c in [made, at("80.1.1.1:6889")] {
+        assert!(n.wait(c, true, true, 73 * SEC).is_some());
+    }
     assert!(n.rests(made, 3669 * SEC) && !n.rests(made, 3670 * SEC));
     let heard: Vec<_> = n.intervals(73 * SEC, WALL).map(|i| i.heard).collect();
     assert_eq!(heard, [20_833]);

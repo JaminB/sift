@@ -179,6 +179,8 @@ pub struct Discover<O = Arrival> {
     count: u64,
     /// Requests for samples so far.
     asked: u64,
+    /// Questions since the last one that went past the lists, with that one.
+    others: u64,
     /// When the oldest known one may make room again.
     turn: Duration,
     /// When the next `find_node` may leave, and the pause after it.
@@ -242,6 +244,7 @@ impl<O: Order> Discover<O> {
             known: VecDeque::new(),
             count: 0,
             asked: 0,
+            others: 1,
             turn: Duration::ZERO,
             look: Duration::ZERO,
             pause: LOOK,
@@ -325,6 +328,7 @@ impl<O: Order> Discover<O> {
     ) -> Next {
         let next = self.pick(q, now, random);
         if matches!(next, Next::Ask(..)) {
+            self.others += 1;
             if self.unanswered == 0 {
                 self.since = now;
             }
@@ -351,13 +355,14 @@ impl<O: Order> Discover<O> {
         {
             return ask;
         }
-        // Whoever fills the lists has no part in this one
-        if self.asked % APART == APART - 1 && !self.lists_are_empty() {
+        // Whoever fills the lists has no part in this one. If it cannot be sent now, it is the next one that can
+        if self.others >= APART && !self.lists_are_empty() {
             let next = match self.waiting[LOOKED].is_empty() {
                 true => self.look(q, now, random),
                 false => self.sample(LOOKED, q, now, random),
             };
             if let Some(ask @ Next::Ask(..)) = next {
+                self.others = 0;
                 return ask;
             }
         }

@@ -979,6 +979,28 @@ fn a_network_names_so_many_a_minute() {
     assert_eq!(b.waits(ONCE).len(), all + 150);
 }
 
+/// SPEC 6.2, row 2. At a slow pace the next question would come before the answer to the last look.
+#[test]
+fn no_more_than_one_question_in_sixteen_is_a_look() {
+    let mut b = Bench::new();
+    b.d.start((9000..9100).map(other));
+    b.forget();
+    let names: Vec<_> = (0..256).map(other).collect();
+    b.named_at("80.1.1.1:1", &names, SEC);
+    b.d.pause = LOOK_LEAST;
+    let mut now = SEC;
+    let looks: Vec<_> = (0..160)
+        .filter(|_| {
+            b.d.unanswered = 0;
+            now += SEC / 25;
+            matches!(b.ask(&mut now).tag, Step::Look)
+        })
+        .collect();
+    // When the node that is drawn may not be asked yet, it is the next question
+    assert!((8..=10).contains(&looks.len()), "{looks:?}");
+    assert!(looks.windows(2).all(|w| w[1] - w[0] >= APART as i32));
+}
+
 /// Whoever fills the lists decides about all questions but these.
 #[test]
 fn one_question_in_sixteen_goes_past_the_lists() {

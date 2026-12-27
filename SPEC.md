@@ -1150,7 +1150,7 @@ rules see to it that this goes by how many addresses somebody has, and not by ho
   65,536 such nodes are remembered; while the table is full, what others of that kind name does not count.
 * All nodes of one /16 together may name 256 new nodes a minute. In the runs below this changed nothing; it is there for a /16 in which all 65,536 hosts answer. An honest node that shares its /16 with a host that uses this up is
   still asked, but what it names is lost for that minute.
-* One question in 16 goes to the third list, or to a known node that is asked for others when that list is empty. Whoever fills the
+* One question in 16 goes to the third list, or to a known node that is asked for others when that list is empty; if it cannot be sent at that moment, the next one that can. Whoever fills the
   first two has no part in it.
 
 Measured with 2,000,000 honest nodes, 40% of which never answer, at 200 queries a second, from minute 10 to 30. The hostile
@@ -1159,14 +1159,14 @@ hosts answer at four ports each, want to be asked again at once, and name their 
 | Hostile hosts | Share of queries to honest nodes without the rules | With them |
 | --- | --- | --- |
 | none | 100% | 100% |
-| 240 in one /16 | 5.0% | 99.8% |
-| 960 in one /16 | 0.0% | 99.3% |
-| 240, each in a /16 of its own | 0.3% | 99.9% |
-| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.3% |
-| 3,600 in 240 /16, the same | 53.8%, and in number a tenth | 96.9% |
-| 240 whole /16, where every address answers | 0.0% | 96.0% |
+| 240 in one /16 | 5.0% | 99.7% |
+| 960 in one /16 | 0.0% | 99.2% |
+| 240, each in a /16 of its own | 0.3% | 99.5% |
+| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.5% |
+| 3,600 in 240 /16, the same | 53.8%, and in number a tenth | 96.7% |
+| 240 /16 with 3,840 hosts each, all of which answer | 0.0% | 95.9% |
 
-What is left: with 200,000 honest nodes there is time to spare, and hostile hosts get some of it. The same gangs then have up to half of all
+What is left: with 200,000 honest nodes there is time to spare, and hostile hosts get some of it. The same gangs then have up to 45% of all
 queries, while the honest nodes are asked as often as without them. An address that was invented can be somebody's machine; each is asked once
 in the measured half hour.
 
@@ -1176,8 +1176,8 @@ Measured in the simulator (4,000 nodes of every kind, 63% of which give samples;
 | Hashes | Formula | Found |
 | --- | --- | --- |
 | 23,013 | 88.6% | 88.3% |
-| 46,030 | 65.7% | 64.8% |
-| 92,010 | 42.6% | 42.0% |
+| 46,030 | 65.7% | 64.9% |
+| 92,010 | 42.6% | 41.9% |
 
 ### 8.3 Scheduling hypotheses
 

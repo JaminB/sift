@@ -487,11 +487,13 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 15] = [
+const MAY_OPEN_SOCKETS: [&str; 16] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The far end, on 127.0.0.1
     "sift-net/src/direct/tests.rs",
+    // The proxy, a node and a peer, on 127.0.0.1
+    "sift-net/src/socks/tests.rs",
     // The system's sockets, for the ways out that use them
     "sift-net/src/system.rs",
     "sift-net/src/system/tests.rs",
@@ -591,6 +593,100 @@ fn the_systems_sockets_are_told_an_address_in_four_places() {
     );
 }
 
+/// In `socks5` mode the system's sockets are told the proxy's address and that of its relay. Both have types of their own,
+/// which only the owner's config and `Proxy::relay` make: no contact and nothing from the network gets there.
+#[test]
+fn behind_a_proxy_the_sockets_are_told_its_address_only() {
+    let socks = read(&crates()["sift-net"].join("src/socks.rs"));
+    assert_eq!(lines_with(&socks, &["system"]), SOCKS_USES);
+    let planted = format!("{socks}\nself.system.send(to.addr(), packet)");
+    assert_ne!(lines_with(&planted, &["system"]), SOCKS_USES);
+
+    let mut files = Vec::new();
+    for dir in crates().values() {
+        files.extend(shipped_sources(&dir.join("src")));
+    }
+    let makers = |word: &str| -> Vec<String> {
+        let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
+        let lines = lines.iter().flat_map(|s| lines_with(s, &[word]));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(
+        makers("Proxy::new"),
+        [
+            "let at = Proxy::new(SocketAddrV4::new(ip.into(), port))?;",
+            "|s| Proxy::new(s.parse().ok()?),",
+        ]
+    );
+    // Also where it is only named
+    assert_eq!(
+        lines_with("at.and_then(Proxy::new)", &["Proxy::new"]).len(),
+        1
+    );
+    // And nothing else in their crate makes one
+    files.retain(|f| f.starts_with(&crates()["sift-wire"]));
+    let made = |kind: &str| -> Vec<String> {
+        let all = files.iter().flat_map(|f| wrappers(&read(f), kind));
+        all.collect()
+    };
+    assert_eq!(made("Proxy"), ["fine.then_some(Proxy(at))"]);
+    assert_eq!(
+        made("Relay"),
+        ["(own && answered.port() != 0).then_some(Relay(at))"]
+    );
+}
+
+/// With the gate opened any earlier something could go to the old relay, or an answer from before the loss be handed on.
+/// Nobody could see that from one thread.
+#[test]
+fn the_gate_opens_last_when_there_is_a_new_relay() {
+    let socks = read(&crates()["sift-net"].join("src/socks.rs"));
+    let steps = [
+        "let mut turn = self.turn();",
+        "self.system.forget();",
+        "self.relayed.now().replace(relay);",
+        "*turn = Turn {",
+        "self.trouble.send_replace(None);",
+        "self.system.ready();",
+    ];
+    let taken = |source: &str| -> Vec<String> {
+        let begin = source.split("fn begin(").nth(1).unwrap();
+        let begin = begin.split("\n    }").next().unwrap();
+        let lines = lines_with(begin, &steps);
+        lines.into_iter().map(str::to_owned).collect()
+    };
+    let socks = socks.replace('\r', "");
+    assert_eq!(taken(&socks), steps);
+    let early = socks.replace(
+        steps[2],
+        "self.system.ready();\nself.relayed.now().replace(relay);",
+    );
+    assert_ne!(taken(&early), steps);
+}
+
+/// Every line of `socks.rs` that names the system's sockets. A new line that sends needs a reason.
+const SOCKS_USES: [&str; 19] = [
+    "system::{Stream, System},",
+    "system: Arc<System>,",
+    "let system = Arc::new(System::open().await?);",
+    "system.inspect(Box::new(move |from, packet| sees.sees(from, packet)));",
+    "system,",
+    "self.shared.system.outage()",
+    "let (system, front) = (&self.shared.system, socks::front(to));",
+    "relayed.send(|relay| system.send_behind(relay.addr(), &front, packet))",
+    "if self.system.stopped() {",
+    "let control = self.system.control(self.proxy.addr()).await;",
+    "self.system.forget();",
+    "self.system.ready();",
+    "if !self.system.stopped() {",
+    "self.system.lose(why);",
+    "let mut stream = self.system.connect(self.proxy.addr()).await.map_err(|e| {",
+    "let (from, packet) = self.shared.system.recv().await;",
+    "self.shared.system.state()",
+    "self.shared.system.stop();",
+    "self.shared.system.stop();",
+];
+
 /// What the sockets are called in `system.rs`.
 const SOCKET_NAMES: [&str; 5] = ["udp", "tcp", "socket", "SockRef", "sking("];
 /// Every line there that names one. A new line needs a reason: what is sent passes the gate and the fence.
@@ -615,7 +711,7 @@ const SOCKET_USES: [&str; 40] = [
     "let sender = socket.peek_sender().map(|from| from.as_socket_ipv4());",
     "match (sender, (&*socket).read(&mut buffer)) {",
     "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
-    "self.udp.poll_recv_from(cx, &mut into)",
+    "let from = self.udp.poll_recv_from(cx, &mut into);",
     "let socket = TcpSocket::new_v4()?;",
     "socket.set_zero_linger()?;",
     "socket.set_nodelay(true)?;",
@@ -654,6 +750,7 @@ fn nothing_opens_a_way_out_yet() {
     files.retain(|f| !tests_only(&dir, f));
     let opens = [
         "Direct::open(",
+        "Socks::open(",
         "Wireguard::open(",
         "way_out::open",
         "way_out::{",
@@ -663,7 +760,10 @@ fn nothing_opens_a_way_out_yet() {
     let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
     assert_eq!(
         lines,
-        ["let direct = Direct::open(understood, settings.dns).await?;"]
+        [
+            "let socks = Socks::open(at, login).await?;",
+            "let direct = Direct::open(understood, settings.dns).await?;",
+        ]
     );
 }
 
@@ -1702,7 +1802,7 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 27] = [
+const WAIVERS: [(&str, &str); 29] = [
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",
@@ -1710,7 +1810,7 @@ const WAIVERS: [(&str, &str); 27] = [
     ),
     (
         "sift-net/src/direct/tests.rs",
-        "fn check(&self) -> Result<(), emission::Broken> {",
+        "pub fn check(&self) -> Result<(), emission::Broken> {",
     ),
     (
         "sift-net/src/direct/tests.rs",
@@ -1771,6 +1871,12 @@ const WAIVERS: [(&str, &str); 27] = [
     (
         "sift-net/src/sim.rs",
         "self.inner().emission.allow_lookups(lookups);",
+    ),
+    // Judges what reached a proxy, and what came out behind it
+    ("sift-net/src/socks/tests.rs", "emission::{"),
+    (
+        "sift-net/src/socks/tests.rs",
+        "assert_eq!(broken.faults[0].rule, Rule::Ping);",
     ),
 ];
 

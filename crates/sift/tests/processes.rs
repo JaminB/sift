@@ -14,17 +14,17 @@ use sift_core::{
     caught::caught,
     mark::{InstallKey, Mark},
     pipe::{
-        Counter, Event, Part, Settings, Start, ToKeeper,
+        Counter, Event, Part, ProxyWay, Settings, Start, ToKeeper,
         frame::{Bad, Frame},
     },
     record::Record,
 };
 use sift_crawler::{
     pipe::{Outbox, Stopping},
-    way_out,
+    way_out::{self, Way},
 };
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
-use sift_net::{transport::Transport, wireguard::Wireguard};
+use sift_net::{gate::State, guard::Guarded, transport::Transport, wireguard::Wireguard};
 use sift_sys::{
     sandbox::{self, Held},
     testkit::{self, Ground, Try},
@@ -33,12 +33,13 @@ use sift_wire::{
     addr::Filter,
     egress::{Prefix4, Understood},
     id::InfoHash,
+    socks::{Login, Proxy},
     tunnel,
 };
 use std::{
     env,
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     panic,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
@@ -129,6 +130,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "direct_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
         direct,
+    ),
+    (
+        "a_proxy_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
+        proxy,
     ),
     ("the_tunnel_begins_in_the_sandbox", tunnel_begins),
     #[cfg(windows)]
@@ -291,15 +296,15 @@ fn play(role: &str) {
             work(address).await;
             out.count(Counter::PeersTried, 1).await.unwrap();
         }),
-        "direct" => real(held, async |start: Start, out: Outbox, _| {
-            use_direct(address, &start, &out).await;
+        "direct" | "socks" => real(held, async |start: Start, out: Outbox, _| {
+            use_way(address, start, &out).await;
         }),
         "tunnel" => real(held, async |_, _, mut stopping: Stopping| {
             let _open = (open_tunnel(address).await, open_tunnel(address).await);
             stopping.wait().await;
         }),
-        "unset" => real(held, async |start: Start, out: Outbox, _| {
-            let way = way_out::open(&start.settings).await.unwrap();
+        "unset" => real(held, async |mut start: Start, out: Outbox, _| {
+            let way = way_out::open(&mut start.settings).await.unwrap();
             let opened = u32::from(way.is_some());
             out.count(Counter::QueriesSent, opened + 1).await.unwrap();
         }),
@@ -523,13 +528,26 @@ async fn work(address: &str) {
 const FIRST: &[u8] = b"d1:t4:aaaa1:y1:qe";
 const SECOND: &[u8] = b"d1:t4:bbbb1:y1:qe";
 
-/// The way out of `direct` mode, from the settings that came over the pipe. `there` are a node and a peer, on 127.0.0.1.
-async fn use_direct(there: &str, start: &Start, out: &Outbox) {
+/// The way out that the settings name which came over the pipe. `there` are a node and a peer, on 127.0.0.1.
+async fn use_way(there: &str, mut start: Start, out: &Outbox) {
+    let way = way_out::open(&mut start.settings).await.unwrap().unwrap();
+    match &way {
+        Way::Direct(guarded) => use_it(guarded, there).await,
+        Way::Socks(guarded) => {
+            let mut state = guarded.state();
+            state.wait_for(|s| *s == State::Ready).await.unwrap();
+            use_it(guarded, there).await;
+        }
+    }
+    way.report(out).await.unwrap();
+    out.count(Counter::PeersTried, 1).await.unwrap();
+}
+
+async fn use_it<T: Transport>(way: &Guarded<T>, there: &str) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let contact = |a: &str| Filter::only_loopback().allow(a.parse().unwrap()).unwrap();
     let (node, peer) = there.split_once('+').unwrap();
     let (node, peer) = (contact(node), contact(peer));
-    let way = way_out::open(&start.settings).await.unwrap().unwrap();
     way.send(node, FIRST).unwrap();
     assert_eq!(
         way.recv().await,
@@ -548,8 +566,6 @@ async fn use_direct(there: &str, start: &Start, out: &Outbox) {
     assert!(stream.write_all(b"question").await.is_err());
     assert!(way.send(node, SECOND).is_err());
     assert!(way.connect(peer).await.is_err());
-    way_out::report(&way, out).await.unwrap();
-    out.count(Counter::PeersTried, 1).await.unwrap();
 }
 
 /// Its keys are invented: 32 times the same byte.
@@ -602,7 +618,7 @@ fn assert_refused<T>(result: io::Result<T>) {
 fn stay_offline() {
     let (listener, address) = listener();
     println!("{address}");
-    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let own = udp.local_addr().unwrap();
     udp.send_to(b"x", own).unwrap();
     // A machine may refuse rings to everybody, so not all of them
@@ -621,7 +637,7 @@ fn stay_offline() {
     assert_refused(udp.connect(own));
     assert_refused(TcpListener::bind("127.0.0.1:0"));
     assert_refused(TcpStream::connect(&address));
-    assert_refused(std::net::UdpSocket::bind("127.0.0.1:0"));
+    assert_refused(UdpSocket::bind("127.0.0.1:0"));
     // Would open and connect one past the filter
     assert!(!testkit::ring());
     let mut visitor = listener.accept().unwrap().0;
@@ -1204,12 +1220,82 @@ fn works() {
     assert_eq!(peer.join().unwrap(), 0);
 }
 
-/// The real way out, in a real crawler. The far end sees all that it sent: two datagrams, two connections, and nothing
-/// after the second answer.
+/// The real ways out, in a real crawler.
 fn direct() {
-    let node = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let settings = Settings {
+        direct: Understood::read("my address is visible"),
+        ..Settings::default()
+    };
+    way_in_a_crawler("direct", settings);
+}
+
+fn proxy() {
+    let (listener, address) = listener();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            // A connection that broke
+            thread::spawn(|| drop(carry(stream.unwrap())));
+        }
+    });
+    let settings = Settings {
+        proxy: Some(ProxyWay {
+            at: Proxy::new(address.parse().unwrap()).unwrap(),
+            login: Some(Login::read(b"plum\npear").unwrap()),
+        }),
+        ..Settings::default()
+    };
+    way_in_a_crawler("socks", settings);
+}
+
+/// What a SOCKS5 proxy does with one connection.
+fn carry(mut near: TcpStream) -> io::Result<()> {
+    fn array<const N: usize>(from: &mut impl Read) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        from.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+    let address = |b: &[u8]| {
+        let ip: [u8; 4] = b[..4].try_into().unwrap();
+        SocketAddr::from((ip, u16::from_be_bytes([b[4], b[5]])))
+    };
+    assert_eq!(array(&mut near)?, [5, 2, 0, 2]);
+    near.write_all(&[5, 2])?;
+    assert_eq!(&array(&mut near)?, b"\x01\x04plum\x04pear");
+    near.write_all(&[1, 0])?;
+    let [5, wish, 0, 1, to @ ..] = array::<10>(&mut near)? else {
+        panic!("another wish");
+    };
+    let done = |port: u16| [&[5, 0, 0, 1, 0, 0, 0, 0][..], &port.to_be_bytes()].concat();
+    if wish == 1 {
+        let mut far = TcpStream::connect(address(&to))?;
+        near.write_all(&done(9))?;
+        let (mut back, mut to_near) = (far.try_clone()?, near.try_clone()?);
+        thread::spawn(move || io::copy(&mut back, &mut to_near));
+        // What was broken off here is broken off there
+        let _ = io::copy(&mut near, &mut far);
+        return far.shutdown(std::net::Shutdown::Both);
+    }
+    let (relay, out) = (
+        UdpSocket::bind("127.0.0.1:0")?,
+        UdpSocket::bind("127.0.0.1:0")?,
+    );
+    near.write_all(&done(relay.local_addr()?.port()))?;
+    // One question, one answer
+    let mut buffer = [0; 1000];
+    loop {
+        let (n, sift) = relay.recv_from(&mut buffer)?;
+        let front: [u8; 10] = buffer[..10].try_into().unwrap();
+        out.send_to(&buffer[10..n], address(&front[4..]))?;
+        let n = out.recv(&mut buffer)?;
+        relay.send_to(&[&front[..], &buffer[..n]].concat(), sift)?;
+    }
+}
+
+/// The far end sees all that it sent: two datagrams, two connections, and nothing after the second answer.
+fn way_in_a_crawler(name: &str, settings: Settings) {
+    let node = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (listener, peer) = listener();
-    let role = format!("direct@{}+{peer}", node.local_addr().unwrap());
+    let role = format!("{name}@{}+{peer}", node.local_addr().unwrap());
     let node = thread::spawn(move || {
         let mut heard = Vec::new();
         let mut buffer = [0; 100];
@@ -1236,9 +1322,8 @@ fn direct() {
         assert!(listener.accept().is_err());
     });
     let start = Start::new(Settings {
-        direct: Understood::read("my address is visible"),
         forbid: vec![Prefix4::parse("198.51.100.0/24").unwrap()],
-        ..Settings::default()
+        ..settings
     });
     let (result, seen) = keep(&role, start, limits(), |_, _| {});
     assert_eq!(result, Err(Fault::Left));

@@ -102,6 +102,18 @@ def info():
     return {n: be(d) for n, d in {"v1": v1, "many": many, "v2": v2, "hybrid": hybrid, "odd": odd}.items()}
 
 
+def nodes():
+    interval = struct.pack("<QIH", 7, 1_800_000_000, 20_000)
+    return {
+        "whole": b"\2\0" + NODE + PRIVATE + interval * 2,
+        "none": b"\0\0",
+        "only-nodes": b"\3\0" + NODE * 3,
+        "only-intervals": b"\0\0" + interval,
+        "cut": b"\1\0" + NODE + interval[:13],
+        "too-few": b"\5\0" + NODE,
+    }
+
+
 def normaliser():
     words = {
         "plain": "Zorb.Blick_quen-2049 [marble]",
@@ -301,7 +313,9 @@ def peer():
     }
 
 
-ALL = [bencode, config, dns, info, krpc, normaliser, outside, packet, peer, pipe, planted, start, tunnel, wireguard]
+ALL = [
+    bencode, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted, start, tunnel, wireguard
+]
 
 
 def main():

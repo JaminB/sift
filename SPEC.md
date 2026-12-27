@@ -201,6 +201,11 @@ the network. None of it needs administrator rights, and none of it changes anyth
   access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
   AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
   work without a packet leaving the machine.
+* **`bcrypt.dll`, Windows:** a program that needs it ends in this sandbox before its first line (`0xC0000142`), because of
+  the groups the token is held to. So nothing in Sift may link it, and random numbers come from `ProcessPrng` in
+  `bcryptprimitives.dll`, which starts there, as those of Rust's standard library do. For the tunnel this takes a copy of
+  a dependency (17). A test runs a crawler in the sandbox that begins two handshakes, and another looks for the name of the
+  library in that program and in Sift. If the system's generator fails, that is an error; there is no second source.
 * **A keeper that something halts** without its notice (`SIGSTOP`, a debugger) keeps its pipe open, and the crawler goes on.
 * There is no limit on the number of processes on Linux (`RLIMIT_NPROC`): it counts all that the account runs. The filter
   lets a thread be made and never a process.
@@ -801,8 +806,8 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and the node cache is empty, or for 8 and 9 | egress address; the name |
-| 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, and walking past nodes without BEP 51 | egress address and port; this run's node id |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
+| 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
 | 5 | TCP connection set-up and close | a peer | BEP 9 runs over a peer connection | egress address |
@@ -1010,8 +1015,25 @@ Facts and unknowns:
   a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
   passes the address filter like any other; when none is left, the name counts as one without an address.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
-  DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
+  DNS at all. The bootstrap list is used only when no node is known, or when for 60 s nobody answered anything, or a
+  machine that was off for a year could never start again (with 2,000 dead nodes in the cache it takes more than 10 minutes to come to full speed); and when 10 minutes after the start or later the known nodes are of fewer than 256 /16
+  networks. Then they can all be of one gang, which answers, so that nobody would be missed. **It is asked for seldom:** after the first time there is a pause of 1
+  minute before the next, then of 2, 4 and so on up to 1 hour, so 9 times in an outage of 4 hours. The pause is short again only
+  when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it, and not before 2 hours after the last pause was over: a way
+  out that was up for 10 s and down for 70 s in turn had it asked for every 2 minutes before, and 10 times in 6 hours with this.
+* The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
+  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one that answered takes the place of the oldest of
+  the /16 that has most of them, or of its own /16 if that has as many: one every 5 s at most, but at once if its /16 has fewer. So a crowded /16 can fill
+  places that are free, and never pushes out one of a rarer /16.
+* **An outage costs no node.** A node is forgotten when it was silent twice in a row, and a silence counts only if a node of another
+  /16 has answered since the question was sent: otherwise it can be the way out that is silent, as when a tunnel is up and carries
+  nothing. So the file is not replaced by an emptier one because of an outage. When nobody has answered for 10 s, and 10
+  questions at least, nobody is asked for samples; one known node is asked with `find_node`, with a pause that grows to 30 s, until one answers.
+* The same file holds the interval table: a keyed 64-bit hash of each sampled node's address, its
+  next-allowed time and the day it was first heard, up to 1,835,008 entries. The time is reckoned from the day's clock when the
+  file is written, since the clock of a run can stand still while a machine sleeps. The file is sealed with `install.key`: one
+  that was changed, cut off or made under another key is refused whole. A day's clock that is turned forward between two runs shortens
+  the waits that are left by as much; one that is turned back lengthens them, to 6 hours and 23 minutes at most. The same hash is its key in memory. An address
   has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
@@ -1177,6 +1199,73 @@ the store, then the index, then writes the node cache; exit. On loss of egress, 
 F and G drain. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 
+**The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
+different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
+node named. In the third are those apart: a known node named them when it was asked for others. The first list goes first, then the second. A chain
+in which each node was named only by the one before it ends after two steps,
+once 500 nodes are known to answer or 5,000 were asked, whichever is first: naming costs nothing, so a host can invent nodes, or have many that name
+each other. A node that answered before goes first, but no chain begins anew with it. The lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first or third takes the place of the latest of the second,
+and others are left out. When all are empty, a known node is asked with `find_node` for a random target. Its /16 is drawn first,
+each as likely, and then the node, so that 1,500 nodes of eight /16 have eight voices. That is done once a second, and up to 60 times a
+second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still
+running. Within a list, whoever came first goes first (H10).
+
+**Who may say how much.** In a DHT of millions far more nodes can be asked than there is time for, so whoever names most decides who is asked. Three
+rules see to it that this goes by how many addresses somebody has, and not by how often he wants to be asked:
+
+* A node that wants to be asked again before 6 hours are over is asked, and its hashes are taken, but the nodes it names count once in 6 hours.
+  65,536 such nodes are remembered; while the table is full, what others of that kind name does not count.
+* All nodes of one /16 together may name 256 new nodes a minute. In the runs below this changed nothing; it is there for a /16 in which all 65,536 hosts answer. An honest node that shares its /16 with a host that uses this up is
+  still asked, but what it names is lost for that minute.
+* One question in 16 goes to the third list, or to a known node that is asked for others when that list is empty; if it cannot be sent at that moment, the next one that can. Whoever fills the
+  first two has no part in it.
+
+Measured with 2,000,000 honest nodes, 40% of which never answer, at 200 queries a second, from minute 10 to 30. The hostile
+hosts answer at four ports each, want to be asked again at once, and name their own nodes and invented ones:
+
+| Hostile hosts | Share of queries to honest nodes without the rules | With them |
+| --- | --- | --- |
+| none | 100% | 100% |
+| 240 in one /16 | 5.0% | 99.8% |
+| 960 in one /16 | 0.0% | 99.3% |
+| 240, each in a /16 of its own | 0.3% | 98.8% |
+| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.4% |
+| 3,600 in 240 /16, the same | 53.8%, and in number a tenth | 96.7% |
+| 240 /16 with 3,840 hosts each, all of which answer | 0.0% | 67.6% to 97.7% by the seed (six of them), and in number about half of what it was or more |
+
+Hosts that have a /24 each can all be known, so they were measured apart, over six seeds, and name each other so that each is soon named from two /16.
+Before a crowded /16 had to make room for a rarer one (6.5) such a gang could hold three quarters of the known nodes:
+
+| Hostile hosts | Share, one host in a /24 | Share, up to 15 in a /24 | Number, of what it is without them |
+| --- | --- | --- | --- |
+| 2,000 in 8 /16 | 98.0% to 99.8% | 97.8% to 99.9% | 95% or more |
+| 1,980 in 60 /16 | 99.1% to 99.6% | 99.5% to 99.9% | 99% or more |
+| 3,600 in 240 /16 | 95.6% to 97.4% | 96.2% to 97.5% | 95% or more |
+
+A node cache of 2,000 nodes of which 0, 5 or 20 are honest and the others of 8 or 60 /16 is left behind: honest nodes get 71% of the queries or more in the first half
+hour and 99% or more after it (5,000,000 honest nodes). With none it takes the bootstrap list (6.5), whose nodes must be honest.
+
+What is left:
+
+* Whole networks in which everybody answers. Whether some of them are among the first that are known is luck, and it lasts.
+* A file full of hosts of 256 /16 networks or more, none of them honest. The bootstrap list is not asked for then.
+* With 200,000 honest nodes there is time to spare, and hostile hosts get some of it: up to 42% of all queries, while the honest nodes are asked as often as
+  without them.
+* Voices by /16 weigh a host that answers for a whole /8 as much as a DHT whose nodes are all in one /8, as they are in the simulator. There such a host
+  brings a sweep from about 6,000 questions to as many as 57,000, all in time to spare: every node is still asked once, and as many hashes are found. When a /16 counted for up to 4 or
+  8 of its nodes this was cheaper, but in 4 and 10 of 12 runs with a gang among 200,000 honest nodes the walk stopped at two thirds of them.
+* An address that was invented can be somebody's machine. 256 addresses that a gang names again and again get 23 packets a minute together at most, and 8 each in two
+  hours.
+
+Measured in the simulator (4,000 nodes of every kind, 63% of which give samples; 200 queries a second, 10 minutes) against the formula of
+8.1:
+
+| Hashes | Formula | Found |
+| --- | --- | --- |
+| 23,013 | 88.6% | 88.2% |
+| 46,030 | 65.7% | 64.8% |
+| 92,010 | 42.6% | 41.9% |
+
 ### 8.3 Scheduling hypotheses
 
 Each is [HYP] with its deciding experiment. None is claimed as new; bitmagnet may already do H1. The first
@@ -1193,7 +1282,7 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 | H7 | Supporting encrypted peer connections raises handshake success | handshake failures by cause; decided before any work on it |
 | H8 | A different allocator bounds RSS growth of the kind one author saw (166% from glibc arenas [SELF]) | RSS over 24 h per allocator |
 | H9 | A peer whose address and port are also a DHT node that answered Sift accepts TCP far more often than others: it was reachable unasked over UDP, and many clients use one port for both. Costs no packet; held in memory only | connect success for such peers against the rest |
-| H10 | When more nodes may be asked than the budget allows, asking first where the last answers held the most hashes not seen before (per node, and per 12-bit prefix for nodes not yet asked) finds more new hashes per query than arrival order | new hashes per query, both orders, at 25 and 200 queries a second |
+| H10 | When more nodes may be asked than the budget allows, asking first where the last answers held the most hashes not seen before (per node, and per 12-bit prefix for nodes not yet asked) finds more new hashes per query than arrival order | new hashes per query, both orders, at 25 and 200 queries a second. **Simulated: 0.4 to 1% more at 25 and 0.9 to 1.5% at 200 when each node is asked once, 0.7% and 2.8% when nodes are asked again.** Not worth remembering every hash for, so arrival order stays. The simulator's hashes are spread evenly; a real DHT may differ |
 | H11 | An honest node's samples lie near its own id (about 20 shared leading bits in a network of millions). A node whose samples do not is inventing or relaying them; hashes heard only from such nodes go to the back of the queue | share of such nodes; resolved share of their hashes against the rest |
 | H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s |
 
@@ -1203,7 +1292,7 @@ Considered and rejected:
   holders each returning a quarter of its store, a spaced quarter of the nodes sees 1 - 0.75^2 = 43.8% of
   hashes and a random quarter 1 - (1 - 0.0625)^8 = 40.3%; over a full sweep, 90.0% against 86.5% for random visits with repeats [EST]. The
   gain is a few points and falls to nothing as stores grow, and the interval table already stops a node being
-  asked twice. H10's ordering gets the useful part.
+  asked twice. H10's ordering would get the useful part, which is about 1% in the simulator.
 * **Splitting a dict's pieces across peers:** dicts are a few pieces; a second connection shows the address
   to one more party for no gain.
 * **uTP and hole punching** to reach peers behind NAT: both need Sift to take part in ways 6.3 forbids.
@@ -1249,7 +1338,8 @@ gets that much for each.
 **No answer to a sample request.** From an address and port that answered before in this run it counts as the longest
 interval, 6 hours: the node may have answered, and the answer been lost. From any other it counts as 1 hour. Most of those are no nodes, and four
 packets to made-up ports would otherwise shut out the good node of that address for 6 hours. A node known to answer may
-also be asked while its place is held by nothing but such a silence of another port. What this gives up: a node whose
+also be asked while its place is held by nothing but such a silence of another port, whichever of the two came first: the silence
+of a port that somebody made up takes neither the place nor the day of first contact from the port that answers. What this gives up: a node whose
 very first answer is lost may be asked again after an hour, though it wanted six. An interval that is missing, negative or enormous is
 read as 6 hours, and one under 60 s as 60 s. Up to a sixteenth is added at random.
 
@@ -1732,6 +1822,12 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Limit | Value | Over it |
 | --- | --- | --- |
 | UDP packet accepted | 2,048 bytes | dropped |
+| DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |
+| Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
+| Nodes listened to although they want to be asked again within 6 hours | once in 6 hours each, 65,536 of them | what they name is left out; their hashes are taken |
+| DHT nodes kept to start from | 2,000, one of each /24 | the oldest of the most crowded /16 makes room, every 5 s at most, or at once for one of a rarer /16 (6.5) |
+| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours (6.5) | waits |
+| `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
@@ -1860,7 +1956,7 @@ loopback, so an accidental public send fails the build.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, query
   parser, config, manifest, the answer of a name server, the WireGuard config, datagrams from outside to the tunnel's
-  socket, and IP packets into the tunnel stack. A target asserts what has to hold, not only that nothing panics: what has
+  socket, IP packets into the tunnel stack, and `nodes.bin`. A target asserts what has to hold, not only that nothing panics: what has
   one written form is the same when written again, what is taken is bounded by what came, no address the filter of
   section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
   by a script. What is fuzzed has the versions Sift is built with. A log says where a failure is and gives its input in
@@ -1882,7 +1978,9 @@ loopback-only namespace; coverage with its thresholds; a check that a release bu
 feature that lets the key of a test count (4.9); a dependency check for licences (permissive only)
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
-line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
+line. Dependencies hold `unsafe` too, and one of them is here as a copy, `third-party/getrandom` (17): its one call was
+written for Sift and is reviewed in the same way, and tests pin every file of the copy.
+New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
 Concurrency and permissions as in Mote's `ci.yml` (`contents: read`, superseded PR runs cancelled). No Pages
 deploy: Sift has no site.
 
@@ -1927,6 +2025,22 @@ exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No cod
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
 licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would
 bring a Unicode version of its own.
+
+**getrandom 0.2, a copy.** boringtun and ring need this version, the last of its line, which links `bcrypt.dll` on
+Windows and so keeps the crawler from starting (3). `third-party/getrandom` is 0.2.17 (MIT or Apache-2.0) with one file
+of its source changed, the one for Windows, which now calls `ProcessPrng` as getrandom 0.3 and later do; Linux and
+macOS get what was published. Looked at first and not possible: a newer boringtun (0.7.1 is the newest, and
+x25519-dalek 2 and ring 0.17 need getrandom 0.2 as well), and getrandom's own way to register a source, which it does
+not use on a system it knows. `cargo deny` looks for advisories only in what comes from crates.io. So the fuzz targets,
+which run on Linux only, are built with the published 0.2.17, and the look at their lock file finds an advisory for it;
+a test holds both, the lock file and that step of `ci.yml`. Another test pins every byte under `third-party/`, since
+the other scans do not read it. The copy goes when nothing needs getrandom 0.2 any more.
+
+Possible and not taken: a small crate named getrandom 0.2.17 that passes the call on to a published newer one. It would
+need no `unsafe`, but Linux and macOS would get other code for their random numbers as well, and there would be more
+packages to vet: four with getrandom 0.3.4, which in a release build also ignores a result of `ProcessPrng` that is not
+TRUE, and two with 0.4.4, which looks at it. The copy changes Windows alone, and there by one call that can be read in
+a minute.
 
 ## 18. Milestones
 

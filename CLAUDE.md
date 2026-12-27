@@ -82,7 +82,10 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 `fuzz/` holds the cargo-fuzz targets, a workspace of its own that CI does not run yet (#25).
 
-To come, each with its issue: `ui/` (the interface), `bench/`.
+`bench/` holds the storage benchmark of SPEC 8.6, a workspace of its own too: `cargo vet` does not cover it, and nothing in
+it may become a dependency of Sift by way of it. CI runs it small, for its answers and its kills, not for its times.
+
+To come, with its issue: `ui/` (the interface).
 
 ## Known gaps
 

@@ -148,4 +148,6 @@ What was run, where, and what never was. Do not paper over them.
   where others get up to 700,000. They call what the tunnel's driver calls, but the driver itself, and a socket without
   room, are not fuzzed. The `direct` way out has no target. Nothing notices when a changed format makes a seed useless: after a
   change to one, look whether its seeds in `scripts/fuzz_seeds.py` still get through.
+* What a gang can take of the questions about peers and of the torrents to fetch (8.2) was measured in a model without packets, where every
+  node, hash and peer is a number. The memory of the queues is worked out from the sizes of their entries, not measured.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

@@ -1,4 +1,4 @@
-//! KRPC, the messages of the DHT (BEP 5, 33, 42, 43, 51).
+//! KRPC, the messages of the DHT (BEP 5, 42, 43, 51).
 //!
 //! Sift asks and never answers. There are three queries to write ([`Query`]) and on purpose nothing that writes a
 //! response, an error, a `ping` or an `announce_peer` (SPEC 6.3). What strangers ask Sift is read for its info-hash and
@@ -89,23 +89,10 @@ pub struct Response {
     pub samples: Option<Samples>,
     /// Peers that may be contacted.
     pub peers: Vec<Contact>,
-    pub seeds: Option<Box<Bloom>>,
-    pub downloaders: Option<Box<Bloom>>,
     /// Seconds before this node may be asked for samples again: the longest when it did not say, or said it twice.
     pub interval: u32,
     /// The two letters its program names itself with, when they are two letters.
     pub client: Option<[u8; 2]>,
-}
-
-/// One of the bloom filters of BEP 33: 2,048 bits that count addresses. A claim like any other.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Bloom(pub [u8; 256]);
-
-impl fmt::Debug for Bloom {
-    /// Without the bits: a known address can be looked up in them.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Bloom")
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +201,6 @@ fn response(
     filter: &Filter,
 ) -> Result<Response, Dropped> {
     let id = text(r, b"id").and_then(exactly).ok_or(Dropped::Malformed)?;
-    let bloom = |key| Some(Box::new(Bloom(exactly(text(r, key)?)?)));
     Ok(Response {
         id: NodeId(id),
         nodes: nodes(r, filter),
@@ -225,8 +211,6 @@ fn response(
             MAX_INTERVAL
         },
         peers: peers(r, filter),
-        seeds: bloom(b"BFsd"),
-        downloaders: bloom(b"BFpe"),
         client: text(root, b"v").and_then(client),
     })
 }

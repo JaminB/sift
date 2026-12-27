@@ -399,8 +399,6 @@ impl Bench {
             nodes: names.iter().map(node).collect(),
             samples: None,
             peers: vec![],
-            seeds: None,
-            downloaders: None,
             interval: 21_600,
             client: None,
         };
@@ -959,8 +957,6 @@ fn a_node_is_listened_to_once_in_six_hours() {
                 total: None,
             }),
             peers: vec![],
-            seeds: None,
-            downloaders: None,
             interval,
             client: None,
         };
@@ -1353,8 +1349,6 @@ fn samples_that_nobody_asked_for_are_left_alone() {
             total: None,
         }),
         peers: vec![],
-        seeds: None,
-        downloaders: None,
         interval: 21_600,
         client: None,
     };
@@ -1708,8 +1702,6 @@ mod crowd {
                 nodes: names.iter().map(|c| Node { id, contact: *c }).collect(),
                 samples: None,
                 peers: vec![],
-                seeds: None,
-                downloaders: None,
                 interval: if patient || !Gang::is_in(asked.to) {
                     21_600
                 } else {

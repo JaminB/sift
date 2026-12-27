@@ -10,9 +10,12 @@ pub mod dial;
 pub mod discover;
 pub mod open;
 pub mod pace;
+pub mod past;
+pub mod peers;
 pub mod pipe;
 pub mod queries;
 pub mod retry;
+pub mod turn;
 pub mod way_out;
 mod window;
 

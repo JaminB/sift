@@ -96,7 +96,7 @@ files, neighbours are merged and the caption says so. It is made from the file l
 | Pivot | Smaller pivots | What is on it |
 | --- | --- | --- |
 | **network** (home) | one per plate | the finding on the left, the plate on the right; on a phone the plate comes first |
-| **finds** | everything, video, audio, images, software | rows: name, facts, portrait, estimated seeders, "can run code" and "has a shortcut" where they apply; copies folded into one row; a line counting hidden known-bad matches, with a way to show them. Typing in the search box brings you here |
+| **finds** | everything, video, audio, images, software | rows: name, facts, portrait, "can run code" and "has a shortcut" where they apply; copies folded into one row; a line counting hidden known-bad matches, with a way to show them. Typing in the search box brings you here |
 | **watching** | | saved searches and what is new in each |
 | **status** | | the way out (tunnel, proxy, or whether a VPN was seen) and what the operating system enforces, coverage with its range, totals as large light figures, disk, rule version, rates |
 

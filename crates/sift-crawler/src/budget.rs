@@ -70,6 +70,15 @@ impl Default for Budgets {
 pub struct Lookup(u32);
 
 impl Lookup {
+    pub fn none() -> Self {
+        Self(0)
+    }
+
+    /// Whether there may be one more.
+    pub fn left(&self) -> bool {
+        self.0 > 0
+    }
+
     /// Counts one more question, or says that there may be none.
     pub fn take(&mut self) -> bool {
         let left = self.0.checked_sub(1);

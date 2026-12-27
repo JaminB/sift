@@ -112,11 +112,12 @@ pub struct Id(pub u64);
 /// What the crawler can say of a hash that it heard again: only numbers, and each too small for an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sighting {
-    /// How often a node gave it as a sample.
+    /// In how many answers it was a sample. One answer counts once, however often it says it.
     pub times: u16,
-    /// How many of the nodes had not given it before, as far as the crawler knows.
+    /// How many different nodes those were of. The crawler tells them apart while it has the torrent in memory, and up to 16.
+    /// Of one that is stored already it cannot, and says 0 (SPEC 7).
     pub nodes: u16,
-    /// How many different peers it was told of, if it asked.
+    /// How many peers one node named, if it was asked. A claim, and no count of the swarm.
     pub peers: Option<u16>,
 }
 
@@ -126,7 +127,7 @@ pub struct Seen {
     pub first: u64,
     pub last: u64,
     pub times: u32,
-    /// Different nodes. After a restart the crawler has forgotten which it knew, so one can count again.
+    /// At least so many different nodes: the most that were told apart at one time. A sum would count some twice.
     pub nodes: u32,
     pub peers: Option<Peers>,
 }
@@ -154,7 +155,7 @@ impl Seen {
 
     fn add(&mut self, s: Sighting, at: u64) {
         self.times = self.times.saturating_add(s.times.into());
-        self.nodes = self.nodes.saturating_add(s.nodes.into());
+        self.nodes = self.nodes.max(s.nodes.into());
         // A clock that was never set says nothing. One that went back does, or one wrong time would stay for ever
         let at = if at < CLOCK_IS_SET { self.last } else { at };
         (self.first, self.last) = (self.first.min(at), at);

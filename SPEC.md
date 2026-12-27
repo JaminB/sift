@@ -908,7 +908,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
-| 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
+| 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26), and a second question for them is not worth it (8.3) | as 2, plus interest in that info-hash |
 | 5 | TCP connection set-up and close | a peer | BEP 9 runs over a peer connection | egress address |
 | 6 | BitTorrent handshake | that peer | required first message | the info-hash (it already serves it); a random 20-byte peer id made for this connection; only the extension bit set |
 | 7 | BEP 10 extended handshake holding only `m: {ut_metadata}`, then `ut_metadata` requests | that peer | BEP 9 | that Sift wants metadata; nothing else: no `v`, `p`, `yourip`, `reqq`, `metadata_size` |
@@ -1291,6 +1291,13 @@ takes any info-hash in a `get_peers` or `announce_peer` as a candidate, and answ
 packet. Sift does nothing to attract such traffic. The volume is expected to be small [HYP; counted in
 stats].
 
+Anybody can send such a question, under any address, and name any hash. So a hash that is known only from one waits in a short
+line of its own, 256 at most, and one question in four of the lookups is about these, which are one in 16 of all (8.2). At 200 questions a second that
+is about three. When 256 wait, further ones are left out, so somebody who sends many keeps those of others out. Each is looked up once a day, and at most 4,096 a day; when nobody has peers
+for it, or those named have nothing, that is no failed round of the retry filter: otherwise two packets would keep Sift from a torrent for a day. A question alone changes
+nothing for a hash that nodes sample: it is then asked about like any other, with its lookup. Only once others were asked because of a stranger does that day bring no second
+lookup, and then only nodes that sample the hash are asked. So the bound of 8.4 on who learns of a hash holds.
+
 ## 7. Metadata
 
 Names and paths are hostile input: arbitrary bytes, any length, control characters, bidirectional overrides,
@@ -1319,9 +1326,8 @@ them must treat them as text.
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
 | risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
-| first seen, last seen, times sampled, distinct sampling nodes | observed | yes | |
-| seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC]. They need a `get_peers` of their own with `scrape=1`, which Sift does not send: #22 measures whether they are worth a second packet, and until then there are none |
-| peers returned by `get_peers` | observed | a count only | |
+| first seen, last seen, times sampled, distinct sampling nodes | observed | yes | Distinct nodes are told apart by address, in memory, until the torrent is fetched, and up to 16. After that a sighting only counts as sampled once more: to tell its node from earlier ones would take an address kept with the torrent (10.1) |
+| peers returned by `get_peers` | observed | a count only, with time | how many addresses one node named, 50 at most in practice. A claim of that node and no count of the swarm. There are no estimates of seeders and leechers (8.3, H2) |
 | peer and node addresses | observed | **never** stored with a torrent; peers never on disk at all | |
 
 **Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
@@ -1402,9 +1408,9 @@ first and about 11 s at most from the second at 0.3 s a round trip [EST, from th
 
 | Stage | Work | Queue out | When the queue is full |
 | --- | --- | --- | --- |
-| A discover | `sample_infohashes` walk, one RPC per node (the target does not change the samples, so each RPC both samples and walks [SPEC]) | candidates, 200,000 | drop the lowest-ranked |
-| B dedupe | stored-hash filter, do-not-fetch set, in-flight claim | to C | n/a |
-| C peer-find | `get_peers` to the sampling node; budgeted lookup as fallback | ranked heap, 50,000 | drop the lowest-ranked |
+| A discover | `sample_infohashes` walk, one RPC per node (the target does not change the samples, so each RPC both samples and walks [SPEC]) | candidates, 50,000, and 128 of one /24 | the /16 with the most loses its worst |
+| B dedupe | what waits, is asked about or is fetched; do-not-fetch set, stored-hash filter, retry filter | to C | n/a |
+| C peer-find | `get_peers` to the sampling node; budgeted lookup as fallback, 4,096 of which wait | ranked, 5,000 with the questions under way | C asks nobody until one is fetched, so none is dropped |
 | D rank | order by expected success | to E | n/a |
 | E fetch | connect, handshakes, size check, pieces, hash check | verified dicts, 256 | fetch workers wait |
 | F parse, filter, derive | CPU pool | records, 1,024 | F waits |
@@ -1488,6 +1494,106 @@ Measured in the simulator (4,000 nodes of every kind, 63% of which give samples;
 | 46,030 | 65.7% | 64.8% |
 | 92,010 | 42.6% | 41.9% |
 
+**Stage B.** A hash that waits, is being asked about or is being fetched is not taken twice; another node that samples it is
+counted, and may be asked as well (below). The do-not-fetch set comes before the stored-hash filter: of a refused hash nothing is said, not even
+that it was met. A hash can be refused while it waits, with the other hash of a hybrid for one, so each is looked at again before a question
+about it and before it is fetched. One that is stored was met once more (7: last seen, times sampled), and that goes to the keeper.
+
+**Stage C: who is asked, and in which order.** Hashes, nodes and peers can all be invented at no cost, and each invented one costs Sift
+questions and connections. So, as in the walk, nothing goes by how much somebody says:
+
+* **The /16 networks take turns.** Next is the network that had the fewest questions lately (what it had counts half after 10 minutes), and of
+  its hashes the first one of each /24 before the second of any, the newest first among equals. Hashes after the 20th of one answer, which is what libtorrent gives at
+  most, and those of a node that gives samples again within 6 hours, come after those of all others.
+* **The torrents to fetch are ordered the same way**, by the /16 of the node that named the peers. Of one network those with more peers go first, but
+  more than 3 count for nothing, since invented ones are free. With that rule in place it made no difference whether 1, 3 or 8 counted.
+* When the queue of hashes or of lookups is full, the /16 with the most in it loses its worst, whether that rests or is ready. Nobody else loses anything.
+* **The walk's part.** The walk has one question in four, and more when nobody else has one. While the hashes that wait are of fewer than 2,048 /16 networks it has three
+  in four: whoever answers first after a start would otherwise fill the search for peers before others are heard. It costs an honest crawl of 30 minutes 1% to 4%
+  of its torrents, all of them in the first five. It ends after an hour at the latest, since a DHT can be small.
+  The hour begins with the first answer, and anew after the way out was lost: who answers first is then as much a matter of luck as after a start.
+* A lookup has one question in 16, and more only when neither the walk nor a sampler has one.
+* **Enough is enough.** While 5,000 torrents wait to be fetched, counted with the questions under way that may each bring one more, stage C asks nobody. So it asks as many questions as
+  are needed for those that are fetched, and nothing that was found is dropped. After the hour above the walk then asks no two in a row either: at 20 fetches a second that is 46
+  questions a second. **Within the hour the walk is not slowed**, and asks about 190 a second, inside the budget. That reaches other people's nodes for hashes there is no time for, and it is
+  what gets Sift past a gang: 3,600 hosts, a /16 each, kept 95% of the walk and more for the half hour that was measured when it was slowed from the start, and so did 9,472.
+* **Up to four nodes that sampled a hash are asked in a round**, each of another /16, those of the least busy networks first. They are asked before any
+  lookup, and also when the peers that one of them named turn out to have nothing. A round in which no fetch failed has failed only when all that are known were asked. When more than four sample it, the one whose
+  network has the most waiting is left out. One whose /24 has its 128 places already is passed over, and if no other is left the hash is let go. That is no failed round, **unless a fetch failed in it**: then it counts, however it ends, or a dead torrent
+  would be fetched with every sighting. So an honest node whose /24 is full does not protect its torrents.
+* A lookup begins with the nodes the sampler named, or else with 4,096 nodes that answered in this run, at most 32 of a /16. It takes the
+  nearest six of an answer, asks at most three of them, and nobody twice of one /16. So whoever invents nodes right beside a hash gets
+  three of its eight questions and not all of them.
+* One /16 gets at most 256 questions a minute from stage C. A node that somebody named and that did not answer is left alone for an hour, also about other hashes;
+  131,072 of these are remembered, and while there are more only samplers are asked.
+* Of a torrent 32 peers are kept: 4 ports of an address and 4 addresses of a /24 at most.
+* Silence counts against a node or a torrent only when somebody else answered after the question. Otherwise it is the way out that is silent, and the round is
+  given up without counting.
+* One call moves at most 64 hashes from ready to resting and back, so it takes well under a millisecond, whatever waits.
+
+Measured with 2,000,000 honest nodes and 20,000,000 hashes, up to 200 queries a second and 20 torrents taken a second. A model without packets.
+Half of the swarms have one peer that is named, a quarter three, an eighth five, and so on. All of the gang answer, at four ports of each host, want to be asked again at once, and name
+50 peers that do not exist for every hash. The share of the torrents taken whose peers exist, in windows of five minutes from the start, the lowest and highest of eight seeds:
+
+| Hostile hosts | 0 to 5 | 5 to 10 | 10 to 15 | 15 to 20 | 20 to 25 | 25 to 30 |
+| --- | --- | --- | --- | --- | --- | --- |
+| none; 240 in one /24 or in one /16 | 100% | 100% | 100% | 100% | 100% | 100% |
+| 240, a /16 each | 89 to 98% | 96 to 98% | 97 to 99% | 97% | 96 to 97% | 96% |
+| 960 in 64 /16, a /24 each | 85 to 97% | 100% | 99 to 100% | 99 to 100% | 99 to 100% | 99% |
+| 2,000 in 40 /16, a /24 each | 89 to 95% | 100% | 100% | 100% | 99 to 100% | 99 to 100% |
+| 3,600 in 240 /16, a /24 each | 66 to 87% | 97 to 100% | 96 to 100% | 97 to 100% | 96% | 96% |
+| 3,600 in 240 /16, 15 to a /24 | 75 to 91% | 97 to 100% | 96 to 98% | 98 to 100% | 96% | 96% |
+| 2,400 in 800 /16 | 51 to 65% | 100% | 93 to 100% | 87 to 94% | 87 to 89% | 87 to 95% |
+| 61,440 in 240 /16, a /24 each | 54 to 74% | 92 to 96% | 95 to 96% | 95 to 98% | 96 to 99% | 96 to 100% |
+| 240 whole /16, of which honest nodes know 960 hosts | 94 to 100% | 92 to 99% | 96 to 99% | 96 to 98% | 96 to 99% | 96 to 97% |
+| 240 whole /16, all known | 50 to 57% | 92 to 95% | 91 to 92% | 93 to 96% | 94 to 96% | 92 to 96% |
+| 3,600, a /16 each | 7 to 24% | 84 to 89% | 58 to 69% | 81 to 90% | 47 to 59% | 65 to 83% |
+| 9,472, a /16 each | 2 to 15% | 9 to 15% | 40 to 43% | 9 to 13% | 68 to 76% | 37 to 39% |
+
+The last two rows, and the walk's part that goes to honest nodes, for the second half hour:
+
+| Hostile hosts | 30 to 35 | 35 to 40 | 40 to 45 | 45 to 50 | 50 to 55 | 55 to 60 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3,600, a /16 each | 57 to 68% | 56 to 70% | 64 to 68% | 59 to 72% | 50 to 70% | 70 to 88% |
+| 9,472, a /16 each | 72 to 78% | 33 to 34% | 78 to 81% | 34 to 36% | 78 to 81% | 33 to 34% |
+| 3,600, a /16 each: the walk | 68 to 70% | 70 to 72% | 70 to 73% | 71 to 74% | 72 to 75% | 73 to 76% |
+| 9,472, a /16 each: the walk | 58 to 61% | 60 to 62% | 60 to 65% | 63 to 65% | 63 to 67% | 65 to 68% |
+
+The swings have the ten minutes after which what a network had counts half, and are probably due to it; that was not tested. After the hour both rise, to 95% or more from minute 85 on (one seed, two hours).
+
+The share of stage C's questions, and of the walk's, that go to honest nodes for the same:
+
+| Hostile hosts | Stage C: 0 to 5 | 5 to 10 | 25 to 30 | The walk: 0 to 5 | 5 to 10 | 25 to 30 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 240, a /16 each | 90 to 99% | 96 to 98% | 96 to 97% | 84 to 94% | 97% | 96 to 99% |
+| 960 in 64 /16, a /24 each | 92 to 97% | 95 to 98% | 99% | 56 to 77% | 99 to 100% | 99 to 100% |
+| 2,000 in 40 /16, a /24 each | 90 to 93% | 96 to 97% | 99% | 31 to 43% | 99% | 99% |
+| 3,600 in 240 /16, a /24 each | 63 to 81% | 91 to 94% | 96 to 99% | 5 to 17% | 82 to 93% | 97 to 98% |
+| 3,600 in 240 /16, 15 to a /24 | 82 to 90% | 87 to 90% | 94 to 95% | 36 to 61% | 72 to 80% | 92 to 94% |
+| 2,400 in 800 /16 | 59 to 65% | 92 to 96% | 87 to 88% | 18 to 30% | 91 to 93% | 93 to 94% |
+| 61,440 in 240 /16, a /24 each | 49 to 69% | 79 to 85% | 95 to 96% | 2 to 6% | 3 to 4% | 87% |
+| 240 whole /16, of which honest nodes know 960 hosts | 93 to 100% | 87 to 99% | 90 to 98% | 73 to 100% | 19 to 100% | 76 to 100% |
+| 240 whole /16, all known | 47 to 52% | 74 to 82% | 89 to 90% | 2 to 3% | 2% | 35 to 36% |
+| 3,600, a /16 each | 7 to 28% | 88 to 90% | 85 to 90% | 2 to 11% | 60 to 64% | 67 to 69% |
+| 9,472, a /16 each | 3 to 22% | 23 to 25% | 27 to 30% | 2 to 10% | 3% | 58 to 62% |
+
+A gang that goes away after 10 minutes leaves nothing behind that lasts: with 3,600 hosts in 240 /16, 96% or more of what is taken from then on exists. How many hashes an answer has (5 or 100) made no difference. One that names 16 nodes in place of peers, all invented in one /24, got up to 83 packets a minute sent there.
+That is a model of one kind of gang; an earlier measurement had 90. The limit is 120 a minute for a /24 (8.4), and stage C sends at most four an hour to an address there, one for each of its places.
+
+What is left:
+
+* **The first five minutes.** With 3,600 hosts in 240 /16 a seventh to a third of the torrents taken in them are invented, and with whole networks up to half. A start begins anew each time, since only the nodes are kept (6.5).
+* **Hosts in thousands of /16 networks.** Turns by /16 weigh a network with one host as much as one with a thousand. 3,600 hosts, each in a /16 of its own, against the honest
+  nodes' 7,812 leave 7% to 24% of the torrents in the first five minutes and 47% to 90% after them, and 9,472 leave 2% to 15% in the first ten and 9% to 81% later in the hour. Only that the walk is not slowed
+  in that hour helps against them. It takes addresses in more networks than most providers have.
+* The walk's own table above holds when the walk asks alone. With stage C beside it, it takes longer to get past a gang: with 3,600 hosts in 240 /16 it is
+  5% to 25% honest for the first five minutes, 82% or more in the next five and 96% or more from minute 10 (24 seeds). With whole /16 networks that answer it stays low for longer (last table).
+* A turn for each /16 also means that an honest network with many nodes is asked less about each of them than a small one.
+* **Barring a torrent.** Two failed rounds bar a torrent for a day (4.4). For that, everybody who sampled it before the round ended has to lie, or the four places have to be taken by
+  networks that have less waiting than the honest ones. 240 hosts, a /16 each, that give nothing but 2,000 torrents that exist, barred up to 11 of them in
+  30 minutes (up to 6 when a round was forgotten after a failed fetch), and 24 and 32 in an hour; it was 278 to 839 of them when a lie was enough. 60 hosts with 500 torrents barred up to 6, and 3,600 hosts with 20,000 up to 27. Torrents that only the gang has sampled so far are among these: nobody else could be asked. It can be repeated, and a later sighting by
+  an honest node helps only after the day is over.
+
 ### 8.3 Scheduling hypotheses
 
 Each is [HYP] with its deciding experiment. None is claimed as new; bitmagnet may already do H1. The first
@@ -1495,8 +1601,8 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 
 | # | Hypothesis | Experiment (simulator first, then one live run) |
 | --- | --- | --- |
-| H1 | Asking the node that sampled hash H for its peers first finds peers in 1 RPC instead of a lookup, and tells fewer nodes | UDP packets per torrent with peers found, H1 on and off |
-| H2 | Ranking by peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order |
+| H1 | Asking the node that sampled hash H for its peers first finds peers in 1 RPC instead of a lookup, and tells fewer nodes | UDP packets per torrent with peers found, H1 on and off. **Simulated: 1.7 questions with it and 3.9 without among 60,000 nodes** (below) |
+| H2 | Ranking by peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order. The part of BEP 33 is decided: no second question with `scrape=1` (below) |
 | H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without |
 | H4 | Additive-increase, multiplicative-decrease on the answered ratio finds the path's limit without a hand-set rate | answered ratio over a 1 h run; no collapse like the conntrack exhaustion one author reports at 500 q/s [SELF] |
 | H5 | A second peer is worth starting only if the first has not connected within the usual connect time, and the loser is closed at once (one author measured 4 at once as 6.2% worse than 2 [SELF]) | torrents per connect: one, two at once, two staggered |
@@ -1507,6 +1613,32 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 | H10 | When more nodes may be asked than the budget allows, asking first where the last answers held the most hashes not seen before (per node, and per 12-bit prefix for nodes not yet asked) finds more new hashes per query than arrival order | new hashes per query, both orders, at 25 and 200 queries a second. **Simulated: 0.4 to 1% more at 25 and 0.9 to 1.5% at 200 when each node is asked once, 0.7% and 2.8% when nodes are asked again.** Not worth remembering every hash for, so arrival order stays. The simulator's hashes are spread evenly; a real DHT may differ |
 | H11 | An honest node's samples lie near its own id (about 20 shared leading bits in a network of millions). A node whose samples do not is inventing or relaying them; hashes heard only from such nodes go to the back of the queue | share of such nodes; resolved share of their hashes against the rest |
 | H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s |
+
+**H1, measured** in the simulator, 10 minutes at up to 200 queries a second, the mean of three seeds: `get_peers` that arrived and were about hashes that exist, for each
+torrent of which a peer was found that has it. One torrent in eight has no peers at all, so 1.14 would be the best.
+
+| Nodes, hashes | Lost each way | H1, no lookup | H1, lookup of 8 | Lookup only |
+| --- | --- | --- | --- | --- |
+| 4,000, 8,000 | 0 | 1.53 | 2.13 | 2.39 |
+| 4,000, 8,000 | 5% | 1.54 | 1.91 | 2.55 |
+| 60,000, 120,000 | 0 | 1.32 | 1.74 | 3.87 |
+| 60,000, 120,000 | 5% | 1.36 | 1.66 | 4.01 |
+
+So H1 holds here. The lookup after it does not pay here: with it no more torrents were found in the same time, but 0.3% to 0.5% fewer among 60,000 nodes.
+It stays, with one question in 16, for hashes whose node is gone and for those of 6.8; `lookups = 0` turns it off, and the first live run decides (#44).
+All nodes of the simulator are of a few /16, so the walk's larger part of the first minutes (8.2) would never have ended in it, and was left out.
+What these numbers cannot tell: the shares of node kinds are made up, sampled hashes never go stale, and every node that samples a hash has its peers unless there are none. If real nodes
+sample hashes they have no peers of, a lookup is worth more. They compare two crawlers and predict no yield.
+
+**H2 and BEP 33.** A second question with `scrape=1` would bring the filters from which a node's seeders and leechers are estimated. It is not worth it:
+
+* *For the order of fetching it brings nothing.* The node counts the same peers in the filters that it names in its answer. In the simulator the two agree for
+  every torrent with fewer than 50, and the order stops counting at 3. The filters know more only of swarms of 50 and more, which are first anyway. The price would be one more question for each torrent
+  with peers, 1.5 to 2.5, all to the nodes that have the most to answer already (one question in 2 s).
+* *As a number to show,* asked only for torrents that passed the filter, it would cost little: one packet each. But it is what one node says, once, at the time of
+  the fetch; it is never asked for again (8.8), so it would be shown for months; and anybody can make it any number for his own torrent. A list sorted by it would put the liars first.
+
+So there are no seeder and leecher fields, and nothing sorts, filters or prunes by them. How many peers were named (7) comes for nothing and is shown as that.
 
 Considered and rejected:
 
@@ -1529,7 +1661,7 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | TCP connections in flight | 128 | 512 |
 | Metadata bytes in flight | 64 MiB | 256 MiB |
 | Lookup fallback per hash | 8 queries | 16 |
-| Memory | 256 MiB target for the first day, 400 MB with 10 M torrents (8.6) | n/a |
+| Memory | 256 MiB target for the first day, 440 MB with 10 M torrents (8.6) | n/a |
 
 | Courtesy limit | Value |
 | --- | --- |
@@ -1546,7 +1678,8 @@ environment variable exists for a courtesy limit, and a source scan keeps it so.
 
 **Who learns of a hash in a day.** The attempts above and the budget for lookups together bound it: the nodes that sampled the
 hash, and at most two rounds of `lookups` others in 24 hours. That is 16 by default and 32 at the highest setting. The emission
-check counts them (15).
+check counts them (15). At most four nodes that sampled it are asked in a round, each of another /16. A round that Sift ended itself, as for want of room, is no failed one unless a fetch had failed in it, but once others than samplers were
+asked the hash has no other lookup that day; the same goes for one that a stranger asked for (6.8). 4,096 such hashes are remembered, and beyond that such a round counts as failed.
 
 **Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
 a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
@@ -1698,13 +1831,13 @@ power cut.
 | `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
 | `records` | id | the record without its files |
 | `lists` | id | the files, packed with deflate, or as they are where that gains nothing |
-| `seen` | id | first and last seen, how often, by how many nodes, and the last number of peers with its time |
+| `seen` | id | first and last seen, how often, by how many nodes at least, and the last number of peers with its time |
 | `titles` | title key and id | |
 | `prints` | kind of identity, its first 128 bits and id (5.1) | whether it is the torrent's main file |
 | `changed` | id | the number of the last change, until the index has it |
 
 * **What gets in** is a record, which only the filter's yes makes and the pipe checks once more, and beside it a sighting,
-  which is three small numbers: how often, how many nodes, how many peers. No type here has room for an address, and nothing about a refusal has a table. This
+  which is three small numbers: in how many answers, from how many different nodes (up to 16, and none once it is stored, see 7), and how many peers one node named. No type here has room for an address, and nothing about a refusal has a table. This
   keeps a mistake in Sift from joining an address to a torrent. It does not stop a crawler that was taken over: that
   could write one into a name or into the three numbers.
 * **Ids** count up, and none is used again, also not after a deletion or in a file that was written anew.
@@ -1764,7 +1897,7 @@ wrote; miniz_oxide is in Rust alone, without `unsafe`. #35 has the table.
 have. The store tells it what was seen again or deleted since, and new torrents are those from that id on. When the index has
 committed it says so, and those rows go. A mark of another store, or of a later state than this one, says that the index
 has to be built anew. One document per torrent: the name with positions (phrase queries), path tokens without positions,
-and fast fields for size, counts, dates, type, risk and estimates. The index is derived and can be rebuilt (`sift reindex`).
+and fast fields for size, counts, dates, type and risk. The index is derived and can be rebuilt (`sift reindex`).
 
 **The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
@@ -1810,13 +1943,24 @@ of which fetching stops (8.8), and how fast it fills is limited by the budgets o
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler, and in the keeper only while it starts; the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; index writer 64 MiB; retry
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates, lookups and ranked torrents with their peers 39 MB when all are full (41 MB were measured on Windows with twice as many of the last), and nodes that did not answer 3 MB; peer reputation 500,000 x 24 B
+= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; index writer 64 MiB; retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
-why there is none. With 10 M torrents and a full set that is about 400 MB, and with 10 M torrents and 10 M
-refusals about 340 MB [EST]. That is over 256 MiB, and no table was found that could give up as much. So **256 MiB is the target for the
-first day**, and with 10 M torrents it is 400 MB. The store itself does not grow in memory with the number of torrents: the
+why there is none.
+
+Both processes together, with every queue and budget full [EST]:
+
+| Torrents stored | Refused | Memory |
+| --- | --- | --- |
+| few | few | about 305 MB |
+| 10 M | few | about 320 MB |
+| 10 M | 10 M | about 380 MB |
+| 10 M | a full set | about 435 MB |
+
+256 MiB are 268 MB, so no row is under them. **256 MiB stays the target for the first day**, and it holds only while the
+index writer, the dicts in flight or the queues are about 40 MB below their limits together. With 10 M torrents the target is 440 MB. M3
+measures both. The store itself does not grow in memory with the number of torrents: the
 process of the benchmark had 54 to 62 MiB with 100,000 torrents and 85 with 1 M, of which 19 were its own list of hashes.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
@@ -1824,9 +1968,8 @@ one UDP socket; group commit.
 
 ### 8.7 Order of results
 
-`relevance` is the text score (BM25; a match in the name outweighs one in a path), raised a little by the seeder
-estimate and by how recently the hash was seen, both on a log scale and both capped, so a forged count cannot lift
-a poor match over a good one. A suspicious torrent is never raised by its counts and sorts below every torrent
+`relevance` is the text score (BM25; a match in the name outweighs one in a path), raised a little by how recently the hash was
+seen, on a log scale and capped, so that nobody can lift a poor match over a good one by keeping it fresh. The number of peers has no part in it: anybody can name any. A suspicious torrent is never raised by its counts and sorts below every torrent
 that is not. The weights are constants in one file with a table of test queries; nothing is learned from what the
 owner searches.
 
@@ -1834,7 +1977,7 @@ owner searches.
   hybrids that contradict each other (5.1) are not one. Torrents with the same title key and a size within 1% are a
   likely family, and are called that. A family is folded into its best member with a count and a way to open the rest.
 * **What helps to judge a result** is shown as facts, never as one score: how many torrents claim the same main file;
-  how many different nodes held the hash; first and last seen; the estimates with their time; the risk words and the
+  how many different nodes held the hash; first and last seen; how many peers one node named, and when; the risk words and the
   label of 5.4. The first is a number of claims and says so: copied hashes cost nothing (5.1), and one person can
   publish any number of torrents. It never raises a result, never chooses the best member of a family, and never makes
   a torrent look less risky.
@@ -1851,10 +1994,9 @@ owner searches.
 
 * `store.max_gb` (default 20) bounds the store and index together, by the bytes in use and not by the length of the file,
   which redb doubles up to 4 GiB and then grows 4 GiB at a time (8.6). At 90% Sift stops fetching and says so; it
-  deletes nothing by itself. `sift prune --older-than --seeders-below` does it on request, showing the count first.
+  deletes nothing by itself. `sift prune --older-than` does it on request, showing the count first.
 * Below 2 GB free on the volume the crawler pauses, whatever the setting.
-* Estimates go stale: each is stored with its time and shown with it. A hash that is sampled again gets a new
-  estimate from the same `get_peers` answer; nothing is asked only to refresh a number.
+* The number of peers goes stale: it is stored with its time and shown with it. Nothing is asked only to refresh a number.
 * The store carries a schema version. An upgrade writes a new file, `store.redb.new`, and swaps, keeping the old one as
   `store.redb.old` until the next clean start, or until a torrent is deleted, which would else stay in it. Cut off at any
   step, the next start does it again from the old file. It needs as much room again as is in use. 900,000 invented
@@ -1909,7 +2051,7 @@ latest result, dated and linked.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/about` | name, version, API level, capabilities (`search`, `files`, `risk`, `estimates`, `families`, `watches`, `torznab`), rule-set version, crawler state |
+| `GET /v1/about` | name, version, API level, capabilities (`search`, `files`, `risk`, `families`, `watches`, `torznab`), rule-set version, crawler state |
 | `GET /v1/search?q=&limit=&cursor=&sort=` | search |
 | `GET /v1/torrents/{infohash}` | one record, with `risk` (band, score, signals), `code` (the labels of 5.4 with their kinds), `family` and `magnet`, built from the info-hash and name only. For a suspicious or known-bad torrent `magnet` is null and `magnet_gate` names the band |
 | `GET /v1/torrents/{infohash}/magnet?ack=risk` | the magnet of a gated torrent: the one more step of 5.4 |
@@ -1926,8 +2068,8 @@ latest result, dated and linked.
 
 Search syntax, close to Mote's (`js/query.js`): words (all must match), `"a phrase"`, `-word`, `field:value`,
 ranges `size:>1g`, `files:2..10`, `seen:<7d`. Fields: `type`, `ext`, `size`, `files`, `year`, `res`, `seen`,
-`first`, `seeders`, `risk`, `v`, `private`. `sort`: `relevance`, `seen`,
-`first`, `size`, `seeders`. `limit` 1 to 100, default 25. Paging by an opaque `cursor`; at most 10,000 results
+`first`, `risk`, `v`, `private`. `sort`: `relevance`, `seen`,
+`first`, `size`. `limit` 1 to 100, default 25. Paging by an opaque `cursor`; at most 10,000 results
 deep. Further fields: `code` and `agree` (how many torrents claim the same main file). Known-bad matches are
 left out of every search answer, which carries `hidden: {"known_bad": n}`; `show=known_bad` includes them. An
 answer that used a corrected word says so in `corrected`.
@@ -2157,6 +2299,18 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | DHT nodes kept to start from | 2,000, one of each /24 | the oldest of the most crowded /16 makes room, every 5 s at most, or at once for one of a rarer /16 (6.5) |
 | Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours (6.5) | waits |
 | `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
+| Hashes that wait for the node that sampled them | 50,000, and 128 of one /24 (8.2) | the /16 with the most loses its worst; of a /24 the new one is left out |
+| Nodes that sampled a hash and are asked in one round / told apart when they are counted | 4, each of another /16 / 16 | of more, the one whose /16 waits with the most is left out / not counted |
+| Hashes put to rest or woken in one call | 64 | the rest in the next call |
+| Lookups that wait | 4,096 | the /16 with the most loses its worst; that is no failed round (8.4) |
+| Nodes of one answer in a lookup | 6, of which 3 are asked, and one of each /16 in the whole lookup | rest ignored |
+| Nodes a lookup can begin with | 4,096, and 32 of one /16 | the last one with these 12 first bits of an id stays; of a /16 the new one is left out |
+| Questions about peers to one /16 | 256 a minute | waits |
+| Named nodes that did not answer a lookup | 131,072, for an hour each | only samplers are asked |
+| Hashes known only from strangers' questions (6.8) | 256 at once, 4,096 a day, each looked up once a day | left out |
+| Torrents that wait to be fetched, with the questions under way | 5,000 | nobody is asked about peers until one is fetched |
+| A hash given again in one answer | counts once | the rest ignored |
+| Peers kept of a torrent / of one address / addresses of one /24 | 32 / 4 / 4 | rest ignored |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
@@ -2257,6 +2411,11 @@ loopback, so an accidental public send fails the build.
   send them. The world knows which hashes and info dicts can be found, so coverage and yield are measured against the
   truth; hashes from answers a careful crawler must not believe exist nowhere else in it,
   and the nodes in answers it must drop are at addresses nothing else names.
+* **Finding peers:** the walk and the search for peers run together in the simulator with H1 on and off, and a run fails when H1 costs more than its bound (8.3). A
+  gang of 3,600 hosts with a /24 each, or of 960, among 2,000,000 nodes must get under 10% of the torrents to fetch, and one of 3,600 with a /16 each under 30%, and each under 20% of the questions about peers, from minute 5 to 10 (a model without packets). A torrent that others lie about
+  is asked of every sampler that is known, day after day, before it is barred. Each row of 13 that begins with "hashes", "lookups" or
+  "torrents" has its case for the last that fits and the first that does not; full queues drop and go on, and one call does a bounded amount of work. A round, a claim that is let go, a lost way out and a
+  silent one each have theirs.
 * **Emission proofs:** every simulated run records each byte Sift emits, and `run` fails at its end when any of it is not
   in 6.2. No test has to ask for it, and a simulator cannot be made outside `run`. The checker shares no code with Sift's
   encoders and parsers. It checks:

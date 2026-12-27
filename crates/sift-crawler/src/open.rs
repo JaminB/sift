@@ -38,6 +38,24 @@ pub struct Asked<T> {
     pub tag: T,
 }
 
+impl<T> Asked<T> {
+    /// The same question under another tag: the stages share one [`Open`], and each knows only its own.
+    pub fn tagged<U>(self, tag: impl FnOnce(T) -> U) -> Asked<U> {
+        let Self {
+            at,
+            to,
+            what,
+            tag: own,
+        } = self;
+        Asked {
+            at,
+            to,
+            what,
+            tag: tag(own),
+        }
+    }
+}
+
 /// What came of a packet.
 #[derive(Debug)]
 pub enum Heard<T> {

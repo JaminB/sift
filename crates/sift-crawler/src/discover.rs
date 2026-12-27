@@ -167,6 +167,9 @@ pub struct Found {
     pub from: Contact,
     /// As it says itself.
     pub id: NodeId,
+    /// Whether it is listened to: false when it gave samples, or could have, in the last six hours already. Its hashes come
+    /// after those of all others then.
+    pub counts: bool,
     pub samples: Samples,
 }
 
@@ -405,8 +408,8 @@ impl<O: Order> Discover<O> {
     }
 
     /// Whether nobody answers any more. What is asked then is lost, and each node asked for samples could not be asked
-    /// again for an hour or six.
-    fn quiet(&self, now: Duration) -> bool {
+    /// again for an hour or six. Nobody is asked for peers then either.
+    pub fn quiet(&self, now: Duration) -> bool {
         self.unanswered >= UNANSWERED && now >= self.since.saturating_add(QUIET)
     }
 
@@ -539,6 +542,7 @@ impl<O: Order> Discover<O> {
         Some(Found {
             from: by,
             id: r.id,
+            counts,
             samples,
         })
     }
@@ -570,7 +574,8 @@ impl<O: Order> Discover<O> {
     /// Whether what this node names counts.
     fn counts(&mut self, by: Contact, interval: u32, now: Duration) -> bool {
         if Duration::from_secs(interval.into()) >= HEED {
-            return true;
+            // Unless it wanted to be asked soon before: it may say another time in each answer
+            return !self.heeded.holds(&place(by), now);
         }
         let free = self.heeded.wait(&place(by), now).is_none();
         if free {
@@ -707,8 +712,9 @@ impl<O: Order> Discover<O> {
         }
     }
 
-    /// Somebody answered. If it is a known node, it is one whoever named it this time.
-    fn heard(&mut self, at: Contact, now: Duration) {
+    /// Somebody answered, whoever asked: call it for the answers to other stages too. If it is a known node, it is one
+    /// whoever named it this time.
+    pub fn heard(&mut self, at: Contact, now: Duration) {
         self.unanswered = 0;
         let net16 = net16(at);
         if self.heard[0].0 != Some(net16) {

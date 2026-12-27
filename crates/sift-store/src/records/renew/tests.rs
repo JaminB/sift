@@ -1,10 +1,12 @@
 use super::*;
 use crate::records::{
-    Id, Seen,
+    Id, Seen, Sighting,
     tests::{Model, NOW, ONCE, Ram, all, empty, open_at, spoil, torrent},
 };
 use crate::records::{open, testkit::BEFORE};
 use redb::TableHandle;
+
+const TWO: Sighting = Sighting { nodes: 2, ..ONCE };
 
 /// What both fixtures hold.
 fn model() -> Model {
@@ -12,7 +14,7 @@ fn model() -> Model {
     for n in 0..30 {
         model.add(&torrent(n), ONCE, NOW + n);
     }
-    model.sight(torrent(3).hashes.key(), ONCE, NOW + 99);
+    model.sight(torrent(3).hashes.key(), TWO, NOW + 99);
     model.delete(torrent(29).hashes.key());
     model
 }
@@ -23,9 +25,7 @@ fn store() -> Ram {
     for n in 0..30 {
         store.add(&torrent(n), ONCE, NOW + n).unwrap();
     }
-    store
-        .sight(torrent(3).hashes.key(), ONCE, NOW + 99)
-        .unwrap();
+    store.sight(torrent(3).hashes.key(), TWO, NOW + 99).unwrap();
     store.delete(torrent(29).hashes.key());
     store.commit().unwrap();
     drop(store);

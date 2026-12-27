@@ -326,7 +326,7 @@ impl Model {
             let seen = &mut self.there.get_mut(&id).unwrap().1;
             (seen.first, seen.last) = (seen.first.min(at), at);
             seen.times += u32::from(s.times);
-            seen.nodes += u32::from(s.nodes);
+            seen.nodes = seen.nodes.max(s.nodes.into());
             seen.peers = s.peers.map(|count| Peers { count, at }).or(seen.peers);
         }
     }
@@ -845,7 +845,7 @@ fn times_and_numbers_of_sightings() {
         first: NOW,
         last: NOW + 9,
         times: 65_536,
-        nodes: 4,
+        nodes: 3,
         peers: Some(Peers { count: 7, at: NOW }),
     };
     assert_eq!(seen(&store), want);
@@ -877,6 +877,13 @@ fn times_and_numbers_of_sightings() {
     };
     many.add(most, NOW);
     assert_eq!((many.times, many.nodes), (u32::MAX, u32::MAX));
+    // Nodes of another time can be the same ones. Of a torrent that is stored the crawler says none
+    let mut seen = want;
+    for (nodes, most) in [(0, 3), (2, 3), (16, 16), (0, 16)] {
+        seen.add(Sighting { nodes, ..ONCE }, NOW);
+        assert_eq!(seen.nodes, most);
+    }
+    assert_eq!(seen.times, 65_540);
 }
 
 #[test]

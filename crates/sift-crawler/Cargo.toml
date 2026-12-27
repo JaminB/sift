@@ -12,6 +12,7 @@ publish.workspace = true
 sift-core = { path = "../sift-core" }
 sift-filter = { path = "../sift-filter" }
 sift-net = { path = "../sift-net" }
+sift-store = { path = "../sift-store" }
 sift-sys = { path = "../sift-sys" }
 sift-wire = { path = "../sift-wire" }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }

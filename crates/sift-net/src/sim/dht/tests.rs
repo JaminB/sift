@@ -564,7 +564,7 @@ fn an_honest_node_answers_by_the_book() {
             info_hash: InfoHash([1; 20]),
         };
         let (_, r) = ask(&sim, &[(contact(at), q)]).await.pop().unwrap();
-        assert!(r.peers.is_empty() && r.seeds.is_none() && r.nodes.len() == 8);
+        assert!(r.peers.is_empty() && r.nodes.len() == 8);
     });
 }
 
@@ -598,6 +598,13 @@ fn has(data: &[u8], key: &[u8]) -> bool {
     data.windows(key.len()).any(|w| w == key)
 }
 
+/// One of the filters of BEP 33 in an answer. Sift does not read them.
+fn bloom(data: &[u8], key: &[u8; 4]) -> Option<[u8; 256]> {
+    let head = [b"4:", &key[..], b"256:"].concat();
+    let from = data.windows(head.len()).position(|w| w == head)?;
+    data[from + head.len()..].first_chunk().copied()
+}
+
 /// As the sources of libtorrent and jech/dht have it.
 #[test]
 fn scrape_gives_filters_or_peers_and_never_both() {
@@ -626,6 +633,46 @@ fn scrape_gives_filters_or_peers_and_never_both() {
     }
 }
 
+/// SPEC 8.3, H2: what a second question, the one with `scrape`, would add to the peers that the first one brings. A node
+/// counts the same peers in both, so it says something new only of a swarm that does not fit into an answer.
+#[test]
+fn the_filters_tell_only_of_large_swarms_what_the_peers_do_not() {
+    let (mut small, mut large) = (0, 0);
+    for seed in 1..=5 {
+        let c = Config {
+            seed,
+            ..only(NodeKind::Honest, PeerKind::Plain)
+        };
+        let dht = Dht::new(c);
+        for (_, _, with, without) in both_ways(&dht) {
+            let both = [b"BFsd", b"BFpe"].map(|key| bloom(&with, key));
+            let [Some(a), Some(b)] = both else { continue };
+            let zeros = |f: [u8; 256]| f.iter().map(|b| b.count_zeros()).sum::<u32>();
+            let counted =
+                |f| (f64::from(zeros(f)) / 2048.0).ln() / (2.0 * (1.0f64 - 1.0 / 2048.0).ln());
+            let counted = counted(a) + counted(b);
+            let Ok(Message::Response(_, r)) = krpc::parse(&without, &filter()).message else {
+                panic!("no answer")
+            };
+            let hosts: BTreeSet<_> = r.peers.iter().map(|p| *p.addr().ip()).collect();
+            let named = hosts.len() as f64;
+            if r.peers.len() < 50 {
+                small += 1;
+                // Two behind one address, a seed and another, are in both filters
+                let most = r.peers.len() as f64;
+                assert!(
+                    named - 2.0 < counted && counted < most + 2.0,
+                    "{counted} and {named}"
+                );
+            } else {
+                large += 1;
+                assert!(counted > named + 2.0, "{counted} and {named}");
+            }
+        }
+    }
+    assert!(small > 100 && large > 0, "{small} and {large}");
+}
+
 #[test]
 fn filters_count_seeds_and_others_and_nobody_else() {
     let count = |peer| {
@@ -633,19 +680,16 @@ fn filters_count_seeds_and_others_and_nobody_else() {
         let m = &dht.map;
         let (mut seeds, mut others) = (0, 0);
         for (n, hash, with, _) in both_ways(&dht) {
-            let Ok(Message::Response(_, r)) = krpc::parse(&with, &filter()).message else {
-                panic!("no answer")
-            };
-            let (Some(s), Some(o)) = (r.seeds, r.downloaders) else {
+            let (Some(s), Some(o)) = (bloom(&with, b"BFsd"), bloom(&with, b"BFpe")) else {
                 continue;
             };
             let torrent = m.torrent(&hash).unwrap();
-            let mut left = [s.0, o.0];
+            let mut left = [s, o];
             for h in m.swarm(torrent) {
                 let mut one = [0; 256];
                 node::count_in(&mut one, &m.host_addr(h).ip().octets());
                 let inside = |f: &[u8; 256]| one.iter().zip(f).all(|(a, b)| a & b == *a);
-                let (seed, other) = (inside(&s.0), inside(&o.0));
+                let (seed, other) = (inside(&s), inside(&o));
                 assert!(!m.told(n, torrent, h) || seed || other);
                 seeds += usize::from(seed);
                 others += usize::from(other);

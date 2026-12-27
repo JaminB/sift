@@ -343,7 +343,8 @@ fn which_files_are_secret_and_which_are_never_set_aside() {
             "rules/seen",
             "install.key",
             "deny.bin",
-            "files.bin"
+            "files.bin",
+            "vpn.seen"
         ]
     );
 }

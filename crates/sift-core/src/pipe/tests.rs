@@ -438,3 +438,24 @@ fn a_crawler_of_another_version_does_not_start() {
 fn a_rule_set_is_no_part_like_the_others() {
     Start::default().set(Part::Rules, Wiped::default());
 }
+
+#[test]
+fn whether_packets_may_leave_is_a_yes_or_a_no() {
+    let read = |body: &[u8]| {
+        let mut d = Decoder::<ToCrawler>::default();
+        d.feed(&[&(body.len() as u32).to_le_bytes()[..], &[0x86], body].concat());
+        d.next()
+    };
+    for yes in [false, true] {
+        assert_eq!(read(&[yes.into()]), Ok(Some(ToCrawler::MayLeave(yes))));
+        assert_eq!(
+            may_leave(yes).bytes(),
+            [&1u32.to_le_bytes()[..], &[0x86, yes.into()]].concat()
+        );
+        let heard = Gather::default().take(ToCrawler::MayLeave(yes));
+        assert_eq!(heard, Ok(Heard::MayLeave(yes)));
+    }
+    for bad in [&[][..], &[2], &[1, 1]] {
+        assert!(read(bad).is_err());
+    }
+}

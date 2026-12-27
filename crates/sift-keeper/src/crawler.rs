@@ -153,8 +153,17 @@ enum Notice {
     StopNow,
     /// Ctrl+Z.
     Halt,
+    /// See [`Stopper::may_leave`].
+    MayLeave(bool),
     /// The pipe from the crawler has ended, or is not worth reading any further.
     Over(Result<(), Fault>),
+}
+
+/// What the thread that waits for the crawler tells the one that writes to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Stop,
+    MayLeave(bool),
 }
 
 /// Asks the crawler to stop, from any thread. Asking twice changes nothing.
@@ -170,6 +179,11 @@ impl Stopper {
     /// For when the system gives the keeper itself only seconds. Also after `stop`.
     pub fn stop_now(&self) {
         let _ = self.0.send(Notice::StopNow);
+    }
+
+    /// Tells the crawler whether packets may leave in `direct` mode (SPEC 6.4). It believes a yes for a few seconds only.
+    pub fn may_leave(&self, yes: bool) {
+        let _ = self.0.send(Notice::MayLeave(yes));
     }
 
     /// Halts the crawler and then this whole process, until something lets it go on. Only on Linux, where the crawler does
@@ -279,7 +293,7 @@ impl Crawler {
 /// The time limits.
 struct Watch<'a> {
     notices: &'a Receiver<Notice>,
-    ask: &'a Sender<()>,
+    ask: &'a Sender<Ask>,
     slack: &'a Slack,
     limits: Limits,
     /// The system is about to end the keeper.
@@ -313,9 +327,12 @@ impl Watch<'_> {
                     if !gone {
                         until = Some(self.until(self.limits.stop, Fault::NotStopped));
                     }
-                    let _ = self.ask.send(());
+                    let _ = self.ask.send(Ask::Stop);
                 }
                 Ok(Notice::Stop) => {}
+                Ok(Notice::MayLeave(yes)) => {
+                    let _ = self.ask.send(Ask::MayLeave(yes));
+                }
                 Ok(Notice::StopNow) if !self.now => {
                     self.now = true;
                     self.slack.end();
@@ -325,7 +342,7 @@ impl Watch<'_> {
                     until = Some(kept.unwrap_or(limit));
                     if !stopping {
                         stopping = true;
-                        let _ = self.ask.send(());
+                        let _ = self.ask.send(Ask::Stop);
                     }
                 }
                 Ok(Notice::StopNow) => {}
@@ -488,23 +505,37 @@ fn gone_within(child: &mut Child, limit: Duration) -> bool {
 /// An error in here says only that the crawler is gone, which the reader finds out as well.
 ///
 /// Keeps the pipe open to the end: to the crawler, a closed one means that the keeper is gone.
-fn write(mut to: impl Write, start: Start, asked: &Receiver<()>) {
+fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
     let mut put = |frame: &Frame| to.write_all(frame.bytes()).and_then(|()| to.flush());
     let Ok(frames) = start.frames() else { return };
+    let mut leave = None;
     for frame in frames {
         if put(&frame).is_err() {
             return;
         }
-        if asked.try_recv().is_ok() {
-            let _ = put(&pipe::stop());
-            let _ = asked.recv();
-            return;
+        match asked.try_recv() {
+            Ok(Ask::Stop) => {
+                let _ = put(&pipe::stop());
+                while asked.recv().is_ok() {}
+                return;
+            }
+            Ok(Ask::MayLeave(yes)) => leave = Some(yes),
+            Err(_) => {}
         }
     }
     // The keys and filters are not needed here any longer
     drop(start);
-    while asked.recv().is_ok() {
-        if put(&pipe::stop()).is_err() {
+    if leave.is_some_and(|yes| put(&pipe::may_leave(yes)).is_err()) {
+        return;
+    }
+    while let Ok(first) = asked.recv() {
+        // While the crawler did not read, more came: a yes from then says nothing about now
+        let all: Vec<_> = std::iter::once(first).chain(asked.try_iter()).collect();
+        let frame = match all.last() {
+            Some(Ask::MayLeave(yes)) if !all.contains(&Ask::Stop) => pipe::may_leave(*yes),
+            _ => pipe::stop(),
+        };
+        if put(&frame).is_err() {
             return;
         }
     }

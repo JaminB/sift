@@ -6,8 +6,10 @@ use crate::{
     deny::{Deny, Key, Now},
     files::{self, Data, Kept, Loaded},
     log::{Event, Log},
+    look::Looker,
     places::Places,
     rules::{self, Keys},
+    sign::{Memory, Sign},
 };
 use sift_core::{
     caught,
@@ -17,7 +19,7 @@ use sift_core::{
 };
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
-use sift_wire::wiped::Wiped;
+use sift_wire::{egress::LOOKED, wiped::Wiped};
 use std::{
     error::Error,
     io::{self, Write},
@@ -88,13 +90,21 @@ pub(crate) fn with_keys(
     missing.into_iter().for_each(|event| desk.write(event));
     desk.with(|inside| inside.deny = deny);
     let (done, wait) = mpsc::channel::<()>();
+    let (looked, no_more) = mpsc::channel::<()>();
+    let (stopper, mut looker) = (crawler.stopper(), Looker::open());
     let ended = thread::scope(|scope| {
         let looking = desk.clone();
         scope.spawn(move || {
             looking.save_until(&wait, LOOK);
         });
-        // Dropped at the end, also by a panic, so that the other thread ends
-        let _done = done;
+        let (looking, mut memory) = (desk.clone(), Memory::new(data.clone()));
+        let egress = &config.egress;
+        scope.spawn(move || {
+            let sign = || Sign::of(egress, || looker.look());
+            looking.watch_the_way(&no_more, LOOKED, &mut memory, &stopper, sign);
+        });
+        // Dropped at the end, also by a panic, so that the other threads end
+        let _done = (done, looked);
         crawler.run(program, argument, start, desk.clone(), Limits::default())
     });
     desk.write(match ended {
@@ -217,6 +227,36 @@ impl Desk {
         while over.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
             self.save(self.now(), Deny::tick);
         }
+    }
+
+    /// Tells the crawler after each look whether packets may leave, and the owner what changed, until the other end of
+    /// `over` is gone. Only `direct` needs more than one look: the other ways out are what the config says.
+    fn watch_the_way(
+        &self,
+        over: &Receiver<()>,
+        every: Duration,
+        memory: &mut Memory,
+        stopper: &Stopper,
+        mut sign: impl FnMut() -> Option<Sign>,
+    ) {
+        while let Some(sign) = sign() {
+            if matches!(sign, Sign::Tunnel | Sign::Proxy) {
+                return self.tell(Event::Way(sign));
+            }
+            let (status, failed) = memory.judge(sign);
+            stopper.may_leave(!status.held);
+            let news = memory.news(status, self.now().running);
+            failed.into_iter().chain(news).for_each(|e| self.tell(e));
+            if over.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+        }
+    }
+
+    /// In the log, and to whoever started Sift.
+    fn tell(&self, event: Event) {
+        self.write(event);
+        say(event);
     }
 
     /// What is refused has to be remembered. If it cannot be for a minute, the crawler stops, and Sift with it (SPEC 4.9).

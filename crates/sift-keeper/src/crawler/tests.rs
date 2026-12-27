@@ -227,6 +227,45 @@ fn each_end_is_named_for_what_it_was() {
     }
 }
 
+/// What the crawler reads after its start message, when all of this was asked before it read anything.
+fn written(asked: &[Ask]) -> Vec<pipe::ToCrawler> {
+    let (ask, asks) = mpsc::channel();
+    asked.iter().for_each(|a| ask.send(*a).unwrap());
+    drop(ask);
+    let mut bytes = Vec::new();
+    write(&mut bytes, Start::default(), &asks);
+    let mut decoder = Decoder::default();
+    decoder.feed(&bytes);
+    let all = std::iter::from_fn(|| decoder.next().unwrap());
+    all.skip_while(|m| *m != pipe::ToCrawler::Go)
+        .skip(1)
+        .collect()
+}
+
+/// A yes that waited behind a no, or the other way round, is of no use.
+#[test]
+fn the_crawler_is_told_the_last_word_on_whether_packets_may_leave() {
+    use pipe::ToCrawler::{MayLeave, Stop};
+    let last = |asked: &[Ask]| written(asked).pop();
+    let (yes, no) = (Ask::MayLeave(true), Ask::MayLeave(false));
+    assert_eq!(last(&[]), None);
+    assert_eq!(last(&[yes]), Some(MayLeave(true)));
+    assert_eq!(last(&[yes, yes, yes, yes, no]), Some(MayLeave(false)));
+    assert_eq!(last(&[no, no, no, no, yes]), Some(MayLeave(true)));
+    let many = [yes; 50];
+    assert!(written(&many).len() <= 3);
+    // A stop is never lost among them
+    let late = [&many[..], &[Ask::Stop]].concat();
+    assert_eq!(last(&late), Some(Stop));
+    let result = watched(
+        &[Notice::MayLeave(true), Notice::Ready, Notice::Over(Ok(()))],
+        ALL_LONG,
+        &Slack::default(),
+        |_| false,
+    );
+    assert_eq!(result, (Err(Fault::Left), 1));
+}
+
 #[test]
 fn a_crawler_that_does_not_end_meets_its_limit() {
     use Notice::{Ready, Stop, StopNow};
@@ -389,4 +428,15 @@ fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
     let took: Vec<_> = (0..3).map(|_| took()).collect();
     assert!(took.iter().all(|t| *t >= SHORT * 21 / 2), "{took:?}");
     assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
+}
+
+impl Crawler {
+    /// What it was told since the last time on whether packets may leave.
+    pub(crate) fn told(&self) -> Vec<bool> {
+        let word = |notice| match notice {
+            Notice::MayLeave(yes) => Some(yes),
+            _ => None,
+        };
+        self.notices.try_iter().filter_map(word).collect()
+    }
 }

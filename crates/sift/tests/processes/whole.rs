@@ -110,6 +110,36 @@ pub fn says_what_holds_the_crawler() {
     assert!(log.contains("rule set 7 is in use"), "{log}");
 }
 
+/// In the mode `direct`, with a VPN that was seen before. Whether this machine has one on is not known here, and nothing
+/// that a look found is in a failure. No way out is opened yet, so nothing is sent either.
+pub fn says_what_it_sees() {
+    let home = Home::new("sees");
+    let config = "[egress]\nmode = \"direct\"\ni_understand = \"my address is visible\"\ndns = \"192.0.2.53\"\n";
+    fs::write(home.0.join("sift.toml"), config).unwrap();
+    fs::write(home.0.join("data/vpn.seen"), "").unwrap();
+    let mut keeper = Ended(home.keeper().spawn().unwrap());
+    let mut out = BufReader::new(keeper.0.stdout.take().unwrap());
+    let signs = [
+        "a VPN seems to be on",
+        "no VPN was seen",
+        "whether a VPN is on is not known",
+    ];
+    let mut lines = out.by_ref().lines().map(Result::unwrap);
+    let sign = lines.find_map(|l| signs.iter().position(|sign| l.starts_with(sign)));
+    let held = (sign != Some(0)).then(|| lines.next().unwrap());
+    if let Some(held) = held {
+        assert!(held.starts_with("a VPN was seen before and is not seen now"));
+        // What `sift go-on` does. The keeper has given up its connections by now, and looks all the same
+        fs::remove_file(home.0.join("data/vpn.seen")).unwrap();
+        assert!(lines.any(|l| l == "Sift goes on without the VPN that was seen before"));
+    }
+    assert!(keeper.0.try_wait().unwrap().is_none());
+    drop(keeper);
+    let log = fs::read_to_string(home.0.join("data/sift.log")).unwrap();
+    assert!(log.contains(signs[sign.unwrap()]));
+    assert_eq!(log.contains("sift go-on"), sign != Some(0));
+}
+
 /// Asked to end in each way a system has for it. On Windows this is done by hand: a test cannot send Ctrl+C there without
 /// unsafe code.
 #[cfg(unix)]

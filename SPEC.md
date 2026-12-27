@@ -108,8 +108,8 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | | Crawler | Keeper |
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
-| Cannot | create, write or rename a file | connect anywhere, or send a datagram |
-| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, the owner's words for `direct` or the proxy with its login (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
+| Cannot | create, write or rename a file | connect anywhere, or send a datagram. On Linux it keeps one socket to its own kernel, to read cards and routes (6.4) |
+| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, the owner's words for `direct` or the proxy with its login (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set; then, in `direct` mode, each second whether packets may leave (6.4) | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
@@ -858,15 +858,37 @@ heard of, or near one, which would tell a node what Sift is interested in, and n
 
 Decided by the owner on 2026-12-27: v1 ships `wireguard`, `socks5` and `direct`. `interface` waits until someone needs it.
 
-**A VPN of the system.** In `direct` mode Sift looks at the machine's own interfaces and routes for signs of a VPN. It sends
+**A VPN of the system.** In `direct` mode Sift looks at the machine's own cards and routes for signs of a VPN. It sends
 nothing for it and asks no service what its address is.
 
-* The interface shows a sign for `wireguard`, `socks5` and a VPN that was seen, with words that say which. If none was
-  seen in `direct` mode, it says that the owner's address is visible, and names `wireguard` and `socks5`.
-* Seeing one is a guess [HYP]: a VPN can look like any network card, and a tunnel can carry something other than the default
-  route. So the words are "a VPN seems to be on", never that the owner is hidden, anonymous or protected.
-* If a VPN was seen and is gone, Sift stops sending and says so, until it is back or the owner says to go on. This lowers the
-  risk and does not remove it, since packets can leave between two looks.
+* **The keeper looks**, every second. The crawler cannot: on Linux its sandbox shows it neither. The keeper asks the system
+  for its list of cards and its IPv4 routes: on Windows and macOS by plain calls, on Linux through one netlink socket to
+  the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only a yes or a no goes over
+  the pipe, "packets may leave", each second. No name of a card and no address goes there, into the log or onto the
+  terminal, since a card can be named after its owner or an employer.
+* **The sign.** The terminal and the log say which way out it is, and so will the interface (#35): Sift's own tunnel, the proxy, "a VPN
+  seems to be on", "no VPN was seen", or "whether a VPN is on is not known". The last two say that nodes and peers see the owner's
+  address, or may, and name `wireguard` and `socks5`. Seeing one is a guess [HYP], and no word says what it is worth.
+  More than 20 changes in an hour are not told; the state that lasts is.
+* **What counts as on.** Of all the IPv4 addresses that Sift may contact (12), Sift works out how many go into a card
+  that is a tunnel, by the most exact route, then by its cost, and on Linux by the rules that say which table is asked first. At most
+  65,536 may be left out: a VPN always leaves out its own server, and one that leaves out more is not known. No VPN was seen if at
+  least half go by an ordinary card. Everything else is not known, as are two routes that nothing tells apart. IPv6 is not
+  looked at, because Sift does not use it.
+* **What counts as a tunnel.** Never the name of a card. On Linux what its driver calls itself (`wireguard`, `tun`, `ovpn`, `xfrm`,
+  `vti`); on Windows a virtual card that carries bare IP packets, and OpenVPN's older driver by the name it gives itself; on macOS a
+  point-to-point card of the kind `utun` and `ipsec` are. **Not known, by design:** PPP, which is a line at home as well as the VPNs built
+  into Windows (IKEv2, L2TP, PPTP, SSTP) and many of an office; a virtual switch of Hyper-V with all of the machine behind it; the card of a container. A VPN
+  on the router, or on the machine around a virtual one, cannot be seen from inside.
+* **When one was seen and is gone**, or it cannot be told any more, all sending stops and every connection is closed, until it is seen
+  again or the owner runs `sift go-on`. That one was seen is kept as an empty file, `vpn.seen`, so it also holds after a restart, or when the machine
+  starts before its VPN. `sift go-on` takes the file away, with Sift running or not; the next VPN that is seen brings it
+  back. So the word counts for one loss, and there is no setting that turns the stop off. If the file cannot be written, the stop
+  holds until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
+* **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper that says nothing**
+  stops the crawler as a no does: a yes counts for 5 s, and until the first one nothing leaves.
+* **Packets can leave from the owner's own address** between the moment a VPN goes and the stop: up to about 1 s, and up to 5 s if the
+  keeper hangs. The stop lowers the risk and does not remove it. `wireguard` and `socks5` have no such gap.
 
 **How `direct` works.**
 
@@ -877,17 +899,17 @@ nothing for it and asks no service what its address is.
 * Ready: the system knows a way to the network. Sift asks it by connecting a UDP socket of its own to `192.0.2.1`, an address
   set aside for documents, which looks the way up and sends nothing. It asks every 2 s, and within 0.1 s when a packet or
   a connection fails. So a machine whose routes leave out that address cannot use `direct`.
-  Sift knows of that one address only. A VPN whose routes leave it out, on a machine that has another way for the rest, goes
-  unseen: Sift then watches the address of the other card, and does not notice when the VPN goes and packets for the network
-  leave from there too. A VPN that takes the default route, or both halves of it, is seen. Run by hand on Linux, in a
+  The crawler knows of that one address only. That a VPN whose routes leave it out is gone, the look of the keeper has to see
+  (above). Run by hand on Linux, in a
   network namespace with two made-up cards: a new way, another address and a lost card were each noticed within 2 s, in the
   sandbox too.
 * Lost: there is no way. All sending stops, and every connection is closed at that moment, which costs each one
   reset. Datagrams not read yet are thrown away. How long it lasts and what the system says is told as for the tunnel. It is ready
   again when there is a way.
 * Another address of this machine than before, as when a VPN comes or goes, is a loss too, though a short one: what was open
-  is broken, and Sift goes on from the new address, which the filter of addresses then has to refuse too (12; the wiring is #24). Whether it may go on is for the look at the VPN above to say (#102, not built).
-* Between two looks, up to 2 s, the system sends as it likes.
+  is broken. The keeper's last yes does not count for the new address, nor does the next one, which can come from a look before the change: Sift goes on with the second.
+  The filter of addresses then has to refuse the new address too (12; the wiring is #24).
+* Between two looks the system sends as it likes.
 * When the system has no socket to spare, the look says nothing and changes nothing. Each connection takes one, and
   nothing raises the system's limit of open files. macOS allows 256 for a program unless told otherwise, Linux often 1,024. With a
   budget of connections above the limit the attempts beyond it fail at once and count as peers that could not be
@@ -1541,9 +1563,9 @@ owner searches.
 
 ### 8.9 Commands
 
-`sift run`, `setup`, `open`, `status`, `pause`, `resume`, `doctor`, `update`, `rules update|import`,
+`sift run`, `setup`, `go-on` (6.4), `open`, `status`, `pause`, `resume`, `doctor`, `update`, `rules update|import`,
 `hashes import`, `reindex`, `compact`, `prune`, `export`, `import`, `licenses`. Each talks to the running daemon
-through 9.1 where one is running.
+through 9.1 where one is running, but for `setup` and `go-on`, which only change a file.
 
 ### 8.10 The benchmark
 
@@ -1758,6 +1780,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `tunnel.conf` | the WireGuard config that `sift setup` imported (6.4); owner-only | yes: the tunnel's private key |
 | `proxy.login` | the user name and password for the proxy, if the owner puts them here (6.4); written by the owner, owner-only | yes |
 | `nodes.bin` | DHT node addresses; the interval table (keyed hashes and times) | public infrastructure addresses |
+| `vpn.seen` | nothing; that it is there says that a VPN was seen in `direct` mode (6.4) | that a VPN is used |
 | `rules/rules.bin` | the signed compiled rule set | obfuscated (4.3) |
 | `rules/seen` | the version of the newest rule set that was ever used (4.9) | no |
 | `hashes/` | imported hash sets | no |
@@ -1815,6 +1838,10 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | --- | --- | --- |
 | UDP packet accepted | 2,048 bytes, in `socks5` mode with the 10 bytes of the proxy's header | dropped |
 | Proxy: its relay stands / nothing comes back from the relay (6.4) | 10 s / 20 s | the way out is lost |
+| `direct`: the keeper looks for a VPN / its yes counts (6.4) | every 1 s / 5 s | all sending stops |
+| `direct`: addresses that a VPN may leave out (6.4) | 65,536 | not known whether it is on |
+| `direct`: changes of the sign told | 20 an hour | left out; the state that lasts is told later |
+| Linux: one list of routes that is read | 8 MiB | not known whether a VPN is on |
 | Proxy: user name, password | 1 to 255 bytes each, one line each | Sift does not start |
 | DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |
 | Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
@@ -1934,6 +1961,8 @@ loopback, so an accidental public send fails the build.
     write down what reaches them, and `emission::check` judges it with no rule left out. It shows what arrived, not packets to
     somebody else: against those, a build for tests refuses every address but this machine's before the system is asked, and a
     scan lists the four places where a socket is told an address.
+  * *A VPN that goes* (6.4): the loop of `direct` runs over the simulator with somebody who sends without end, and nothing may leave later
+    than 6.4 says. What the systems list is tried with made-up lists, in the bytes the kernels use, on every system.
   * *Questions about names* (row 1) in `direct` mode: a name server in the test process, on `127.0.0.1`, writes down what
     reaches it. The recording names the server and the names of the config; the check then allows there the one A query for
     one of these names, byte by byte, and finds ids that are constant or counted. The source ports are looked at in a test of

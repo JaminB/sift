@@ -427,3 +427,42 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
         ]
     );
 }
+
+/// Every look is followed by a word to the crawler, also when nothing changed.
+#[test]
+fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
+    let dir = Dir::new("run-look");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let crawler = Crawler::default();
+    let desk = Desk::new(Log::open(&data).unwrap(), crawler.stopper());
+    let watch = |signs: &[Sign], over: &Receiver<()>| {
+        let mut memory = Memory::new(data.clone());
+        let mut signs = signs.iter().copied();
+        let every = Duration::from_millis(1);
+        desk.watch_the_way(over, every, &mut memory, &crawler.stopper(), || {
+            signs.next()
+        });
+        crawler.told()
+    };
+    let (done, over) = mpsc::channel();
+    let signs = [
+        Sign::NoVpn,
+        Sign::NotKnown,
+        Sign::Vpn,
+        Sign::Vpn,
+        Sign::NotKnown,
+        Sign::NoVpn,
+        Sign::Vpn,
+    ];
+    let want = [true, true, true, true, false, false, true];
+    assert_eq!(watch(&signs, &over), want);
+    // The next run knows it
+    assert_eq!(watch(&[Sign::NoVpn], &over), [false]);
+    // What the config says needs one look and no word
+    assert_eq!(watch(&[Sign::Tunnel, Sign::Vpn], &over), []);
+    let log = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    assert_eq!(log.matches("sift go-on").count(), 2);
+    assert!(log.contains("Sift's own tunnel"));
+    drop(done);
+    assert_eq!(watch(&signs, &over).len(), 1);
+}

@@ -441,6 +441,11 @@ pub fn stop() -> Frame {
     empty(STOP)
 }
 
+/// Says whether packets may leave in `direct` mode, as the keeper sees it now (SPEC 6.4).
+pub fn may_leave(yes: bool) -> Frame {
+    made(LEAVE, |w| w.u8(yes.into()))
+}
+
 fn empty(kind: u8) -> Frame {
     made(kind, |_| {})
 }
@@ -460,6 +465,7 @@ const PART: u8 = 0x82;
 const GO: u8 = 0x83;
 const STOP: u8 = 0x84;
 const PIECES: u8 = 0x85;
+const LEAVE: u8 = 0x86;
 
 /// From the keeper.
 #[derive(Debug, PartialEq, Eq)]
@@ -471,6 +477,8 @@ pub enum ToCrawler {
     /// The start message is whole.
     Go,
     Stop,
+    /// Whether packets may leave, in `direct` mode. Comes again and again, and a yes is good for a while only.
+    MayLeave(bool),
 }
 
 impl Message for ToCrawler {
@@ -481,6 +489,7 @@ impl Message for ToCrawler {
             PART => 1 + 4,
             PIECES => PIECE,
             GO | STOP => 0,
+            LEAVE => 1,
             _ => return None,
         })
     }
@@ -492,6 +501,11 @@ impl Message for ToCrawler {
             PIECES => Self::Piece(r.rest().to_vec().into()),
             GO => Self::Go,
             STOP => Self::Stop,
+            LEAVE => Self::MayLeave(match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            }),
             _ => return None,
         })
     }
@@ -515,12 +529,14 @@ pub enum Heard {
     More,
     Start(Start),
     Stop,
+    MayLeave(bool),
 }
 
 impl Gather {
     pub fn take(&mut self, message: ToCrawler) -> Result<Heard, Bad> {
         match message {
             ToCrawler::Stop => return Ok(Heard::Stop),
+            ToCrawler::MayLeave(yes) => return Ok(Heard::MayLeave(yes)),
             ToCrawler::Settings(s) if self.settings.is_none() => self.settings = Some(s),
             ToCrawler::Part(part, len) if self.settings.is_some() && self.whole() => {
                 let len = len as usize;

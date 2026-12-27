@@ -945,7 +945,7 @@ Mote measures: how many of them relay UDP, without which nothing can be crawled.
   sessions may, would get it every second.
 * **A login that is refused is tried by few.** With a new relay one connection for a peer tries the login alone, and the
   others wait until the proxy took it from one. From then on they go side by side, so a proxy that refuses it later can get
-  it once on each connection that is just being made, at most `connections` (11), before the loss closes them.
+  it once on each connection that is just being made, at most `connections` of them (12, 128 unless set otherwise), before the loss closes them.
 * **From the relay** only datagrams from its address count. Dropped are pieces of a longer one (`FRAG` not 0), other than zeros in
   the reserved bytes, a source that is no IPv4 address with a port, and what is shorter than the header. The source is
   the proxy's claim: it can invent any answer of any node, as every way out can. The second guard looks at what is inside.

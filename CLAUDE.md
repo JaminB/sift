@@ -36,6 +36,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
 * Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
   source file as covered code.
+* A build with the simulator (feature `sim`), so every test, panics when a socket of `sift-net` is told an address other than
+  this machine's. Keep it so, and never turn that feature on for the program.
 * Every run in the simulator ends with the emission check (`sim/emission.rs`), which fails on any byte SPEC 6.2 does not
   list. Do not waive a rule in a test of Sift. One exception: the measurement of H1 (#22) may waive
   `NotTheSampler`, and only that. A new kind of packet changes 6.2 and the checker in the same PR.
@@ -89,7 +91,7 @@ To come, each with its issue: `ui/` (the interface), `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet. `sift run` starts keeper and crawler, which wait for Ctrl+C: nothing is crawled or
+* No Sift has ever sent a packet off the machine. `sift run` starts keeper and crawler, which wait for Ctrl+C: nothing is crawled or
   stored yet.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
@@ -117,10 +119,20 @@ What was run, where, and what never was. Do not paper over them.
 * What the filter is shown of text that is turned around (4.1) leaves out Hebrew or Arabic written backwards under a
   left-to-right override (U+202D), and screens whose line runs from right to left. No client was
   ever run to see what it shows.
+* The filter has only read invented names and a few books. How many real torrents it refuses for a name that is not UTF-8
+  (SPEC 4.2) is not known. Nothing runs it yet, and there is no rule set. Its speed was measured on one x86-64 desktop
+  with instructions for SHA-256; without them, or on a small machine, the worst torrent takes longer than SPEC 4.2 says.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
-* The emission check sees only what goes through the simulator. The tunnel has tests of its own for what leaves it; a proxy,
-  the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+* The `direct` way out (`sift-net/src/direct.rs`) only ever met `127.0.0.1`. That it notices a lost network and another
+  address of the machine was run by hand on Linux alone, in and out of the sandbox, in a network namespace with two made-up
+  cards and nothing behind them. On Windows and macOS only invented answers of the system were tried, never a real card, VPN or
+  sleep. No capture on a real interface was taken.
+* `direct` watches the way to one address, `192.0.2.1`. A VPN whose routes leave it out can drop unnoticed (SPEC 6.4).
+* Nothing looks at the system's limit of open files. Where it is below the budget of connections (macOS: 256 by default) the
+  attempts beyond it fail and look like peers that could not be reached. Never tried.
+* The emission check sees only what goes through the simulator, and what a node and a peer on `127.0.0.1` get from the system's
+  sockets. The tunnel has tests of its own for what leaves it; a proxy, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

@@ -595,6 +595,7 @@ dependencies = [
  "sift-core",
  "sift-crawler",
  "sift-keeper",
+ "sift-net",
  "sift-sys",
  "sift-wire",
  "tokio",
@@ -624,6 +625,11 @@ dependencies = [
 [[package]]
 name = "sift-filter"
 version = "0.0.1"
+dependencies = [
+ "sha2",
+ "sift-core",
+ "sift-wire",
+]
 
 [[package]]
 name = "sift-keeper"

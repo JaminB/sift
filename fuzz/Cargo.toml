@@ -1,5 +1,5 @@
 # The fuzz targets (SPEC 15), a workspace of its own: nothing here is built with Sift or ships with it.
-# Run: scripts/fuzz.sh 60 krpc (Linux), or with cargo-fuzz: cargo fuzz run --sanitizer none krpc
+# Run: scripts/fuzz.sh 60 krpc (Linux)
 # The packages Sift is built with have the versions of Sift's own Cargo.lock (a test in workspace.rs looks).
 [package]
 name = "sift-fuzz"
@@ -44,6 +44,13 @@ bench = false
 [[bin]]
 name = "dns"
 path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine"
+path = "fuzz_targets/engine.rs"
 test = false
 doc = false
 bench = false
@@ -100,6 +107,13 @@ bench = false
 [[bin]]
 name = "planted"
 path = "fuzz_targets/planted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
 test = false
 doc = false
 bench = false

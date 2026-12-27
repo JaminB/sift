@@ -54,11 +54,16 @@ pub(crate) struct Question {
 
 impl Question {
     pub fn new(server: Resolver, name: &Name) -> io::Result<Self> {
-        Ok(Self {
+        Ok(Self::with_id(server, name, u16::from_le_bytes(random()?)))
+    }
+
+    /// The fuzz targets choose the id, so that an input does the same again.
+    pub fn with_id(server: Resolver, name: &Name, id: u16) -> Self {
+        Self {
             server: server.addr(),
-            id: u16::from_le_bytes(random()?),
+            id,
             name: name.clone(),
-        })
+        }
     }
 
     pub fn server(&self) -> SocketAddrV4 {

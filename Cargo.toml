@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# cargo-fuzz needs a workspace of its own
-exclude = ["fuzz"]
+# cargo-fuzz needs a workspace of its own, and what bench/ compares must not reach the program
+exclude = ["bench", "fuzz"]
 
 [workspace.package]
 version = "0.0.1"

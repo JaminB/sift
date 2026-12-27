@@ -15,12 +15,20 @@ pub fn record(name: &str, size: u32) -> Record {
         attributes: Attributes::default(),
     }];
     Record {
+        single: true,
+        ..torrent(name, files)
+    }
+}
+
+/// A torrent of these files, with what follows from them worked out as for a real one.
+pub fn torrent(name: &str, files: Vec<File>) -> Record {
+    Record {
         hashes: Hashes::V1(InfoHash([1; 20])),
         name: name.to_owned(),
-        single: true,
+        single: false,
         padding: 0,
         piece_length: 1 << 32,
-        piece_count: u64::from(size > 0),
+        piece_count: u64::from(files.iter().any(|f| f.length > 0)),
         private: false,
         source: None,
         publisher: None,

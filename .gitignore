@@ -1,4 +1,6 @@
 /target
+/bench/target
+/bench/data
 /fuzz/target
 /fuzz/corpus
 /fuzz/artifacts

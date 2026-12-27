@@ -17,8 +17,8 @@
 //!   capital that looks like another letter than its small form (`Ν`, `Η`, `Υ`) as either.
 //!
 //! A rule matches a name when it matches any one of its forms. Release names with numbers mostly have 4 to 9;
-//! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::is_plain`] says which need
-//! no second look.
+//! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::known_back`] says what
+//! needs no second look.
 //!
 //! **The alphabet.** A form's text holds the characters for which [`is_letter`] is true, and single spaces between its
 //! tokens. The 36 of [`ASCII`] are the only ASCII ones, and whatever looks like one of them has become it. The others
@@ -73,6 +73,9 @@ pub const ASCII: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 /// two encodings. A name with neither has only the first 49, and that takes a circle, a sign, `1`, a Greek or
 /// accented capital `I` behind a small letter and a letter with two looks all in one.
 pub const MAX_FORMS: usize = 124;
+
+/// With how many forms each one is compared: the first of its [`Source`], which are the ones nearest to the name.
+const COMPARED: usize = Known::BITS as usize;
 
 /// Room kept from the start in each buffer for text. A name of the longest length allowed (1,024 bytes, SPEC 13) fits
 /// whatever it holds, so its text is not moved. Where more is needed, behind a long [`Tail`] or in a buffer that began
@@ -162,8 +165,13 @@ struct Token {
     end: usize,
     /// Where it began in [`Spelt`].
     from: usize,
-    plain: bool,
+    /// A bit for each of the forms compared that has it too, and one for each that has the token before it beside it.
+    known: Known,
+    beside: Known,
 }
+
+/// A bit for each of the first forms of one [`Source`].
+type Known = u16;
 
 /// One way to read a name: its tokens, and all of them run together.
 #[derive(Default, PartialEq, Eq)]
@@ -214,11 +222,23 @@ impl Form {
         self.before
     }
 
-    /// Whether token `n` is also a token of the first form, from the same place in the name. When that holds for
-    /// neighbours they are neighbours there too, so a sequence or a joined piece of such tokens alone was already
-    /// looked up in the first form.
-    pub fn is_plain(&self, n: usize) -> bool {
-        self.tokens.get(n).is_some_and(|t| t.plain)
+    /// Whether token `n` is also a token of an earlier form, from the same place in the name.
+    pub fn is_known(&self, n: usize) -> bool {
+        self.tokens.get(n).is_some_and(|t| t.known != 0)
+    }
+
+    /// For 1, 2, 3 and so on tokens that end with the token `last`: whether one earlier form has all of them, side by
+    /// side there too. Whatever is made of them was then looked up with that form.
+    pub fn known_back(&self, last: usize) -> impl Iterator<Item = bool> {
+        let (mut all, mut beside) = (Known::MAX, Known::MAX);
+        (0..=last)
+            .rev()
+            .map_while(|n| self.tokens.get(n))
+            .map(move |t| {
+                all &= t.known & beside;
+                beside = t.beside;
+                all != 0
+            })
     }
 
     /// `count` adjacent tokens from the token `first` on, with one space between them: a piece of [`Form::text`], ready
@@ -328,21 +348,36 @@ impl Form {
             Token {
                 end: self.text.len(),
                 from,
-                plain: false,
+                known: 0,
+                beside: 0,
             },
         );
     }
 
-    /// Marks the tokens that `first` has too. Both are in the order of the name.
-    fn compare(&mut self, first: &Form) {
-        let mut theirs = 0;
-        for n in 0..self.len() {
-            let from = self.tokens[n].from;
-            while first.tokens.get(theirs).is_some_and(|t| t.from < from) {
+    /// Marks the tokens that `other` has too, with this bit. Both are in the order of the name, and their places are
+    /// places in the same [`Spelt`].
+    fn compare(&mut self, other: &Form, bit: Known) {
+        let (mut theirs, mut start, mut their_start) = (0, 0, 0);
+        // Where the one before was
+        let mut last = None;
+        for token in &mut self.tokens {
+            while let Some(t) = other.tokens.get(theirs).filter(|t| t.from < token.from) {
+                their_start = t.end + 1;
                 theirs += 1;
             }
-            self.tokens[n].plain = first.tokens.get(theirs).is_some_and(|t| t.from == from)
-                && first.sequence(theirs, 1) == self.sequence(n, 1);
+            let same = other.tokens.get(theirs).is_some_and(|t| {
+                t.from == token.from
+                    && other.text.as_bytes().get(their_start..t.end)
+                        == self.text.as_bytes().get(start..token.end)
+            });
+            start = token.end + 1;
+            if same {
+                token.known |= bit;
+                if last.is_some_and(|last| last + 1 == theirs) {
+                    token.beside |= bit;
+                }
+            }
+            last = same.then_some(theirs);
         }
     }
 }
@@ -992,6 +1027,8 @@ impl Normaliser {
             let spelt = &mut self.spelt[spelt];
             spelt.read(behind, bytes, source);
             let spelt = &spelt.text;
+            // The places in the name are the same only where its bytes were read the same way
+            let begin = used;
             // One character can become eighteen, and each of them is looked at
             let more = spelt
                 .out
@@ -1007,11 +1044,10 @@ impl Normaliser {
                 if before.iter().any(|f| f.text == rest[0].text) {
                     continue;
                 }
-                match before.first() {
-                    None => rest[0].tokens.iter_mut().for_each(|t| t.plain = true),
-                    // The places in the name are the same only where its bytes were read the same way
-                    Some(first) if source == Source::Undone => rest[0].compare(first),
-                    Some(_) => {}
+                let form = &mut rest[0];
+                for (n, other) in before[begin..].iter().take(COMPARED).enumerate() {
+                    form.compare(other, 1 << n);
+                    work += form.len() as u64;
                 }
                 used += 1;
             }
@@ -1032,7 +1068,18 @@ impl Normaliser {
         work + into.written.end_of(&written.text, letters)
     }
 
+    /// The plain form of a text. `None` if it holds a sign that is a letter in other forms and lost in this one.
+    pub(crate) fn plain(&mut self, text: &str) -> Option<&Form> {
+        self.read(text.as_bytes());
+        self.forms
+            .first()
+            .filter(|_| !self.spelt[0].text.open().sign)
+    }
+
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).
+    ///
+    /// All its buffers, that is. What stood for a moment on the stack stays there until something else is written over it:
+    /// single characters, and up to 32 bytes of the last word that was read with digits as letters.
     pub fn wipe(&mut self) {
         wipe(&mut self.bytes);
         self.spelt.iter_mut().for_each(|s| s.text.wipe());

@@ -434,23 +434,48 @@ fn nothing_goes_over_from_one_torrent_to_the_next() {
     }
 }
 
-/// A torrent whose reading was cut off is refused, whether or not more of it is read.
+/// A real panic at every place where work is counted, which is all through the reading of a string.
 #[test]
 fn a_panic_in_the_middle_refuses() {
-    let mut e = engine(|d| d.whole("quokkel", Then::Refuse, false));
-    for more in [false, true] {
-        e.read(Place::Name, alike("vel"));
-        e.reading = true;
-        if more {
-            e.read(Place::Other, alike("vel"));
+    let good = |e: &mut Engine| {
+        e.read(Place::Name, alike("vel quen"));
+        e.read(Place::Component { depth: 0 }, alike("z0rb/drax"));
+    };
+    let mut e = with_everything();
+    PANIC_IN.set(u64::MAX);
+    good(&mut e);
+    let places = u64::MAX - PANIC_IN.get();
+    assert!(e.passes() && places > 30, "{places}");
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    for place in 0..places {
+        PANIC_IN.set(place);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| good(&mut e)));
+        assert!(caught.is_err(), "{place}");
+        PANIC_IN.set(u64::MAX);
+        // Whoever goes on without asking gets no answer for the next one either, but never a wrong one
+        if place % 2 == 1 {
+            good(&mut e);
         }
-        assert!(!e.passes());
+        assert!(!e.passes(), "{place}");
+        assert!(e.holds_nothing());
+        good(&mut e);
+        assert!(e.passes(), "{place}");
     }
-    assert!(passes(&mut e, "vel", &[]));
+    std::panic::set_hook(hook);
+}
+
+/// Called each time work is counted.
+pub(super) fn spent() {
+    let left = PANIC_IN.get();
+    PANIC_IN.set(left.wrapping_sub(1));
+    assert!(left != 0, "wanted");
 }
 
 thread_local! {
     static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// After how much more counting to panic. By default never in any test's time.
+    static PANIC_IN: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// Called at the end of `Drop`, before the buffers go: whether they are empty.
@@ -588,7 +613,7 @@ fn what_is_done_is_counted() {
         work("vel", [&"v ".repeat(200); WAYS]),
         work("vel", [&"zorb".repeat(100); WAYS]),
     ];
-    assert_eq!(counted, [879, 5749, 2510, 3984, 110_416, 31_623]);
+    assert_eq!(counted, [880, 5750, 2515, 3986, 111_565, 31_623]);
 }
 
 #[test]
@@ -682,13 +707,23 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         ("escaped", |_, n| {
             format!("Quill%20Lantern%20{n:05}%20%281%29.html")
         }),
-        ("greek", |_, n| format!("{:03} Το Μικρό Φανάρι! {n}.mp3", n % 99)),
-        ("signs", |_, n| {
-            format!("{:03} - Hello Lantern! It's McIver & Quill $1 {n}.mp3", n % 999)
+        ("greek", |_, n| {
+            format!("{:02} Νύχτα Υγρή Ηχώ! {n}.mp3", n % 99)
         }),
-        ("circles", |_, n| format!("①② Quill Lantern ③ {n:05} Drax.mp3")),
-        ("escaped twice", |w, n| {
-            format!("{}%20{}%20%26%20I%27m%20{n:05}%21.html", w(n), w(n / 7))
+        ("signs", |_, n| {
+            format!(
+                "{:03} - Hello Lantern! It's McIver & Quill $1 {n}.mp3",
+                n % 999
+            )
+        }),
+        ("circles", |_, n| {
+            format!("① Quill Lantern ② Drax ③ {n:05}.mp3")
+        }),
+        ("escaped signs", |_, n| {
+            format!(
+                "{:03}%20-%20Hello%20Lantern%21%20It%27s%20McIver%20%26%20Quill%20%241%20{n}.mp3",
+                n % 999
+            )
         }),
     ];
     let mut most = 0;
@@ -705,7 +740,9 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         assert!(e.passes(), "{kind}");
         most = most.max(work);
         println!("{kind}: {files} files, {} million steps", work / 1_000_000);
-        dump(files as u64);
+        // More than a quarter is left, for whatever has not been thought of. The last one has all of the others at once
+        let most = if kind == "escaped signs" { 95 } else { 70 };
+        assert!(work < BUDGET / 100 * most, "{kind}: {work}");
     }
     assert!(most > BUDGET / 4);
 }

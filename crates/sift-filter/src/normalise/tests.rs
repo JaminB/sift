@@ -330,8 +330,13 @@ fn a_name_with_escapes_is_also_read_as_it_was_written() {
     assert!(found("scora", "%5cora") && found("tazzig", "100%7azzig"));
     assert!(found("scora", b"%5c0ra \xff") && found("scora", "%5c○ra|%5cora●"));
     assert_eq!(texts("zorb%7a"), ["zorbz", "zorb 7a", "zorb ta"]);
-    // Its tokens lie elsewhere, so none of them counts as looked up
-    assert!(!forms("zorb%7a")[1].is_plain(0));
+    // Its tokens lie elsewhere, so none of them counts as looked up, but the next one has them from the same place
+    let all = forms("zorb%7a blick");
+    let known = |f: &Form| -> Vec<_> { (0..f.len()).map(|n| f.is_known(n)).collect() };
+    assert_eq!(all[1].text(), "zorb 7a blick");
+    assert_eq!(known(&all[1]), [false; 3]);
+    assert_eq!(all[2].text(), "zorb ta blick");
+    assert_eq!(known(&all[2]), [true, false, true]);
     // Nothing undone, nothing read twice
     assert_eq!(texts("50% &zorb;"), ["50 zorb", "so zorb"]);
 }
@@ -541,29 +546,65 @@ fn a_form_gives_pieces_ready_to_hash() {
 }
 
 #[test]
-fn a_form_says_which_tokens_the_first_one_has() {
-    let plain = |raw: &str, text: &str| -> Vec<bool> {
+fn a_form_says_what_an_earlier_one_has() {
+    let known = |raw: &str, text: &str| -> Vec<bool> {
         let all = forms(raw);
         let f = all.iter().find(|f| f.text() == text).expect("a form");
-        (0..f.len()).map(|n| f.is_plain(n)).collect()
+        (0..f.len()).map(|n| f.is_known(n)).collect()
     };
     let raw = "z0rb blick 20 a@b quen";
-    assert_eq!(plain(raw, "z0rb blick 20 a b quen"), [true; 6]);
+    assert_eq!(known(raw, "z0rb blick 20 a b quen"), [false; 6]);
     assert_eq!(
-        plain(raw, "zorb blick 20 a b quen"),
+        known(raw, "zorb blick 20 a b quen"),
         [false, true, true, true, true, true]
     );
     assert_eq!(
-        plain(raw, "zorb blick zo aab quen"),
-        [false, true, false, false, true]
+        known(raw, "zorb blick 20 aab quen"),
+        [true, true, true, false, true]
     );
+    // Not one of them from the first form: each has another one before it
+    assert_eq!(known(raw, "zorb blick zo aab quen"), [true; 5]);
     // The same word from another place is not the same token
-    assert_eq!(plain("zo 20", "zo zo"), [true, false]);
-    assert_eq!(plain("x @x x", "x ax x"), [true, false, true]);
-    assert!(!forms("zorb")[0].is_plain(1));
+    assert_eq!(known("zo 20", "zo zo"), [true, false]);
+    assert_eq!(known("x @x x", "x ax x"), [true, false, true]);
+    assert!(!forms("zorb")[0].is_known(1));
     // Another encoding has other places
     let other = forms(b"zorb \xf6");
-    assert!(other[1..].iter().all(|f| !f.is_plain(0)));
+    assert!(other[1..].iter().all(|f| !f.is_known(0)));
+}
+
+/// Side by side here is not side by side there: what lay between them, or one half from each of two forms.
+#[test]
+fn a_sequence_is_known_only_as_a_whole() {
+    let form = |text: &str| {
+        let mut f = Form::default();
+        for (from, word) in text.split(' ').enumerate() {
+            if word != "." {
+                f.word(word, from, Open::default(), Reading::PLAIN);
+            }
+        }
+        f
+    };
+    let known = |text: &str, others: &[&str]| -> Vec<bool> {
+        let mut f = form(text);
+        for (n, other) in others.iter().enumerate() {
+            f.compare(&form(other), 1 << n);
+        }
+        f.known_back(f.len() - 1).collect()
+    };
+    assert_eq!(known("zorb blick quen", &["zorb blick quen"]), [true; 3]);
+    assert_eq!(known("zorb . quen", &["zorb blick quen"]), [true, false]);
+    assert_eq!(
+        known("zorb blick quen", &["zorb . quen"]),
+        [true, false, false]
+    );
+    let halves = ["zorb blick drax", "vel blick quen"];
+    assert_eq!(known("zorb blick quen", &halves), [true, true, false]);
+    let both = [halves[0], halves[1], "zorb blick quen"];
+    assert_eq!(known("zorb blick quen", &both), [true; 3]);
+    assert_eq!(known("zorb blick quen", &[]), [false; 3]);
+    // The same length and the same places, but another word
+    assert_eq!(known("zorb blick", &["zorn blick"]), [true, false]);
 }
 
 /// What every input must hold to. The fuzz target asks the same.
@@ -579,18 +620,19 @@ fn check(n: &mut Normaliser, again: &mut Normaliser, raw: &[u8]) {
         // Once is as good as twice
         assert_eq!(again.read(f.text.as_bytes()).forms[0].text, f.text);
         assert_eq!(again.read(f.run.as_bytes()).forms[0].run, f.run);
-        neighbours(&forms[0], f);
+        known(&forms[..at], f);
     }
 }
 
-/// Plain tokens side by side lie side by side in the first form too, as [`Form::is_plain`] promises.
-fn neighbours(first: &Form, f: &Form) {
-    let place = |t: &Token| first.tokens.iter().position(|p| p.from == t.from);
-    for (n, pair) in f.tokens.windows(2).enumerate() {
-        if pair.iter().all(|t| t.plain) {
-            let at = place(&pair[0]).unwrap();
-            assert_eq!(place(&pair[1]), Some(at + 1));
-            assert_eq!(first.sequence(at, 2), f.sequence(n, 2));
+/// What is known already is in an earlier form too, and ends there in the name and not in what is before it.
+fn known(earlier: &[Form], f: &Form) {
+    for last in f.before()..f.len() {
+        for (count, known) in (1..).zip(f.known_back(last)) {
+            let it = f.sequence(last + 1 - count, count);
+            let has = |e: &Form| {
+                (e.before().max(count - 1)..e.len()).any(|n| e.sequence(n + 1 - count, count) == it)
+            };
+            assert!(!known || earlier.iter().any(has), "{it:?}");
         }
     }
 }
@@ -1286,14 +1328,14 @@ fn a_tail_takes_no_form_away() {
             let same = behind.iter().any(|b| own(b) == f.text());
             assert!(same, "{before:?} {utf8:?} {:?}", f.text());
         }
-        for f in behind {
+        for (at, f) in behind.iter().enumerate() {
             assert!(
                 f.tokens[..f.before]
                     .iter()
                     .all(|t| t.from < f.tokens.get(f.before).map_or(usize::MAX, |t| t.from))
             );
             assert_eq!(f.tokens().collect::<Vec<_>>().join(" "), f.text);
-            neighbours(&behind[0], f);
+            known(&behind[..at], f);
         }
     }
 }
@@ -1357,7 +1399,7 @@ fn the_work_is_counted_and_follows_the_input() {
     // The budget of the engine is counted in these: whoever changes them must look at it again
     let most = "1a1aÍ1 1a1 1 $1○a1Ν1 b$1 ●";
     let counted = ["zorb blick", "z0rb.blick.2020", most].map(|raw| work(raw.as_bytes()));
-    assert_eq!(counted, [159, 886, 25_180]);
+    assert_eq!(counted, [159, 895, 29_146]);
     assert_eq!(
         [work(b"zorb\xf6blick"), work("\u{fdfa}".as_bytes())],
         [973, 377]

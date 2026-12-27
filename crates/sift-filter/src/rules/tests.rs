@@ -103,7 +103,7 @@ fn the_format_stays_what_it_is() {
     let file = draft().finish().unwrap();
     assert_eq!(&file[..10], b"SIFTRULE\x01\x00");
     let digest = word(&Sha256::digest(&file)[..8]);
-    assert_eq!(digest, 0x3c82_ace1_28f3_dec2, "{} bytes", file.len());
+    assert_eq!(digest, 0x6114_0346_79a6_93e2, "{} bytes", file.len());
 }
 
 #[test]
@@ -361,11 +361,6 @@ fn a_set_that_contradicts_itself_is_refused() {
             assert_eq!(refusal(&bad), Unusable::Invalid);
         }
     }
-    // A window no chain has: both chains of one window name the same
-    let alone: Vec<usize> = (0..3).filter(|n| *n != long).collect();
-    let [a, b] = [alone[0], alone[1]].map(|n| chains + n * CHAIN);
-    let bad = with(&file, b, &file[a..a + 4]);
-    assert_eq!(refusal(&bad), Unusable::Invalid);
     // One byte more or less than the counts say
     let body = &file[..file.len() - DIGEST];
     assert_eq!(
@@ -380,6 +375,55 @@ fn a_set_that_contradicts_itself_is_refused() {
             "{len}"
         );
     }
+}
+
+/// Two chains of one window each, of equal length, so that all else holds whichever window they name.
+#[test]
+fn a_window_no_chain_has_is_no_rule() {
+    let mut draft = Draft::new([3; 32], 1, NOW);
+    draft.run("quokkel", Then::Refuse).unwrap();
+    draft
+        .chain(&["tazzigo"], Ends::default(), Then::Refuse)
+        .unwrap();
+    let file = draft.finish().unwrap();
+    let chains = file.len() - DIGEST - 2 * CHAIN;
+    let steps = |first: u8, second: u8| {
+        let bytes: Vec<u8> = [(first, 0), (second, IN_RUN)]
+            .iter()
+            .flat_map(|(step, place)| {
+                let mut chain = [0xff; CHAIN];
+                chain[..4].copy_from_slice(&[*step, 0, 0, 0]);
+                chain[16..].copy_from_slice(&[*place, 0]);
+                chain
+            })
+            .collect();
+        with(&file, chains, &bytes)
+    };
+    assert!(RuleSet::load(&steps(0, 1), NOW).is_ok());
+    assert_eq!(refusal(&steps(0, 0)), Unusable::Invalid);
+    assert_eq!(refusal(&steps(1, 1)), Unusable::Invalid);
+}
+
+/// Whether a text is marked cannot be seen in the file without the text.
+#[test]
+fn the_mark_of_a_text_is_hidden() {
+    let marks = |apart: bool| {
+        let mut draft = Draft::new([3; 32], 1, NOW);
+        for n in 0..400 {
+            let text = format!("quokkel{n}x");
+            draft.whole(&text, Then::Refuse, apart).unwrap();
+        }
+        let file = draft.finish().unwrap();
+        let rules = RuleSet::load(&file, NOW).unwrap();
+        for n in 0..400 {
+            let found = rules.whole(format!("quokkel{n}x").as_bytes()).unwrap();
+            assert_eq!(found.apart, apart);
+        }
+        let after = &file[file.len() - DIGEST - 400..][..400];
+        assert!(after.iter().all(|a| a & !APART == 0));
+        after.iter().filter(|a| **a == APART).count()
+    };
+    assert!((150..250).contains(&marks(true)) && (150..250).contains(&marks(false)));
 }
 
 /// Nothing else in the file is wrong with it: there are no windows, and none has a length.
@@ -421,6 +465,18 @@ fn what_cannot_be_a_rule_is_refused_when_it_is_drafted() {
     let mut d = Draft::new(KEY, 1, NOW);
     let mut whole = |text: &str| d.whole(text, Then::Refuse, false);
     assert_eq!(whole(" .-"), Err(BadRule::NoText));
+    for sign in [
+        "a$",
+        "zorb!",
+        "$orb",
+        "zo|rb",
+        "zorb&#36;",
+        "zorb ●",
+        "qu€n",
+    ] {
+        assert_eq!(whole(sign), Err(BadRule::Signs), "{sign}");
+    }
+    assert_eq!(whole("Zörb_20 (blick)"), Ok(()));
     assert_eq!(whole(&"z".repeat(MAX_TEXT)), Ok(()));
     assert_eq!(whole(&"z".repeat(MAX_TEXT + 1)), Err(BadRule::LongText));
     assert_eq!(whole("a b c d e f g h"), Ok(()));
@@ -437,12 +493,14 @@ fn what_cannot_be_a_rule_is_refused_when_it_is_drafted() {
         Err(BadRule::WindowLength)
     );
     assert_eq!(chain(&["zorb blick"]), Err(BadRule::WindowOfWords));
+    assert_eq!(chain(&["zorb", "blick$"]), Err(BadRule::Signs));
     assert_eq!(chain(&["夭夭夭"]), Err(BadRule::WindowOfWords));
     assert_eq!(chain(&[]), Err(BadRule::ChainLength));
     assert_eq!(chain(&["zorb"; 4]), Ok(()));
     assert_eq!(chain(&["zorb"; 5]), Err(BadRule::ChainLength));
     assert_eq!(d.run("zo", Then::Refuse), Err(BadRule::WindowLength));
     assert_eq!(d.run("zo rb", Then::Refuse), Ok(()));
+    assert_eq!(d.run("zo$rb", Then::Refuse), Err(BadRule::Signs));
     for class in [0, MAX_CLASS + 1, 255] {
         assert_eq!(
             d.whole("blick", Then::Class(class), false),

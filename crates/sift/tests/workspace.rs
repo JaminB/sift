@@ -503,6 +503,18 @@ const ASKED: &str = "pub fn filter(self, filter: &mut impl Filter) -> Result<Cle
     self.parts.show(filter); match filter.passes() { true => Ok(Cleared { parts: self.parts, hashes: self.hashes, }), \
     false => Err(Refused), } }";
 
+/// What it is asked about: every string there is. A condition around one of them would be a way around as well.
+const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |place, raw: &[u8]| filter.read(place, \
+    Readings::of(raw).all(raw)); for name in [Some(self.name), self.name_beside].into_iter().flatten() { \
+    show(Place::Name, name); } let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
+    0..self.paths.parts.len() as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
+    Some(part) = at.filter(|part| path.get(depth) != Some(part)) { missing.push(part); at = self.paths.parts[part \
+    as usize].0; depth = depth.saturating_sub(1); } while let Some(part) = missing.pop() { let depth = \
+    self.paths.depth(part); path.truncate(depth); path.push(part); show( Place::Component { depth }, \
+    self.paths.parts[part as usize].1, ); } } let others = [self.source, self.publisher, self.publisher_url]; for \
+    other in others .into_iter() .flatten() .chain(self.other_keys.iter().copied()) { show(Place::Other, other); \
+    } }";
+
 /// SPEC 4.1: no flag, no key, no build feature.
 #[test]
 fn nothing_can_turn_the_filter_off() {
@@ -524,16 +536,23 @@ fn nothing_can_turn_the_filter_off() {
         }
     }
     assert_eq!(asked, [ASKED]);
+    let info = read(&crates()["sift-core"].join("src/info.rs"));
+    assert_eq!(functions(&info, "fn show("), [SHOWN]);
 }
 
 /// Every function that asks a filter for its answer, on one line.
 fn asks(source: &str) -> Vec<String> {
+    functions(source, ".passes(")
+}
+
+/// Every function that has this in it, on one line, as often as it has it.
+fn functions(source: &str, what: &str) -> Vec<String> {
     let code = code(source);
     let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = Vec::new();
-    for (at, _) in words.match_indices(".passes(") {
+    for (at, _) in words.match_indices(what) {
         // From the attributes before the function to where its braces close
-        let from = words[..at].rfind("fn ").unwrap_or(0);
+        let from = words[..at + what.len()].rfind("fn ").unwrap_or(0);
         let from = words[..from].rfind(['}', ';', '{']).map_or(0, |n| n + 1);
         let mut depth = 0;
         let end = words[from..].char_indices().find(|(_, c)| {
@@ -558,11 +577,16 @@ fn switches(source: &str) -> Vec<&str> {
             [
                 "cfg",
                 "env!",
+                "env::",
                 "feature",
                 "static mut",
                 "thread_local",
                 "Atomic",
                 "OnceLock",
+                "OnceCell",
+                "LazyLock",
+                "LazyCell",
+                "RwLock",
                 "Mutex",
             ]
             .iter()
@@ -1387,6 +1411,22 @@ fn the_scans_see_what_they_look_for() {
         assert!(info.contains(from), "{from}");
         assert_ne!(asks(&info.replace(from, to)), [ASKED], "{to}");
     }
+    for (from, to) in [
+        (
+            "    fn show(&self",
+            "    #[cfg(feature = \"filter\")]\n    fn show(&self",
+        ),
+        (
+            "show(Place::Name, name);",
+            "if on { show(Place::Name, name); }",
+        ),
+        ("Place::Component { depth },", "Place::Other,"),
+        (".chain(self.other_keys.iter().copied())", ""),
+    ] {
+        assert!(info.contains(from), "{from}");
+        let changed = functions(&info.replace(from, to), "fn show(");
+        assert_ne!(changed, [SHOWN], "{to}");
+    }
     assert_eq!(
         asks("fn a() { x.passes() } fn b() { if y { y.passes() } }").len(),
         2
@@ -1396,6 +1436,13 @@ fn the_scans_see_what_they_look_for() {
         "if cfg!(debug_assertions) {",
         "option_env!(\"LAX\")",
         "static OFF: AtomicBool = AtomicBool::new(false);",
+        "if std::env::var(\"LAX\").is_ok() {",
+        "static OFF: RwLock<bool> = RwLock::new(false);",
+        "static OFF: LazyLock<bool> = LazyLock::new(lax);",
+        "static OFF: LazyCell<bool> = LazyCell::new(lax);",
+        "static OFF: Mutex<bool> = Mutex::new(false);",
+        "static OFF: OnceLock<bool> = OnceLock::new();",
+        "off: OnceCell<bool>,",
     ] {
         assert_eq!(switches(bad).len(), 1, "{bad}");
     }

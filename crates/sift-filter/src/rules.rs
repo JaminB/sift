@@ -3,11 +3,17 @@
 //! **What is in it.** A rule names texts, and each distinct text is there as a SHA-256 hash cut to 64 bits, of a block
 //! that holds the set's key and then the text. The key is in the file, so it is a salt and no secret: tables made for
 //! one set are of no use for the next. Beside the hashes are only facts about the set as a whole: how long the longest
-//! text is, which lengths windows have, and one [`Bitmap`] for all texts together. Never anything about a single text: its length alone would make it much quicker
-//! to guess.
+//! text is, which lengths windows have, and one [`Bitmap`] for all texts together. Never the length of a single text.
 //!
-//! **What the file does not say.** Whether a rule belongs to the always-on class or to the adult one. The engine treats
-//! both alike, so nobody needs to know.
+//! **What it gives away.** The hashes keep the terms from being read by accident and out of search engines. They do not
+//! keep them secret from anyone who tries: every text of up to 8 letters and digits can be read out by trying them all,
+//! in hours on one thread, and longer ones with a list of words (SPEC 4.3 has the numbers). And without a guess the file
+//! shows for each rule its class and whether it refuses alone; for a chain also how many windows it has, which chains
+//! share one, and where in a token they must lie; and for the set how many texts, windows, chains and pairs it has, how
+//! long the longest text is, how many tokens sequences have and which lengths windows have.
+//!
+//! **What it does not say.** Whether a rule is there always or for adult content: the engine treats both alike. And which
+//! texts are marked [`APART`], which would say that they consist of two ordinary words, until the text itself is guessed.
 //!
 //! All numbers are little-endian. In order:
 //!
@@ -26,7 +32,7 @@
 //! | 2 | how many pairs of classes |
 //! | by the number of texts | the bitmap |
 //! | 8 each | hashes of the texts matched whole, ascending |
-//! | 1 each | what follows from each: a class or 0, and [`APART`] |
+//! | 1 each | what follows from each: a class or 0, and [`APART`], turned around for half of them by a bit of their hash |
 //! | 8 each | hashes of the windows, ascending |
 //! | 18 each | chains, ascending: four windows by number or `ffffffff`, where they must lie, what follows |
 //! | 2 each | pairs of classes, ascending, the smaller first |
@@ -72,7 +78,9 @@ const DIGEST: usize = 32;
 /// Bytes of one chain in the file.
 const CHAIN: usize = 4 * MAX_CHAIN + 2;
 
-/// Set beside the class of a text that two joined tokens must not make: `car pet` is no `carpet`.
+/// Set beside the class of a text that two joined tokens must not make: `car pet` is no `carpet`. In the file it is
+/// turned around where the ninth byte of the hash has this bit, which is not in the file: so it says nothing to who does
+/// not know the text.
 const APART: u8 = 0x80;
 const AT_START: u8 = 1;
 const AT_END: u8 = 2;
@@ -216,7 +224,7 @@ impl Lengths {
 ///
 /// One bit for each text, at a place given by a keyed [`mark`], in room for at least 64 times as many: so at most one in
 /// 64 other texts gets past it. It holds nothing that belongs to one rule. Whoever tries words against the file can use
-/// it as well, and saves at most what the engine saves: a constant factor, which SPEC 4.3 states.
+/// it as well, and is then about 100 times as fast as with the hashes alone (SPEC 4.3).
 #[derive(Clone, PartialEq, Eq)]
 struct Bitmap(Vec<u64>);
 
@@ -271,12 +279,14 @@ impl Keys {
         }
     }
 
-    fn whole(&self, text: &[u8]) -> u64 {
-        cut(&self.whole, text)
+    /// The hash, and what turns its [`APART`] around.
+    fn whole(&self, text: &[u8]) -> (u64, u8) {
+        let (hash, next) = cut(&self.whole, text);
+        (hash, next & APART)
     }
 
     fn window(&self, text: &[u8]) -> u64 {
-        cut(&self.window, text)
+        cut(&self.window, text).0
     }
 
     fn mark(&self, text: &[u8]) -> u64 {
@@ -289,8 +299,13 @@ impl Keys {
     }
 }
 
-fn cut(key: &Sha256, text: &[u8]) -> u64 {
-    word(&key.clone().chain_update(text).finalize()[..8])
+/// The first eight bytes of the hash, and the one behind them.
+///
+/// The state it is worked out in holds up to 64 bytes of the text, on the stack, and is not wiped: `sha2` offers no way.
+/// It stays there until something else is written over it.
+fn cut(key: &Sha256, text: &[u8]) -> (u64, u8) {
+    let hash = key.clone().chain_update(text).finalize();
+    (word(&hash[..8]), hash[8])
 }
 
 /// Up to eight bytes as a number.
@@ -583,8 +598,9 @@ impl RuleSet {
     }
 
     pub(crate) fn whole(&self, text: &[u8]) -> Option<Whole> {
-        let at = self.wholes.binary_search(&self.keys.whole(text)).ok()?;
-        let after = *self.after.get(at)?;
+        let (hash, turned) = self.keys.whole(text);
+        let at = self.wholes.binary_search(&hash).ok()?;
+        let after = *self.after.get(at)? ^ turned;
         Some(Whole {
             then: Then::of(after & !APART),
             apart: after & APART != 0,
@@ -641,6 +657,9 @@ impl<'a> Bytes<'a> {
 pub enum BadRule {
     /// Nothing is left of the text once it is normalised.
     NoText,
+    /// It has a sign that may be a letter (`$` for an `s`). The plain reading would drop it, and the rule would be
+    /// another one than was meant.
+    Signs,
     LongText,
     LongSequence,
     /// A window of fewer than [`MIN_WINDOW`] characters, or of more than [`MAX_WINDOW`] bytes.
@@ -665,6 +684,7 @@ impl fmt::Display for BadRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             BadRule::NoText => "nothing of it can be matched",
+            BadRule::Signs => "it has a sign that can stand for a letter",
             BadRule::LongText => "it is too long",
             BadRule::LongSequence => "it has too many words",
             BadRule::WindowLength => "its fixed text is too short or too long",
@@ -724,8 +744,8 @@ impl Draft {
     /// A token or a sequence of adjacent tokens. With `apart`, two neighbours that make the text when they are joined
     /// are not taken for it; for a sequence that changes nothing.
     pub fn whole(&mut self, text: &str, then: Then, apart: bool) -> Result<(), BadRule> {
-        let form = &self.names.read(text.as_bytes()).forms[0];
         let after = class(then)? | if apart { APART } else { 0 };
+        let form = self.names.plain(text).ok_or(BadRule::Signs)?;
         match form.len() {
             0 => return Err(BadRule::NoText),
             _ if form.text().len() > MAX_TEXT => return Err(BadRule::LongText),
@@ -745,7 +765,7 @@ impl Draft {
         let place = (u8::from(ends.start) * AT_START) | (u8::from(ends.end) * AT_END);
         let mut texts = Vec::new();
         for window in windows {
-            let form = &self.names.read(window.as_bytes()).forms[0];
+            let form = self.names.plain(window).ok_or(BadRule::Signs)?;
             if form.len() > 1 {
                 return Err(BadRule::WindowOfWords);
             }
@@ -757,7 +777,8 @@ impl Draft {
     /// A window anywhere in the run, so over the separators between tokens and between the parts of a path.
     pub fn run(&mut self, window: &str, then: Then) -> Result<(), BadRule> {
         let after = class(then)?;
-        let text = fits(self.names.read(window.as_bytes()).forms[0].run())?;
+        let form = self.names.plain(window).ok_or(BadRule::Signs)?;
+        let text = fits(form.run())?;
         once(&mut self.chains, (vec![text], IN_RUN), after)
     }
 
@@ -800,7 +821,10 @@ impl Draft {
             }
         }
         let wholes: BTreeMap<u64, (&String, u8)> = (self.wholes.iter())
-            .map(|(text, after)| (keys.whole(text.as_bytes()), (text, *after)))
+            .map(|(text, after)| {
+                let (hash, turned) = keys.whole(text.as_bytes());
+                (hash, (text, *after ^ turned))
+            })
             .collect();
         let numbers: BTreeMap<&String, u32> =
             (0..).zip(windows.values()).map(|(n, t)| (*t, n)).collect();

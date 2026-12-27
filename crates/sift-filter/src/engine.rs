@@ -12,7 +12,9 @@
 //!
 //! **It fails closed.** Without a [`RuleSet`] there is no engine. Refused are also a torrent with a name that is not
 //! UTF-8, since what it says cannot be known; one that takes more than [`BUDGET`]; one whose strings come in an order
-//! that hides what belongs together; one of which nothing was read; and one whose reading was cut off by a panic.
+//! that hides what belongs together; one of which nothing was read; and one whose reading was cut off by a panic. An
+//! engine that was left by a panic refuses everything until it was asked for an answer: a torrent read in between is lost
+//! with the one before it, but none gets through.
 //!
 //! **It says nothing else.** The answer is one `bool`. No rule, no place, no class and no reason leaves this module, and
 //! nothing here can print one. How long it took does depend on what was found, and that is fine: the only ones who
@@ -27,14 +29,15 @@ use sift_core::info::{Filter, Place};
 use std::{fmt, mem, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
-/// same torrent. A step took about 0.6 ns, and never more than 1.2, on the machine it was measured on (a Ryzen 7 7800X3D
-/// that was two thirds busy), whatever a name is made of. So the worst torrent there takes 0.6 to 1 s. The largest ordinary ones, whose names fill all of 4 MiB, take up
-/// to about 0.7 of it with a rule set that has as many lengths of windows as it may: a test counts them.
-pub const BUDGET: u64 = 1_000_000_000;
+/// same torrent. A step took 0.5 to 0.8 ns on the machine it was measured on (a Ryzen 7 7800X3D shared with other builds),
+/// whatever a name is made of, so the worst torrents take about 1.5 s there. The largest ordinary ones, whose names fill
+/// all of 4 MiB, take up to 0.63 of it with a rule set that has as many lengths of windows as it may, and up to 0.94 when
+/// every name has escapes, signs, numbers and letters with two looks all at once: a test counts them.
+pub const BUDGET: u64 = 2_000_000_000;
 
 /// What a string costs before any of it is read.
 const STRING: u64 = 200;
-/// To ask the bitmap about one text.
+/// To ask the bitmap about one text, and one more for every 8 bytes of it.
 const ASK: u64 = 8;
 /// To begin with the windows of one length in one stretch.
 const WINDOWS: u64 = 4;
@@ -60,11 +63,10 @@ pub struct Engine {
     /// The path at hand: the torrent's name, then a directory for each depth. Only the first `depth` count.
     path: Vec<Level>,
     depth: usize,
+    /// Also while a string is being read, so that a panic there leaves it so. It stays until the answer is given.
     refused: bool,
     /// Something was read.
     begun: bool,
-    /// A string is being read. Still so when the next call comes only if a panic ended this one.
-    reading: bool,
     unreadable: bool,
     unreadable_torrents: u64,
 }
@@ -96,7 +98,6 @@ impl Engine {
             depth: 0,
             refused: false,
             begun: false,
-            reading: false,
             unreadable: false,
             unreadable_torrents: 0,
         }
@@ -218,18 +219,15 @@ impl Engine {
 impl Filter for Engine {
     fn read(&mut self, place: Place, ways: [&[u8]; WAYS]) {
         self.begun = true;
-        if self.refused || mem::replace(&mut self.reading, true) {
-            self.refused = true;
-            return;
+        if !mem::replace(&mut self.refused, true) {
+            // From here on `None` is the one refusal there is
+            self.refused = self.look(place, ways).is_none();
         }
-        // From here on `None` is the one refusal there is
-        self.refused = self.look(place, ways).is_none();
-        self.reading = false;
     }
 
     /// The next string begins another torrent.
     fn passes(&mut self) -> bool {
-        let passes = self.begun && !self.refused && !self.reading;
+        let passes = self.begun && !self.refused;
         if !passes {
             self.wipe();
         }
@@ -237,8 +235,7 @@ impl Filter for Engine {
         self.search.work = 0;
         self.search.classes = 0;
         (self.roots, self.depth) = (0, 0);
-        (self.refused, self.begun) = (false, false);
-        (self.reading, self.unreadable) = (false, false);
+        (self.refused, self.begun, self.unreadable) = (false, false, false);
         passes
     }
 }
@@ -297,6 +294,8 @@ struct Hit {
 
 impl Search {
     fn spend(&mut self, work: u64) -> Option<()> {
+        #[cfg(test)]
+        tests::spent();
         self.work = self.work.saturating_add(work);
         (self.work <= BUDGET).then_some(())
     }
@@ -313,9 +312,8 @@ impl Search {
     /// looked up with that.
     fn form(&mut self, forms: &[Form]) -> Option<()> {
         let (form, before) = forms.split_last()?;
-        let first = before.is_empty();
         for last in form.before()..form.len() {
-            self.ending(form, last, first)?;
+            self.ending(form, last)?;
         }
         self.windows_of(form, before)
     }
@@ -337,7 +335,7 @@ impl Search {
             let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {
                 let end = start + form.sequence(n, 1)?.len();
-                if before.is_empty() || !form.is_plain(n) {
+                if !form.is_known(n) {
                     self.token(run, start, end)?;
                 }
                 start = end;
@@ -350,11 +348,11 @@ impl Search {
     }
 
     /// Every token, sequence and joined piece that ends with the token `last`.
-    fn ending(&mut self, form: &Form, last: usize, first: bool) -> Option<()> {
+    fn ending(&mut self, form: &Form, last: usize) -> Option<()> {
         let longest = self.rules.longest();
         let most = self.rules.longest_sequence();
-        let (mut plain, mut single, mut bytes, mut asked) = (!first, true, 0, 1);
-        for count in 1..=last + 1 {
+        let (mut single, mut bytes, mut work) = (true, 0, ASK);
+        for (count, known) in (1..).zip(form.known_back(last)) {
             let from = last + 1 - count;
             let token = form.sequence(from, 1)?;
             bytes += token.len();
@@ -362,13 +360,12 @@ impl Search {
             if bytes > longest {
                 break;
             }
-            plain &= form.is_plain(from);
             single &= token.chars().nth(1).is_none();
-            if !plain {
-                asked += 1;
+            if !known {
+                work += ASK + bytes as u64 / 8;
                 self.whole(form.joined(from, count)?, count == 2, count <= 2 || single)?;
                 if self.rules.has_sequences_of(count) {
-                    asked += 1;
+                    work += ASK + (bytes + count) as u64 / 8;
                     self.whole(form.sequence(from, count)?, false, true)?;
                 }
             }
@@ -376,7 +373,7 @@ impl Search {
                 break;
             }
         }
-        self.spend(ASK * asked)
+        self.spend(work)
     }
 
     /// `pair` says that two tokens were joined for it.
@@ -429,8 +426,12 @@ impl Search {
         let Search {
             rules, hits, sums, ..
         } = self;
-        let before = sums.get(from..to).unwrap_or(&[]);
-        let after = sums.get(from + length..).unwrap_or(&[]);
+        if from >= to {
+            return Some(());
+        }
+        // Never missing. If one were, its windows would go unread, so that is a refusal too
+        let before = sums.get(from..to)?;
+        let after = sums.get(from + length..to + length)?;
         let mut looked = 0;
         for n in rules.may_hold_windows(before, after, length) {
             looked += 1;

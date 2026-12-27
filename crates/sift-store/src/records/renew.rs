@@ -3,15 +3,15 @@
 #[cfg(any(test, feature = "testkit"))]
 use super::testkit;
 use super::{
-    Backend, CHANGED, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_LEFT,
-    META_NEXT, META_SCHEMA, META_STORE, META_USED, PRINTS, RECORDS, Rows, SCHEMA, SEEN, Seen,
-    TITLES, Writing, begin, both, guarded, in_order, number, open_checked, pack, prints,
+    Backend, CHANGED, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_CHECK,
+    META_LEFT, META_NEXT, META_SCHEMA, META_STORE, META_USED, Numbers, PRINTS, RECORDS, Rows,
+    SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check, guarded, in_order, number,
+    open_checked, pack, prints,
     read::{self, id_of},
     readable, with_id,
 };
 use redb::{
-    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    TableDefinition, Value,
+    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
 };
 use sha2::{Digest, Sha256};
 use sift_core::record::Record;
@@ -43,6 +43,7 @@ pub(super) fn make_as(backend: Box<dyn Backend>, store: u64, schema: u64) -> Res
             (META_STORE, store),
             (META_NEXT, 0),
             (META_CHANGE, 0),
+            (META_CHECK, check(store, 0, 0)),
             (META_BATCH, 0),
             (META_USED, 0),
         ] {
@@ -103,13 +104,14 @@ fn renewed(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> 
         _ if schema > SCHEMA => return Err(Fault::Newer),
         _ => return Err(Fault::Damaged),
     };
+    let numbers = Numbers::read(&from)?;
     let to = create(new)?;
     let mut copy = Copy {
         from: &from,
         to: &to,
         left: left(&from.open_table(META)?)?,
         gone: BTreeSet::new(),
-        next: number(&from.open_table(META)?, META_NEXT)?,
+        numbers: &numbers,
         used: 0,
         sums: [Sum::default(); 3],
     };
@@ -152,7 +154,7 @@ struct Copy<'a> {
     left: Left,
     /// The torrents that were left out.
     gone: BTreeSet<u64>,
-    next: u64,
+    numbers: &'a Numbers,
     used: u64,
     /// The rows there should be in `hashes`, `titles` and `prints`.
     sums: [Sum; 3],
@@ -174,7 +176,6 @@ impl Copy<'_> {
                     n += 1;
                     let (id, row) = row?;
                     let id = id.value();
-                    self.next = self.next.max(id + 1);
                     let Some(Some(record)) = readable(read::record(&records, &lists, id))? else {
                         self.left.torrents += 1;
                         self.gone.insert(id);
@@ -200,14 +201,12 @@ impl Copy<'_> {
                 break;
             }
         }
-        // A torrent of which only the list is there
-        if lists.len()? != records.len()? {
-            for row in lists.iter()? {
+        // Torrents of which the record is lost and something else is there. That there are as many rows says nothing
+        for table in [&lists, &sightings] {
+            for row in table.iter()? {
                 let id = row?.0.value();
-                if records.get(id)?.is_none() {
-                    self.next = self.next.max(id + 1);
+                if records.get(id)?.is_none() && self.gone.insert(id) {
                     self.left.torrents += 1;
-                    self.gone.insert(id);
                 }
             }
         }
@@ -281,9 +280,14 @@ impl Copy<'_> {
 
     /// The list for the index, with what was left out, and the numbers of the store.
     fn rest(&self) -> Result<(), Fault> {
-        self.side(CHANGED, |_, _| (u64::MAX, 0))?;
+        // An index that is built anew needs none of it
+        if !self.numbers.anew {
+            self.side(CHANGED, |_, _| (u64::MAX, 0))?;
+        }
         let old = self.from.open_table(META)?;
-        let first = number(&old, META_CHANGE)?;
+        let (store, first) = (self.numbers.store, self.numbers.change);
+        let change = first.checked_add(self.gone.len() as u64);
+        let change = change.ok_or(Fault::Damaged)?;
         let tx = begin(self.to)?;
         {
             let mut changed = tx.open_table(CHANGED)?;
@@ -293,9 +297,10 @@ impl Copy<'_> {
             let mut meta = tx.open_table(META)?;
             for (name, n) in [
                 (META_SCHEMA, SCHEMA),
-                (META_STORE, number(&old, META_STORE)?),
-                (META_NEXT, self.next),
-                (META_CHANGE, first + self.gone.len() as u64),
+                (META_STORE, store),
+                (META_NEXT, self.numbers.next),
+                (META_CHANGE, change),
+                (META_CHECK, check(store, self.numbers.next, change)),
                 (META_BATCH, number(&old, META_BATCH)?),
                 (META_USED, self.used),
             ] {

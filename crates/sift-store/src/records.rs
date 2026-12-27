@@ -25,7 +25,7 @@
 //! next commit opens the file anew: redb wants that after any trouble with the disk. A commit that said it failed may have
 //! reached the disk all the same, so each has a number, and none is done twice.
 //!
-//! **Ids** count up and are never used again. The index learns of new torrents by the id it has come to.
+//! **Ids** count up and are never used again, but for the last ones when the next number was damaged ([`Numbers`]). The index learns of new torrents by the id it has come to.
 //!
 //! **What is read back is not believed.** Each value has a short seal over its id and its bytes, and a record is held to
 //! everything that one from the pipe is held to. What does not fit is [`Fault::Damaged`], and never half a record.
@@ -47,7 +47,11 @@ pub use read::{Claim, Shelf, Snapshot};
 pub use redb::{BackendError, StorageBackend as Backend, backends::FileBackend};
 pub use renew::{Left, make, renew};
 
-use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, Table, TableDefinition, Value,
+    WriteTransaction,
+};
+use sha2::{Digest, Sha256};
 use sift_core::{
     caught::caught,
     identity::Print,
@@ -85,6 +89,8 @@ const META_CHANGE: &str = "next change";
 const META_BATCH: &str = "last commit";
 /// Bytes in use, as [`in_order`] and [`Rows::room`] count them.
 const META_USED: &str = "used";
+/// Over the store's number and the two next ones ([`check`]). They have no other seal, and a wrong one would lose something.
+const META_CHECK: &str = "check of the numbers";
 /// What was left out of this file when it was written, until that was told. Not there when it is nothing.
 const META_LEFT: [&str; 2] = ["left out: torrents", "left out: sightings"];
 
@@ -664,6 +670,70 @@ fn number(meta: &impl ReadableTable<&'static str, u64>, name: &str) -> Result<u6
     Ok(meta.get(name)?.ok_or(Fault::Damaged)?.value())
 }
 
+/// The numbers by which ids and changes are counted.
+struct Numbers {
+    store: u64,
+    next: u64,
+    change: u64,
+    /// Those in the file were damaged. Nothing goes wrong with these.
+    anew: bool,
+}
+
+impl Numbers {
+    /// A next id that is too low would give a torrent the place of another, and a next change that is too low would let
+    /// the index miss something. So when they do not fit their check, or there is an id they have not come to, it goes on
+    /// behind the last id there is, and the store counts as another one: the index is then built anew.
+    ///
+    /// `free` is behind the last id of all tables ([`behind`]).
+    fn of(meta: &impl ReadableTable<&'static str, u64>, free: [u64; 4]) -> Result<Self, Fault> {
+        let store = number(meta, META_STORE)?;
+        let (next, change) = (number(meta, META_NEXT)?, number(meta, META_CHANGE)?);
+        let free = free.into_iter().fold(0, u64::max);
+        let fits = meta.get(META_CHECK)?.map(|n| n.value()) == Some(check(store, next, change));
+        Ok(if fits && next >= free {
+            Self {
+                store,
+                next,
+                change,
+                anew: false,
+            }
+        } else {
+            Self {
+                store: store.wrapping_add(1),
+                next: free,
+                change: 0,
+                anew: true,
+            }
+        })
+    }
+
+    fn read(tx: &ReadTransaction) -> Result<Self, Fault> {
+        let free = [
+            behind(&tx.open_table(RECORDS)?)?,
+            behind(&tx.open_table(LISTS)?)?,
+            behind(&tx.open_table(SEEN)?)?,
+            behind(&tx.open_table(CHANGED)?)?,
+        ];
+        Self::of(&tx.open_table(META)?, free)
+    }
+}
+
+/// The first id behind all that are in this table.
+fn behind<V: Value + 'static>(table: &impl ReadableTable<u64, V>) -> Result<u64, Fault> {
+    match table.last()? {
+        Some((id, _)) => id.value().checked_add(1).ok_or(Fault::Damaged),
+        None => Ok(0),
+    }
+}
+
+fn check(store: u64, next: u64, change: u64) -> u64 {
+    let mut all = Sha256::new();
+    for n in [store, next, change] {
+        all.update(n.to_le_bytes());
+    }
+    u64::from_le_bytes(*all.finalize().first_chunk().expect("8 of 32 bytes"))
+}
+
 /// One transaction and its tables.
 struct Writing<'t> {
     meta: Table<'t, &'static str, u64>,
@@ -674,6 +744,7 @@ struct Writing<'t> {
     titles: Table<'t, &'static [u8; 24], ()>,
     prints: Table<'t, &'static [u8; 25], bool>,
     changed: Table<'t, u64, u64>,
+    store: u64,
     next: u64,
     change: u64,
     used: u64,
@@ -694,18 +765,32 @@ enum Found {
 impl<'t> Writing<'t> {
     fn new(tx: &'t WriteTransaction) -> Result<Self, Fault> {
         let meta = tx.open_table(META)?;
+        let (records, lists) = (tx.open_table(RECORDS)?, tx.open_table(LISTS)?);
+        let (seen, mut changed) = (tx.open_table(SEEN)?, tx.open_table(CHANGED)?);
+        let free = [
+            behind(&records)?,
+            behind(&lists)?,
+            behind(&seen)?,
+            behind(&changed)?,
+        ];
+        let numbers = Numbers::of(&meta, free)?;
+        if numbers.anew {
+            // An index that is built anew needs none of it
+            changed.retain(|_, _| false)?;
+        }
         Ok(Self {
-            next: number(&meta, META_NEXT)?,
-            change: number(&meta, META_CHANGE)?,
+            store: numbers.store,
+            next: numbers.next,
+            change: numbers.change,
             used: number(&meta, META_USED)?,
             meta,
             hashes: tx.open_table(HASHES)?,
-            records: tx.open_table(RECORDS)?,
-            lists: tx.open_table(LISTS)?,
-            seen: tx.open_table(SEEN)?,
+            records,
+            lists,
+            seen,
             titles: tx.open_table(TITLES)?,
             prints: tx.open_table(PRINTS)?,
-            changed: tx.open_table(CHANGED)?,
+            changed,
             gone: BTreeSet::new(),
         })
     }
@@ -731,7 +816,7 @@ impl<'t> Writing<'t> {
                     }
                 }
                 Change::Indexed(mark) => {
-                    if mark.store == number(&self.meta, META_STORE)? {
+                    if mark.store == self.store {
                         self.changed.retain(|_, change| change >= mark.change)?;
                     }
                 }
@@ -754,8 +839,10 @@ impl<'t> Writing<'t> {
 
     fn numbers(&mut self, batch: u64) -> Result<(), Fault> {
         for (name, n) in [
+            (META_STORE, self.store),
             (META_NEXT, self.next),
             (META_CHANGE, self.change),
+            (META_CHECK, check(self.store, self.next, self.change)),
             (META_USED, self.used),
             (META_BATCH, batch),
         ] {
@@ -831,7 +918,7 @@ impl<'t> Writing<'t> {
             }
         }
         let id = self.next;
-        self.next += 1;
+        self.next = id.checked_add(1).ok_or(Fault::Damaged)?;
         let record = pack::record(id, new.title, &new.head);
         let list = pack::list(id, &new.list);
         let seen = pack::seen(id, &Seen::new(new.sighting, new.at));
@@ -844,9 +931,13 @@ impl<'t> Writing<'t> {
         for hash in both(&new.hashes) {
             self.hashes.insert(&hash.0, id)?;
         }
-        self.records.insert(id, &record[..])?;
-        self.lists.insert(id, &list[..])?;
-        self.seen.insert(id, &seen[..])?;
+        // Whatever the numbers say, no torrent is written over another
+        let taken = self.records.insert(id, &record[..])?.is_some()
+            || self.lists.insert(id, &list[..])?.is_some()
+            || self.seen.insert(id, &seen[..])?.is_some();
+        if taken {
+            return Err(Fault::Damaged);
+        }
         if let Some(title) = &new.title {
             self.titles.insert(&with_id(title, id), ())?;
         }
@@ -979,7 +1070,7 @@ impl<'t> Writing<'t> {
     /// For the index. New torrents are not noted: it finds them by their ids.
     fn note(&mut self, id: u64) -> Result<(), Fault> {
         self.changed.insert(id, self.change)?;
-        self.change += 1;
+        self.change = self.change.checked_add(1).ok_or(Fault::Damaged)?;
         Ok(())
     }
 }

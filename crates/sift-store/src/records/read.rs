@@ -1,8 +1,8 @@
 //! Reading: one state of the store for as long as somebody looks at it, whatever is written meanwhile.
 
 use super::{
-    CHANGED, Fault, HASHES, Id, LISTS, META, META_CHANGE, META_NEXT, META_STORE, META_USED, Mark,
-    PRINTS, RECORDS, SEEN, Seen, TITLES, guarded, has, number, pack, readable,
+    CHANGED, Fault, HASHES, Id, LISTS, META, META_USED, Mark, Numbers, PRINTS, RECORDS, SEEN, Seen,
+    TITLES, guarded, has, number, pack, readable,
     renew::{Left, left},
     short, survived, with_id,
 };
@@ -303,11 +303,11 @@ impl Snapshot {
     /// What an index that has all of this state notes in its own commit.
     pub fn mark(&self) -> Result<Mark, Fault> {
         self.read(|tx| {
-            let meta = tx.open_table(META)?;
+            let now = Numbers::read(tx)?;
             Ok(Mark {
-                store: number(&meta, META_STORE)?,
-                next: number(&meta, META_NEXT)?,
-                change: number(&meta, META_CHANGE)?,
+                store: now.store,
+                next: now.next,
+                change: now.change,
             })
         })
     }

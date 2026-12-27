@@ -1694,7 +1694,7 @@ power cut.
 
 | Table | From | To |
 | --- | --- | --- |
-| `meta` | a name | schema, which store this is, next id, next change, number of the last commit, bytes in use |
+| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use |
 | `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
 | `records` | id | the record without its files |
 | `lists` | id | the files, packed with deflate, or as they are where that gains nothing |
@@ -1708,6 +1708,10 @@ power cut.
   keeps a mistake in Sift from joining an address to a torrent. It does not stop a crawler that was taken over: that
   could write one into a name or into the three numbers.
 * **Ids** count up, and none is used again, also not after a deletion or in a file that was written anew.
+  There is one exception. The next id and the next change have a check, and it is looked whether any table has an id they have not come to.
+  When they are damaged, Sift goes on behind the last id there is, so ids of deleted torrents at the very end can come again. The store
+  then takes another number, so that the index is built anew and mixes nothing up. And no torrent is ever written over
+  another: a place that is taken is damage, and the commit is dropped.
 * **One writer, group commit.** What is added waits in memory, 16 MiB at most, and is written in one transaction. After an
   error it still waits, the file is closed and opened again, and the same commit is tried again. A commit that said it
   failed may have reached the disk; each has a number, so none is done twice.

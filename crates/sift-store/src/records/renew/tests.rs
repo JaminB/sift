@@ -256,6 +256,12 @@ fn a_long_table_is_copied_whole() {
         for id in 0..2 * TOGETHER as u64 {
             table.insert(id, id * 3).unwrap();
         }
+        let mut meta = tx.open_table(META).unwrap();
+        let store = meta.get(META_STORE).unwrap().unwrap().value();
+        let (next, change) = (2 * TOGETHER as u64, 6 * TOGETHER as u64);
+        meta.insert(META_NEXT, next).unwrap();
+        meta.insert(META_CHANGE, change).unwrap();
+        meta.insert(META_CHECK, check(store, next, change)).unwrap();
     }
     tx.commit().unwrap();
     db.close().unwrap();

@@ -1170,7 +1170,11 @@ fn return_to(store: &mut Store, model: &mut Model, after: &Model) {
                             .insert(id, &pack::seen(*id, seen)[..])?;
                         let change = tx.open_table(META)?.get(META_CHANGE)?.unwrap().value();
                         tx.open_table(CHANGED)?.insert(id, change)?;
-                        tx.open_table(META)?.insert(META_CHANGE, change + 1)?;
+                        let mut meta = tx.open_table(META)?;
+                        meta.insert(META_CHANGE, change + 1)?;
+                        let (store, next) = (number(&meta, META_STORE)?, number(&meta, META_NEXT)?);
+                        meta.insert(META_CHECK, check(store, next, change + 1))?;
+                        drop(meta);
                         Ok(tx.commit()?)
                     },
                 )
@@ -1810,6 +1814,162 @@ fn a_lost_row_of_a_hybrid_comes_back() {
         let s = store.shelf().snapshot().unwrap();
         assert_eq!(s.id(&lost), Ok(Some(Id(0))));
     }
+}
+
+/// Numbers that are too low or too high, with the check they had and with one that was made for them, or without any.
+/// No torrent is written over, what is new gets an id behind all others, and an index does not go on from its mark.
+#[test]
+fn damaged_numbers_lose_nothing() {
+    type Meta<'t> = Table<'t, &'static str, u64>;
+    let (bytes, mut model) = sample();
+    // One change waits for the index
+    let ram = Ram::of(bytes);
+    let mut store = open_at(&ram);
+    store.sight(torrent(1).hashes.key(), ONCE, NOW).unwrap();
+    model.sight(torrent(1).hashes.key(), ONCE, NOW);
+    store.commit().unwrap();
+    let old = store.shelf().snapshot().unwrap().mark().unwrap();
+    drop(store);
+    let bytes = ram.bytes();
+    let wrong: [&dyn Fn(&mut Meta); 6] = [
+        &|meta| drop(meta.insert(META_NEXT, 5).unwrap()),
+        &|meta| drop(meta.insert(META_NEXT, u64::MAX).unwrap()),
+        &|meta| drop(meta.insert(META_CHANGE, 1 << 40).unwrap()),
+        &|meta| drop(meta.insert(META_STORE, 5).unwrap()),
+        &|meta| drop(meta.remove(META_CHECK).unwrap()),
+        &|meta| {
+            meta.insert(META_NEXT, 5).unwrap();
+            meta.insert(META_CHECK, check(77, 5, 1)).unwrap();
+        },
+    ];
+    for work in wrong {
+        let ram = Ram::of(bytes.clone());
+        change(&ram, |tx| work(&mut tx.open_table(META).unwrap()));
+        let new = Ram::default();
+        assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+        for ram in [ram, new] {
+            let mut store = open_at(&ram);
+            // Whoever reads before the first commit hears the same as after it
+            let s = store.shelf().snapshot().unwrap();
+            let first = s.mark().unwrap();
+            assert_eq!((first.next, s.changed(&old, None, 9)), (60, Ok(None)));
+            store.add(&torrent(900), ONCE, NOW).unwrap();
+            store.commit().unwrap();
+            let mut after = model.clone();
+            after.add(&torrent(900), ONCE, NOW);
+            assert_eq!(all(&store.shelf()).unwrap(), after);
+            drop(store);
+            let s = open_at(&ram).shelf().snapshot().unwrap();
+            assert_eq!(s.changed(&old, None, 9), Ok(None));
+            // What waited is not told to an index that is built anew
+            assert_eq!(s.changed(&first, None, 9), Ok(Some(vec![])));
+            assert_eq!(s.mark().unwrap().next, 61);
+        }
+    }
+}
+
+/// Changes that were noted under numbers an index has already behind it.
+#[test]
+fn an_index_misses_nothing_after_a_low_number_of_changes() {
+    let ram = Ram::of(sample().0);
+    let sight = |store: &mut Store, n| {
+        store.sight(torrent(n).hashes.key(), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+    };
+    let mut store = open_at(&ram);
+    (0..9).for_each(|n| sight(&mut store, n));
+    let mark = store.shelf().snapshot().unwrap().mark().unwrap();
+    store.indexed(mark);
+    store.commit().unwrap();
+    drop(store);
+    change(&ram, |tx| {
+        tx.open_table(META).unwrap().insert(META_CHANGE, 2).unwrap();
+    });
+    let mut store = open_at(&ram);
+    (20..40).for_each(|n| sight(&mut store, n));
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!(s.changed(&mark, None, 99), Ok(None));
+}
+
+/// The last ids are free again after their torrents went and the number was damaged. Those the index has not heard of are not.
+#[test]
+fn a_deleted_id_counts_until_the_index_has_it() {
+    let ram = Ram::of(sample().0);
+    let mut store = open_at(&ram);
+    store.delete_id(Id(59));
+    store.commit().unwrap();
+    drop(store);
+    change(&ram, |tx| {
+        tx.open_table(META).unwrap().insert(META_NEXT, 5).unwrap();
+    });
+    let mut store = open_at(&ram);
+    let next = |store: &Store| store.shelf().snapshot().unwrap().mark().unwrap().next;
+    assert_eq!(next(&store), 60);
+    store.add(&torrent(900), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    assert_eq!(next(&store), 61);
+}
+
+/// Should the numbers be wrong all the same, the commit is dropped and nothing is written over.
+#[test]
+fn add_replaces_no_row() {
+    fn free(table: TableDefinition<u64, &'static [u8]>) {
+        let ram = Ram::of(sample().0);
+        change(&ram, |tx| {
+            // Only this table still has the id
+            for other in [RECORDS, LISTS, SEEN] {
+                if other.name() != table.name() {
+                    tx.open_table(other).unwrap().remove(59).unwrap();
+                }
+            }
+        });
+        let db = open(ram.disk()).unwrap();
+        let tx = db.begin_write().unwrap();
+        let mut writing = Writing::new(&tx).unwrap();
+        writing.next = 59;
+        let mut add = |n, done: &mut Done| match adding(&torrent(n), ONCE, NOW) {
+            Change::Add(new) => writing.add(&new, done),
+            _ => unreachable!(),
+        };
+        let mut done = Done::default();
+        assert_eq!(add(900, &mut done), Err(Fault::Damaged));
+        assert_eq!(done, Done::default());
+        // The next one is nobody's
+        assert_eq!(add(901, &mut done), Ok(()));
+        assert_eq!(done.added, 1);
+    }
+    for table in [RECORDS, LISTS, SEEN] {
+        free(table);
+    }
+}
+
+/// As many lists as records, and one of each is without the other.
+#[test]
+fn as_many_rows_are_not_the_same_torrents() {
+    let (bytes, model) = sample();
+    let ram = Ram::of(bytes);
+    change(&ram, |tx| {
+        tx.open_table(RECORDS).unwrap().remove(4).unwrap().unwrap();
+        tx.open_table(SEEN).unwrap().remove(4).unwrap().unwrap();
+        tx.open_table(LISTS).unwrap().remove(5).unwrap().unwrap();
+        // And one of which only the sighting is left
+        tx.open_table(RECORDS).unwrap().remove(6).unwrap().unwrap();
+        tx.open_table(LISTS).unwrap().remove(6).unwrap().unwrap();
+    });
+    let mark = open_at(&ram).shelf().snapshot().unwrap().mark().unwrap();
+    let new = Ram::default();
+    let left = Left {
+        torrents: 3,
+        sightings: 0,
+    };
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(left));
+    let shelf = open_at(&new).shelf();
+    let mut rest = model;
+    rest.there.retain(|id, _| !(4..7).contains(id));
+    assert_eq!(all(&shelf).unwrap(), rest);
+    // The index hears of each
+    let gone = shelf.snapshot().unwrap().changed(&mark, None, 9);
+    assert_eq!(gone, Ok(Some(vec![Id(4), Id(5), Id(6)])));
 }
 
 /// An id is not given twice, whatever the number in the file says.

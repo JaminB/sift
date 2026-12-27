@@ -1720,11 +1720,18 @@ power cut.
   record is held to all that one from the pipe is. A list says how long it is, and that is held to 16 MiB before memory is
   taken for it. The four bytes find accidents; who can write the file can make them. A
   hash and a title key are followed only to a torrent that has them, and to no other.
-* **A damaged torrent holds up nothing.** One whose rows cannot be read can still be deleted, by a hash or by its id, and what
+* **A damaged torrent holds up nothing.** One whose rows cannot be read can still be deleted by its id, and what
   leads to it is swept out of the other tables. Met again, it is stored anew. Numbers of sightings that cannot be read begin
-  anew. A hash that leads to the wrong torrent is put right when it is next written. A new file (an upgrade,
-  `sift compact`) leaves out what cannot be read, says how many, and tells the index. In it the tables that lead to torrents
-  are held against the torrents, and made anew when they differ.
+  anew. When a hash to delete or to add leads to nothing, to another torrent or to one that cannot be read, all torrents
+  are looked through for the right one, and the row is put right. Only when none has the hash does the one that cannot be read go
+  for it.
+* **A delete by hash can miss.** When the row from a hash to its torrent is lost, nothing shows that the torrent is there, and
+  looking through all of them for each hash that is not stored would take too long. The answer counts such a hash as not
+  found, not as deleted. The torrent is still found by its title or its place in the list, and met again it is stored a second
+  time, until a new file makes the rows anew. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
+* **A new file** (an upgrade, `sift compact`) leaves out what cannot be read, says how many, and tells the index. The
+  number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. In that file
+  the tables that lead to torrents are held against the torrents, and made anew when they differ.
 * **A file damaged beyond that** (a page, a table that is missing) is refused, not repaired: there is nothing to repair it from. redb checks the checksums of its pages only when it
   is told to read the whole file, which Sift does before it writes one anew, and not at each start. Of 1,500 places changed in a small
   file 1,205 did not matter and 295 were refused, of which 63 were panics of redb (4.9). No wrong record came out, and
@@ -1741,10 +1748,11 @@ power cut.
   with each commit until they are done, and one such sync took 53 s while other programs kept the disk busy: a
   disk that stands still holds up any commit. After a restart in between, what is left is not filled ahead, since nothing says how
   far was written. With steps of 4 GiB none of it was tried.
-* **Another program that holds the file** is waited for 5 s when Sift opens it, and then named as the reason. redb would
-  wait without an end.
+* **Another program that holds the file** is waited for 5 s when Sift starts or writes a new file, and then named as the
+  reason. When the file has to be opened again while Sift runs, it is 0.3 s for each try, since the next one comes anyway;
+  whoever wants to read meanwhile hears at once that the store is closed. redb would wait without an end.
 
-**Deflate, not zstd.** zstd with a trained dictionary is 5.3% smaller for the whole store (1,133 against 1,193 bytes a
+**Deflate, not zstd.** zstd with a trained dictionary is 5.0% smaller for the whole store (1,133 against 1,193 bytes a
 torrent in use, 100,000 invented torrents), about 0.6 GB with 10 M [EST]. It is a large C library, and the keeper would unpack with it what strangers
 wrote; miniz_oxide is in Rust alone, without `unsafe`. #35 has the table.
 
@@ -2188,8 +2196,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |
-| Another program holding `store.redb` when it is opened | for 5 s | the store is not opened |
-| File list read from the store | 16 MiB unpacked, looked at before memory is taken | the store is damaged |
+| Another program holding `store.redb` when it is opened | for 5 s, and 0.3 s when it is opened again while Sift runs | the store is not opened |
+| File list read from the store | 16 MiB unpacked, looked at before memory is taken | that torrent counts as damaged (8.6) |
 | Stored-hash filter | 100 M hashes, 125 MB | more are not added: a stored torrent may be fetched again and is then a sighting |
 | Saving the store or the do-not-fetch set fails | for 60 s, tried every 5 s | the crawler stops, and Sift ends |
 | One rule-source entry, compiled | 1,024 bytes of pattern, 32 of the id, 4,096 alternatives, 4 windows, 3 characters at least in each piece of fixed text beside a `*` | the rule build fails |
@@ -2395,7 +2403,7 @@ would add a second library of C and assembly for one function), and on Linux the
 exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No code is taken from any project without a
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
 licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. miniz_oxide packs the
-lists of files: zstd is 5.3% smaller, and a large C library that would read what strangers wrote (8.6). A Unicode crate is not used there, since it would
+lists of files: zstd is 5.0% smaller, and a large C library that would read what strangers wrote (8.6). A Unicode crate is not used there, since it would
 bring a Unicode version of its own.
 
 **HTTPS without hyper.** What is needed is one GET with one answer per connection. rustls with webpki-roots adds five crates (rustls,

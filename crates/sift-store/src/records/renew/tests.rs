@@ -271,3 +271,67 @@ fn a_long_table_is_copied_whole() {
         .collect();
     assert!(rows.len() == 2 * TOGETHER && rows.iter().zip(0..).all(|(n, id)| *n == id * 3));
 }
+
+/// Each of the tables that lead to torrents alone, and a row that only says of the wrong file that it is the main one.
+#[test]
+fn each_side_table_is_held_against_the_torrents() {
+    fn wrong(work: impl FnOnce(&redb::WriteTransaction)) {
+        let ram = store();
+        let db = open(ram.disk()).unwrap();
+        let tx = db.begin_write().unwrap();
+        work(&tx);
+        tx.commit().unwrap();
+        db.close().unwrap();
+        let new = Ram::default();
+        assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+        assert_eq!(all(&open_at(&new).shelf()).unwrap(), model());
+    }
+    wrong(|tx| {
+        let mut hashes = tx.open_table(HASHES).unwrap();
+        hashes.insert(&[1; 20], 3).unwrap();
+    });
+    wrong(|tx| {
+        let mut titles = tx.open_table(TITLES).unwrap();
+        titles.insert(&with_id(&[1; 16], 3), ()).unwrap();
+    });
+    wrong(|tx| {
+        let mut prints = tx.open_table(PRINTS).unwrap();
+        prints.insert(&with_id(&[1; 17], 3), true).unwrap();
+    });
+    wrong(|tx| {
+        let mut prints = tx.open_table(PRINTS).unwrap();
+        let (key, main) = {
+            let (key, main) = prints.first().unwrap().unwrap();
+            (*key.value(), main.value())
+        };
+        prints.insert(&key, !main).unwrap();
+    });
+}
+
+#[test]
+fn a_panic_while_a_file_is_written_is_damage() {
+    #[derive(Debug)]
+    struct Panics;
+    impl Backend for Panics {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            panic!("wanted")
+        }
+        fn read(&self, _: u64, _: &mut [u8]) -> Result<(), redb::BackendError> {
+            unreachable!()
+        }
+        fn set_len(&self, _: u64) -> Result<(), redb::BackendError> {
+            unreachable!()
+        }
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            unreachable!()
+        }
+        fn write(&self, _: u64, _: &[u8]) -> Result<(), redb::BackendError> {
+            unreachable!()
+        }
+    }
+    let new = || Ram::default().disk();
+    assert_eq!(renew(Box::new(Panics), new()), Err(Fault::Damaged));
+    let old = store().disk();
+    assert_eq!(renew(old, Box::new(Panics)), Err(Fault::Damaged));
+    assert_eq!(make(Box::new(Panics), 1), Err(Fault::Damaged));
+}

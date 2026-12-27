@@ -12,7 +12,7 @@ use crate::{
     log::Event,
     saving,
 };
-use disk::{Ahead, Disk};
+use disk::{Ahead, Disk, PATIENT, SOON};
 use sift_core::record::Record;
 use sift_store::records::{
     Backend, Done, Fault, FileBackend, Id, Left, Mark, Not, Opener, Shelf, Sighting, Store, make,
@@ -54,7 +54,7 @@ impl Paths {
     }
 
     /// The store itself, as it is there and only if it is the owner's alone.
-    fn open(&self) -> Result<Disk, Error> {
+    fn open(&self, tries: u32) -> Result<Disk, Error> {
         let file = files::patient(|| {
             // Asked first, since opening a named pipe would wait for ever
             let what = fs::metadata(&self.now).map_err(files::io(NAME))?;
@@ -67,16 +67,17 @@ impl Paths {
             files::owners_alone(owner_only::is(&file), NAME)?;
             Ok(file)
         })?;
-        Disk::open(file).map_err(files::io(NAME))
+        Disk::open(file, tries).map_err(|e| error(e.into()))
     }
 
     /// `ahead` is for the file that is open.
     fn opener(&self, ahead: &Arc<Mutex<Ahead>>) -> Opener {
         let (paths, ahead) = (self.clone(), ahead.clone());
         Box::new(move || {
-            let disk = paths.open().map_err(|e| match e {
+            let disk = paths.open(SOON).map_err(|e| match e {
                 Error::Io(_, kind) => kind.into(),
                 Error::Loose(_) => io::ErrorKind::PermissionDenied.into(),
+                Error::Held(_) => io::ErrorKind::ResourceBusy.into(),
                 _ => io::Error::from(io::ErrorKind::InvalidData),
             })?;
             *ahead.lock().unwrap_or_else(PoisonError::into_inner) = disk.ahead();
@@ -123,9 +124,9 @@ fn remove(path: &Path) -> Result<(), Error> {
 
 fn error(fault: Fault) -> Error {
     match fault {
+        Fault::Io(io::ErrorKind::ResourceBusy) | Fault::InUse => Error::Held(NAME),
         Fault::Io(kind) => Error::Io(NAME, kind),
         Fault::Newer => Error::Newer(NAME),
-        Fault::InUse => Error::Io(NAME, io::ErrorKind::ResourceBusy),
         Fault::Damaged | Fault::Older => Error::Unreadable(NAME),
     }
 }
@@ -176,18 +177,15 @@ impl Records {
             }
         }
         // What is wrong with the file itself is said better here than by the store
-        drop(paths.open()?);
+        drop(paths.open(PATIENT)?);
         let ahead = Arc::default();
         let store = match Store::open(paths.opener(&ahead)) {
             Err(Fault::Older) => {
-                let old = paths.open()?;
-                let left = paths.write_new(|new| renew(Box::new(old), new))?;
+                let old = paths.open(PATIENT)?;
+                paths.write_new(|new| renew(Box::new(old), new))?;
                 paths.rename(&paths.now, &paths.old)?;
                 paths.rename(&paths.new, &paths.now)?;
                 events.push(Event::StoreUpgraded);
-                if left != Left::default() {
-                    events.push(Event::StoreLeftOut(left.torrents, left.sightings));
-                }
                 Store::open(paths.opener(&ahead))
             }
             opened => {
@@ -197,7 +195,7 @@ impl Records {
                 opened
             }
         };
-        let records = Records {
+        let mut records = Records {
             store: store.map_err(error)?,
             ahead,
             paths,
@@ -207,6 +205,10 @@ impl Records {
             forget_old: false,
             untold: Done::default(),
         };
+        let left = records.tell_left()?;
+        if left != Left::default() {
+            events.push(Event::StoreLeftOut(left.torrents, left.sightings));
+        }
         Ok((records, events))
     }
 
@@ -294,17 +296,29 @@ impl Records {
         self.untold = self.commit(now)?;
         let paths = &self.paths;
         let written = self.store.closed_for(|| {
-            let old = paths.open()?;
-            let left = paths.write_new(|new| renew(Box::new(old), new))?;
+            let old = paths.open(PATIENT)?;
+            paths.write_new(|new| renew(Box::new(old), new))?;
             paths.rename(&paths.new, &paths.now)?;
-            remove(&paths.old)?;
-            Ok(left)
+            remove(&paths.old)
         });
         // Also when that went wrong: the store is then the one it was
         self.failed = true;
         self.store.commit().map_err(error)?;
         self.failed = false;
-        written.map(|left| (std::mem::take(&mut self.untold), left))
+        written?;
+        let left = self.tell_left()?;
+        Ok((std::mem::take(&mut self.untold), left))
+    }
+
+    /// What a new file does not have. It stands in that file until the commit after this, so an error or a kill in
+    /// between does not lose it: the next start or the next compaction tells it.
+    fn tell_left(&mut self) -> Result<Left, Error> {
+        let left = self.shelf().snapshot().and_then(|s| s.left());
+        let left = left.map_err(error)?;
+        if left != Left::default() {
+            self.store.left_is_told();
+        }
+        Ok(left)
     }
 
     /// Bytes in use, which `store.max_gb` limits. The file is longer.

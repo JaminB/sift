@@ -1,6 +1,6 @@
-//! For tests, here and of the keeper: a store of an older Sift.
+//! For tests, here and of the keeper: a store of an older Sift, and one that is damaged.
 
-use super::{Backend, Peers, Seen, renew::make_as};
+use super::{Backend, Id, LISTS, Peers, Seen, open, renew::make_as};
 
 #[cfg(not(any(test, debug_assertions)))]
 compile_error!("`testkit` is for tests");
@@ -33,4 +33,17 @@ pub(super) fn seen_before(row: &[u8]) -> Option<Seen> {
 /// Makes an empty one.
 pub fn make_older(backend: Box<dyn Backend>) {
     make_as(backend, 5, BEFORE).expect("a file that can be written");
+}
+
+/// Writes something else over the list of a torrent. Only its seal shows that: for redb the file is whole.
+pub fn spoil(backend: Box<dyn Backend>, id: Id) {
+    let db = open(backend).expect("a store");
+    let tx = db.begin_write().expect("a file that can be written");
+    {
+        let mut lists = tx.open_table(LISTS).expect("a store");
+        let row = &b"no list"[..];
+        lists.insert(id.0, row).expect("a file that can be written");
+    }
+    tx.commit().expect("a file that can be written");
+    db.close().expect("a file that can be written");
 }

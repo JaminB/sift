@@ -2,7 +2,9 @@
 
 use super::{
     CHANGED, Fault, HASHES, Id, LISTS, META, META_CHANGE, META_NEXT, META_STORE, META_USED, Mark,
-    PRINTS, RECORDS, SEEN, Seen, TITLES, guarded, has, number, pack, short, survived, with_id,
+    PRINTS, RECORDS, SEEN, Seen, TITLES, guarded, has, number, pack, readable,
+    renew::{Left, left},
+    short, survived, with_id,
 };
 use crate::known::Known;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
@@ -57,11 +59,10 @@ impl Shelf {
         open: impl FnOnce() -> Result<Database, Fault>,
         work: impl FnOnce(&Database) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        {
-            let mut there = self.0.write().unwrap_or_else(PoisonError::into_inner);
-            if there.is_none() {
-                *there = Some(Open(Some(guarded(open)?)));
-            }
+        if !self.is_open() {
+            // Nobody waits for this: whoever reads meanwhile hears that it is closed
+            let db = Open(Some(guarded(open)?));
+            *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(db);
         }
         // Others read while this goes on
         self.look(work)
@@ -163,7 +164,8 @@ pub(super) fn hashes(
     Ok(row.and_then(|row| pack::hashes(id, row.value())))
 }
 
-/// All look-ups that lead to a torrent look whether it is the right one. A row that leads elsewhere is damage.
+/// All look-ups that lead to a torrent look whether it is the right one. One that asks for a single torrent and is led
+/// elsewhere says that this is damage. One that asks for many leaves such a row out.
 impl Snapshot {
     pub(super) fn read<T>(
         &self,
@@ -257,11 +259,10 @@ impl Snapshot {
                 if !claim.main || claim.id == id || out.contains(&claim.id) {
                     continue;
                 }
-                let other = self.record(claim.id)?.ok_or(Fault::Damaged)?;
-                if !mains(&other).contains(&identity) {
-                    return Err(Fault::Damaged);
-                }
-                if !contradict(&own, &other, &identity) {
+                let Some(other) = readable(self.record(claim.id))?.flatten() else {
+                    continue;
+                };
+                if mains(&other).contains(&identity) && !contradict(&own, &other, &identity) {
                     out.push(claim.id);
                 }
             }
@@ -276,17 +277,27 @@ impl Snapshot {
         let (first, last): ([u8; 24], _) = (with_id(key, 0), with_id(key, u64::MAX));
         self.read(|tx| {
             let (table, records) = (tx.open_table(TITLES)?, tx.open_table(RECORDS)?);
-            let rows = table.range(&first..=&last)?.take(most);
-            rows.map(|row| {
+            let mut out = Vec::new();
+            for row in table.range(&first..=&last)? {
+                if out.len() >= most {
+                    break;
+                }
                 let id = id_of(row?.0.value());
                 let own = records.get(id)?.is_some_and(|row| {
                     let title = pack::open_record(id, row.value()).and_then(|(title, _)| title);
                     title.as_ref() == Some(key)
                 });
-                own.then_some(Id(id)).ok_or(Fault::Damaged)
-            })
-            .collect()
+                if own {
+                    out.push(Id(id));
+                }
+            }
+            Ok(out)
         })
+    }
+
+    /// What could not be read when this file was written out of another, and nobody was told of yet.
+    pub fn left(&self) -> Result<Left, Fault> {
+        self.read(|tx| left(&tx.open_table(META)?))
     }
 
     /// What an index that has all of this state notes in its own commit.

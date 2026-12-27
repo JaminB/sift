@@ -124,6 +124,8 @@ pub enum Error {
     NotRead(&'static str),
     /// The file of `egress.proxy_login` holds something else.
     NoLogin(NoLogin),
+    /// Another program has it locked.
+    Held(&'static str),
     Io(&'static str, io::ErrorKind),
 }
 
@@ -167,6 +169,10 @@ impl fmt::Display for Error {
             ),
             Error::NotRead(name) => write!(f, "{name} was not read, so it is not replaced"),
             Error::NoLogin(why) => write!(f, "{LOGIN} cannot be used: {why}"),
+            Error::Held(name) => write!(
+                f,
+                "another program holds {name}, perhaps a backup or a virus scanner. Close it or wait until it is done, and start Sift again if it has ended"
+            ),
             Error::Io(name, kind) => write!(f, "{name}: {kind}"),
         }
     }

@@ -566,6 +566,10 @@ fn errors_are_plain_words() {
             "deny.bin is damaged; it was left as it is",
         ),
         (
+            Error::Held("store.redb"),
+            "another program holds store.redb, perhaps a backup or a virus scanner. Close it or wait until it is done, and start Sift again if it has ended",
+        ),
+        (
             Error::Unreadable("store.redb"),
             "store.redb is damaged; it was left as it is. Put a copy of it back if there is one, or move it away: Sift then begins a new store and learns the torrents again",
         ),

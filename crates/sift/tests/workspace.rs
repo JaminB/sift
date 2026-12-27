@@ -1512,6 +1512,13 @@ fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
     assert!(!closes_after_a_panic(&careless));
     let past = reading.replacen("self.read(|tx|", "Some(&self.tx).map(|tx|", 1);
     assert!(!closes_after_a_panic(&past));
+    // Opening a file and writing a new one go through it too
+    for (file, what) in GUARDED {
+        let source = of("sift-store", file);
+        assert!(is_guarded(&source, what), "{what}");
+        let bare = source.replacen(&format!("guarded(|| {what}"), &format!("({what}"), 1);
+        assert!(!is_guarded(&bare, what), "{what}");
+    }
     // Both hooks ask before they let one go on, and `main` begins with the keeper's
     for (name, file) in [("sift-crawler", "pipe.rs"), ("sift-keeper", "run.rs")] {
         assert_eq!(of(name, file).matches("caught::excused()").count(), 1);
@@ -1525,6 +1532,21 @@ fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
 
 /// The one way through redb for all that works with the store.
 const SURVIVED: &str = "fn survived<T>(work: impl FnOnce() -> T) -> Option<T> { caught(work) }";
+
+/// What works with redb and is called from nowhere but through [`SURVIVED`].
+const GUARDED: [(&str, &str); 3] = [
+    ("records.rs", "Self::opened(opener)"),
+    ("records/renew.rs", "make_as(backend, store, SCHEMA)"),
+    ("records/renew.rs", "renewed(old, new)"),
+];
+
+/// Whether this call stands in the file once, and there in a `guarded`.
+fn is_guarded(source: &str, call: &str) -> bool {
+    let code = code(source);
+    let name = &call[..=call.find('(').unwrap()];
+    let calls = code.matches(name).count() - code.matches(&format!("fn {name}")).count();
+    calls == 1 && code.contains(&format!("guarded(|| {call})"))
+}
 
 /// Whether whoever reads goes through that way only, and the file is closed when something panicked there.
 fn closes_after_a_panic(reading: &str) -> bool {

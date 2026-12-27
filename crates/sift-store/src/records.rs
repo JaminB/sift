@@ -30,7 +30,7 @@
 //! **What is read back is not believed.** Each value has a short seal over its id and its bytes, and a record is held to
 //! everything that one from the pipe is held to. What does not fit is [`Fault::Damaged`], and never half a record.
 //!
-//! **Damage does not hold up the rest.** A torrent whose rows cannot be read can still be deleted: it goes by its id. When it
+//! **Damage does not hold up the rest.** A torrent whose rows cannot be read can still be deleted. When it
 //! is met again it is stored anew, and a new file leaves it out. redb itself trusts a file that was closed well and can
 //! panic at one that was changed since. That panic is caught ([`survived`]) and is damage like any other, after which
 //! the file is closed and has to be opened again. When it runs out of stack, which it can too, the process ends.
@@ -59,7 +59,7 @@ use std::{
     fmt, io,
 };
 
-/// The form of all that is below, `Record::to_store`, the title key and the dictionary. Any change to one of them that an
+/// The form of all that is below, `Record::to_store`, the title key and how lists are packed. Any change to one of them that an
 /// older Sift could not read, or that makes other bytes of the same torrent, needs the next number and a step in `renew`.
 pub const SCHEMA: u64 = 1;
 
@@ -83,8 +83,10 @@ const META_STORE: &str = "store";
 const META_NEXT: &str = "next id";
 const META_CHANGE: &str = "next change";
 const META_BATCH: &str = "last commit";
-/// Bytes in use, as [`room`] counts them.
+/// Bytes in use, as [`in_order`] and [`Rows::room`] count them.
 const META_USED: &str = "used";
+/// What was left out of this file when it was written, until that was told. Not there when it is nothing.
+const META_LEFT: [&str; 2] = ["left out: torrents", "left out: sightings"];
 
 /// What redb may keep of the file in memory. Reading and writing are much slower with less, which 5 torrents a second do
 /// not notice.
@@ -368,6 +370,8 @@ enum Change {
     Delete(InfoHash),
     /// The same by its id.
     Drop(Id),
+    /// Somebody heard what was left out of this file.
+    LeftIsTold,
     Indexed(Mark),
 }
 
@@ -388,6 +392,9 @@ pub struct Done {
     /// Sightings of a hash that is not there: it was deleted, or the crawler's filter took it for another one.
     pub unknown: u32,
     pub deleted: u32,
+    /// Hashes and ids to delete that led to nothing. For an id that means it is not there. For a hash the row that leads from
+    /// it to its torrent can be lost, and then the torrent is still there: only its id reaches it.
+    pub missing: u32,
     /// Records that share one of their hashes with a stored torrent and not the other. Both cannot be true, and the one
     /// that was first stays.
     pub clashes: u32,
@@ -404,6 +411,7 @@ impl Done {
             sighted: self.sighted + more.sighted,
             unknown: self.unknown + more.unknown,
             deleted: self.deleted + more.deleted,
+            missing: self.missing + more.missing,
             clashes: self.clashes + more.clashes,
             damaged: self.damaged + more.damaged,
         }
@@ -514,7 +522,8 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a torrent out, under either of its hashes. Always, since what has to go must go.
+    /// Takes a torrent out, under either of its hashes. There is always room for this. **It can miss one** in a damaged file
+    /// ([`Done::missing`]): what must go for certain goes by its id.
     ///
     /// **Its bytes can stay in the file** until redb uses their pages for something else. Only [`renew`] leaves nothing.
     pub fn delete(&mut self, hash: InfoHash) {
@@ -524,6 +533,11 @@ impl Store {
     /// The same by its id: for whoever goes through all torrents and meets one that cannot be read, so has no hash of it.
     pub fn delete_id(&mut self, id: Id) {
         self.push(Change::Drop(id));
+    }
+
+    /// For after somebody was told of [`Snapshot::left`]. Until this is committed it is said again after each start.
+    pub fn left_is_told(&mut self) {
+        self.push(Change::LeftIsTold);
     }
 
     /// The index has everything up to there.
@@ -702,7 +716,7 @@ impl<'t> Writing<'t> {
             match change {
                 Change::Add(new) => self.add(new, &mut done)?,
                 Change::Sight(hash, sighting, at) => {
-                    match self.find(hash)? {
+                    match self.find(hash, false)? {
                         Found::Torrent(id) => self.sight(id, *sighting, *at, &mut done)?,
                         Found::Nothing => done.unknown += 1,
                         // It goes when it is met again or a new file is written
@@ -711,6 +725,11 @@ impl<'t> Writing<'t> {
                 }
                 Change::Delete(hash) => self.delete(hash, &mut done)?,
                 Change::Drop(id) => self.delete_id(id.0, &mut done)?,
+                Change::LeftIsTold => {
+                    for name in META_LEFT {
+                        self.meta.remove(name)?;
+                    }
+                }
                 Change::Indexed(mark) => {
                     if mark.store == number(&self.meta, META_STORE)? {
                         self.changed.retain(|_, change| change >= mark.change)?;
@@ -745,32 +764,54 @@ impl<'t> Writing<'t> {
         Ok(())
     }
 
-    /// Follows a hash to its torrent, and looks whether that one has it. If it is another's, the row was wrong, and the
-    /// right torrent is looked for among all of them. That takes long, and once for each such row.
-    fn find(&mut self, hash: &InfoHash) -> Result<Found, Fault> {
-        let row = self.hashes.get(&hash.0)?.map(|id| id.value());
-        let Some(id) = row.filter(|id| !self.gone.contains(id)) else {
+    /// Follows a hash to its torrent, and looks whether that one has it. If not, the row was wrong or the torrent cannot
+    /// be read, and only going through all of them (`whole`) says which. That takes long. A row that leads to another's is
+    /// put right at once, so for that it is always done.
+    fn find(&mut self, hash: &InfoHash, whole: bool) -> Result<Found, Fault> {
+        let Some(id) = self.hashes.get(&hash.0)?.map(|id| id.value()) else {
             return Ok(Found::Nothing);
         };
-        match read::hashes(&self.records, id)? {
-            Some(hashes) if has(&hashes, hash) => return Ok(Found::Torrent(id)),
-            Some(_) => {}
-            None => return Ok(Found::Unreadable(id)),
+        let theirs = read::hashes(&self.records, id)?;
+        if theirs.is_some_and(|theirs| has(&theirs, hash)) {
+            return Ok(Found::Torrent(id));
         }
+        if (whole || theirs.is_some())
+            && let Some(id) = self.search(hash)?
+        {
+            self.hashes.insert(&hash.0, id)?;
+            return Ok(Found::Torrent(id));
+        }
+        // Out since a step before this one: the sweep takes the row
+        if self.gone.contains(&id) {
+            return Ok(Found::Nothing);
+        }
+        if theirs.is_some() || whole && !self.has_rows(id)? {
+            self.hashes.remove(&hash.0)?;
+            return Ok(Found::Nothing);
+        }
+        Ok(Found::Unreadable(id))
+    }
+
+    fn search(&self, hash: &InfoHash) -> Result<Option<u64>, Fault> {
         for row in self.records.iter()? {
             let (id, row) = row?;
             if pack::hashes(id.value(), row.value()).is_some_and(|h| has(&h, hash)) {
-                self.hashes.insert(&hash.0, id.value())?;
-                return Ok(Found::Torrent(id.value()));
+                return Ok(Some(id.value()));
             }
         }
-        self.hashes.remove(&hash.0)?;
-        Ok(Found::Nothing)
+        Ok(None)
+    }
+
+    /// Whether anything is there of this torrent, if only its list.
+    fn has_rows(&self, id: u64) -> Result<bool, Fault> {
+        Ok(self.records.get(id)?.is_some()
+            || self.lists.get(id)?.is_some()
+            || self.seen.get(id)?.is_some())
     }
 
     fn add(&mut self, new: &New, done: &mut Done) -> Result<(), Fault> {
         for hash in both(&new.hashes) {
-            let id = match self.find(&hash)? {
+            let id = match self.find(&hash, true)? {
                 Found::Nothing => continue,
                 Found::Torrent(id) | Found::Unreadable(id) => id,
             };
@@ -840,19 +881,21 @@ impl<'t> Writing<'t> {
     }
 
     fn delete(&mut self, hash: &InfoHash, done: &mut Done) -> Result<(), Fault> {
-        let id = match self.find(hash)? {
-            Found::Nothing => return Ok(()),
+        let id = match self.find(hash, true)? {
+            Found::Nothing => {
+                done.missing += 1;
+                return Ok(());
+            }
             Found::Torrent(id) | Found::Unreadable(id) => id,
         };
         self.take_out(id, done)
     }
 
-    /// Nothing for an id that has no record, so that a second time does no harm.
     fn delete_id(&mut self, id: u64, done: &mut Done) -> Result<(), Fault> {
-        let there = self.records.get(id)?.is_some();
-        if there {
-            self.take_out(id, done)?;
+        if self.has_rows(id)? {
+            return self.take_out(id, done);
         }
+        done.missing += 1;
         Ok(())
     }
 

@@ -3,14 +3,15 @@
 #[cfg(any(test, feature = "testkit"))]
 use super::testkit;
 use super::{
-    Backend, CHANGED, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_NEXT,
-    META_SCHEMA, META_STORE, META_USED, PRINTS, RECORDS, Rows, SCHEMA, SEEN, Seen, TITLES, Writing,
-    begin, both, guarded, in_order, number, open_checked, pack, prints,
+    Backend, CHANGED, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_LEFT,
+    META_NEXT, META_SCHEMA, META_STORE, META_USED, PRINTS, RECORDS, Rows, SCHEMA, SEEN, Seen,
+    TITLES, Writing, begin, both, guarded, in_order, number, open_checked, pack, prints,
     read::{self, id_of},
     readable, with_id,
 };
 use redb::{
-    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
+    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition, Value,
 };
 use sha2::{Digest, Sha256};
 use sift_core::record::Record;
@@ -67,11 +68,23 @@ pub struct Left {
     pub sightings: u64,
 }
 
+pub(super) fn left(meta: &impl ReadableTable<&'static str, u64>) -> Result<Left, Fault> {
+    let get = |name| Ok::<_, Fault>(meta.get(name)?.map_or(0, |n| n.value()));
+    let [torrents, sightings] = META_LEFT;
+    Ok(Left {
+        torrents: get(torrents)?,
+        sightings: get(sightings)?,
+    })
+}
+
 /// Writes all of a store that can be read into an empty file in the form of this Sift: an upgrade, or a copy that has
 /// nothing left of what was deleted. The ids and the marks stay, so an index of the old file goes with the new one.
 ///
 /// A torrent that cannot be read is left out, and noted for the index as deleted. The tables that lead to torrents are held
 /// against the torrents, and made anew when they do not fit. Only a file that redb itself cannot read whole is refused.
+///
+/// What is given back stands in the new file too, with what the old one had there, until [`left_is_told`](super::Store::left_is_told): whatever
+/// goes wrong after this, it is not forgotten.
 ///
 /// The old one is only read. When anything goes wrong the new file is worth nothing and has to go.
 pub fn renew(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> {
@@ -94,7 +107,7 @@ fn renewed(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> 
     let mut copy = Copy {
         from: &from,
         to: &to,
-        left: Left::default(),
+        left: left(&from.open_table(META)?)?,
         gone: BTreeSet::new(),
         next: number(&from.open_table(META)?, META_NEXT)?,
         used: 0,
@@ -110,6 +123,7 @@ fn renewed(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> 
     if sums != copy.sums {
         copy.sides_anew()?;
     }
+    copy.note_left()?;
     let left = copy.left;
     to.close()?;
     Ok(left)
@@ -183,9 +197,35 @@ impl Copy<'_> {
             }
             tx.commit()?;
             if n < TOGETHER {
-                return Ok(());
+                break;
             }
         }
+        // A torrent of which only the list is there
+        if lists.len()? != records.len()? {
+            for row in lists.iter()? {
+                let id = row?.0.value();
+                if records.get(id)?.is_none() {
+                    self.next = self.next.max(id + 1);
+                    self.left.torrents += 1;
+                    self.gone.insert(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn note_left(&self) -> Result<(), Fault> {
+        let tx = begin(self.to)?;
+        {
+            let mut meta = tx.open_table(META)?;
+            let left = [self.left.torrents, self.left.sightings];
+            for (name, n) in META_LEFT.into_iter().zip(left) {
+                if n > 0 {
+                    meta.insert(name, n)?;
+                }
+            }
+        }
+        Ok(tx.commit()?)
     }
 
     /// What the other tables should have of this torrent.

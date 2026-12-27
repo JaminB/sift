@@ -492,6 +492,7 @@ impl Clone for Change {
             Change::Sight(h, s, at) => Change::Sight(*h, *s, *at),
             Change::Delete(h) => Change::Delete(*h),
             Change::Drop(id) => Change::Drop(*id),
+            Change::LeftIsTold => Change::LeftIsTold,
             Change::Indexed(m) => Change::Indexed(*m),
         }
     }
@@ -827,6 +828,7 @@ fn times_and_numbers_of_sightings() {
             added: 1,
             sighted: 1,
             unknown: 1,
+            missing: 1,
             ..Done::default()
         }
     );
@@ -1489,10 +1491,45 @@ fn nothing_is_deleted_by_a_hash_that_is_not_its_own() {
     db.close().unwrap();
     let mut store = open_at(&ram);
     store.delete(stray);
-    assert_eq!(store.commit(), Ok(Done::default()));
+    let missing = Done {
+        missing: 1,
+        ..Done::default()
+    };
+    assert_eq!(store.commit(), Ok(missing));
     let snapshot = store.shelf().snapshot().unwrap();
     assert!(snapshot.record(Id(0)).unwrap().is_some());
     assert_eq!(snapshot.id(&stray), Ok(None));
+}
+
+/// A row to an id of which nothing is there is no torrent, so nothing was deleted. The row goes.
+#[test]
+fn a_row_to_nothing_is_not_a_deleted_torrent() {
+    let ram = empty();
+    let stray = InfoHash([8; 20]);
+    change(&ram, |tx| {
+        tx.open_table(HASHES).unwrap().insert(&stray.0, 7).unwrap();
+    });
+    let mut store = open_at(&ram);
+    store.delete(stray);
+    let missing = Done {
+        missing: 1,
+        ..Done::default()
+    };
+    assert_eq!(store.commit(), Ok(missing));
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!(s.id(&stray), Ok(None));
+}
+
+/// A damaged torrent that went earlier in a commit is not there for what comes later in it, and is counted once.
+#[test]
+fn what_went_in_this_commit_is_gone_at_once() {
+    let ram = Ram::of(sample().0);
+    spoil(&ram, RECORDS, 4);
+    let mut store = open_at(&ram);
+    store.delete_id(Id(4));
+    store.sight(torrent(4).hashes.key(), ONCE, NOW).unwrap();
+    let done = store.commit().unwrap();
+    assert_eq!((done.deleted, done.damaged, done.unknown), (1, 1, 1));
 }
 
 /// A torrent whose rows cannot be read can go, comes back when it is met again, and holds up nothing else.
@@ -1523,7 +1560,7 @@ fn one_damaged_torrent_holds_up_nothing() {
         for id in [4, 5, 4, 99] {
             store.delete_id(Id(id));
         }
-        assert_eq!(store.commit(), Ok(done));
+        assert_eq!(store.commit(), Ok(Done { missing: 2, ..done }));
         assert_eq!(all(&store.shelf()).unwrap(), left);
         // Met again
         let (_ram, mut store) = spoilt();
@@ -1618,6 +1655,7 @@ fn a_table_that_is_missing_is_damage() {
 #[test]
 fn a_row_that_leads_elsewhere_is_not_followed() {
     let (bytes, model) = sample();
+    let good = bytes.clone();
     let ram = Ram::of(bytes);
     let (three, nowhere) = (torrent(3).hashes.key(), InfoHash([1; 20]));
     let main = model
@@ -1646,9 +1684,14 @@ fn a_row_that_leads_elsewhere_is_not_followed() {
     let s = store.shelf().snapshot().unwrap();
     assert_eq!(s.id(&three), Err(Fault::Damaged));
     assert_eq!(s.id(&nowhere), Err(Fault::Damaged));
-    assert_eq!(s.titled(&[1; 16], 9), Err(Fault::Damaged));
-    assert_eq!(s.titled(&[2; 16], 9), Err(Fault::Damaged));
-    assert_eq!(s.same_main_file(Id(*main.0), 99), Err(Fault::Damaged));
+    // One of many is left out
+    assert_eq!(s.titled(&[1; 16], 9), Ok(vec![]));
+    assert_eq!(s.titled(&[2; 16], 9), Ok(vec![]));
+    let family = open_at(&Ram::of(good)).shelf().snapshot().unwrap();
+    assert_eq!(
+        s.same_main_file(Id(*main.0), 99),
+        family.same_main_file(Id(*main.0), 99)
+    );
     drop(s);
     // All of it is made anew from the torrents
     let new = Ram::default();
@@ -1787,4 +1830,161 @@ fn a_new_file_counts_on_from_its_last_id() {
         (s.count(), s.id(&torrent(900).hashes.key())),
         (Ok(61), Ok(Some(Id(60))))
     );
+}
+
+/// A row that leads to nothing, to another torrent or to one that cannot be read hides a torrent that is there. It goes
+/// when it is deleted, no other goes for it, and it is not stored a second time.
+#[test]
+fn a_torrent_behind_a_wrong_row_is_found() {
+    let (bytes, model) = sample();
+    let alone = |n: &u64| torrent(*n).hashes.other().is_none();
+    let (n, other) = ((0..60).find(alone).unwrap(), 59);
+    let hash = torrent(n).hashes.key();
+    for (to, spoilt) in [(1 << 40, None), (other, None), (other, Some(other))] {
+        let ram = Ram::of(bytes.clone());
+        change(&ram, |tx| {
+            let mut hashes = tx.open_table(HASHES).unwrap();
+            hashes.insert(&hash.0, to).unwrap();
+        });
+        if let Some(id) = spoilt {
+            spoil(&ram, RECORDS, id);
+        }
+        let start = ram.bytes();
+        let mut store = open_at(&ram);
+        store.delete(hash);
+        let gone = Done {
+            deleted: 1,
+            ..Done::default()
+        };
+        assert_eq!(store.commit(), Ok(gone));
+        let s = store.shelf().snapshot().unwrap();
+        assert_eq!((s.count(), s.record(Id(n))), (Ok(59), Ok(None)));
+        // The one that cannot be read is another, and stays for whoever deletes it
+        assert_eq!(s.record(Id(other)).is_err(), spoilt.is_some());
+        let mut store = open_at(&Ram::of(start));
+        store.add(&torrent(n), ONCE, NOW + 9).unwrap();
+        let done = store.commit().unwrap();
+        assert_eq!((done.added, done.sighted, done.damaged), (0, 1, 0));
+        let s = store.shelf().snapshot().unwrap();
+        assert_eq!((s.count(), s.id(&hash)), (Ok(60), Ok(Some(Id(n)))));
+    }
+    // The torrent the row leads to goes in the same commit
+    let ram = Ram::of(bytes.clone());
+    change(&ram, |tx| {
+        let mut hashes = tx.open_table(HASHES).unwrap();
+        hashes.insert(&hash.0, other).unwrap();
+    });
+    spoil(&ram, LISTS, other);
+    let mut store = open_at(&ram);
+    store.delete_id(Id(other));
+    store.delete(hash);
+    assert_eq!(store.commit().unwrap().deleted, 2);
+    let mut left = model;
+    left.there.remove(&n);
+    left.there.remove(&other);
+    assert_eq!(all(&store.shelf()).unwrap(), left);
+}
+
+/// Without its row a hash finds nothing, and the answer does not claim that the torrent went. By its id it goes.
+#[test]
+fn a_delete_that_finds_nothing_says_so() {
+    let (bytes, _) = sample();
+    let ram = Ram::of(bytes);
+    let hash = torrent(3).hashes.key();
+    change(&ram, |tx| {
+        let mut hashes = tx.open_table(HASHES).unwrap();
+        assert!(hashes.remove(&hash.0).unwrap().is_some());
+    });
+    let mut store = open_at(&ram);
+    store.delete(hash);
+    let done = store.commit().unwrap();
+    assert_eq!((done.deleted, done.missing), (0, 1));
+    store.delete_id(Id(3));
+    let done = store.commit().unwrap();
+    assert_eq!((done.deleted, done.missing), (1, 0));
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!((s.count(), s.record(Id(3))), (Ok(59), Ok(None)));
+}
+
+/// Its list has the names of its files, so a torrent without its record is not gone yet.
+#[test]
+fn a_torrent_whose_record_is_lost_goes_as_a_whole() {
+    let (bytes, model) = sample();
+    let mut left = model.clone();
+    left.there.remove(&4);
+    let ram = Ram::of(bytes);
+    change(&ram, |tx| {
+        tx.open_table(RECORDS).unwrap().remove(4).unwrap().unwrap();
+    });
+    let new = Ram::default();
+    let lost = Left {
+        torrents: 1,
+        sightings: 0,
+    };
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(lost));
+    assert_eq!(all(&open_at(&new).shelf()).unwrap(), left);
+    let start = ram.bytes();
+    for by_id in [true, false] {
+        let mut store = open_at(&Ram::of(start.clone()));
+        match by_id {
+            true => store.delete_id(Id(4)),
+            false => store.delete(torrent(4).hashes.key()),
+        }
+        let done = store.commit().unwrap();
+        assert_eq!((done.deleted, done.damaged), (1, 1));
+        assert_eq!(all(&store.shelf()).unwrap(), left);
+    }
+}
+
+/// What a new file does not have is said until somebody was told, also by a file that is written out of that one.
+#[test]
+fn what_was_left_out_is_not_forgotten() {
+    let (bytes, _) = sample();
+    let ram = Ram::of(bytes);
+    spoil(&ram, LISTS, 4);
+    spoil(&ram, SEEN, 5);
+    let (new, newer) = (Ram::default(), Ram::default());
+    let left = Left {
+        torrents: 1,
+        sightings: 1,
+    };
+    let said = |ram: &Ram| open_at(ram).shelf().snapshot().unwrap().left();
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(left));
+    assert_eq!(renew(new.disk(), newer.disk()).unwrap().torrents, 1);
+    assert_eq!((said(&ram), said(&new)), (Ok(Left::default()), Ok(left)));
+    assert_eq!(said(&newer).unwrap().torrents, 1);
+    let mut store = open_at(&newer);
+    store.left_is_told();
+    assert!(store.waits());
+    drop(store);
+    assert_eq!(said(&newer).unwrap().torrents, 1);
+    let mut store = open_at(&newer);
+    store.left_is_told();
+    store.commit().unwrap();
+    drop(store);
+    assert_eq!(said(&newer), Ok(Left::default()));
+}
+
+/// Opening can wait for another program. Nobody who wants to read waits with it.
+#[test]
+fn readers_hear_at_once_that_the_file_is_closed() {
+    let mut store = open_at(&empty());
+    let (shelf, ram) = (store.shelf(), Ram::of(sample().0));
+    let (tell, told) = std::sync::mpsc::channel();
+    store.opener = Box::new(move || {
+        let (shelf, tell) = (shelf.clone(), tell.clone());
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(shelf.snapshot().map(drop));
+            let _ = done.send(());
+        });
+        // As long as the other program holds it
+        wait.recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| io::ErrorKind::TimedOut)?;
+        Ok(ram.disk())
+    });
+    store.shelf.close();
+    store.commit().unwrap();
+    let closed = Err(Fault::Io(io::ErrorKind::NotConnected));
+    assert_eq!(told.recv().unwrap(), closed);
 }

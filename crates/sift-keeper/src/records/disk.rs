@@ -19,13 +19,16 @@ use std::{
 
 type Out<T> = Result<T, BackendError>;
 
-/// How long another program may hold the file while it is opened, looked at so often.
-const TRIES: u32 = 50;
+/// How often it is looked whether another program still holds the file. For whoever waits for Sift to start, that is 5 s.
+pub const PATIENT: u32 = 50;
+/// While Sift runs, the next commit asks again anyway, and nothing should stand still for this one.
+pub const SOON: u32 = 3;
 const BETWEEN: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 struct Inside {
     file: Box<dyn Backend>,
+    tries: u32,
     /// From here on nothing was written since the file was opened or grew, and it reads as zeros. What was there when it was
     /// opened counts as written, since the system does not say.
     empty_from: Mutex<u64>,
@@ -39,24 +42,28 @@ pub struct Disk(Arc<Inside>);
 pub struct Ahead(Weak<Inside>);
 
 impl Disk {
-    pub fn open(file: File) -> io::Result<Self> {
+    pub fn open(file: File, tries: u32) -> io::Result<Self> {
         let free = || match file.try_lock() {
             Ok(()) => file.unlock().map(|()| true),
             Err(TryLockError::WouldBlock) => Ok(false),
             // Where there are no such locks nobody holds one
             Err(TryLockError::Error(_)) => Ok(true),
         };
-        with_an_end(|| Ok(free()?), thread::sleep)
-            .and_then(|()| Self::new(Box::new(FileBackend::new(file))))
+        with_an_end(tries, || Ok(free()?), thread::sleep)
+            .and_then(|()| Self::new(Box::new(FileBackend::new(file)), tries))
             .map_err(|e| match e {
                 BackendError::Io(e) => e,
                 _ => io::ErrorKind::Other.into(),
             })
     }
 
-    fn new(file: Box<dyn Backend>) -> Out<Self> {
+    fn new(file: Box<dyn Backend>, tries: u32) -> Out<Self> {
         let empty_from = Mutex::new(file.len()?);
-        Ok(Self(Arc::new(Inside { file, empty_from })))
+        Ok(Self(Arc::new(Inside {
+            file,
+            tries,
+            empty_from,
+        })))
     }
 
     pub fn ahead(&self) -> Ahead {
@@ -97,9 +104,13 @@ impl Ahead {
     }
 }
 
-/// Tries for five seconds instead of for ever.
-fn with_an_end(mut attempt: impl FnMut() -> Out<bool>, wait: impl Fn(Duration)) -> Out<()> {
-    for _ in 0..TRIES {
+/// Tries so often instead of for ever.
+fn with_an_end(
+    tries: u32,
+    mut attempt: impl FnMut() -> Out<bool>,
+    wait: impl Fn(Duration),
+) -> Out<()> {
+    for _ in 0..tries {
         if attempt()? {
             return Ok(());
         }
@@ -121,8 +132,10 @@ impl Backend for Disk {
             .empty_from
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Only then: zeros must not go over what a failure left there
+        self.0.file.set_len(len)?;
         *empty = (*empty).min(len);
-        self.0.file.set_len(len)
+        Ok(())
     }
     fn sync_data(&self) -> Out<()> {
         self.0.file.sync_data()
@@ -140,10 +153,15 @@ impl Backend for Disk {
         self.0.file.try_lock_shared_range(start, end)
     }
     fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Out<()> {
-        with_an_end(|| self.0.file.try_lock_range(start, end), thread::sleep)
+        with_an_end(
+            self.0.tries,
+            || self.0.file.try_lock_range(start, end),
+            thread::sleep,
+        )
     }
     fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Out<()> {
         with_an_end(
+            self.0.tries,
             || self.0.file.try_lock_shared_range(start, end),
             thread::sleep,
         )

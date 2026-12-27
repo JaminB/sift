@@ -2,7 +2,7 @@
 //! lets through as well, and has one form only: it is written again as it was. Two bytes in front say how long the first
 //! of the two parts is.
 //!
-//! The seal, zstd and redb are in front of this. None of them is a parser of ours.
+//! The seal, deflate and redb are in front of this. None of them is a parser of ours.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

@@ -423,16 +423,44 @@ fn a_file_that_another_holds_is_not_waited_for_without_an_end() {
     drop(open(&dir).unwrap());
     let other = File::open(dir.0.join(NAME)).unwrap();
     other.lock().unwrap();
-    let began = std::time::Instant::now();
-    let found = open(&dir).map(drop);
+    // In a thread, so that this test ends when the other does not
+    let within = |limit, work: Box<dyn FnOnce() -> Result<(), Error> + Send>| {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(work()));
+        let said = told.recv_timeout(Duration::from_secs(limit));
+        said.expect("it waits without an end")
+    };
+    let data = data(&dir);
+    let start = data.clone();
+    let found = within(
+        15,
+        Box::new(move || Records::open(&start, None, at(0)).map(drop)),
+    );
     // Only Windows keeps others out by such a lock. Elsewhere it is one of another kind, or the same one
     if cfg!(windows) || found.is_err() {
-        let busy = Err(Error::Io(NAME, io::ErrorKind::ResourceBusy));
-        assert_eq!(found, busy);
+        assert_eq!(found, Err(Error::Held(NAME)));
     }
-    assert!(began.elapsed() < Duration::from_secs(10));
     drop(other);
-    assert!(open(&dir).is_ok());
+    let (mut records, _) = Records::open(&data, None, at(0)).unwrap();
+    // While Sift runs, the file was closed and somebody takes it: a commit does not stand still for that
+    records.store.closed_for(|| ());
+    add(&mut records, 1);
+    let other = File::open(dir.0.join(NAME)).unwrap();
+    other.lock().unwrap();
+    let (back, again) = std::sync::mpsc::channel();
+    let commit = move || {
+        let said = records.commit(at(1)).map(drop);
+        let _ = back.send(records);
+        said
+    };
+    let found = within(3, Box::new(commit));
+    if cfg!(windows) || found.is_err() {
+        assert_eq!(found, Err(Error::Held(NAME)));
+    }
+    drop(other);
+    let mut records = again.recv().unwrap();
+    records.commit(at(6)).unwrap();
+    assert_eq!(held(&records).len(), 1);
 }
 
 /// After the file grew, a look a second writes the zeros, on Windows.
@@ -481,4 +509,69 @@ fn a_new_file_and_its_name_are_synced() {
     assert!(body("fn sync(").contains("files::sync_folder(dir)"));
     // Every name that is put in place goes through it
     assert_eq!(source.matches("files::rename(").count(), 1);
+}
+
+/// Spoils the list of the first torrent, in the bytes of a file that is closed. Its seal finds that, and redb does not.
+fn spoil(dir: &Dir) {
+    let mut how = fs::OpenOptions::new();
+    let file = how.read(true).write(true).open(dir.0.join(NAME));
+    let file = Box::new(FileBackend::new(file.unwrap()));
+    sift_store::records::testkit::spoil(file, Id(0));
+}
+
+/// What a new file does not have is told once, also when something went wrong right after it was put in place.
+#[test]
+fn what_a_new_file_left_out_is_told() {
+    let left = Left {
+        torrents: 1,
+        sightings: 0,
+    };
+    let told = Event::StoreLeftOut(1, 0);
+    let damaged = |name| {
+        let dir = Dir::new(name);
+        let (mut records, _) = open(&dir).unwrap();
+        (0..3).for_each(|n| add(&mut records, n));
+        records.commit(at(1)).unwrap();
+        drop(records);
+        spoil(&dir);
+        dir
+    };
+    // Nothing goes wrong
+    let dir = damaged("what_a_new_file_left_out_is_to-1");
+    let (mut records, events) = open(&dir).unwrap();
+    assert_eq!(events, []);
+    assert_eq!(records.compact(at(2)).unwrap().1, left);
+    assert_eq!(records.compact(at(3)).unwrap().1, Left::default());
+    drop(records);
+    // The new file is in place, and then the old one of an upgrade cannot be removed
+    for again in [true, false] {
+        let dir = damaged("what_a_new_file_left_out_is_to-2");
+        let (mut records, _) = open(&dir).unwrap();
+        let old = dir.0.join("store.redb.old");
+        fs::create_dir(&old).unwrap();
+        assert!(records.compact(at(2)).is_err());
+        fs::remove_dir(&old).unwrap();
+        if again {
+            assert_eq!(records.compact(at(3)).unwrap().1, left);
+            continue;
+        }
+        drop(records);
+        // Told at the next start, and again until something was committed after that
+        for _ in 0..2 {
+            assert_eq!(open(&dir).unwrap().1, [told]);
+        }
+        let (mut records, _) = open(&dir).unwrap();
+        records.tick(at(10)).unwrap().unwrap();
+        drop(records);
+        assert_eq!(open(&dir).unwrap().1, []);
+    }
+}
+
+#[test]
+fn an_upgrade_tells_what_it_left_out() {
+    let dir = Dir::new("an_upgrade_tells_what_it_left_-1");
+    put_older(&dir);
+    spoil(&dir);
+    let (_, events) = open(&dir).unwrap();
+    assert_eq!(events, [Event::StoreUpgraded, Event::StoreLeftOut(1, 0)]);
 }

@@ -11,6 +11,7 @@ pub mod pace;
 pub mod pipe;
 pub mod queries;
 pub mod retry;
+pub mod way_out;
 mod window;
 
 use pipe::{Outbox, Stopping};

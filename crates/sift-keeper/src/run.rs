@@ -129,6 +129,10 @@ fn start(
         Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
         _ => None,
     };
+    let direct = match config.egress {
+        Egress::Direct { understood, .. } => Some(understood),
+        _ => None,
+    };
     let (mut deny, mut events) = (None, Vec::new());
     if let Some(key) = install_key.clone() {
         let an_hour = marks_an_hour(config.budget.queries, config.budget.connections);
@@ -139,6 +143,8 @@ fn start(
     let mut start = Start::new(Settings {
         install_key,
         tunnel,
+        direct,
+        forbid: config.forbid.clone(),
         budget: config.budget,
     });
     if let Some(deny) = &deny {

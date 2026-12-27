@@ -165,3 +165,20 @@ fn debug_shows_no_address() {
     let c = Filter::new(vec![]).compact(&[185, 10, 20, 30, 0x1a, 0xe1]);
     assert_eq!(format!("{c:?}"), "Some(Contact)");
 }
+
+#[test]
+fn the_filter_for_tests_lets_nobody_but_this_machine_through() {
+    let filter = Filter::only_loopback();
+    for (to, may) in [
+        ("127.0.0.1:1", true),
+        ("127.255.255.255:1", true),
+        ("127.0.0.1:0", false),
+        ("126.255.255.255:1", false),
+        ("128.0.0.0:1", false),
+        ("185.10.20.30:6881", false),
+        ("192.168.1.1:1", false),
+        ("0.0.0.0:1", false),
+    ] {
+        assert_eq!(filter.allow(to.parse().unwrap()).is_some(), may, "{to}");
+    }
+}

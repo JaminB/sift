@@ -277,6 +277,8 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
     let want = Settings {
         install_key: Some(InstallKey::new([7; 32])),
         tunnel: Some(b"invented".to_vec().into()),
+        direct: None,
+        forbid: vec![],
         budget: config.budget,
     };
     let (given, deny, events) = start(&config, &data, now()).unwrap();
@@ -288,6 +290,26 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
     fs::write(dir.0.join("deny.bin"), "plum").unwrap();
     let damaged = start(&config, &data, now()).unwrap_err();
     assert_eq!(damaged, files::Error::Unreadable("deny.bin"));
+}
+
+/// Not chosen, not understood, and both.
+#[test]
+fn the_crawler_hears_of_direct_only_with_the_owners_words() {
+    let dir = Dir::new("direct");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let settings = |lines: &str| {
+        let text = format!("[egress]\n{lines}\ndns = '10.0.0.1'\nforbid = ['198.51.100.9']");
+        let config = config::parse(&text).ok()?;
+        Some(start(&config, &data, now()).unwrap().0.settings)
+    };
+    let words = "i_understand = 'my address is visible'";
+    let unset = settings(words).unwrap();
+    assert!(unset.direct.is_none() && unset.tunnel.is_none());
+    assert_eq!(settings("mode = 'direct'"), None);
+    assert_eq!(settings("mode = 'direct'\ni_understand = 'yes'"), None);
+    let chosen = settings(&format!("mode = 'direct'\n{words}")).unwrap();
+    assert!(chosen.direct.is_some() && chosen.tunnel.is_none());
+    assert_eq!(chosen.forbid.len(), 1);
 }
 
 /// SPEC 4.9: then there is no crawler.

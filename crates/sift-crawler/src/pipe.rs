@@ -54,7 +54,7 @@ impl From<TooLong> for NotSent {
 }
 
 /// Each with its share of the bytes, which is given back once it is written.
-type Frames = mpsc::Receiver<(Frame, OwnedSemaphorePermit)>;
+pub(crate) type Frames = mpsc::Receiver<(Frame, OwnedSemaphorePermit)>;
 
 /// Takes what is to go to the keeper. When the keeper is slow and the queue is full, each of these waits; nothing that
 /// was accepted is dropped.
@@ -65,7 +65,7 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    fn new(messages: usize, bytes: usize) -> (Self, Frames) {
+    pub(crate) fn new(messages: usize, bytes: usize) -> (Self, Frames) {
         let (queue, frames) = mpsc::channel(messages);
         let room = Arc::new(Semaphore::new(bytes));
         (Self { queue, room }, frames)

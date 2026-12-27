@@ -22,7 +22,7 @@ pub use tcp::MAX_CONNECTIONS;
 
 use crate::{
     gate::{Gate, Lost, Outage, State},
-    transport::{MAX_DATAGRAM, MAX_SENT, Transport},
+    transport::{Inspect, MAX_DATAGRAM, MAX_SENT, Transport},
 };
 use link::Link;
 use noise::{Heard, Noise};
@@ -40,7 +40,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     pin::{Pin, pin},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -89,6 +89,7 @@ pub struct Counts {
 struct Shared {
     outer: Box<dyn Outer>,
     gate: Gate,
+    inspect: OnceLock<Inspect>,
     /// Always locked before the gate.
     core: Mutex<Core>,
     /// Something is there for the driver to do.
@@ -110,7 +111,7 @@ struct Core {
     plain: Vec<u8>,
     unread: u64,
     fragments: u64,
-    /// The tunnel was dropped. The driver may be in the middle of a turn, which must not open the gate again.
+    /// The tunnel was dropped or stopped. The driver may be in the middle of a turn, which must not open the gate again.
     closed: bool,
 }
 
@@ -158,6 +159,7 @@ impl Wireguard {
         let shared = Arc::new(Shared {
             outer,
             gate: Gate::default(),
+            inspect: OnceLock::new(),
             core: Mutex::new(core),
             kick: Notify::new(),
             arrived: Notify::new(),
@@ -180,6 +182,7 @@ impl Wireguard {
     }
 
     /// How long the tunnel has been lost and what is known of why. `None` while it is there.
+    /// Not told of one that was stopped, which has no way back.
     pub fn outage(&self) -> Option<Outage> {
         self.shared.core().link.health.outage(Instant::now())
     }
@@ -262,9 +265,7 @@ impl Drop for Asked<'_> {
 impl Drop for Wireguard {
     fn drop(&mut self) {
         self.driver.abort();
-        let mut core = self.shared.core();
-        core.closed = true;
-        self.shared.lose(&mut core);
+        self.stop();
     }
 }
 
@@ -351,6 +352,12 @@ impl Shared {
         self.judge(core, now);
         core.link.flush_control(&*self.outer, now);
         if let Heard::Packet(n) = heard {
+            let inspect = self.inspect.get();
+            let ends = inspect.is_some_and(|look| core.for_nodes(&plain[..n], look));
+            if ends {
+                core.closed = true;
+                self.lose(core);
+            }
             // What still comes for a session that was given up is not looked at
             let taken = self.gate.pass(|| core.inner(&plain[..n], now));
             if taken == Ok(true) {
@@ -395,6 +402,14 @@ impl Core {
     fn datagram(&mut self, port: u16, to: SocketAddrV4, data: &[u8]) {
         let from = SocketAddrV4::new(*self.own.ip(), port);
         self.link.put(&packet::udp(from, to, data), Instant::now());
+    }
+
+    /// Shows the datagram to `look` if the packet holds one for the port that nodes answer to.
+    fn for_nodes(&self, packet: &[u8], look: &Inspect) -> bool {
+        match packet::read(packet, *self.own.ip()) {
+            Inner::Udp { from, port, data } => port == self.own.port() && look(from, data),
+            _ => false,
+        }
     }
 
     /// Takes in an IP packet from the tunnel. True when `recv` has something new. Only inside `Gate::pass`.
@@ -477,6 +492,18 @@ impl Transport for Wireguard {
 
     fn state(&self) -> watch::Receiver<State> {
         self.shared.gate.watch()
+    }
+
+    /// Not even a handshake leaves after this.
+    fn stop(&self) {
+        let mut core = self.shared.core();
+        core.closed = true;
+        self.shared.lose(&mut core);
+    }
+
+    fn inspect(&self, by: Inspect) {
+        let set = self.shared.inspect.set(by);
+        assert!(set.is_ok(), "there is one already");
     }
 }
 

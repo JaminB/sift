@@ -565,15 +565,16 @@ find what is done to many torrents without care.
 
 | Signal | Points | Seen when | Left out, because honest torrents have it |
 | --- | --- | --- | --- |
-| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, can run code or is a shortcut; or it has something to start and no media or archive at all; or a file to start has such a name itself. Where only the largest file has such a name and is media, the half does not count: a program can bring a film about itself | names that are only a title: nothing tells "Glass Road" the film from the program |
-| Something to start beside media | 25 | such a name, with media in it, and a program, installer, shortcut or script that opens by itself | links to an address; scripts that open in an editor, which courses are full of; `autorun.inf`; documents with macros |
-| A second ending | 40, macros 15 | `x.mp3.exe`: the ending of a film, song, picture or text before the real one, also behind spaces or in letters that only look alike | archives (`x.zip.exe` unpacks itself); packages named by domain (`com.quill.mp3.apk`); libraries and links; `table.html.js`, unless it is the largest file |
-| A long gap in a name | 40, macros 15 | 10 or more characters that show nothing, in the name of something to start | the same in any other file |
-| Text written backwards | 60, else 10 | U+202E in the path of a file that can run code or is a shortcut; 10 in any other name | the other marks for direction, which Hebrew and Arabic names need |
-| Control characters in a name | 10 | in the name of something to start | any other name: old names in a wrong encoding have them |
-| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 14 languages; 20 too if the torrent has that word in its own name, as a film can | a "readme", which every second archive has |
+| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, is a program, installer, shortcut, link, script or document with macros (libraries count for the half only); or it has something to start and no media or archive at all; or a file to start has such a name itself. Where only the largest file has such a name and is media, the half does not count: a program can bring a film about itself | names that are only a title: nothing tells "Glass Road" the film from the program; beside media, scripts that open in an editor, unless a `.js` has such a name itself; `chm`, which is a book as well |
+| Something to start beside media | 25 | such a name, with media in it, and a program, installer, shortcut or script that opens by itself | links to an address; scripts that open in an editor, which courses are full of; `autorun.inf`; documents with macros; the programs of a Blu-ray disc (`BDMV/JAR/00000.jar`, with its index and film where they belong, and not the largest file) |
+| A second ending | 40, macros 15 | `x.mp3.exe`, in the name of something to start or of the largest file: the ending of a film, song, picture or text before the real one, also behind spaces or in letters that only look alike | archives (`x.zip.exe` unpacks itself); packages named by domain (`com.quill.mp3.apk`); libraries and links; `table.html.js`, unless it is the largest file |
+| A long gap in a name | 40, macros 15 | 10 or more characters that show nothing, in the name of something to start or of the largest file, if that can run code | the same in any other file |
+| Text written backwards | 60, else 10 | U+202E, or other marks for direction by which a name with no letter written from right to left is shown with another ending than it has. 60 for a program, installer, script, document with macros, shortcut or link; 10 for a library and in any other name | the other marks where there is such a letter, since Hebrew and Arabic names need them; marks that change no ending, as in a path copied out of a window of Windows |
+| Control characters in a name | 10 | in the name of something to start or of the largest file, if that can run code | any other name: old names in a wrong encoding have them |
+| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 14 languages; 20 too if the torrent has that word in its own name, as a film can | a "readme", which every second archive has; words that have one of those inside ("desenhar") |
 | A shortcut far too large | 45 | a shortcut of any kind over 1 MiB; an ordinary one has a few KiB | |
 | Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone; a packed film with a sample beside it |
+| Two names that disagree | 60, else 10 | a torrent can give a path as `path` and `path.utf-8`, and its own name likewise; by one of the two the file runs code or is a shortcut, by the other not, or it is of another kind. 10 if the worse of the two is a library or a link | names that differ in anything else, as those in old encodings do |
 | Hashes that contradict each other | 40 | the halves of a hybrid differ (5.1); no honest program makes that | |
 | Known file hash in an imported set | the band "known bad" | the two cases of 5.1 | |
 | Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | decided with the import (#52) | a claim, weak either way | |
@@ -582,18 +583,29 @@ find what is done to many torrents without care.
 video codec, an audio codec or book format. Two are enough if one is the lines, the source, or a format in brackets. With
 a word of software or a version among them ("Quill 1080p H.264 AAC Capture 2023") it takes four, one of them the source.
 A program whose own name has even those (a ripper, say) is still taken for a release. This is stricter than the guesses
-of 7, and the warning rests on it alone. An empty file counts for nothing: it cannot run, and people mark torrents with empty files
-called like web sites.
+of 7, and the warning rests on it alone. Letters, digits and brackets that only look like the plain ones count as those.
+The depth of colours (`10bit`) is no source here: encoders are called so.
 
-**Held to honest torrents.** The tests have a table of 57 torrents as honest people make them (programs, games, systems,
-films, courses, music, books, other scripts), all invented. 51 get no signal. Three get "unusual" for a program beside a
+**Empty and tiny files.** An empty file counts for nothing: it cannot run, and people mark torrents with empty files
+called like web sites. A song, film, book or archive under 16 KiB does not count as media, and archives under 2 MiB do not
+explain a film that is too small. Otherwise one byte would lower the first signal to the second. That only makes it
+dearer to hide: lengths are claims too.
+
+**Gaps that are known.** A folder called like a film with a `setup.exe` in it, in a torrent that is not called so: a rule
+for it would have to tell folders of films from those of games. Two spellings of one name that differ in more than the
+kind of file, such as a second ending in only one of them: the signals read the kept one. A word for a password in other
+languages or spellings than those of the list.
+
+**Held to honest torrents.** The tests have a table of 64 torrents as honest people make them (programs, games, systems,
+films, courses, music, books, other scripts), all invented. 58 get no signal. Three get "unusual" for a program beside a
 film, a course or a film about that program, two for archives with a file beside them that is called after a password. One
 is a false alarm that is left: a program called `Quill.PDF.exe` is suspicious. How often each signal comes on real
 torrents is [UNK] until the first live run (#43).
 
 **Kept and worked out.** The record keeps what the signals are made of: names, lengths, attributes, whether the halves
-differ, and for the torrent's name and each path whether a mark for direction, U+202E, or a control character was taken
-out of it. Only the crawler sees those characters, so it has to say; the keeper checks only that the cleaned name can come from it. Everything
+differ, and for the torrent's name and each path whether a mark for direction, one that hides the ending, or a control character was taken
+out of it. For each file it also has what kind the other spelling of its name would make it. Only the crawler sees those,
+so it has to say; the keeper checks only that they can go with the cleaned name. Everything
 else the keeper works out from the record, and no signal, score or label comes over the pipe. A torrent's page works
 them out when it is shown. Searching and sorting need them at hand, so the index holds a copy (`risk`, `code`) with the number
 of the rules it was made by (`RULES` in `risk.rs`); when that is an older one, the index's copy is made again from the store. So
@@ -634,6 +646,8 @@ Each also re-marks copies already stored.
 
 **The labels.** Facts about the kinds of files, by their endings; they add nothing to the score and count every file.
 Each is shown with its kinds, how many files there are of each, and is searchable as `code:`.
+
+A file whose two spellings are of two kinds counts for both.
 
 * **"can run code"**: a program, an installer, a script, a document that can hold macros, or a library. On a compiler and a
   game alike.
@@ -842,7 +856,7 @@ them must treat them as text.
 | --- | --- | --- | --- |
 | info-hash as sampled (20 bytes) | DHT; must equal the info dict's SHA-1 (v1) or its SHA-256 truncated to 20 bytes (v2) | yes | key; a hybrid found under both hashes is one record |
 | info-hash v2 | SHA-256 of the info dict, computed locally | yes, for v2 and hybrid | whether v2 hashes appear on the DHT is not stated in BEP 52 [UNK] |
-| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path` |
+| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path`. Of the spelling that is not kept, the record says only what kind of file it makes it, if that is another, and whether it had marks for direction (5.2) |
 | `length` or `files[]` (`path`, `path.utf-8`, `length`) | info dict | yes, compressed | |
 | `file tree`, `meta version`, per-file `pieces root` | info dict (v2) | paths, lengths; roots only as file identities | |
 | `piece length`, piece count | info dict | yes | the `pieces` string is not kept |
@@ -866,7 +880,7 @@ them must treat them as text.
 
 **Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
 and line ends become spaces; characters that turn the direction of text, and invisible ones except the two joiners,
-are left out (fillers, variation selectors and tags among them). Whether there was a mark for direction, U+202E among them, or a control character is kept for 5.2, for the name and for each path. Where the cleaned text differs from the
+are left out (fillers, variation selectors and tags among them). Whether there was a mark for direction, one that hides the ending (5.2), or a control character is kept for 5.2, for the name and for each path. Where the cleaned text differs from the
 bytes received, the filter reads both (4.1).
 
 **Allowed**, as BEP 47 has it: a symlink without `length`, which counts as 0, and a padding file without `path`, if it is

@@ -2,7 +2,6 @@ use super::*;
 use crate::{
     record::{Attributes, describe},
     testkit,
-    text::Oddities,
 };
 use Sign::*;
 
@@ -18,16 +17,7 @@ const G: u64 = 1 << 30;
 ///
 /// Paths are given as a stranger writes them, marks and all.
 fn torrent(name: &str, files: &[(&str, u64)]) -> Record {
-    let clean = |raw: &str| {
-        let (mut out, mut oddities) = (String::new(), Oddities::default());
-        for (n, part) in raw.split('/').enumerate() {
-            if n > 0 {
-                out.push('/');
-            }
-            oddities.add(crate::text::clean(part.as_bytes(), |c| out.push(c)));
-        }
-        (out, oddities)
-    };
+    let clean = |raw: &str| crate::text::clean_path(raw.split('/').map(str::as_bytes));
     let mut r = testkit::record("x", 1);
     (r.name, r.oddities) = clean(name);
     r.single = matches!(files, [(path, _)] if *path == name);
@@ -40,6 +30,7 @@ fn torrent(name: &str, files: &[(&str, u64)]) -> Record {
                 length: *length,
                 attributes: Attributes::default(),
                 oddities,
+                beside: Beside::Same,
             }
         })
         .collect();
@@ -107,6 +98,11 @@ fn honest_torrents() {
         (film, &[("Glass.Road.mkv", 9 * G), ("player/setup.exe", 30 * M)], &[BesideMedia]),
         // A program whose largest file is a film about it
         ("Quill 2.1", &[("Quill.exe", 40 * M), ("quill.dll", 40 * M), ("Tutorial 2023 1080p.mp4", 50 * M)], &[BesideMedia]),
+        // What an encoder is called after the depth it works in
+        ("x265-3.5-10bit.exe", &[("x265-3.5-10bit.exe", 9 * M)], &[]),
+        // The menus of a Blu-ray disc are programs for the player that reads it
+        (film, &[("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", 9 * G), ("BDMV/JAR/00000.jar", 90 * K), ("BDMV/JAR/00001.jar", K), ("CERTIFICATE/id.bdmv", K)], &[]),
+        (film, &[("Disc 1/BDMV/index.bdmv", K), ("Disc 1/BDMV/STREAM/00001.m2ts", 9 * G), ("Disc 1/BDMV/JAR/00000.jar", 90 * K)], &[]),
         // Courses, half of which are code. One that is also called like a release gets "unusual" for a program
         ("Quill Academy - Learn Weaving", &[("01/01 Welcome.mp4", 90 * M), ("01/loom.py", K), ("01/run.bat", K), ("tools/setup.exe", 50 * M)], &[]),
         ("Quill Academy - Weaving 2024 1080p", &[("01/01 Welcome.mp4", 90 * M), ("01/loom.py", K), ("01/loom.js", K), ("01/x.sh", K)], &[]),
@@ -115,8 +111,14 @@ fn honest_torrents() {
         ("Mara Vell - Salt Road (2011) [FLAC]", &[("01 - Tide.flac", 30 * M), ("02 - Salt.flac", 30 * M), ("cover.jpg", M), ("rip.log", K), ("quill.example.url", 90)], &[]),
         ("Mara Vell - Password (1999) [MP3]", &[("01 - Password.mp3", 5 * M), ("Password.txt", 2 * K)], &[]),
         ("Mara Vell - 24 Albums", &[("1999 - Salt.zip", 90 * M), ("2001 - Tide.zip", 90 * M), ("tracklist.txt", K)], &[]),
+        // A word that has the word for a password inside it
+        ("Quill - como desenhar", &[("aulas.zip", 90 * M), ("como desenhar.pdf", M)], &[]),
         // Books
         ("Mara Vell - Salt Road (2011) (epub)", &[("Salt Road.epub", M), ("Salt Road.pdf", 4 * M), ("metadata.opf", K)], &[]),
+        // A book in the format of Windows help, which can run code
+        ("Weaving for All (2011) (epub, chm)", &[("Weaving for All.epub", 2 * M), ("Weaving for All.chm", 5 * M)], &[]),
+        ("Weaving for All (2011) (chm)", &[("Weaving for All.chm", 5 * M)], &[]),
+        ("Learning Loom (2023) (epub)", &[("Learning Loom.epub", 3 * M), ("code/loom.bundle.js", 4 * M)], &[]),
         ("Salt Road Audiobook", &[("Part 1.mp3", 90 * M), ("Part 2.mp3", 90 * M), ("Quill Books.url", 90)], &[]),
         ("Weaving for All", &[("Weaving.pdf", 40 * M), ("CD/start.exe", 2 * M), ("CD/patterns.xlsm", K)], &[]),
         // Other scripts. Marks for direction belong to Hebrew and Arabic; only U+202E writes backwards
@@ -144,7 +146,7 @@ fn honest_torrents() {
         quiet += usize::from(want.is_empty());
         suspicious += usize::from(risk(&r).band() == Band::Suspicious);
     }
-    assert_eq!((table.len(), quiet, suspicious), (57, 51, 1));
+    assert_eq!((table.len(), quiet, suspicious), (64, 58, 1));
 }
 
 /// Each signal where it must come, with its points, and beside it the smallest change after which it must not.
@@ -185,7 +187,50 @@ fn torrents_made_to_deceive() {
         ("Quill 1080p x264 AAC Capture 2011", vec![("Quill.exe", M)], vec![]),
         // Only the largest file has such a name: it has to be the one that runs, or to be no media
         ("a", vec![("Glass Road 2011 1080p.mkv", 5 * M), ("a.exe", 3 * M), ("b.exe", 3 * M)], vec![(BesideMedia, 25)]),
-        ("a", vec![("Glass Road 2011 1080p.py", 5 * M), ("a.mkv", 3 * M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("Glass Road 2011 1080p.py", 5 * M), ("a.mkv", 3 * M)], vec![]),
+        ("a", vec![("Glass Road 2011 1080p.py", 5 * M), ("a.txt", 3 * M)], vec![(InsteadOfMedia, 60)]),
+        // Windows starts these when they are opened, and a web site is full of them
+        ("a", vec![("Glass Road 2011 1080p.js", 5 * M), ("a.mkv", 9 * M)], vec![(InsteadOfMedia, 60)]),
+        (film, vec![("film.js", 5 * M), ("a.nfo", M)], vec![(InsteadOfMedia, 60)]),
+        (film, vec![("film.js", 5 * M), ("a.mkv", 3 * M)], vec![]),
+        (film, vec![("data.bin", 4 * M), ("a.js", 2 * M), ("b.js", 2 * M)], vec![(InsteadOfMedia, 60)]),
+        // A book of Windows help is media, however small
+        (film, vec![("a.chm", M), ("a.exe", K), ("a.txt", 1)], vec![(BesideMedia, 25)]),
+        (film, vec![("a.chm", K)], vec![]),
+        (film, vec![("film.vbs", 5 * M), ("a.mkv", 3 * M)], vec![(InsteadOfMedia, 60)]),
+        // Not where a disc has them, or no disc at all, or larger than the film
+        (film, vec![("BDMV/STREAM/00001.m2ts", 9 * G), ("BDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/a.txt", K), ("a.mkv", G), ("BDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", G), ("BDMV/JAR/codec.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", G), ("a/BDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", 3 * M), ("BDMV/JAR/00000.jar", 5 * M)], vec![(InsteadOfMedia, 60)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", G), ("BDMV/JAR/123456.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/00001.m2ts", 2 * M - 1), ("a.mkv", G), ("BDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("BDMV/index.bdmv", K), ("BDMV/STREAM/a.txt", 2 * M), ("a.mkv", G), ("BDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        (film, vec![("xBDMV/index.bdmv", K), ("xBDMV/STREAM/00001.m2ts", G), ("xBDMV/JAR/00000.jar", K)], vec![(BesideMedia, 25)]),
+        // What is empty or next to it is no media
+        (film, vec![("data.bin", 4 * G), ("play.exe", M), ("a.mp3", 0)], vec![(InsteadOfMedia, 60)]),
+        (film, vec![("data.bin", 4 * G), ("play.exe", M), ("a.mp3", 16 * K - 1)], vec![(InsteadOfMedia, 60)]),
+        (film, vec![("data.bin", 4 * G), ("play.exe", M), ("a.mp3", 16 * K)], vec![(BesideMedia, 25)]),
+        (film, vec![("data.bin", 4 * G), ("play.exe", M), ("a.pdf", 16 * K)], vec![(BesideMedia, 25)]),
+        (film, vec![("data.bin", 4 * G), ("play.exe", M), ("a.zip", 16 * K)], vec![(BesideMedia, 25)]),
+        // Names that look like those of releases, in other letters, digits and brackets
+        ("a", vec![("Glass Road 2011 1080р.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("Glass Road ２０１１ １０８０ｐ.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("玻璃之路【2011】【1080p】.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("Glass Road 2011 1080p\u{200d}.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("Glass Road 2011 10\u{200c}80p.exe", M)], vec![(InsteadOfMedia, 60)]),
+        // Each sign of a release that needs a second word, or stands apart
+        ("Glass Road 2011 WEB-Rip", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 2011 WEB-DL", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 2011 Blu-ray", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 2011 Web", vec![("a.exe", M)], vec![]),
+        ("Glass Road 2011 [MP3]", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 2011 MP3", vec![("a.exe", M)], vec![]),
+        ("Glass Road 2011 (Audiobook)", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 1080p H.264", vec![("a.exe", M)], vec![(InsteadOfMedia, 60)]),
+        // A name of a program that plays films
+        ("DivX 1080p", vec![("a.exe", M)], vec![]),
         ("a", vec![("Glass Road 2011 1080p.bin", 5 * M), ("a.exe", M)], vec![(InsteadOfMedia, 60)]),
         // Beside media
         (film, vec![("a.mkv", 9 * G), ("codec.exe", M), ("b/codec.msi", M)], vec![(BesideMedia, 25)]),
@@ -216,6 +261,12 @@ fn torrents_made_to_deceive() {
         ("Tide．ｍｐ３.exe", vec![("Tide．ｍｐ３.exe", M)], vec![(SecondEnding, 40)]),
         ("Tide.мр3.exe", vec![("Tide.мр3.exe", M)], vec![(SecondEnding, 40)]),
         ("Tide\u{2024}рdf.exe", vec![("Tide\u{2024}рdf.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide\u{3002}mp3.exe", vec![("Tide\u{3002}mp3.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide\u{ff61}mp3.exe", vec![("Tide\u{ff61}mp3.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide\u{fe52}mp3.exe", vec![("Tide\u{fe52}mp3.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide\u{a4f8}mp3.exe", vec![("Tide\u{a4f8}mp3.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide.mp3\u{200d}.exe", vec![("Tide.mp3\u{200d}.exe", M)], vec![(SecondEnding, 40)]),
+        ("Tide.m\u{200c}p3.exe", vec![("Tide.m\u{200c}p3.exe", M)], vec![(SecondEnding, 40)]),
         // Windows does not run these: the ending only looks like one that runs
         ("Tide.mp3.ехе", vec![("Tide.mp3.ехе", M)], vec![]),
         ("Tide.mp3．exe", vec![("Tide.mp3．exe", M)], vec![]),
@@ -223,6 +274,19 @@ fn torrents_made_to_deceive() {
         ("Tide \u{202e}3pm.exe", vec![("Tide \u{202e}3pm.exe", M)], vec![(Backwards, 60)]),
         ("Tide \u{202b}3pm.exe", vec![("Tide \u{202b}3pm.exe", M)], vec![]),
         ("Tide", vec![("\u{202e}ediT/a.exe", M)], vec![(Backwards, 60)]),
+        ("Tide", vec![("\u{202e}ediT.url", K), ("a", M)], vec![(Backwards, 60)]),
+        ("Tide", vec![("\u{202e}ediT.docm", K), ("a", M)], vec![(Backwards, 60)]),
+        // "Tide exe.mp3" as well, by other marks and without a letter that is written so
+        ("Tide \u{202b}mp3\u{200f}.exe", vec![("Tide \u{202b}mp3\u{200f}.exe", M)], vec![(Backwards, 60)]),
+        ("Tide \u{2067}mp3\u{200f}.exe", vec![("Tide \u{2067}mp3\u{200f}.exe", M)], vec![(Backwards, 60)]),
+        // Only behind its folder is the name shown so
+        ("Tide", vec![("\u{2067}a/Tide.mp3\u{200f}.exe", M)], vec![(Backwards, 60), (SecondEnding, 40)]),
+        ("Tide \u{202b}мр3\u{200f}.exe", vec![("Tide \u{202b}мр3\u{200f}.exe", M)], vec![(Backwards, 60)]),
+        // A name in Latin letters as somebody writes it who writes Hebrew. Only the brackets change places
+        ("\u{202b}[QUILL] Tide 2.1.exe\u{202c}", vec![("\u{202b}[QUILL] Tide 2.1.exe\u{202c}", M)], vec![]),
+        // Marks that turn nothing: a path copied out of a window of Windows has the first
+        ("\u{202a}Tide.exe", vec![("\u{202a}Tide.exe", M)], vec![]),
+        ("Tide \u{202d}3pm.exe", vec![("Tide \u{202d}3pm.exe", M)], vec![]),
         ("Tide", vec![("\u{202e}ediT.mp3", M)], vec![(Backwards, 10)]),
         ("Tide", vec![("\u{202e}ediT.dll", M)], vec![(Backwards, 10)]),
         ("\u{202e}ediT", vec![("a.mp3", M)], vec![(Backwards, 10)]),
@@ -238,7 +302,10 @@ fn torrents_made_to_deceive() {
         ("Glass Road 2011 720p.mkv", vec![("Glass Road 2011 720p.mkv", 2 * M)], vec![]),
         ("Glass Road 2011 576p.mkv", vec![("Glass Road 2011 576p.mkv", M)], vec![]),
         ("Glass Road 720p.mkv", vec![("Glass Road 720p.mkv", M)], vec![]),
-        (film, vec![("a.mkv", M), ("a.zip", K)], vec![]),
+        (film, vec![("a.mkv", M), ("a.zip", 2 * M)], vec![]),
+        (film, vec![("a.mkv", M), ("a.zip", 2 * M - 1)], vec![(TinyFilm, 15)]),
+        (film, vec![("a.mkv", M), ("a.zip", 0)], vec![(TinyFilm, 15)]),
+        (film, vec![("a.mkv", 0), ("a.txt", K)], vec![]),
         // Passwords
         (film, vec![("a.rar", G), ("Password.txt", K)], vec![(Password, 45)]),
         ("Tide", vec![("a.7z.001", G), ("a.7z.002", G), ("ПАРОЛЬ.txt", K)], vec![(Password, 20)]),
@@ -246,6 +313,9 @@ fn torrents_made_to_deceive() {
         ("Tide", vec![("a.zip", G), ("readme.txt", K)], vec![]),
         ("Password 2011 1080p", vec![("a.zip", G), ("password.txt", K)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", G), ("password.txt", M + 1)], vec![]),
+        ("Tide", vec![("a.zip", G), ("password.txt", M)], vec![(Password, 20)]),
+        ("Tide", vec![("a.zip", G), ("password.txt", 1)], vec![(Password, 20)]),
+        ("Tide", vec![("a.zip.", G), ("password.txt. ", 1)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", M), ("a.mkv", M + 1), ("password.txt", 0)], vec![]),
         ("Tide", vec![("a.iso", G), ("password.txt", K)], vec![]),
         ("Tide", vec![("password.txt", 0)], vec![]),
@@ -258,7 +328,47 @@ fn torrents_made_to_deceive() {
         let found: Vec<_> = risk.signals().iter().map(|s| (s.sign, s.points)).collect();
         assert_eq!(found, *want, "{name:?} {files:?}");
         let sum: u8 = want.iter().map(|(_, points)| points).sum();
+        let sum = sum.min(99);
         assert_eq!(risk.score(), sum);
+    }
+}
+
+#[test]
+fn a_password_in_many_words() {
+    let marked = |name: &str| signs(&torrent("Tide", &[("a.zip", G), (name, K)])) == [Password];
+    for name in [
+        "Password.txt",
+        "passwords.txt",
+        "RARpassword123.txt",
+        "ＰＡＳＳＷＯＲＤ.txt",
+        "Passwort_lesen.txt",
+        "mot_de_passe.txt",
+        "MotDePasse.txt",
+        "contraseña.txt",
+        "contrasen\u{303}a.txt",
+        "CONTRASEÑA.txt",
+        "senha.txt",
+        "a_senha.txt",
+        "hasło.txt",
+        "HASŁO.txt",
+        "ŞİFRE.txt",
+        "s\u{327}ifre.txt",
+        "S\u{327}I\u{307}FRE.txt",
+        "ПАРОЛЬ.txt",
+        "הסיסמה.txt",
+        "كلمة السر.txt",
+        "كلمة المرور.txt",
+        "密码.txt",
+        "解壓密碼.txt",
+        "パスワード.txt",
+        "ハ\u{309a}スワート\u{3099}.txt",
+        "비밀번호.txt",
+        "\u{1107}\u{1175}\u{1106}\u{1175}\u{11af}\u{1107}\u{1165}\u{11ab}\u{1112}\u{1169}.txt",
+    ] {
+        assert!(marked(name), "{name}");
+    }
+    for name in ["como desenhar.pdf", "resenha.txt", "readme.txt", "pass.txt"] {
+        assert!(!marked(name), "{name}");
     }
 }
 
@@ -273,6 +383,9 @@ fn a_gap_counts_from_ten_on() {
         (9, "\u{3000}", "a.exe", false),
         (300, "\u{2800}", "a.exe", true),
         (300, "_", "a.pdf", false),
+        // A joiner shows nothing, and breaks no gap
+        (5, " \u{200c}", "a.exe", true),
+        (4, " \u{200d}", "a.exe", false),
     ] {
         let r = alone(&format!("Tide{}{end}", c.repeat(n)), M);
         assert_eq!(signs(&r) == [Gap], want, "{n} {c:?}");
@@ -354,7 +467,7 @@ fn what_can_run_code_adds_nothing_by_itself() {
     }
 }
 
-const SIGNS: [Sign; 10] = [
+const SIGNS: [Sign; 11] = [
     InsteadOfMedia,
     BesideMedia,
     SecondEnding,
@@ -364,6 +477,7 @@ const SIGNS: [Sign; 10] = [
     Password,
     HugeShortcut,
     TinyFilm,
+    TwoNames,
     HalvesDiffer,
 ];
 const CODES: [Code; 7] = [
@@ -382,7 +496,7 @@ fn all_words() -> Vec<String> {
     let _ = |s: Sign, c: Code, b: Band| {
         match s {
             InsteadOfMedia | BesideMedia | SecondEnding | Gap | Backwards | Unreadable
-            | Password | HugeShortcut | TinyFilm | HalvesDiffer => {}
+            | Password | HugeShortcut | TinyFilm | TwoNames | HalvesDiffer => {}
         }
         match c {
             Code::Program
@@ -486,6 +600,47 @@ impl Rng {
     }
 }
 
+/// Some programs write the file under one name, and others under the other.
+#[test]
+fn two_names_that_disagree() {
+    let of = |name: &str, path: &str, beside| {
+        let mut r = torrent(name, &[(path, M), ("a.txt", K)]);
+        r.files[0].beside = beside;
+        let all = risk(&r)
+            .signals()
+            .iter()
+            .map(|s| (s.sign, s.points))
+            .collect::<Vec<_>>();
+        (all, crate::code::kinds(&r.files).len())
+    };
+    let runs = Beside::Runs;
+    assert_eq!(of("Tide", "a.mkv", Beside::Same), (vec![], 0));
+    assert_eq!(
+        of("Tide", "a.mkv", runs(Code::Program)),
+        (vec![(TwoNames, 60)], 1)
+    );
+    assert_eq!(
+        of("Tide", "a.exe", Beside::Nothing),
+        (vec![(TwoNames, 60)], 1)
+    );
+    assert_eq!(
+        of("Tide", "a.dll", Beside::Nothing),
+        (vec![(TwoNames, 10)], 1)
+    );
+    assert_eq!(
+        of("Tide", "a.mkv", runs(Code::Link)),
+        (vec![(TwoNames, 10)], 1)
+    );
+    // The worse of the two counts, and the labels have both
+    assert_eq!(
+        of("Tide", "a.url", runs(Code::Program)),
+        (vec![(TwoNames, 60)], 2)
+    );
+    let film = "Glass Road 2011 1080p BluRay";
+    let (found, _) = of(film, "a.mkv", runs(Code::Program));
+    assert_eq!(found, [(InsteadOfMedia, 60), (TwoNames, 60)]);
+}
+
 /// Names put together from what the rules look at, by chance: no panic, nothing twice, every file there is, and the order
 /// of the files changes no sign and no score.
 #[test]
@@ -532,8 +687,8 @@ fn any_names_at_all() {
             assert_eq!(other.score(), found.score(), "{title:?} {files:?}");
         }
     }
-    // All but the one that is no matter of names
-    assert_eq!(seen.len(), SIGNS.len() - 1);
+    // All but the two that this makes no torrents for
+    assert_eq!(seen.len(), SIGNS.len() - 2);
 }
 
 /// By hand, for the numbers in the issue:

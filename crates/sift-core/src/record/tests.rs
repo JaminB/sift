@@ -1,5 +1,5 @@
 use super::*;
-use crate::identity::Print;
+use crate::{code::Code, identity::Print};
 
 fn file(path: &str, length: u64) -> File {
     File {
@@ -7,6 +7,7 @@ fn file(path: &str, length: u64) -> File {
         length,
         attributes: Attributes::default(),
         oddities: Oddities::default(),
+        beside: crate::code::Beside::Same,
     }
 }
 
@@ -215,6 +216,7 @@ fn the_bytes_of_a_record_are_these() {
     r.oddities.direction = true;
     r.oddities.backwards = true;
     r.files[0].oddities.direction = true;
+    r.files[0].beside = Beside::Runs(Code::Installer);
     let want = [
         &[1][..],
         &[1; 20],
@@ -228,7 +230,7 @@ fn the_bytes_of_a_record_are_these() {
         &[1, 0, 0, 0, b'p'],
         &[1, 1, 0, 0, 0, b'k'],
         &[1, 0, 0, 0],
-        &[7, 0, 0, 0, 0, 0, 0, 0, 0b1_0010, 2, 0, 0, 0, b'a', b'b'],
+        &[7, 0, 0, 0, 0, 0, 0, 0, 0b1_0010, 3, 2, 0, 0, 0, b'a', b'b'],
         &[0],
     ];
     assert_eq!(bytes_of(&r), want.concat());
@@ -363,6 +365,26 @@ fn a_record_that_no_info_dict_gives_is_refused() {
                 r.files[0].oddities.direction = true;
             }),
             true,
+        ),
+        // What the other name says must be something else
+        (with(&|r| r.files[0].beside = Beside::Nothing), false),
+        (
+            with(&|r| r.files[0].beside = Beside::Runs(Code::Link)),
+            true,
+        ),
+        (
+            with(&|r| {
+                r.files[0].path = "a.exe".to_owned();
+                r.files[0].beside = Beside::Nothing;
+            }),
+            true,
+        ),
+        (
+            with(&|r| {
+                r.files[0].path = "a.exe".to_owned();
+                r.files[0].beside = Beside::Runs(Code::Program);
+            }),
+            false,
         ),
         // Paths
         (path(long(MAX_COMPONENT)), true),

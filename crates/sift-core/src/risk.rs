@@ -15,11 +15,11 @@
 //! soon not read any more.
 
 use crate::{
-    code::{Code, code},
+    code::{Beside, Code, worst},
     guess::{self, Kind, Resolution, audio_codec, episode, is_source, video_codec, words, year},
     record::{File, Record, extension},
 };
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashSet};
 
 /// Of the rules, the words that are searched for and the points. Whoever keeps a result keeps this beside it, and works it
 /// out again from the stored record when it is another one. To be raised with every change that gives any torrent another
@@ -39,6 +39,8 @@ const LONGEST_SHORTCUT: u64 = 1 << 20;
 /// Less than ten seconds of a film in the sizes that count here.
 const SHORTEST_FILM: u64 = 2 << 20;
 const LONGEST_PASSWORD_FILE: u64 = 1 << 20;
+/// Shorter files are not taken for media: an empty song costs nothing, and is there to hide what the torrent is.
+const SHORTEST_MEDIA: u64 = 16 << 10;
 /// So many characters that show nothing, one after the other.
 const GAP: usize = 10;
 
@@ -54,7 +56,7 @@ pub enum Sign {
     SecondEnding,
     /// A long gap that pushes the ending out of sight.
     Gap,
-    /// U+202E, after which a name can be shown with another ending.
+    /// U+202E, or other marks without need, by which a name can be shown with another ending.
     Backwards,
     /// Control characters in the name of something that can run code.
     Unreadable,
@@ -64,6 +66,8 @@ pub enum Sign {
     HugeShortcut,
     /// Too small for what it is called.
     TinyFilm,
+    /// Two spellings of one name, and what they end in is not the same: another program writes another file.
+    TwoNames,
     /// The two halves of a hybrid contradict each other (SPEC 5.1).
     HalvesDiffer,
 }
@@ -141,6 +145,7 @@ impl Sign {
             Sign::Password => "archives with a password file",
             Sign::HugeShortcut => "a shortcut far too large",
             Sign::TinyFilm => "too small for a film",
+            Sign::TwoNames => "two names that disagree",
             Sign::HalvesDiffer => "hashes that contradict each other",
         }
     }
@@ -156,10 +161,11 @@ impl Signal {
         };
         let mut says = match self.sign {
             Sign::InsteadOfMedia => format!(
-                "Going by a name this is a film, a show, music or a book, but what has that name is {what}."
+                "The name of the torrent or of a file in it is that of a film, a show, music or a book, but in its place \
+                 is {what}."
             ),
             Sign::BesideMedia => format!(
-                "Going by its name this is a film, a show, music or a book, but the torrent also has {what}. \
+                "Going by a name in it this is a film, a show, music or a book, but the torrent also has {what}. \
                  Media can be played or read without one."
             ),
             Sign::SecondEnding => format!(
@@ -170,8 +176,8 @@ impl Signal {
                 "The name of {what} has a long gap in it, which can push its real ending out of sight."
             ),
             Sign::Backwards => format!(
-                "The name of {what} has a character in it that writes text backwards, so it can be shown with another \
-                 ending than its real one."
+                "The name of {what} has characters in it that turn text around, so it can be shown with another ending \
+                 than its real one."
             ),
             Sign::Unreadable => {
                 format!("The name of {what} has control characters in it, which no name needs.")
@@ -187,6 +193,9 @@ impl Signal {
             Sign::TinyFilm => format!(
                 "The name promises a film in high resolution, but all video in it is less than {} MiB.",
                 SHORTEST_FILM >> 20
+            ),
+            Sign::TwoNames => format!(
+                "The torrent gives a file two names, for older and newer programs, and only one of them is that of {what}."
             ),
             Sign::HalvesDiffer => "It has two sets of hashes, for older and newer programs, and they contradict each \
                  other: the two kinds of program do not get the same files."
@@ -209,24 +218,29 @@ impl std::fmt::Display for Capital {
     }
 }
 
-/// Looks at every file once, and at the files of an archive's torrent a second time.
+/// Looks at every file once, and a second time where there are archives or the folders of a Blu-ray disc.
 pub fn risk(r: &Record) -> Risk {
     let largest = r.derived.largest;
     let main = r.files.get(largest as usize);
     let own = claim(&r.name);
     let torrent = own.or(claim(main.map_or("", name_of)));
 
+    let discs = discs(&r.files);
+
     let mut seen = Seen::default();
     // The largest of those that could take the place of media, of those that a person would start, and of those that are
     // called like media themselves
     let (mut runs, mut started, mut named) = (None, None, None);
     let (mut beside, mut code_bytes) = (0, 0);
+    // The same of scripts that open in an editor. They take the place of media only where there is none: courses and books
+    // about programs are full of them
+    let (mut script, mut script_bytes) = (None, 0);
     // All video, and the largest file of it
     let (mut film, mut films) = (0, None);
-    let (mut has_media, mut packed) = (false, false);
+    let (mut has_media, mut packed) = (false, 0);
     for (n, f) in (0..).zip(&r.files) {
         // Nothing runs that is empty, and people mark torrents with empty files that are called like web sites
-        let code = code(f).filter(|_| f.length > 0);
+        let code = worst(f).filter(|_| f.length > 0);
         if f.oddities.backwards {
             let points = if code.is_some_and(|c| c != Code::Library) {
                 60
@@ -235,28 +249,45 @@ pub fn risk(r: &Record) -> Risk {
             };
             seen.add(Sign::Backwards, points, code, n);
         }
-        let Some(code) = code else {
-            match extension(&f.path).map_or(Kind::Other, |e| guess::kind_of(&e)) {
-                Kind::Video => {
+        if f.beside != Beside::Same && f.length > 0 {
+            let points = match code {
+                Some(Code::Library | Code::Link) | None => 10,
+                Some(_) => 60,
+            };
+            seen.add(Sign::TwoNames, points, code, n);
+        }
+        let kind = guess::kind_of(&ending(&f.path));
+        // Books in the format of Windows help are both
+        if code.is_none() || code == Some(Code::Script) && kind == Kind::Book {
+            has_media |= f.length >= SHORTEST_MEDIA
+                && matches!(kind, Kind::Video | Kind::Audio | Kind::Book | Kind::Archive);
+            match kind {
+                Kind::Video if f.length > 0 => {
                     film += f.length;
                     films = films.max(Some((f.length, Reverse(n))));
-                    has_media = true;
                 }
-                Kind::Audio | Kind::Book => has_media = true,
-                Kind::Archive => (has_media, packed) = (true, true),
+                Kind::Archive => packed += f.length,
                 _ => {}
             }
-            continue;
-        };
-        code_bytes += f.length;
-        if code == Code::Library {
-            continue;
         }
-        let this = Some((f.length, Reverse(n), code));
-        runs = runs.max(this);
+        let Some(code) = code else { continue };
         let name = name_of(f);
         let is_started = started_by_a_person(code, name);
-        if is_started && claim(name).media {
+        let this = Some((f.length, Reverse(n), code));
+        if code == Code::Script && !is_started {
+            if kind != Kind::Book {
+                script = script.max(this);
+                script_bytes += f.length;
+            }
+        } else {
+            code_bytes += f.length;
+            if code == Code::Library || n != largest && of_a_disc(&f.path, &discs) {
+                continue;
+            }
+            runs = runs.max(this);
+        }
+        // Windows starts the last one too, but web sites are full of them
+        if (is_started || ending(name) == "js") && claim(name).media {
             named = named.max(this);
         }
         if is_started && code != Code::Macros {
@@ -280,6 +311,10 @@ pub fn risk(r: &Record) -> Risk {
         }
     }
 
+    if !has_media {
+        runs = runs.max(script);
+        code_bytes += script_bytes;
+    }
     // What the torrent mostly is, if that can run code: its largest file, or files with half of its bytes, or whatever
     // can be started where there is no media at all beside it, only something large that nobody can name
     let half = code_bytes > 0 && code_bytes >= r.derived.total.div_ceil(2);
@@ -297,7 +332,8 @@ pub fn risk(r: &Record) -> Risk {
         seen.add(Sign::BesideMedia, 25, Some(code), n);
         seen.0.last_mut().expect("just added").files = beside;
     }
-    if let Some((_, Reverse(n))) = films.filter(|_| film < SHORTEST_FILM && torrent.high && !packed)
+    if let Some((_, Reverse(n))) =
+        films.filter(|_| film < SHORTEST_FILM && torrent.high && packed < SHORTEST_FILM)
     {
         seen.add(Sign::TinyFilm, 15, None, n);
     }
@@ -361,6 +397,45 @@ fn name_of(f: &File) -> &str {
     f.path.rsplit('/').next().unwrap_or_default()
 }
 
+/// Its ending as [`extension`] has it, without the dots and spaces behind it that Windows leaves out. Empty if it has none.
+fn ending(path: &str) -> String {
+    extension(path.trim_end_matches(['.', ' '])).unwrap_or_default()
+}
+
+/// The folder that a path leads to by these names, and the last part of the path.
+fn inside<'a>(path: &'a str, folder: &str) -> Option<(&'a str, &'a str)> {
+    let (at, name) = path.rsplit_once('/')?;
+    let at = at.strip_suffix(folder)?;
+    (at.is_empty() || at.ends_with('/')).then_some((at, name))
+}
+
+/// Where Blu-ray discs lie in a torrent: each folder that has their index and a film in the place for it.
+fn discs(files: &[File]) -> HashSet<&str> {
+    let of = |folder: &'static str, is: fn(&File, &str) -> bool| {
+        let found = files.iter().filter_map(move |f| {
+            let (at, name) = inside(&f.path, folder)?;
+            is(f, name).then_some(at)
+        });
+        found.collect::<HashSet<_>>()
+    };
+    let mut discs = of("BDMV", |_, name| name.eq_ignore_ascii_case("index.bdmv"));
+    if !discs.is_empty() {
+        let films = of("BDMV/STREAM", |f, _| {
+            f.length >= SHORTEST_FILM && ending(&f.path) == "m2ts"
+        });
+        discs.retain(|at| films.contains(at));
+    }
+    discs
+}
+
+/// Whether it is one of the programs for the player, as such a disc has them: `BDMV/JAR/00000.jar`.
+fn of_a_disc(path: &str, discs: &HashSet<&str>) -> bool {
+    inside(path, "BDMV/JAR").is_some_and(|(at, name)| {
+        let number = name.strip_suffix(".jar").unwrap_or_default();
+        number.len() == 5 && number.bytes().all(|b| b.is_ascii_digit()) && discs.contains(at)
+    })
+}
+
 /// Scripts that Windows, or macOS for the last, starts when they are opened. Others open in an editor, or belong to a
 /// programming course or a web site that was saved with its files.
 const STARTED: [&str; 9] = [
@@ -369,10 +444,8 @@ const STARTED: [&str; 9] = [
 
 /// Whether a person who opens it starts something.
 fn started_by_a_person(code: Code, name: &str) -> bool {
-    let ends = |list: &[&str]| {
-        let end = name.trim_end_matches(['.', ' ']).rsplit('.').next();
-        end.is_some_and(|e| list.iter().any(|l| e.eq_ignore_ascii_case(l)))
-    };
+    let end = name.trim_end_matches(['.', ' ']).rsplit('.').next();
+    let ends = |list: &[&str]| end.is_some_and(|e| list.iter().any(|l| e.eq_ignore_ascii_case(l)));
     match code {
         Code::Program | Code::Shortcut | Code::Macros => true,
         // Every disc has an `autorun.inf`
@@ -407,7 +480,7 @@ fn has_second_ending(code: Code, name: &str) -> bool {
     let mut end = [0; LONGEST_PRETENDED];
     let mut from = LONGEST_PRETENDED;
     let mut before = stem.chars().rev();
-    for c in before.by_ref() {
+    for c in before.by_ref().filter(|c| !is_joiner(*c)) {
         match (looks_like(c), from) {
             ('.', _) => {
                 let end = str::from_utf8(&end[from..]).unwrap_or_default();
@@ -424,6 +497,11 @@ fn has_second_ending(code: Code, name: &str) -> bool {
     false
 }
 
+/// The two that Persian and Hindi need, and that show nothing beside a Latin letter.
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200c}' | '\u{200d}')
+}
+
 fn has_gap(name: &str) -> bool {
     let mut run = 0;
     name.chars().any(|c| {
@@ -432,18 +510,20 @@ fn has_gap(name: &str) -> bool {
     })
 }
 
-/// Shows nothing, or stands for a space in names. What Unicode calls invisible is gone from a record already.
+/// Shows nothing, or stands for a space in names. What else Unicode calls invisible is gone from a record already.
 fn empty(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '_' | '.' | '\u{2800}')
+    is_joiner(c) || c.is_whitespace() || matches!(c, '_' | '.' | '\u{2800}')
 }
 
-/// The small Latin letter, digit or dot that a character can be taken for. Only what is needed to write an ending of
-/// [`PRETENDED`].
+/// The small Latin letter, digit, dot or bracket that a character can be taken for. Only what is needed to write an ending
+/// of [`PRETENDED`] or the signs of a release.
 fn looks_like(c: char) -> char {
     match c {
         // Full width
         '\u{ff01}'..='\u{ff5e}' => looks_like((c as u32 - 0xfee0) as u8 as char),
         '\u{2024}' | '\u{a4f8}' | '\u{3002}' | '\u{ff61}' | '\u{fe52}' => '.',
+        '【' | '〔' | '「' | '『' => '[',
+        '】' | '〕' | '」' | '』' => ']',
         // Cyrillic, small and large, and Greek
         'а' | 'А' | 'Α' | 'α' => 'a',
         'В' | 'Β' => 'b',
@@ -548,7 +628,12 @@ const TOOLS: [&str; 52] = [
 /// two different signs of a release have to come together, or a season with an episode. A name that is only a title says
 /// nothing, and then no signal rests on it.
 fn claim(name: &str) -> Claim {
-    let words = words(name);
+    let name: String = name
+        .chars()
+        .filter(|c| !is_joiner(*c))
+        .map(looks_like)
+        .collect();
+    let words = words(&name);
     let next = |n: usize| words.get(n + 1).map_or("", |w| w.low.as_str());
     let mut claim = Claim::default();
     let [mut dated, mut lines, mut taken, mut film, mut sound] = [false; 5];
@@ -562,7 +647,8 @@ fn claim(name: &str) -> Claim {
             claim.high |= r >= Resolution::P720;
         }
         let pair = matches!((low, next(n)), ("web", "dl" | "rip") | ("blu", "ray"));
-        taken |= pair || is_source(low);
+        // The depth of its colours says of an encoder what it can do, and not where anything is from
+        taken |= pair || is_source(low) && low != "10bit";
         film |=
             video_codec(low).is_some() && low != "divx" || low == "h" && next(n).starts_with("26");
         // "Opus" is a word of titles
@@ -591,31 +677,64 @@ fn claim(name: &str) -> Claim {
     claim
 }
 
-/// In small letters. Only words that mean nothing else.
-const PASSWORD: [&str; 18] = [
-    "password",
+/// Words for a password as [`folded`] leaves them. Those in letters with word breaks must begin a word, since others have
+/// them inside: "desenhar".
+const PASSWORD: [&str; 11] = [
     "passwort",
     "passwd",
     "passcode",
     "wachtwoord",
     "mot de passe",
-    "contraseña",
+    "motdepasse",
     "contrasena",
     "senha",
-    "hasło",
     "haslo",
-    "şifre",
+    "sifre",
     "пароль",
+];
+/// These may stand anywhere. Either the script has no word breaks, or a word before it is written together with it, as the
+/// article in Hebrew.
+const PASSWORD_INSIDE: [&str; 9] = [
+    "password",
     "סיסמה",
     "كلمة السر",
+    "كلمة المرور",
     "密码",
-    "パスワード",
+    "密碼",
+    "ハスワート",
     "비밀번호",
+    // The same in its single letters, as macOS writes names
+    "\u{1107}\u{1175}\u{1106}\u{1175}\u{11af}\u{1107}\u{1165}\u{11ab}\u{1112}\u{1169}",
 ];
 
+/// In small letters, without the marks on them, whether those stand apart or not, and with spaces for what stands for one.
+/// Knows only the letters that [`PASSWORD`] needs.
+fn folded(name: &str) -> String {
+    let small = name.chars().flat_map(char::to_lowercase);
+    small
+        .filter(|c| !is_joiner(*c) && !matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}' | '\u{309a}'))
+        .map(|c| match c {
+            '\u{ff01}'..='\u{ff5e}' => ((c as u32 - 0xfee0) as u8 as char).to_ascii_lowercase(),
+            'ñ' => 'n',
+            'ł' => 'l',
+            'ş' => 's',
+            'ı' => 'i',
+            'パ' => 'ハ',
+            'ド' => 'ト',
+            '_' | '-' | '.' => ' ',
+            c if c.is_whitespace() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 fn names_password(name: &str) -> bool {
-    let name = name.to_lowercase();
-    PASSWORD.iter().any(|p| name.contains(p))
+    let name = folded(name);
+    let begins = |word: &&str| {
+        let mut found = name.match_indices(word);
+        found.any(|(at, _)| !name[..at].ends_with(char::is_alphabetic))
+    };
+    PASSWORD.iter().any(begins) || PASSWORD_INSIDE.iter().any(|p| name.contains(p))
 }
 
 /// The first file that is called after a password, and how many there are, if most of the torrent is archives that can have
@@ -623,15 +742,11 @@ fn names_password(name: &str) -> bool {
 fn password_file(r: &Record) -> Option<(u32, u32)> {
     let locked = |f: &&File| {
         // `quill.7z.001`
-        let name = f
-            .path
-            .trim_end_matches(|c: char| c.is_ascii_digit())
-            .trim_end_matches('.');
-        let end = |path| extension(path).unwrap_or_default();
+        let name = f.path.trim_end_matches(|c: char| c.is_ascii_digit());
         let part =
             |e: &str| e.len() == 3 && e.starts_with('r') && guess::kind_of(e) == Kind::Archive;
         let one = |e: String| matches!(e.as_str(), "rar" | "zip" | "7z") || part(&e);
-        one(end(&f.path)) || one(end(name))
+        one(ending(&f.path)) || one(ending(name))
     };
     let archives: u64 = r.files.iter().filter(locked).map(|f| f.length).sum();
     if archives == 0 || archives < r.derived.total.div_ceil(2) {
@@ -656,9 +771,7 @@ fn password_file(r: &Record) -> Option<(u32, u32)> {
                     | "jpg"
             )
         };
-        f.length <= LONGEST_PASSWORD_FILE
-            && extension(&f.path).is_some_and(text)
-            && names_password(name_of(f))
+        f.length <= LONGEST_PASSWORD_FILE && text(ending(&f.path)) && names_password(name_of(f))
     });
     let (first, _) = found.next()?;
     Some((first, 1 + found.count() as u32))

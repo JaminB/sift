@@ -3,6 +3,7 @@ use crate::{
     guess::Kind,
     mark::{InstallKey, Mark},
     record::{Derived, Extension, tests::passes as goes_through_the_pipe},
+    text::Oddities,
 };
 use sift_wire::{
     encode::Out,
@@ -546,6 +547,53 @@ fn one_name_for_the_file_and_the_torrent_is_read_in_both_spellings() {
             assert!(seen.contains(&(place, s.into())));
         }
     }
+}
+
+/// Some programs know only the plain key. What the file is by that name must not be lost, and the filter reads it.
+#[test]
+fn what_the_other_spelling_says_of_a_file_is_kept() {
+    use crate::code::Code;
+    let kept = |d: Dict| {
+        let (r, seen) = both_of(&Out::Dict(d).encode());
+        assert!(goes_through_the_pipe(&r));
+        for name in ["Tide.exe", "Tide.mkv"] {
+            assert!(seen.iter().any(|s| s.1 == name.as_bytes()), "{name}");
+        }
+        r
+    };
+    let program = Beside::Runs(Code::Program);
+    let two = |a, b| with(v1_file(a, 9), "path.utf-8", path(b));
+    let named = |a, b| with(single(a, 9), "name.utf-8", text(b));
+    let (exe, mkv) = ("Tide.exe", "Tide.mkv");
+    let tree = |name, d: Dict| hybrid(d, &[(name, 9)]);
+    let alone = with(v2(&[(mkv, 9)]), "name", text(exe));
+    for (d, path, beside) in [
+        (v1_of(vec![two(exe, mkv)]), mkv, program),
+        (v1_of(vec![two(mkv, exe)]), exe, Beside::Nothing),
+        (named(exe, mkv), mkv, program),
+        (named(mkv, exe), exe, Beside::Nothing),
+        // The tree has one spelling and the list another
+        (tree(mkv, v1_of(vec![two(exe, mkv)])), mkv, program),
+        (tree(exe, v1_of(vec![two(exe, mkv)])), exe, Beside::Nothing),
+        (tree(mkv, named(exe, mkv)), mkv, program),
+        (tree(exe, named(exe, mkv)), mkv, program),
+        (with(alone, "name.utf-8", text(mkv)), mkv, program),
+    ] {
+        let r = kept(d);
+        assert_eq!(
+            (r.files[0].path.as_str(), r.files[0].beside),
+            (path, beside)
+        );
+    }
+    // An old encoding beside UTF-8 says the same
+    let old = with(v1_file("?", 9), "path", list([text(b"\x96\xe9.exe")]));
+    let r = record(v1_of(vec![with(old, "path.utf-8", path("夜.exe"))]));
+    assert_eq!(r.files[0].beside, Beside::Same);
+    // Marks in either count
+    let turned = two("Tide \u{202e}3pm.exe", "Tide.exe");
+    assert!(record(v1_of(vec![turned])).files[0].oddities.backwards);
+    let r = record(named("Tide \u{202e}3pm.exe", "Tide.exe"));
+    assert!(r.oddities.backwards && goes_through_the_pipe(&r));
 }
 
 /// Asked too early, this filter would say yes: the word stands in the string shown last.
@@ -1386,4 +1434,30 @@ impl Filter for Pass {
 
 fn list_of_empty(n: usize) -> Out<'static> {
     list((0..n).map(|_| Out::Dict(Dict::new())))
+}
+
+/// By hand: `cargo test --release -p sift-core -- --ignored --nocapture time_of_marks`
+#[test]
+#[ignore = "prints times, checks nothing"]
+fn time_of_marks_for_direction() {
+    let deep = "\u{202b}\u{202a}".repeat(60) + &"a1 ".repeat(200);
+    let wide = "\u{2067}a.\u{2069}1".repeat(100);
+    for (what, part) in [("deep", deep), ("wide", wide)] {
+        let bytes = Out::Dict(v1_of(
+            (0..4_000)
+                .map(|n| v1_file(&format!("{part}/{n}.exe"), 1))
+                .collect(),
+        ))
+        .encode();
+        let start = std::time::Instant::now();
+        let info = parse(&bytes).unwrap().filter(&mut Joined::of("")).unwrap();
+        let read = start.elapsed();
+        let start = std::time::Instant::now();
+        std::hint::black_box(info.record());
+        let all = bytes.len();
+        println!(
+            "{what}: {:?} for the record of {all} bytes, {read:?} for reading",
+            start.elapsed()
+        );
+    }
 }

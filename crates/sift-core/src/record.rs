@@ -3,6 +3,7 @@
 //! No `Debug` here shows a name, a path or a hash: a record passed the filter, but a log is still no place for it.
 
 use crate::{
+    code::{self, Beside},
     guess::{self, Content, Guesses},
     identity::{self, Identity},
     info::{
@@ -52,8 +53,8 @@ pub struct Record {
     pub halves_differ: bool,
 }
 
-/// A length, attributes and the length of a path.
-const FILE_BYTES: usize = 8 + 1 + 4;
+/// A length, attributes, what its other name says and the length of a path.
+const FILE_BYTES: usize = 8 + 1 + 1 + 4;
 /// Everything of a record that is not in its files, at most, and more than that.
 const HEAD_BYTES: usize = 256
     + GROWTH * (MAX_NAME + 3 * MAX_EXTRA)
@@ -140,6 +141,7 @@ impl Record {
             length,
             attributes,
             oddities,
+            beside,
         } in files
         {
             let Attributes {
@@ -153,6 +155,7 @@ impl Record {
             w.u8(bits([
                 executable, hidden, symlink, padding, direction, backwards, control,
             ]));
+            w.u8(beside.byte());
             w.bytes(path.as_bytes(), MAX_PATH)?;
         }
         identity::write(identities, w)
@@ -315,8 +318,10 @@ impl File {
             backwards,
             control,
         };
+        let beside = Beside::from_byte(r.u8()?)?;
         let path = r.text(MAX_PATH)?;
         let good = oddities.fit(path)
+            && beside.fits(code::by_name(path, executable))
             && path.split('/').count() <= MAX_DEPTH
             && path.split('/').all(|part| is_clean(part, MAX_COMPONENT));
         good.then(|| Self {
@@ -329,6 +334,7 @@ impl File {
                 padding,
             },
             oddities,
+            beside,
         })
     }
 }
@@ -460,6 +466,8 @@ pub struct File {
     /// What was taken out of its path. Only the crawler ever sees it, so it is kept here, while the signals made of it
     /// can be worked out at any time.
     pub oddities: Oddities,
+    /// Of its other spelling, which is not kept.
+    pub beside: Beside,
 }
 
 /// What BEP 47 lets a torrent say about a file. A claim.

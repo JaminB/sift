@@ -10,6 +10,7 @@ fn file(path: &str, executable: bool) -> File {
             ..Attributes::default()
         },
         oddities: Oddities::default(),
+        beside: crate::code::Beside::Same,
     }
 }
 
@@ -148,6 +149,32 @@ fn what_the_labels_of_a_torrent_are_made_of() {
     ];
     assert_eq!(found, want);
     assert!(kinds(&files[1..2]).is_empty());
+}
+
+#[test]
+fn what_the_other_name_says() {
+    for (n, code) in CODES.into_iter().enumerate() {
+        assert_eq!(code as usize, n);
+        assert_eq!(Beside::of(None, Some(code)), Beside::Runs(code));
+        assert_eq!(Beside::of(Some(code), Some(code)), Beside::Same);
+        assert_eq!(Beside::of(Some(code), None), Beside::Nothing);
+    }
+    assert_eq!(Beside::of(None, None), Beside::Same);
+    let read = (0..=255).filter_map(Beside::from_byte);
+    assert_eq!(
+        read.map(Beside::byte).collect::<Vec<_>>(),
+        Vec::from_iter(0..9)
+    );
+
+    let mut two = file("a.url", false);
+    assert_eq!(worst(&two), Some(Code::Link));
+    two.beside = Beside::Runs(Code::Program);
+    assert_eq!(worst(&two), Some(Code::Program));
+    let found: Vec<_> = kinds(&[two]).iter().map(|k| (k.code, k.files)).collect();
+    assert_eq!(found, [(Code::Program, 1), (Code::Link, 1)]);
+    let mut two = file("a.exe", false);
+    two.beside = Beside::Nothing;
+    assert_eq!(worst(&two), Some(Code::Program));
 }
 
 /// A torrent with nothing but a link to a web site does not "run code".

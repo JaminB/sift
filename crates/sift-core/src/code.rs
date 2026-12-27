@@ -6,7 +6,7 @@
 
 use crate::record::File;
 
-/// In the order in which a torrent's labels are shown.
+/// In the order in which a torrent's labels are shown, the worst first. The number of each goes over the pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Code {
     Program,
@@ -37,6 +37,64 @@ pub struct Kind {
     pub files: u32,
     /// The place of the first of them in [`Record::files`](crate::record::Record::files).
     pub first: u32,
+}
+
+/// What the other spelling of a file's name says. A torrent can give each path twice, as `path` and `path.utf-8`, and its
+/// own name likewise. Sift keeps the second, and some programs write the file under the first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Beside {
+    /// There is none, or it says the same.
+    #[default]
+    Same,
+    /// By that name it runs nothing, and by the kept one it does.
+    Nothing,
+    /// By that name it is of this kind, and by the kept one of another or none.
+    Runs(Code),
+}
+
+const CODES: [Code; 7] = [
+    Code::Program,
+    Code::Installer,
+    Code::Shortcut,
+    Code::Script,
+    Code::Macros,
+    Code::Library,
+    Code::Link,
+];
+
+impl Beside {
+    pub(crate) fn of(kept: Option<Code>, other: Option<Code>) -> Self {
+        match other {
+            _ if kept == other => Self::Same,
+            None => Self::Nothing,
+            Some(code) => Self::Runs(code),
+        }
+    }
+
+    /// Whether [`Self::of`] can have given it for a file that is of this kind by the kept name.
+    pub(crate) fn fits(self, kept: Option<Code>) -> bool {
+        match self {
+            Self::Same => true,
+            Self::Nothing => kept.is_some(),
+            Self::Runs(code) => kept != Some(code),
+        }
+    }
+
+    pub(crate) fn byte(self) -> u8 {
+        match self {
+            Self::Same => 0,
+            Self::Nothing => 1,
+            Self::Runs(code) => 2 + code as u8,
+        }
+    }
+
+    pub(crate) fn from_byte(byte: u8) -> Option<Self> {
+        Some(match byte {
+            0 => Self::Same,
+            1 => Self::Nothing,
+            n => Self::Runs(*CODES.get(usize::from(n - 2))?),
+        })
+    }
 }
 
 impl Code {
@@ -77,18 +135,20 @@ impl Label {
     }
 }
 
-/// What the labels of a torrent are made of: every kind that is there, in the order of [`Code`]. Counts every file.
+/// What the labels of a torrent are made of: every kind that is there, in the order of [`Code`]. Counts every file, and one
+/// whose two names are of two kinds in both.
 pub fn kinds(files: &[File]) -> Vec<Kind> {
     let mut kinds: Vec<Kind> = Vec::new();
     for (n, file) in (0..).zip(files) {
-        let Some(code) = code(file) else { continue };
-        match kinds.iter_mut().find(|k| k.code == code) {
-            Some(kind) => kind.files += 1,
-            None => kinds.push(Kind {
-                code,
-                files: 1,
-                first: n,
-            }),
+        for code in both(file).into_iter().flatten() {
+            match kinds.iter_mut().find(|k| k.code == code) {
+                Some(kind) => kind.files += 1,
+                None => kinds.push(Kind {
+                    code,
+                    files: 1,
+                    first: n,
+                }),
+            }
         }
     }
     kinds.sort_unstable_by_key(|k| k.code);
@@ -163,14 +223,32 @@ const LONGEST: usize = {
     longest
 };
 
-/// What kind of code a file can run, going by its name.
+/// By the kept name and by the other one, where that says something else.
+fn both(file: &File) -> [Option<Code>; 2] {
+    let other = match file.beside {
+        Beside::Runs(code) => Some(code),
+        Beside::Same | Beside::Nothing => None,
+    };
+    [code(file), other]
+}
+
+/// What a file is by whichever of its names is worse: nobody knows which one a program goes by.
+pub fn worst(file: &File) -> Option<Code> {
+    both(file).into_iter().flatten().min()
+}
+
+/// What kind of code a file can run, going by its kept name.
 ///
 /// Dots and spaces at the end do not count: Windows leaves them out when it writes the file. Numbers at the end are no
 /// ending but a version (`quill-2.1`, `libquill.so.6`). The mark for programs (BEP 47) counts only for a name without any
 /// ending, which is how Linux and macOS have them. On other files it says little, since a torrent made on a disk without
 /// permissions can have it on every file.
 pub fn code(file: &File) -> Option<Code> {
-    let name = file.path.rsplit('/').next().unwrap_or_default();
+    by_name(&file.path, file.attributes.executable)
+}
+
+pub(crate) fn by_name(path: &str, executable: bool) -> Option<Code> {
+    let name = path.rsplit('/').next().unwrap_or_default();
     let mut name = name.trim_end_matches(['.', ' ']);
     let mut version = false;
     while let Some((stem, end)) = name.rsplit_once('.') {
@@ -180,7 +258,7 @@ pub fn code(file: &File) -> Option<Code> {
         }
         (name, version) = (stem, true);
     }
-    file.attributes.executable.then_some(Code::Program)
+    executable.then_some(Code::Program)
 }
 
 fn of(ending: &str) -> Option<Code> {

@@ -548,6 +548,7 @@ fn plain(path: &str, length: u64) -> File {
         length,
         attributes: Attributes::default(),
         oddities: crate::text::Oddities::default(),
+        beside: crate::code::Beside::Same,
     }
 }
 

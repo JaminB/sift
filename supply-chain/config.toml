@@ -68,6 +68,11 @@ version = "1.0.47"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of the TOML parser that Sift does not turn on, so it is not built."
 
+[[exemptions.seccompiler]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us; exempted because the Linux sandbox needs it. While choosing it, an AI agent read all of its code that is built here, without tests and without the json feature: it turns a list of system calls into a filter and hands that to the kernel. Two unsafe blocks, both for that; it needs only libc. Google reviewed 0.3.0 for its unsafe code."
+
 [[exemptions.serde_core]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
@@ -92,6 +97,11 @@ notes = "Not audited by us and not read; exempted because it is the RustCrypto S
 version = "1.4.9"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because tokio's signal handling is built on it on Unix. Mozilla audited 1.4.8, but only as safe to run, and nobody we import this version."
+
+[[exemptions.socket2]]
+version = "0.6.7"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tokio needs it for its sockets. Here only a test uses those: the one that shows that they work inside the sandbox."
 
 [[exemptions.syn]]
 version = "3.0.10"

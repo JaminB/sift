@@ -12,6 +12,9 @@ impl Calls {
 }
 
 impl Sink for Calls {
+    fn ready(&mut self) {
+        self.note("ready");
+    }
     fn record(&mut self, _: Record) {
         self.note("record");
     }
@@ -58,17 +61,27 @@ const ORDER: Result<(), Fault> = Err(Fault::Message(Bad::Order));
 
 #[test]
 fn messages_have_their_order() {
-    use ToKeeper::{Done, Ready};
+    use ToKeeper::{Done, NoSandbox, Ready};
     for (messages, want, calls) in [
-        (&[Ready, COUNT, Done][..], Ok(()), &["count", "finish"][..]),
+        (
+            &[Ready, COUNT, Done][..],
+            Ok(()),
+            &["ready", "count", "finish"][..],
+        ),
         (&[Done], Ok(()), &["finish"]),
         // What follows the end is not heard
-        (&[Ready, Done, COUNT], Ok(()), &["finish"]),
-        (&[Ready, COUNT], Err(Fault::Died), &["count", "finish"]),
+        (&[Ready, Done, COUNT], Ok(()), &["ready", "finish"]),
+        (
+            &[Ready, COUNT],
+            Err(Fault::Died),
+            &["ready", "count", "finish"],
+        ),
         (&[], Err(Fault::Died), &["finish"]),
         (&[COUNT], ORDER, &["finish"]),
         (&[EVENT], ORDER, &["finish"]),
-        (&[Ready, Ready], ORDER, &["finish"]),
+        (&[Ready, Ready], ORDER, &["ready", "finish"]),
+        (&[NoSandbox, Ready], Err(Fault::NoSandbox), &["finish"]),
+        (&[Ready, NoSandbox], ORDER, &["ready", "finish"]),
     ] {
         let (result, seen) = heard(messages);
         assert_eq!(result, want, "{messages:?}");
@@ -82,7 +95,7 @@ fn events_beyond_the_limit_are_counted_and_said_once() {
     messages.insert(0, ToKeeper::Ready);
     let (_, calls) = heard(&messages);
     assert_eq!(calls.iter().filter(|c| *c == "event").count(), 6);
-    assert_eq!(calls[6..], ["lost 5", "finish"]);
+    assert_eq!(calls[7..], ["lost 5", "finish"]);
 
     let mut meter = Meter::default();
     let at = Duration::from_secs;
@@ -131,6 +144,7 @@ fn every_end_has_words_and_none_quotes_the_crawler() {
     for fault in [
         Fault::Left,
         Fault::Died,
+        Fault::NoSandbox,
         Fault::Message(Bad::Kind),
         Fault::NotStarted,
         Fault::NotStopped,
@@ -161,7 +175,7 @@ fn watched(
     notices: &[Notice],
     limits: Limits,
     slack: &Slack,
-    is_gone: impl FnMut() -> bool,
+    is_gone: impl FnMut(bool) -> bool,
 ) -> (Result<(), Fault>, usize) {
     let (notify, heard) = mpsc::channel();
     let (ask, asked) = mpsc::channel();
@@ -207,7 +221,7 @@ fn each_end_is_named_for_what_it_was() {
         (&[Ready, DIED, Stop], Err(Fault::Died)),
         (&[Stop, NONSENSE], Err(Fault::Message(Bad::Kind))),
     ] {
-        let (result, asked) = watched(notices, ALL_LONG, &Slack::default(), || false);
+        let (result, asked) = watched(notices, ALL_LONG, &Slack::default(), |_| false);
         assert_eq!(result, want, "{notices:?}");
         assert!(asked <= 1, "{notices:?}");
     }
@@ -239,7 +253,7 @@ fn a_crawler_that_does_not_end_meets_its_limit() {
         (&[StopNow, Ready], stop_now, Fault::NotStopped),
     ] {
         let begun = Instant::now();
-        let (result, _) = watched(notices, limits, &Slack::default(), || false);
+        let (result, _) = watched(notices, limits, &Slack::default(), |_| false);
         assert_eq!(result, Err(want), "{notices:?}");
         assert!((SHORT..LONG).contains(&begun.elapsed()), "{notices:?}");
     }
@@ -254,7 +268,7 @@ fn a_crawler_that_does_not_end_meets_its_limit() {
         limits: stop,
         now: false,
     };
-    assert_eq!(watch.run(|| false), Err(Fault::NotStopped));
+    assert_eq!(watch.run(|_| false), Err(Fault::NotStopped));
 }
 
 /// A child of its own may hold the pipe open, so the reader hears nothing.
@@ -262,9 +276,12 @@ fn a_crawler_that_does_not_end_meets_its_limit() {
 fn a_crawler_that_is_gone_is_noticed_without_the_pipe() {
     let slack = Slack::default();
     let died = Err(Fault::Died);
-    assert_eq!(watched(&[Notice::Ready], ALL_LONG, &slack, || true).0, died);
+    assert_eq!(
+        watched(&[Notice::Ready], ALL_LONG, &slack, |_| true).0,
+        died
+    );
     let stopped = [Notice::Ready, Notice::Stop];
-    assert_eq!(watched(&stopped, ALL_LONG, &slack, || true).0, died);
+    assert_eq!(watched(&stopped, ALL_LONG, &slack, |_| true).0, died);
 }
 
 /// SPEC 8.2: what the crawler hands over at the end is not lost because the store is slow.
@@ -298,7 +315,7 @@ fn time_in_the_sink_does_not_count_until_there_was_too_much_of_it() {
             limits,
             now: false,
         };
-        let result = watch.run(|| false);
+        let result = watch.run(|_| false);
         store.join().unwrap();
         result
     };
@@ -324,4 +341,52 @@ fn time_in_the_sink_does_not_count_until_there_was_too_much_of_it() {
     // Windows does not wait for the store either
     let now = [Notice::Ready, Notice::Stop, Notice::StopNow];
     assert_eq!(slowly(&Slack::default(), 1, &now), late);
+}
+
+/// Ctrl+Z may come at any moment, and what it takes from the crawler's time is given back.
+#[test]
+fn time_that_was_halted_does_not_count() {
+    let limits = Limits {
+        start: SHORT,
+        ..ALL_LONG
+    };
+    let mut halted = 0;
+    let begun = Instant::now();
+    let (result, _) = watched(&[Notice::Halt], limits, &Slack::default(), |halt| {
+        if halt {
+            halted += 1;
+            thread::sleep(SHORT * 3);
+        }
+        false
+    });
+    assert_eq!((result, halted), (Err(Fault::NotStarted), 1));
+    assert!(begun.elapsed() >= SHORT * 7 / 2, "{:?}", begun.elapsed());
+}
+
+/// The sink was at work when both were halted: that time is excused already, and is not given back a second time.
+#[test]
+fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
+    let limits = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    let took = || {
+        let slack = Slack::default();
+        slack.busy(1);
+        let begun = Instant::now();
+        let notices = [Notice::Ready, Notice::Stop, Notice::Halt];
+        let (result, _) = watched(&notices, limits, &slack, |halt| {
+            if halt {
+                thread::sleep(SHORT * 10);
+                slack.idle();
+            }
+            false
+        });
+        assert_eq!(result, Err(Fault::NotStopped));
+        begun.elapsed()
+    };
+    // Given back twice it is never less than 21. A machine that stands still may take longer than 11 now and then
+    let took: Vec<_> = (0..3).map(|_| took()).collect();
+    assert!(took.iter().all(|t| *t >= SHORT * 21 / 2), "{took:?}");
+    assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
 }

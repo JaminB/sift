@@ -334,7 +334,7 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 11] = [
+const MAY_OPEN_SOCKETS: [&str; 14] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The far end, on 127.0.0.1
@@ -342,12 +342,18 @@ const MAY_OPEN_SOCKETS: [&str; 11] = [
     // The system's sockets, for the ways out that use them
     "sift-net/src/system.rs",
     "sift-net/src/system/tests.rs",
+    // The one socket of the tunnel, connected to the endpoint of the owner's config
+    "sift-net/src/wireguard/outer.rs",
+    // Its tests, on 127.0.0.1
+    "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts the crawler, which is `sift` itself
     "sift-sys/src/sandbox/child.rs",
     "sift-sys/src/sandbox/windows.rs",
     // Tries what the sandbox has to refuse. For tests only
     "sift-sys/src/testkit.rs",
+    // On 127.0.0.1
+    "sift-sys/src/udp/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
     // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
@@ -410,7 +416,13 @@ fn nothing_opens_a_way_out_yet() {
     let mut files = Vec::new();
     sources(&dir, &mut files);
     files.retain(|f| !tests_only(&dir, f));
-    let opens = ["Direct::open(", "way_out::open", "way_out::{", "way_out::*"];
+    let opens = [
+        "Direct::open(",
+        "Wireguard::open(",
+        "way_out::open",
+        "way_out::{",
+        "way_out::*",
+    ];
     let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
     let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
     assert_eq!(lines, ["let direct = Direct::open(understood).await?;"]);
@@ -516,8 +528,81 @@ fn a_contact_is_made_only_by_the_filter() {
     assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
 }
 
-/// The lines that make a `Contact`, or promise to.
+/// The endpoint is where every packet of the tunnel goes, and a resolver is asked for names: only the owner's config may
+/// name either.
+#[test]
+fn only_the_config_names_the_endpoint_and_the_resolvers() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-wire"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let all = |kind| -> Vec<_> {
+        files
+            .iter()
+            .flat_map(|f| wrappers(&read(f), kind))
+            .collect()
+    };
+    assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
+    assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
+}
+
+/// The tunnel's socket is only ever told the endpoint's address, which a config named.
+#[test]
+fn the_tunnel_has_one_socket_and_one_address() {
+    let source = read(&crates()["sift-net"].join("src/wireguard/outer.rs"));
+    assert_eq!(
+        addressed(&source),
+        [
+            "socket.connect()?;",
+            "fn connect(&self) -> io::Result<()> {",
+            "let done = SockRef::from(&self.socket).connect(&self.endpoint.addr().into());",
+            "sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.socket))?;",
+            "self.connect()",
+        ]
+    );
+    assert_eq!(source.matches("::bind(").count(), 1);
+}
+
+/// The lines that tell a socket where to send.
+fn addressed(source: &str) -> Vec<&str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            ["connect(", "send_to", "SocketAddr"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect()
+}
+
+/// Whether the code, comments left out, names this crate, however it is imported.
+fn uses(source: &str, name: &'static str) -> bool {
+    let code = source.lines().map(|l| l.split("//").next().unwrap_or(l));
+    names(&code.collect::<Vec<_>>().join("\n"), &[name]).is_some()
+}
+
+/// So that another implementation of WireGuard can take its place (SPEC 13).
+#[test]
+fn one_file_knows_boringtun() {
+    let mut files = Vec::new();
+    for dir in crates().values() {
+        sources(&dir.join("src"), &mut files);
+    }
+    files.retain(|f| uses(&read(f), "boringtun"));
+    let own = crates()["sift-net"].join("src/wireguard");
+    files.sort();
+    assert_eq!(
+        files,
+        [own.join("noise.rs"), own.join("tests").join("far.rs")]
+    );
+}
+
 fn contact_makers(source: &str) -> Vec<String> {
+    wrappers(source, "Contact")
+}
+
+/// The lines that make a `kind`, a type around one private value, or promise to.
+fn wrappers(source: &str, kind: &str) -> Vec<String> {
     let mut derive = "";
     let mut out = Vec::new();
     for l in source
@@ -525,9 +610,14 @@ fn contact_makers(source: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| !l.starts_with("//"))
     {
-        let built = l.contains("Contact(") && !l.starts_with("pub struct Contact(");
-        let promised = l.contains("for Contact") && !l.contains("fmt::Debug for");
-        let derived = l.starts_with("pub struct Contact(")
+        let declared = l.starts_with(&format!("pub struct {kind}("));
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let built = !declared
+            && (l.contains(&format!("({kind})"))
+                || l.match_indices(&format!("{kind}("))
+                    .any(|(at, _)| !l[..at].ends_with(word)));
+        let promised = l.contains(&format!("for {kind}")) && !l.contains("fmt::Debug for");
+        let derived = declared
             && ["Default", "Deserialize", "From"]
                 .iter()
                 .any(|d| derive.contains(d));
@@ -772,10 +862,12 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 7] = [
+const ONLY_READ: [(&str, &str); 8] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
+    // An IPv6 packet from inside the tunnel is thrown away
+    ("sift-net/src/wireguard/noise.rs", "v6"),
     // The test that the sandbox does not let the crawler do it
     ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send
@@ -1370,6 +1462,22 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
+    assert_eq!(contact("let c = one.map(Contact);"), 1);
+    assert_eq!(wrappers("Note::LocalEndpoint(1)", "Endpoint").len(), 0);
+    assert_eq!(addressed("s.send_to(b, a)\n// send_to").len(), 1);
+    for bad in [
+        "use boringtun::noise::Tunn;",
+        "use boringtun::{noise::Tunn, x25519};",
+        "use {std::io, boringtun as b};",
+        "let t = boringtun::noise::Tunn::new();",
+        "extern crate boringtun;",
+    ] {
+        assert!(uses(bad, "boringtun"), "{bad}");
+    }
+    assert!(!uses(
+        "a(); // as boringtun::noise does\nknows_boringtun();",
+        "boringtun"
+    ));
     let free = |s| loosened(s, 1, "connections()").is_some();
     assert!(!free("const REST: Duration = Duration::from_secs(600);"));
     assert!(!free(

@@ -6,7 +6,7 @@
 //! Between two looks packets go wherever the system sends them.
 
 use crate::{
-    gate::{Lost, State},
+    gate::{Lost, Outage, State},
     system::{Look, Stream, System, look},
     transport::Transport,
 };
@@ -58,18 +58,22 @@ impl Direct {
         });
         Ok(Self { system, looking })
     }
+
+    /// How long this way out has been lost, and what the system says of it. `None` while it is there.
+    pub fn outage(&self) -> Option<Outage> {
+        self.system.outage()
+    }
 }
 
 /// `own` is the address that packets leave from; none while the way out is lost.
 fn follow(system: &System, own: &mut Option<Ipv4Addr>, seen: Look) {
     let now = after(*own, seen);
-    if now == *own {
-        return;
-    }
-    if own.is_some() {
-        system.lose();
-    }
-    if now.is_some() {
+    if let Look::Nowhere(why) = seen {
+        system.lose(Some(why));
+    } else if now != *own {
+        if own.is_some() {
+            system.lose(None);
+        }
         system.ready();
     }
     *own = now;
@@ -78,7 +82,7 @@ fn follow(system: &System, own: &mut Option<Ipv4Addr>, seen: Look) {
 fn after(own: Option<Ipv4Addr>, seen: Look) -> Option<Ipv4Addr> {
     match seen {
         Look::From(address) => Some(address),
-        Look::Nowhere => None,
+        Look::Nowhere(_) => None,
         Look::Unknown => own,
     }
 }

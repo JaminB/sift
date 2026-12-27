@@ -95,7 +95,7 @@ fn nothing_leaves_before_it_is_ready_and_after_it_is_lost() {
         system.ready();
         system.send(at, b"y").unwrap();
         assert_eq!(arrives(&node).await.unwrap(), b"y");
-        system.lose();
+        system.lose(None);
         refused().await;
         system.ready();
         system.send(at, b"z").unwrap();
@@ -113,9 +113,16 @@ fn what_comes_in_during_a_loss_is_not_handed_on() {
         let system = system().await;
         let (node, _) = node().await;
         let own = system.udp.local_addr().unwrap();
-        system.lose();
+        system.lose(None);
         node.send_to(b"old", own).await.unwrap();
         assert!(timeout(200 * MS, system.recv()).await.is_err());
+        system.ready();
+        // Also when nobody reads until it is over
+        for n in 0..100 {
+            node.send_to(&[n; 500], own).await.unwrap();
+        }
+        tokio::time::sleep(50 * MS).await;
+        system.lose(None);
         system.ready();
         node.send_to(b"new", own).await.unwrap();
         assert_eq!(system.recv().await.1, b"new");
@@ -222,7 +229,7 @@ fn a_loss_closes_what_is_open_and_wakes_who_waits() {
         });
         let waits = tokio::spawn(async move { reads.read(&mut [0; 9]).await.unwrap_err().kind() });
         tokio::time::sleep(500 * MS).await;
-        system.lose();
+        system.lose(None);
         let begun = Instant::now();
         // Though its owner still has it and did not look
         assert!(is_over(&mut far).await);
@@ -255,7 +262,7 @@ fn an_attempt_does_not_outlive_a_loss() {
         let mut attempt = pin!(system.connect(at));
         let first = poll_fn(|cx| Poll::Ready(attempt.as_mut().poll(cx).is_pending())).await;
         assert!(first);
-        system.lose();
+        system.lose(None);
         system.ready();
         let e = attempt.await.err().unwrap();
         assert_eq!(e.kind(), io::ErrorKind::NetworkDown);
@@ -295,6 +302,6 @@ fn the_system_says_where_packets_would_leave_from() {
     let there = Ipv4Addr::new(192, 0, 2, 1);
     assert!(leaves_from(home, there) == Look::From(home));
     for own in [inside, Ipv4Addr::UNSPECIFIED] {
-        assert!(leaves_from(own, there) == Look::Nowhere);
+        assert!(leaves_from(own, there) == Look::Nowhere(io::ErrorKind::NetworkUnreachable));
     }
 }

@@ -6,12 +6,14 @@
 //! the system still holds, and asks again for what it misses.
 
 use crate::{
-    gate::{Gate, Lost, State},
+    gate::{Gate, Lost, Outage, State},
     transport::{MAX_DATAGRAM, MAX_SENT},
 };
+use socket2::SockRef;
 use std::{
     future::{Future, poll_fn},
     io,
+    mem::MaybeUninit,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, Weak},
@@ -22,7 +24,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpSocket, TcpStream, UdpSocket},
     sync::{Notify, watch},
-    time::sleep,
+    time::{Instant, sleep},
 };
 
 /// A build with the simulator is one for tests. It can reach this machine and nothing else, whatever a test does.
@@ -44,6 +46,13 @@ const OUTSIDE: SocketAddrV4 = SocketAddrV4::new(
     9,
 );
 
+/// Asked of the system for what arrived and was not read yet, so that a pause of the crawler loses no answers. Windows gives
+/// 64 KiB unasked, Linux less than this when its `net.core.rmem_max` says so.
+const RECEIVE_BUFFER: usize = 1 << 20;
+/// Datagrams thrown away at a loss, at most: whoever goes on sending must not keep Sift here. More than fit in the buffer
+/// that was asked for, since the system counts at least 256 bytes for each.
+const UNREAD: usize = RECEIVE_BUFFER / 256;
+
 fn fence(to: SocketAddrV4) {
     assert!(
         !FENCED || to.ip().is_loopback(),
@@ -56,7 +65,8 @@ fn fence(to: SocketAddrV4) {
 pub(crate) enum Look {
     /// There is one, and packets would leave from this address of the machine.
     From(Ipv4Addr),
-    Nowhere,
+    /// There is none, and what the system says.
+    Nowhere(io::ErrorKind),
     /// The system had no socket to spare, so nothing is known.
     Unknown,
 }
@@ -69,14 +79,19 @@ pub(crate) fn look() -> Look {
     };
     match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {
         Ok(SocketAddr::V4(own)) => leaves_from(*own.ip(), *OUTSIDE.ip()),
-        _ => Look::Nowhere,
+        Ok(_) => Look::Nowhere(io::ErrorKind::NetworkUnreachable),
+        Err(e) => Look::Nowhere(e.kind()),
     }
 }
 
 /// An address of the machine's inside is no way out of it.
 fn leaves_from(own: Ipv4Addr, to: Ipv4Addr) -> Look {
     let fine = !own.is_unspecified() && own.is_loopback() == to.is_loopback();
-    if fine { Look::From(own) } else { Look::Nowhere }
+    if fine {
+        Look::From(own)
+    } else {
+        Look::Nowhere(io::ErrorKind::NetworkUnreachable)
+    }
 }
 
 pub(crate) struct System {
@@ -88,8 +103,9 @@ pub(crate) struct System {
     trouble: Notify,
 }
 
-#[derive(Default)]
 struct Core {
+    /// Since when, and what the system said of it. None while the way out is there.
+    lost: Option<(Instant, Option<io::ErrorKind>)>,
     /// Lost for good.
     stopped: bool,
     connections: Vec<Weak<Connection>>,
@@ -99,12 +115,18 @@ impl System {
     /// Lost until [`System::ready`].
     pub async fn open() -> io::Result<Self> {
         let udp = UdpSocket::bind((HERE, 0)).await?;
+        // A smaller one costs answers and nothing else
+        let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);
         // tokio knows only from here on that there is room, and drops what is sent before
         udp.writable().await?;
         Ok(Self {
             udp,
             gate: Gate::default(),
-            core: Mutex::default(),
+            core: Mutex::new(Core {
+                lost: Some((Instant::now(), None)),
+                stopped: false,
+                connections: Vec::new(),
+            }),
             trouble: Notify::new(),
         })
     }
@@ -114,31 +136,60 @@ impl System {
     }
 
     pub fn ready(&self) {
-        let core = self.core();
+        let mut core = self.core();
         if !core.stopped {
+            core.lost = None;
             self.gate.set(State::Ready);
         }
     }
 
     /// When this returns nothing is being sent and every connection is closed. The system tells the other end of each with
-    /// one packet that it does not repeat.
-    pub fn lose(&self) {
-        self.close(&mut self.core());
+    /// one packet that it does not repeat. `why` is what the system said, if it did.
+    pub fn lose(&self, why: Option<io::ErrorKind>) {
+        self.close(&mut self.core(), why);
+    }
+
+    /// How long the way out has been lost, and what the system said last. `None` while it is there.
+    pub fn outage(&self) -> Option<Outage> {
+        let (since, socket) = self.core().lost?;
+        Some(Outage {
+            lasts: since.elapsed(),
+            socket,
+            // Each look has a new socket
+            fixed: false,
+        })
     }
 
     /// The same, for good.
     pub fn stop(&self) {
         let mut core = self.core();
         core.stopped = true;
-        self.close(&mut core);
+        self.close(&mut core, None);
     }
 
-    fn close(&self, core: &mut Core) {
+    fn close(&self, core: &mut Core, why: Option<io::ErrorKind>) {
         self.gate.set(State::Lost);
+        let since = core.lost.map_or_else(Instant::now, |(since, _)| since);
+        if core.lost.replace((since, why)).is_none() {
+            self.forget_unread();
+        }
         let all = std::mem::take(&mut core.connections);
         all.iter()
             .filter_map(Weak::upgrade)
             .for_each(|c| c.break_off());
+    }
+
+    /// What waits to be read answers questions from before the loss. Asked of the system itself: tokio may not know yet that
+    /// something came.
+    fn forget_unread(&self) {
+        let socket = SockRef::from(&self.udp);
+        for _ in 0..UNREAD {
+            let read = socket.recv_from(&mut [MaybeUninit::uninit(); 1]);
+            // One that is longer is an error on Windows, and gone all the same
+            if read.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
+                return;
+            }
+        }
     }
 
     pub fn state(&self) -> watch::Receiver<State> {

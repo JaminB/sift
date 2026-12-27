@@ -31,6 +31,10 @@ impl<T: Transport> Guarded<T> {
         }
     }
 
+    pub fn way(&self) -> &T {
+        &self.way
+    }
+
     /// Whether the guard is why the way out is lost. Set before the state changes.
     pub fn hit(&self) -> bool {
         self.hit.load(SeqCst)

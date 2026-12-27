@@ -10,3 +10,4 @@ pub mod guard;
 pub mod sim;
 mod system;
 pub mod transport;
+pub mod wireguard;

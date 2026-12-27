@@ -27,6 +27,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
 };
 
+const GONE: Look = Look::Nowhere(io::ErrorKind::NetworkUnreachable);
 const MS: Duration = Duration::from_millis(1);
 const ONE: Look = Look::From(Ipv4Addr::new(192, 168, 1, 2));
 const OTHER: Look = Look::From(Ipv4Addr::new(10, 8, 0, 2));
@@ -58,11 +59,11 @@ fn a_look_decides_where_packets_leave_from() {
     let (a, b) = (Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(10, 8, 0, 2));
     for (own, seen, want) in [
         (None, ONE, Some(a)),
-        (None, Look::Nowhere, None),
+        (None, GONE, None),
         (None, Look::Unknown, None),
         (Some(a), ONE, Some(a)),
         (Some(a), OTHER, Some(b)),
-        (Some(a), Look::Nowhere, None),
+        (Some(a), GONE, None),
         (Some(a), Look::Unknown, Some(a)),
     ] {
         assert_eq!(after(own, seen), want);
@@ -76,21 +77,35 @@ fn it_is_ready_when_the_system_has_a_way_and_says_each_change() {
         let real = Direct::open(understood).await.unwrap();
         assert_eq!(*real.state().borrow(), State::Ready);
 
-        let (direct, look) = on(Look::Nowhere).await;
+        let (direct, look) = on(GONE).await;
         let mut state = direct.state();
         assert_eq!(*state.borrow_and_update(), State::Lost);
+        let outage = direct.outage().unwrap();
+        assert_eq!(
+            (outage.socket, outage.fixed),
+            (Some(io::ErrorKind::NetworkUnreachable), false)
+        );
         for (now, want) in [
             (ONE, State::Ready),
-            (Look::Nowhere, State::Lost),
+            (GONE, State::Lost),
             (OTHER, State::Ready),
         ] {
             *look.lock().unwrap() = now;
             let begun = Instant::now();
             state.changed().await.unwrap();
             assert_eq!(*state.borrow_and_update(), want);
+            assert_eq!(direct.outage().is_some(), want == State::Lost);
             // SPEC 6.4 says 2 s
             assert!(begun.elapsed() < 3000 * MS);
         }
+        // A loss lasts from its first look on
+        *look.lock().unwrap() = GONE;
+        state.wait_for(|s| *s == State::Lost).await.unwrap();
+        sleep(2500 * MS).await;
+        assert!(direct.outage().unwrap().lasts >= 2500 * MS);
+        *look.lock().unwrap() = OTHER;
+        state.wait_for(|s| *s == State::Ready).await.unwrap();
+        state.borrow_and_update();
         // No news
         for same in [Look::Unknown, OTHER] {
             *look.lock().unwrap() = same;

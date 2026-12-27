@@ -672,6 +672,56 @@ fn a_network_has_128_places_among_the_hashes_that_wait() {
     assert_eq!(b.p.waiting.len(), 0);
 }
 
+/// By the way of hashes that others sampled as well, when these have nothing.
+#[test]
+fn a_network_gets_no_more_places_when_the_first_sampler_had_nothing() {
+    let mut b = Bench::new(8);
+    // Asked, but no answer yet
+    let asked: Vec<_> = (0..300)
+        .map(|n| {
+            b.found(node(16 * (n + 1)), [n]);
+            b.ask().unwrap()
+        })
+        .collect();
+    b.found(node(0), 1000..1127);
+    for n in 0..300 {
+        b.found(at("20.0.0.9:1"), [n]);
+    }
+    // One more has another sampler, who has room
+    b.found(node(0), [299]);
+    b.found(node(1600 * 16), [299]);
+    for a in &asked {
+        b.p.answered(a, Some(answer(&[], &[])), b.now);
+        assert!(b.p.nets[&net(node(0))] <= 128);
+    }
+    assert_eq!(b.p.nets[&net(node(0))], 128);
+    let last = &b.p.rounds[&hash(299)];
+    assert_eq!(last.samplers[0].0, node(1600 * 16));
+    // The others are let go, and that was no failed round
+    assert_eq!(b.p.tally().dropped, [298, 0, 0]);
+    assert!(!b.p.rounds.contains_key(&hash(5)));
+    // The second one would bar it
+    b.p.past.ended(&hash(5), End::Failed, false, b.now);
+    assert_eq!(b.p.past.look(&hash(5), b.now), Look::New);
+}
+
+/// Who has no place left cannot take a lookup from a hash either.
+#[test]
+fn a_full_network_does_not_end_a_lookup() {
+    let mut b = Bench::new(8);
+    b.found(node(0), 1000..1128);
+    look(&mut b, 1, false, 5);
+    if !b.p.rounds.contains_key(&hash(1)) {
+        b.p.near.note(NodeId([0; 20]), node(160));
+        look(&mut b, 1, false, 5);
+    }
+    assert_eq!(b.p.lengths(), [128, 1, 0]);
+    b.found(at("20.0.0.9:1"), [1]);
+    assert_eq!(b.p.lengths(), [128, 1, 0]);
+    b.found(node(16), [1]);
+    assert_eq!(b.p.lengths(), [129, 0, 0]);
+}
+
 /// By the way of a hash that waits in the name of another node.
 #[test]
 fn a_network_gets_no_more_places_by_naming_what_others_named() {
@@ -800,6 +850,21 @@ fn the_networks_of_those_who_named_peers_take_turns() {
     let order = order(&mut b);
     assert_eq!(order.len(), 103);
     assert!((1..4).all(|n| order[..4].contains(&hash(n))));
+}
+
+/// Else a network that is new after weeks would have every turn until it had as many as the others.
+#[test]
+fn what_a_network_had_fetched_counts_half_after_ten_minutes() {
+    for (wait, first) in [(599, 2), (600, 3)] {
+        let mut b = Bench::new(0);
+        b.now = Duration::ZERO;
+        give(&mut b, 1, false, 3, node(0));
+        b.p.best(b.now).unwrap().claim.end(End::Kept);
+        b.now = wait * SEC;
+        give(&mut b, 2, false, 3, node(16));
+        give(&mut b, 3, false, 3, node(0));
+        assert_eq!(b.p.best(b.now).unwrap().hash, hash(first));
+    }
 }
 
 #[test]
@@ -970,6 +1035,17 @@ fn the_walk_has_more_until_enough_networks_are_known_and_less_when_enough_waits(
         give(&mut b, 10_000 + n, false, 1, node(0));
     }
     assert_eq!(b.p.need(SEC), Need::Less);
+}
+
+/// A gang alone can fill the queue. Then the walk is what finds others.
+#[test]
+fn few_networks_give_the_walk_more_also_when_enough_waits() {
+    let mut b = Bench::new(0);
+    for n in 0..FILLED as u32 {
+        give(&mut b, n, false, 1, node(0));
+    }
+    assert_eq!(b.p.need(SEC), Need::More);
+    assert_eq!(b.p.need(YOUNG_FOR), Need::Less);
 }
 
 /// It may be somebody who is no node at all.
@@ -1209,6 +1285,27 @@ fn a_node_that_samples_what_a_stranger_asked_for_is_asked_first() {
     assert_eq!((a.to, a.tag), (node(16), Who::Sampler));
 }
 
+/// Also when more of them wait than are left of the day, and when peers are found.
+#[test]
+fn about_4096_hashes_of_strangers_others_are_asked_in_a_day() {
+    let mut b = Bench::new(8);
+    b.p.near.note(NodeId([0; 20]), node(0));
+    for n in 1000..1000 + LOOKED as u32 - 2 {
+        b.p.looked.keep(hash(n), DAY, ());
+    }
+    for n in 0..10 {
+        b.p.harvested(hash(n), b.now);
+    }
+    assert_eq!(b.p.heard, 10);
+    let mut about_them = BTreeSet::new();
+    while let Some(a) = b.ask() {
+        about_them.insert(about(&a));
+        b.p.answered(&a, Some(answer(&names(), &[])), b.now);
+    }
+    assert_eq!((about_them.len(), b.p.heard), (2, 2));
+    assert_eq!(b.p.looked.len(), LOOKED);
+}
+
 #[test]
 fn strangers_have_few_places() {
     let mut b = Bench::new(8);
@@ -1431,7 +1528,7 @@ fn a_node_that_fell_silent_begins_no_lookup() {
             true => b.silent(&a),
             false => b.p.answered(&a, None, b.now),
         }
-        let known = b.p.near.to(&hash(9));
+        let known = b.p.near.to(&hash(9), |_| true);
         assert_eq!(known.is_empty(), silent);
         b.all(&[], &[]);
     }
@@ -1480,11 +1577,11 @@ fn a_lookup_that_waits_goes_on_after_the_way_out_was_lost() {
 fn whoever_answers_can_begin_a_lookup() {
     let mut b = Bench::new(8);
     b.found(node(0), [1]);
-    assert_eq!(b.p.near.to(&hash(9)).len(), 1);
+    assert_eq!(b.p.near.to(&hash(9), |_| true).len(), 1);
     let a = b.ask().unwrap();
     // With another id, which makes it two
     b.p.answered(&a, Some(answer(&names(), &[])), b.now);
-    assert_eq!(b.p.near.to(&hash(9)).len(), 2);
+    assert_eq!(b.p.near.to(&hash(9), |_| true).len(), 2);
 }
 
 /// SPEC 10.1: nobody learns from a log who has which torrent.

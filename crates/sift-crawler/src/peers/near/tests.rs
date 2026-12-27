@@ -30,13 +30,27 @@ fn the_nearest_come_first() {
     for (n, front) in [0x800, 0x003, 0x001, 0x100].into_iter().enumerate() {
         near.note(id(front), host(n as u8, 1));
     }
-    let to: Vec<_> = near.to(&HASH).iter().map(|n| n.contact).collect();
+    let to: Vec<_> = near.to(&HASH, |_| true).iter().map(|n| n.contact).collect();
     assert_eq!(to, [2, 1, 3, 0].map(|n| host(n, 1)));
     // The latest with these bits takes the place
     near.note(id(0x001), host(9, 1));
-    assert_eq!(near.to(&HASH)[0].contact, host(9, 1));
+    assert_eq!(near.to(&HASH, |_| true)[0].contact, host(9, 1));
     near.forget(host(9, 1));
-    assert_eq!(near.to(&HASH).len(), 3);
+    assert_eq!(near.to(&HASH, |_| true).len(), 3);
+}
+
+/// Those of networks that were asked already are no use, so they take no place among the six.
+#[test]
+fn a_lookup_begins_with_networks_that_were_not_asked() {
+    let mut near = Near::new();
+    for front in 1..7 {
+        near.note(id(front), host(1, front as u8));
+    }
+    near.note(id(7), host(2, 1));
+    let mut names = Names::default();
+    names.asked(host(1, 99));
+    assert!(names.begin(&HASH, &near));
+    assert_eq!(names.left().collect::<Vec<_>>(), [host(2, 1)]);
 }
 
 /// It says another id each time.

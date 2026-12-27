@@ -74,12 +74,13 @@ impl Near {
         }
     }
 
-    /// The nearest to this hash, as far as 12 bits tell.
-    pub fn to(&self, hash: &InfoHash) -> Vec<Node> {
+    /// The nearest to this hash that may be asked, as far as 12 bits tell.
+    pub fn to(&self, hash: &InfoHash, may: impl Fn(Contact) -> bool) -> Vec<Node> {
         let own = slot(&hash.0);
         // By the distance of the DHT, which is the exclusive or of two ids
         let nearest = (0..SLOTS).filter_map(|d| self.slots[own ^ d]);
         let node = |(id, contact)| Node { id, contact };
+        let nearest = nearest.filter(|(_, c)| may(*c));
         nearest.take(TAKEN).map(node).collect()
     }
 }
@@ -125,7 +126,8 @@ impl Names {
     pub fn begin(&mut self, hash: &InfoHash, near: &Near) -> bool {
         let first = !std::mem::replace(&mut self.began, true);
         if first {
-            self.add(hash, &near.to(hash));
+            let nodes = near.to(hash, |c| !self.knows(c));
+            self.add(hash, &nodes);
         }
         first
     }

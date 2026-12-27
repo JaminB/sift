@@ -293,7 +293,8 @@ impl<S: Stored> Peers<S> {
         self.tally
     }
 
-    /// How much of the questions the walk should have: see [`Turns::order`](crate::turn::Turns::order).
+    /// How much of the questions the walk should have: see [`Turns::order`](crate::turn::Turns::order). Few networks count
+    /// before a full queue: a gang alone can fill it, and then the walk is what finds others.
     pub fn need(&self, now: Duration) -> Need {
         if now < YOUNG_FOR && self.waiting.nets() < YOUNG {
             Need::More
@@ -408,6 +409,10 @@ impl<S: Stored> Peers<S> {
             return;
         }
         let waits = matches!(r.at, At::Waiting);
+        let looks = matches!(r.at, At::Looking);
+        if looks && crowd >= CANDIDATES_NET {
+            return;
+        }
         let load = |(c, rank): &(Contact, Rank)| (rank.is_late(), self.waiting.load(net16(*c)));
         let new = (by, rank);
         // Whose turn comes sooner is asked first. The other is one of those who wait in its network already
@@ -429,7 +434,6 @@ impl<S: Stored> Peers<S> {
             let most = (1..r.samplers.len()).max_by_key(|n| load(&r.samplers[*n]));
             r.samplers.remove(most.unwrap_or(0));
         }
-        let looks = matches!(r.at, At::Looking);
         if looks {
             let line = if r.heard {
                 &mut self.strangers
@@ -446,12 +450,23 @@ impl<S: Stored> Peers<S> {
         }
     }
 
-    /// Puts a hash in line for the first of its samplers. If there is no room, the network that has the most there loses its
-    /// worst, which can be this one.
+    /// Puts a hash in line for the first of its samplers whose /24 has a place left. If there is none, it is let go. If there
+    /// is no room, the network that has the most there loses its worst, which can be this one.
     fn wait(&mut self, hash: InfoHash, now: Duration) {
         let Some(r) = self.rounds.get_mut(&hash) else {
             return;
         };
+        // In no line until it is known whether it can be
+        r.at = At::Open;
+        let has_room = |s: &(Contact, Rank)| {
+            let waiting = self.nets.get(&net(s.0)).copied().unwrap_or(0);
+            usize::from(waiting) < CANDIDATES_NET
+        };
+        let Some(n) = r.samplers.iter().position(has_room) else {
+            self.tally.dropped[0] += 1;
+            return self.over(&hash, End::GivenUp, now);
+        };
+        r.samplers[..=n].rotate_right(1);
         let (to, rank) = r.samplers[0];
         (r.at, r.rank, r.net) = (At::Waiting, rank, net16(to));
         self.waiting.put(rank, r.net, hash);
@@ -591,6 +606,11 @@ impl<S: Stored> Peers<S> {
                 continue;
             };
             let heard = r.heard;
+            // Those that were asked about since it came may have used up the day
+            if heard && !r.others && self.looked.wait(&hash, now).is_some() {
+                self.over(&hash, End::GivenUp, now);
+                continue;
+            }
             let whom: Vec<Contact> = r.names.left().collect();
             let what = Query::GetPeers { info_hash: hash };
             let mut next: Option<Duration> = None;
@@ -616,6 +636,9 @@ impl<S: Stored> Peers<S> {
                             r.at = At::Open;
                             r.names.asked(to);
                             r.others |= r.left.take();
+                        }
+                        if heard && !self.looked.holds(&hash, now) {
+                            self.looked.keep(hash, now.saturating_add(DAY), ());
                         }
                         let (at, tag) = (now, Who::Other);
                         return Go::Ask(Asked { at, to, what, tag }, ticket);
@@ -695,10 +718,13 @@ impl<S: Stored> Peers<S> {
             End::Failed => !r.heard,
             End::Kept | End::Refused(_) => true,
         };
-        if !counts && r.others && self.looked.wait(hash, now).is_none() {
-            self.looked.keep(*hash, now.saturating_add(DAY), ());
-        } else if counts || r.others {
+        if counts {
             self.past.ended(hash, end, r.others, now);
+        } else if r.others && !self.looked.holds(hash, now) {
+            match self.looked.wait(hash, now) {
+                None => self.looked.keep(*hash, now.saturating_add(DAY), ()),
+                Some(_) => self.past.ended(hash, end, r.others, now),
+            }
         }
     }
 
@@ -788,6 +814,7 @@ impl<S: Stored> Peers<S> {
     /// each is looked at again when its turn comes (SPEC 4.4).
     pub fn best(&mut self, now: Duration) -> Option<Torrent> {
         self.settle(now);
+        self.ranked.wake(now);
         loop {
             let (rank, net, hash) = self.ranked.first()?;
             if self.past.look(&hash, now) != Look::New {

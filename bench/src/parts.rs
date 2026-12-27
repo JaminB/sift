@@ -12,7 +12,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, Write},
     path::Path,
     sync::mpsc::sync_channel,
     time::{Duration, Instant},
@@ -40,14 +39,14 @@ pub const FEW: usize = 25;
 /// How many the deleting part deletes.
 const GONE: u64 = 1_000;
 /// Commits of the store to one of the index: new torrents are found within half a minute.
-const TO_INDEX: usize = 6;
+pub const TO_INDEX: usize = 6;
 
-fn ms(since: Instant) -> f64 {
+pub fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1e3
 }
 
 impl Place<'_> {
-    fn open(&self) -> R<Box<dyn Engine>> {
+    pub fn open(&self) -> R<Box<dyn Engine>> {
         self.kind.open(self.db, corpus::dictionary(self.corpus)?)
     }
 
@@ -60,7 +59,7 @@ impl Place<'_> {
     }
 
     /// The torrents from `from` to before `to`, `size` at a time, read by a thread of their own.
-    fn batches(&self, from: u64, to: u64, size: usize) -> R<impl Iterator<Item = Vec<Item>>> {
+    pub fn batches(&self, from: u64, to: u64, size: usize) -> R<impl Iterator<Item = Vec<Item>>> {
         let reading = corpus::read(self.corpus, from)?;
         let (send, receive) = sync_channel(1);
         std::thread::spawn(move || {
@@ -158,13 +157,13 @@ pub struct Ask {
 const ROUNDS: usize = 7;
 const COLD: usize = 6;
 
-fn of_class(queries: &[Query], class: Class) -> impl Iterator<Item = &Query> {
+pub fn of_class(queries: &[Query], class: Class) -> impl Iterator<Item = &Query> {
     queries.iter().filter(move |q| q.class == class)
 }
 
 /// Each query once untimed, then all in rounds until there are enough. Of each query the quickest counts: what makes the
 /// same one slower the next time is the rest of the machine.
-fn rounds<'q>(
+pub fn rounds<'q>(
     long: Duration,
     queries: impl Iterator<Item = &'q Query>,
     mut ask: impl FnMut(&Query) -> R<Vec<u64>>,
@@ -387,66 +386,6 @@ pub fn steady(p: &Place) -> R<Steady> {
         sight_written: sighted.written as f64 / new,
         delete_rate: GONE as f64 / delete,
     })
-}
-
-/// Adds, sees again and deletes until somebody kills it, and says after each commit how far it got.
-pub fn crash(p: &Place) -> R<()> {
-    let mut db = p.open()?;
-    let from = db.next()?;
-    let mut out = std::io::stdout();
-    writeln!(out, "{from}")?;
-    out.flush()?;
-    let mut rng = Rng::new(from, 1);
-    for (n, batch) in p.batches(from, u64::MAX, FEW)?.enumerate() {
-        db.add(&batch)?;
-        writeln!(out, "{}", db.next()?)?;
-        out.flush()?;
-        let these: Vec<_> = (0..5)
-            .map(|_| Sighting {
-                id: from + rng.below(FEW as u64),
-                seen: NOW,
-                swarm: 3,
-            })
-            .collect();
-        db.sight(&these)?;
-        if n % TO_INDEX == TO_INDEX - 1 {
-            db.index()?;
-        }
-    }
-    Err("nobody killed it before the torrents ran out".into())
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Recover {
-    pub open_ms: f64,
-    pub next: u64,
-}
-
-pub fn recover(p: &Place) -> R<Recover> {
-    let start = Instant::now();
-    let mut db = p.open()?;
-    drop(db.searcher()?);
-    let open_ms = ms(start);
-    db.check()?;
-    Ok(Recover {
-        open_ms,
-        next: db.next()?,
-    })
-}
-
-/// Starts a [`crash`], lets it work, kills it, and gives the last id it said was stored.
-pub fn kill(mut crash: std::process::Command, rng: &mut Rng) -> R<u64> {
-    let mut child = crash.stdout(std::process::Stdio::piped()).spawn()?;
-    let mut lines = std::io::BufReader::new(child.stdout.take().ok_or("no pipe")?).lines();
-    let mut said = lines.next().ok_or("it did not start")??.parse()?;
-    std::thread::sleep(Duration::from_millis(rng.from(100, 1_500)));
-    child.kill()?;
-    child.wait()?;
-    // Everything it said before it died was on the disk
-    for line in lines {
-        said = line?.parse()?;
-    }
-    Ok(said)
 }
 
 #[derive(Serialize, Deserialize)]

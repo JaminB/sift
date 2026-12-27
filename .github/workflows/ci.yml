@@ -104,7 +104,7 @@ jobs:
       - run: cargo deny --locked check licenses bans sources
       # A workspace of its own, never part of Sift: licences and sources count there too, vetting does not
       - if: ${{ !cancelled() }}
-        run: cargo deny --manifest-path bench/Cargo.toml --config deny.toml --locked check licenses bans sources
+        run: cargo deny --manifest-path bench/Cargo.toml --config deny.toml --locked check
       - if: ${{ !cancelled() }}
         run: cargo deny --locked check advisories
       - if: ${{ !cancelled() }}

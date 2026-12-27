@@ -19,7 +19,7 @@
 //!
 //! What could turn the result round is how much text the paths add to the index: it decides whether the index or the
 //! store (which is nearly the same for both engines) makes up the disk, and how much work an insert is. `unique` and
-//! `mean` move it, and the report has a run with both changed.
+//! `mean` move it: try them.
 
 use crate::{
     corpus::{Facts, Item, Key},

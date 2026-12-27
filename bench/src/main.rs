@@ -3,6 +3,7 @@
 //! `cargo run --release -- all` does everything; `README.md` has the options, what is compared, and the choices.
 
 mod corpus;
+mod crash;
 mod engine;
 mod generate;
 mod measure;
@@ -10,6 +11,7 @@ mod parts;
 mod report;
 mod sqlite;
 mod tantive;
+mod variants;
 mod words;
 
 use engine::Kind;
@@ -36,6 +38,8 @@ struct Options {
     floor: u64,
     shape: Shape,
     engine: Option<Kind>,
+    /// What a killed process said, for the one that looks after it.
+    said: crash::Said,
     /// The longest that one kind of question is asked, in seconds.
     seconds: u64,
     /// Before each part, wait until the whole machine is less busy than this, in percent, but not for ever.
@@ -43,7 +47,7 @@ struct Options {
     compact: bool,
 }
 
-const USAGE: &str = "sift-bench all|make|report [--torrents N] [--rounds N] [--kills N] [--data DIR] \
+const USAGE: &str = "sift-bench all|make|report|variants [--torrents N] [--rounds N] [--kills N] [--data DIR] \
     [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] \
     [--seconds N] [--quiet PERCENT] [--compact yes|no]";
 
@@ -61,6 +65,7 @@ fn options(args: &[String]) -> R<Options> {
             mean: 33.0,
         },
         engine: None,
+        said: crash::Said::default(),
         seconds: 12,
         quiet: 100.0,
         compact: true,
@@ -80,6 +85,8 @@ fn options(args: &[String]) -> R<Options> {
             "--mean" => o.shape.mean = value.parse()?,
             "--seconds" => o.seconds = value.parse()?,
             "--compact" => o.compact = value != "no",
+            "--from" => o.said.from = value.parse()?,
+            "--steps" => o.said.steps = value.parse()?,
             "--quiet" => o.quiet = value.parse()?,
             "--engine" => {
                 let kind = Kind::ALL.into_iter().find(|k| k.name() == value);
@@ -141,12 +148,18 @@ impl Options {
     }
 
     fn ask<T: serde::de::DeserializeOwned>(&self, what: &str, kind: Kind) -> R<T> {
+        self.answer(what, kind, self.part(what, kind)?)
+    }
+
+    fn answer<T: serde::de::DeserializeOwned>(
+        &self,
+        what: &str,
+        kind: Kind,
+        mut part: Command,
+    ) -> R<T> {
         let busy = calm(self.quiet);
         eprintln!("  {} {what} (the machine was {busy:.0}% busy)", kind.name());
-        let out = self
-            .part(what, kind)?
-            .stderr(std::process::Stdio::inherit())
-            .output()?;
+        let out = part.stderr(std::process::Stdio::inherit()).output()?;
         if !out.status.success() {
             return Err(format!("{} {what} failed", kind.name()).into());
         }
@@ -203,14 +216,12 @@ impl Options {
         Ok([self.ask(what, order[0])?, self.ask(what, order[1])?])
     }
 
-    fn kill(&self, kind: Kind, rng: &mut words::Rng) -> R<parts::Recover> {
-        let said = parts::kill(self.part("crash", kind)?, rng)?;
-        let found: parts::Recover = self.ask("recover", kind)?;
-        // One commit can be on the disk without having been told
-        if !(said..=said + parts::FEW as u64).contains(&found.next) {
-            return Err(format!("{} said {said} and has {}", kind.name(), found.next).into());
-        }
-        Ok(found)
+    fn kill(&self, kind: Kind, rng: &mut words::Rng) -> R<crash::Recover> {
+        let said = crash::kill(self.part("crash", kind)?, rng)?;
+        let mut look = self.part("recover", kind)?;
+        look.args(["--from", &said.from.to_string()]);
+        look.args(["--steps", &said.steps.to_string()]);
+        self.answer("recover", kind, look)
     }
 
     fn db(&self, kind: Kind) -> PathBuf {
@@ -235,6 +246,25 @@ impl Options {
         std::fs::write(self.data.join("report.md"), &text)?;
         println!("{text}");
         Ok(())
+    }
+
+    /// What the result does not depend on. The results go to the terminal only.
+    fn variants(&self) -> R<()> {
+        self.make()?;
+        for kind in Kind::ALL {
+            clear(&self.db(kind))?;
+            let _: parts::Load = self.ask("load", kind)?;
+        }
+        variants::variants(&Place {
+            corpus: &self.corpus(),
+            db: &self.data,
+            kind: Kind::Sqlite,
+            count: self.count,
+            floor: self.floor * measure::GB,
+            long: std::time::Duration::from_secs(self.seconds),
+            compact: false,
+        })?;
+        Kind::ALL.iter().try_for_each(|k| clear(&self.db(*k)))
     }
 
     /// Rounds whose results are there are not repeated.
@@ -316,9 +346,9 @@ fn part(what: &str, o: &Options) -> R<()> {
         "load" => serde_json::to_string(&parts::load(&place)?)?,
         "ask" => serde_json::to_string(&parts::ask(&place)?)?,
         "steady" => serde_json::to_string(&parts::steady(&place)?)?,
-        "recover" => serde_json::to_string(&parts::recover(&place)?)?,
+        "recover" => serde_json::to_string(&crash::recover(&place, o.said)?)?,
         "shrink" => serde_json::to_string(&parts::shrink(&place)?)?,
-        "crash" => return parts::crash(&place),
+        "crash" => return crash::crash(&place),
         _ => return Err(USAGE.into()),
     };
     println!("{said}");
@@ -332,6 +362,7 @@ fn main() -> R<()> {
         "all" => options(rest)?.all(),
         "make" => options(rest)?.make(),
         "report" => options(rest)?.report(),
+        "variants" => options(rest)?.variants(),
         "part" => {
             let (what, rest) = rest.split_first().ok_or(USAGE)?;
             part(what, &options(rest)?)

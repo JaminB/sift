@@ -4,9 +4,10 @@
 use crate::{
     R,
     corpus::{About, Class},
+    crash::Recover,
     engine::Kind,
     measure::Cost,
-    parts::{Ask, Load, Recover, Shrink, Steady},
+    parts::{Ask, Load, Shrink, Steady},
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
@@ -346,8 +347,14 @@ pub fn write(runs: &[Run], about: &About, count: u64, machine: &str) -> R<String
     }
     writeln!(
         out,
-        "\n\nAll {same} questions had the same answers in every run. Kills survived: {}.\n",
-        runs.iter().map(|r| r.kills.len()).sum::<usize>()
+        "\n\nAll {same} questions had the same answers in every run. Kills survived: {}, each after {} steps \
+         or more.\n",
+        runs.iter().map(|r| r.kills.len()).sum::<usize>(),
+        runs.iter()
+            .flat_map(|r| &r.kills)
+            .map(|k| k.steps)
+            .min()
+            .unwrap_or(0)
     )?;
     for kind in Kind::ALL {
         let Some(run) = runs.iter().find(|r| r.kind == kind) else {

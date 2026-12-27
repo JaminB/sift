@@ -24,7 +24,10 @@ use crate::{
     generate::{DAY, NOW},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// More matches than this, and walking the dates is quicker than looking every match up.
 const MANY: i64 = 5_000;
@@ -207,6 +210,17 @@ impl Engine for Sqlite {
         Ok(all.collect::<Result<_, _>>()?)
     }
 
+    fn numbers(&self, from: u64) -> R<BTreeMap<u64, (u64, u64)>> {
+        let mut all = self
+            .db
+            .prepare("SELECT id, seen, swarm FROM facts WHERE id >= ?")?;
+        let all = all.query_map([from as i64], |r| {
+            let [id, seen, swarm] = [r.get(0)?, r.get(1)?, r.get(2)?].map(|n: i64| n as u64);
+            Ok((id, (seen, swarm)))
+        })?;
+        Ok(all.collect::<Result<_, _>>()?)
+    }
+
     fn check(&mut self) -> R<()> {
         let said: String = self
             .db
@@ -214,15 +228,50 @@ impl Engine for Sqlite {
         if said != "ok" {
             return Err(said.into());
         }
-        let [records, facts, words] = ["records", "facts", "words_docsize"].map(|t| {
-            let count = format!("SELECT count(*), total(id) FROM {t}");
-            self.db.query_row(&count, [], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-            })
-        });
-        let records = records?;
-        if records != facts? || records != words? {
-            return Err("the tables do not have the same torrents".into());
+        // The numbers a search sorts by are the store's own here, so there is nothing to compare them with
+        for other in [
+            "SELECT id FROM lists",
+            "SELECT id FROM facts",
+            "SELECT id FROM words_docsize",
+            "SELECT id FROM hashes",
+        ] {
+            for (a, b) in [
+                ("SELECT id FROM records", other),
+                (other, "SELECT id FROM records"),
+            ] {
+                let more = format!("SELECT count(*) FROM ({a} EXCEPT {b})");
+                if self.db.query_row(&more, [], |r| r.get::<_, i64>(0))? != 0 {
+                    return Err(format!("not the same torrents: {a}, {b}").into());
+                }
+            }
+        }
+        let mut hashes = self.db.prepare("SELECT id FROM hashes WHERE hash = ?")?;
+        let mut keyed = self
+            .db
+            .prepare("SELECT count(*) FROM keys WHERE key = ? AND id = ?")?;
+        let mut records = self.db.prepare("SELECT id, record FROM records")?;
+        let mut records = records.query([])?;
+        let (mut torrents, mut keys) = (0, 0);
+        while let Some(row) = records.next()? {
+            let (id, record): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let hash = crate::corpus::hash(&record);
+            if hashes.query_row([hash.as_slice()], |r| r.get::<_, i64>(0))? != id {
+                return Err("a hash leads to another torrent".into());
+            }
+            for key in name_and_keys(&record).1 {
+                let n: i64 = keyed.query_row(params![key.as_slice(), id], |r| r.get(0))?;
+                if n != 1 {
+                    return Err("a key is missing".into());
+                }
+                keys += 1;
+            }
+            torrents += 1;
+        }
+        for (table, count) in [("hashes", torrents), ("keys", keys)] {
+            let all = format!("SELECT count(*) FROM {table}");
+            if self.db.query_row(&all, [], |r| r.get::<_, i64>(0))? != count {
+                return Err(format!("{table} has more than the torrents do").into());
+            }
         }
         Ok(())
     }
@@ -234,7 +283,7 @@ struct Searcher {
 }
 
 /// Every word in quotes, so that none is read as syntax.
-fn matching(q: &Query) -> String {
+pub fn matching(q: &Query) -> String {
     match q.class {
         Class::Phrase => format!("names : \"{}\"", q.words.join(" ")),
         Class::Prefix => format!("\"{}\" *", q.words[0]),

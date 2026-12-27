@@ -396,6 +396,17 @@ impl Engine for Tantive {
         Ok(all)
     }
 
+    fn numbers(&self, from: u64) -> R<BTreeMap<u64, (u64, u64)>> {
+        let read = self.db.begin_read()?;
+        let mut all = BTreeMap::new();
+        for entry in read.open_table(FACTS)?.range(from..)? {
+            let (id, facts) = entry?;
+            let facts = Facts::unpack(facts.value());
+            all.insert(id.value(), (facts.seen, facts.swarm));
+        }
+        Ok(all)
+    }
+
     fn check(&mut self) -> R<()> {
         self.index()?;
         let bad = self.index.validate_checksum()?;
@@ -403,14 +414,45 @@ impl Engine for Tantive {
             return Err("a damaged index file".into());
         }
         let read = self.db.begin_read()?;
-        let mut stored = Vec::new();
+        let (hashes, keys) = (read.open_table(HASHES)?, read.open_table(KEYS)?);
+        let lists = read.open_table(LISTS)?;
+        let (mut torrents, mut keyed) = (0, 0);
         for entry in read.open_table(RECORDS)?.iter()? {
-            stored.push(entry?.0.value());
+            let (id, record) = entry?;
+            let (id, record) = (id.value(), record.value());
+            if hashes.get(hash(record))?.map(|at| at.value()) != Some(id) {
+                return Err("a hash leads to another torrent".into());
+            }
+            if lists.get(id)?.is_none() {
+                return Err("a list is missing".into());
+            }
+            for key in name_and_keys(record).1 {
+                if keys.get((key, id))?.is_none() {
+                    return Err("a key is missing".into());
+                }
+                keyed += 1;
+            }
+            torrents += 1;
         }
-        let facts = read.open_table(FACTS)?.len()?;
-        let mut indexed = ids(&self.reader, &tantivy::query::AllQuery)?;
-        indexed.sort_unstable();
-        if stored != indexed || stored.len() as u64 != facts {
+        let stored = self.numbers(0)?;
+        let counts = [hashes.len()?, lists.len()?, stored.len() as u64];
+        if counts != [torrents; 3] || keys.len()? != keyed {
+            return Err("a table has more or less than the torrents do".into());
+        }
+        // One by one, as a torrent that is there twice would be one in a map
+        let (mut indexed, searcher) = (0, self.reader.searcher());
+        for segment in searcher.segment_readers() {
+            let column = |name| R::Ok(segment.fast_fields().u64(name)?.first_or_default_col(0));
+            let (ids, seen, swarm) = (column("id")?, column("seen")?, column("swarm")?);
+            for doc in segment.doc_ids_alive() {
+                let numbers = (seen.get_val(doc), swarm.get_val(doc));
+                if stored.get(&ids.get_val(doc)) != Some(&numbers) {
+                    return Err("the index has a torrent otherwise than the store".into());
+                }
+                indexed += 1;
+            }
+        }
+        if indexed != torrents {
             return Err("store and index do not have the same torrents".into());
         }
         Ok(())

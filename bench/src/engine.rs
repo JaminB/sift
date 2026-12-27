@@ -4,7 +4,7 @@ use crate::{
     R,
     corpus::{Dictionary, Item, Query},
 };
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 /// A torrent met again.
 #[derive(Clone, Copy)]
@@ -48,7 +48,10 @@ pub trait Engine {
     fn searcher(&self) -> R<Box<dyn Search + Send>>;
     /// Where the bytes on the disk are.
     fn rooms(&self) -> R<Vec<Room>>;
-    /// Looks for damage and for ids that only one of store and index has.
+    /// Of each torrent from this id on: when it was last seen, and its swarm, as the store has it.
+    fn numbers(&self, from: u64) -> R<BTreeMap<u64, (u64, u64)>>;
+    /// Looks for damage, for torrents that a table or the index lacks or has beyond the others, and for numbers in the
+    /// index that are not the store's.
     fn check(&mut self) -> R<()>;
 }
 

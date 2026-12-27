@@ -435,24 +435,32 @@ fn a_file_that_another_holds_is_not_waited_for_without_an_end() {
     assert!(open(&dir).is_ok());
 }
 
-/// After the file grew, a look a second writes the zeros on Windows.
+/// After the file grew, a look a second writes the zeros, on Windows.
 #[test]
 fn zeros_are_written_between_commits() {
     let dir = Dir::new("zeros_are_written_between_comm-1");
     let (mut records, _) = open(&dir).unwrap();
-    // Too little to take 4 MB
-    let ahead = |records: &Records| records.write_ahead().unwrap();
-    while ahead(&records) > 0 {}
-    for n in 0..4_000 {
-        add(&mut records, n);
-    }
-    records.commit(at(1)).unwrap();
+    let mut n = 0;
+    // Until a commit has made the file longer than what it wrote
+    let mut grow = |records: &mut Records| {
+        let len = || fs::metadata(dir.0.join(NAME)).unwrap().len();
+        let before = len();
+        while len() == before {
+            (n..n + 200).for_each(|n| add(records, n));
+            n += 200;
+            records.commit(at(1)).unwrap();
+        }
+    };
+    // The first two times it writes to the far end at once
+    (0..3).for_each(|_| grow(&mut records));
+    let written = records.write_ahead().unwrap();
+    assert!(written > 0 && written < ZEROS, "{written}");
+    assert_eq!(records.write_ahead(), Ok(0));
+    grow(&mut records);
     // Too soon for a commit
     assert_eq!(records.tick(at(2)), Ok(None));
+    assert_eq!(records.write_ahead().unwrap() == 0, cfg!(windows));
     let before = held(&records);
-    let left = ahead(&records);
-    assert!(left <= ZEROS);
-    while ahead(&records) > 0 {}
     drop(records);
     let (records, _) = open(&dir).unwrap();
     assert_eq!(held(&records), before);

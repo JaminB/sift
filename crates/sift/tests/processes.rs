@@ -87,6 +87,8 @@ const TESTS: &[(&str, fn())] = &[
     ("everything_arrives_and_both_end", everything_arrives),
     ("a_slow_keeper_loses_no_record", slow_keeper),
     ("a_crash_of_the_crawler_ends_the_keeper", crash),
+    #[cfg(windows)]
+    ("a_crawler_that_windows_holds_ends_the_keeper", held),
     ("a_crawler_that_leaves_ends_the_keeper", leaves),
     ("a_message_that_is_none_ends_the_crawler", nonsense),
     ("a_flood_does_not_keep_the_keeper", flood),
@@ -331,6 +333,13 @@ fn play(role: &str) {
             raw(frame(ToKeeper::Ready).bytes());
             raw(frame(ToKeeper::Record(record(1))).bytes());
             process::abort();
+        }
+        #[cfg(windows)]
+        "held" => {
+            let _alive = connect(address);
+            raw(frame(ToKeeper::Ready).bytes());
+            raw(frame(ToKeeper::Count(Counter::PeersTried, process::id())).bytes());
+            sleep();
         }
         "long" => {
             raw(frame(ToKeeper::Ready).bytes());
@@ -777,19 +786,58 @@ fn slow_keeper() {
     assert_eq!(seen.sizes, (0..5000).collect::<Vec<_>>());
 }
 
+/// Windows holds on to a process that aborts until its service for crash reports has started a program that looks at it,
+/// and gives that a minute. Usually it takes 0.1 s, and 0.6 s when the service was not running. On a disk that
+/// stands still it was seen to take over 20 s, and this test over 80 s (issue 118).
 fn crash() {
     // The last thing before it crashes is a record. What came before is the time that a program needs to start
     let (tell, told) = std::sync::mpsc::channel();
-    let (result, seen) = keep("crash", Start::default(), limits(), move |seen, _| {
-        if seen.finished == 0 {
-            tell.send(Instant::now()).unwrap();
-        }
+    let (result, seen) = keep("crash", Start::default(), limits(), move |_, _| {
+        tell.send(Instant::now()).unwrap();
     });
-    let took = told.recv().unwrap().elapsed();
+    let over = Instant::now();
     assert_eq!(result, Err(Fault::Died));
     assert_eq!(seen.sizes, [1]);
-    // With a token that could reach the service for crash reports, Windows held on to it for a minute
-    assert!(took < Duration::from_secs(40), "{took:?}");
+    let (record, commit) = (told.recv().unwrap(), told.recv().unwrap());
+    let (noticed, left) = (commit - record, over - commit);
+    // The keeper needs no disk for this and waits for the crash 5 s at most, so more than that is not Windows' hold on the
+    // crawler: the test itself stood still
+    let words = format!("the end was noticed after {noticed:?}, and the rest took {left:?}");
+    assert!(noticed + left < Duration::from_secs(40), "{words}");
+}
+
+/// A crash that is not over, however long it takes.
+#[cfg(windows)]
+fn held() {
+    let (listener, address) = listener();
+    let (tell, told) = std::sync::mpsc::channel();
+    let (result, seen) = keep(
+        &format!("held@{address}"),
+        Start::default(),
+        limits(),
+        move |seen, stopper| {
+            if seen.finished == 1 {
+                return tell.send((Instant::now(), None)).unwrap();
+            }
+            let hold = testkit::Hold::on(seen.counted.try_into().unwrap());
+            tell.send((Instant::now(), Some(hold))).unwrap();
+            // So that this fails, and does not hang, when the keeper sees nothing
+            let stopper = stopper.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(30));
+                stopper.stop();
+            });
+        },
+    );
+    let ((begun, hold), (noticed, _)) = (told.recv().unwrap(), told.recv().unwrap());
+    let took = noticed - begun;
+    assert_eq!((result, seen.finished), (Err(Fault::Died), 1), "{took:?}");
+    // One that is halted for a moment is not given up: a computer that wakes up may do that
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    // Ending it goes past what halts it, and closes what it had open. On a disk that stands still that took 37 s once
+    let (mut crawler, _) = listener.accept().unwrap();
+    assert!(is_gone(&mut crawler) || is_gone(&mut crawler));
+    drop(hold);
 }
 
 fn leaves() {

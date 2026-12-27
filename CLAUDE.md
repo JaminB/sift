@@ -108,6 +108,8 @@ What was run, where, and what never was. Do not paper over them.
   `no_more_sockets` is called in tests only, one of them with the tunnel; the crawler is to call it (#24).
 * On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
   and outlive its keeper.
+* On Windows an abort of the crawler (no memory left, a heap found broken) starts `WerFault.exe`, whatever Sift asks for. No
+  dump was found on one machine with the usual settings; one set up to keep dumps (`LocalDumps`) was never tried.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600: to the key, the tunnel config or the proxy's login. A volume without permissions (FAT, some shares) is refused by design and was never tried.

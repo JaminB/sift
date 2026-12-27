@@ -149,6 +149,17 @@ crawler's standard error goes nowhere, since a panic message can quote what a st
 filter (4.9) ends the process without the abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the
 crawler does not hear the terminal, the keeper halts it and lets it go on.
 
+**A crash that Windows holds on to.** An abort (no memory left, a heap that was found broken) goes past everything a
+process can ask for: the kernel halts all threads of the crawler and waits for its service for crash reports, which starts
+`WerFault.exe` twice. That takes about 0.1 s, and as long as the disk stands still if it does: 29 s was measured (issue 118).
+Meanwhile the process is still there and its sockets are open, but no thread runs, so it sends nothing; what the kernel
+holds of a TCP connection it can still deliver, by reasoning and not tried. A keeper that waited for the process would
+neither commit nor say anything. So it also looks whether the crawler is halted whole. If it is for 2 s, that is a crash:
+the keeper reads what is left in the pipe for 2 s at most, ends the crawler, commits, and ends with the same words as for
+any other crash. Ending it closes the sockets, mostly within 0.2 s; on a disk that stands still that took 15 and 37 s too, so
+the commit waits for it 2 s at most. A panic, a wild pointer and a full stack are not
+held.
+
 What the split does not do:
 
 * Not everything is wiped (4.1, rule 4). Wiped are the frames both sides write, the parts of the start message, and a
@@ -169,7 +180,7 @@ the network. None of it needs administrator rights, and none of it changes anyth
 | The keeper: its memory, handles, a signal | refused | refused | not enforced |
 | Outlive the keeper | killed with it, as is one that is halted | the job ends with its last handle, which only the keeper has | not enforced; one that behaves ends after 5 s |
 | Files the keeper was started with | closed | not handed on | not closed |
-| Memory dump of a crash | none | asked not to report it; a machine set up to keep dumps was not tried | none |
+| Memory dump of a crash | none | asked not to report it. After an abort `WerFault.exe` is started all the same: no report and no dump was found on a machine as Windows sets it up; one set up to keep dumps was not tried | none |
 | Sockets | IPv4, UDP and TCP, to any address; no listening, no broadcast, no joining of multicast groups, no sockets of the Unix kind | not limited | not limited |
 | Memory that runs as code | refused | refused | not enforced |
 | Windows, clipboard, input | none | refused in the kernel | not enforced |

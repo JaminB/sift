@@ -39,6 +39,10 @@ impl Child {
         let _ = self.0.kill();
     }
 
+    pub fn is_frozen(&self) -> bool {
+        false
+    }
+
     #[cfg(target_os = "linux")]
     pub fn halt_both(&mut self) {
         if self.is_gone() {

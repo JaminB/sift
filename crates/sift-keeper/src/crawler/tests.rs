@@ -390,3 +390,20 @@ fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
     assert!(took.iter().all(|t| *t >= SHORT * 21 / 2), "{took:?}");
     assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
 }
+
+/// A crash that Windows holds on to. A moment in which both processes were halted, as when a computer sleeps, is none.
+#[test]
+fn only_a_crawler_that_stays_frozen_has_crashed() {
+    let begun = Instant::now();
+    let look = |frozen: &mut Frozen, n: u32| frozen.for_long(true, begun + LOOK * n);
+    let mut frozen = Frozen::default();
+    assert!((0..FROZEN).all(|n| !look(&mut frozen, n)));
+    assert!(look(&mut frozen, FROZEN));
+    // It moved in between
+    assert!(!frozen.for_long(false, begun + LOOK * FROZEN));
+    assert!(!look(&mut frozen, FROZEN + 1));
+    // The next look comes after a night, or the looks come faster than they should
+    let mut frozen = Frozen::default();
+    assert!(!look(&mut frozen, 0));
+    assert!((0..100).all(|_| !look(&mut frozen, 100_000)));
+}

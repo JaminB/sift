@@ -1047,7 +1047,7 @@ rules see to it that this goes by how many addresses somebody has, and not by ho
 
 * A node that wants to be asked again before 6 hours are over is asked, and its hashes are taken, but the nodes it names count once in 6 hours.
   65,536 such nodes are remembered; while the table is full, what others of that kind name does not count.
-* All nodes of one /16 together may name 256 new nodes a minute. An honest node that shares its /16 with a host that uses this up is
+* All nodes of one /16 together may name 256 new nodes a minute. In the runs below this changed nothing; it is there for a /16 in which all 65,536 hosts answer. An honest node that shares its /16 with a host that uses this up is
   still asked, but what it names is lost for that minute.
 * One question in 16 goes to the third list, or to a known node that is asked for others when that list is empty. Whoever fills the
   first two has no part in it.

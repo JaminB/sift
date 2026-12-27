@@ -10,7 +10,7 @@
 //! nodes that each only the one before named ends after [`FAR`] steps.
 //!
 //! **Who may say how much.** A node that wants to be asked again every minute would name 360 times as many as one that
-//! wants six hours, and could soon be the only voice. So a node is listened to once in [`LISTEN`], however often it gives
+//! wants six hours, and could soon be the only voice. So a node is listened to once in [`HEED`], however often it gives
 //! samples, and a /16 names [`NAMED_BY`] new nodes a minute at most. What a host can put into the walk goes by how many
 //! addresses it has. And one question in [`APART`] goes past all that waits, to a node that a known one named when it
 //! was asked for others: whoever fills the lists cannot fill that.
@@ -56,9 +56,9 @@ const GROWN: usize = 500;
 const EARLY: u64 = 5000;
 
 /// How long a node is not listened to again when it wants to be asked sooner. Its hashes are welcome.
-const LISTEN: Duration = MAX_INTERVAL;
+const HEED: Duration = MAX_INTERVAL;
 /// How many such nodes are remembered. With more, nobody new who wants to be asked sooner than that is listened to.
-const LISTENED: usize = 1 << 16;
+const HEEDED: usize = 1 << 16;
 /// New nodes that one /16 may name in a minute.
 const NAMED_BY: u16 = 256;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -188,7 +188,7 @@ pub struct Discover<O = Arrival> {
     named_by: Vec<u16>,
     minute: u64,
     /// Those that want to be asked soon again and were listened to.
-    listened: Table<Spot>,
+    heeded: Table<Spot>,
     /// The latest answer of all, and the latest from another /16 than that.
     heard: [(Option<u32>, Duration); 2],
     /// Questions since the latest answer, and when the first of them was sent.
@@ -247,7 +247,7 @@ impl<O: Order> Discover<O> {
             pause: LOOK,
             named_by: vec![0; 1 << 16],
             minute: 0,
-            listened: Table::new(LISTENED),
+            heeded: Table::new(HEEDED),
             heard: [(None, Duration::ZERO); 2],
             unanswered: 0,
             since: Duration::ZERO,
@@ -487,13 +487,13 @@ impl<O: Order> Discover<O> {
         random: &mut dyn FnMut() -> u64,
     ) -> Option<Found> {
         let by = asked.to;
-        let (far, listen) = match asked.tag {
+        let (far, counts) = match asked.tag {
             Step::Look => (0, true),
             Step::Sample(named) => {
                 // Without a time it is the longest: a node that does not know the question will not learn it soon
                 let interval = answer.as_ref().map_or(u32::MAX, |r| r.interval);
                 q.sampled(by, interval, now, random() as u32);
-                (named.far, self.listen(by, interval, now))
+                (named.far, self.counts(by, interval, now))
             }
         };
         self.heard(by, now);
@@ -505,7 +505,7 @@ impl<O: Order> Discover<O> {
         if far == 0 || apart {
             self.keep(by, now);
         }
-        let new = answer.as_ref().filter(|_| listen).map_or(0, |r| {
+        let new = answer.as_ref().filter(|_| counts).map_or(0, |r| {
             let named = |n: &&Node| self.named(asked, n, far, q, now);
             r.nodes.iter().filter(named).count()
         });
@@ -551,14 +551,14 @@ impl<O: Order> Discover<O> {
     }
 
     /// Whether what this node names counts.
-    fn listen(&mut self, by: Contact, interval: u32, now: Duration) -> bool {
-        if Duration::from_secs(interval.into()) >= LISTEN {
+    fn counts(&mut self, by: Contact, interval: u32, now: Duration) -> bool {
+        if Duration::from_secs(interval.into()) >= HEED {
             return true;
         }
-        let free = self.listened.wait(&place(by), now).is_none();
+        let free = self.heeded.wait(&place(by), now).is_none();
         if free {
-            let until = now.saturating_add(LISTEN);
-            self.listened.keep(place(by), until, ());
+            let until = now.saturating_add(HEED);
+            self.heeded.keep(place(by), until, ());
         }
         free
     }

@@ -134,6 +134,29 @@ fn it_says_its_own_address_before_it_is_ready() {
     });
 }
 
+/// Seen from another thread, many times: whoever sees `Ready` finds the address.
+#[test]
+fn its_own_address_is_never_late() {
+    let system = live(System::open()).unwrap();
+    let (tell, own) = watch::channel(None);
+    for _ in 0..500 {
+        std::thread::scope(|threads| {
+            let state = system.state();
+            let own = own.clone();
+            let seen = threads.spawn(move || {
+                while *state.borrow() == State::Lost {
+                    std::hint::spin_loop();
+                }
+                *own.borrow()
+            });
+            std::thread::yield_now();
+            follow(&system, &tell, ONE);
+            assert!(seen.join().unwrap().is_some());
+        });
+        follow(&system, &tell, GONE);
+    }
+}
+
 #[test]
 fn another_address_breaks_what_was_open() {
     live(async {

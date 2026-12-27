@@ -11,7 +11,7 @@ publish.workspace = true
 [features]
 # The simulator, for tests of this and other crates only
 # With it boringtun reads the clock from mock_instant, which `noise.rs` sets to tokio's, so that tests can jump
-sim = ["tokio/test-util", "tokio/io-util", "sift-wire/testkit", "dep:sha1", "dep:sha2", "boringtun/mock-instant", "dep:mock_instant"]
+sim = ["tokio/test-util", "tokio/io-util", "sift-wire/testkit", "dep:sha1", "dep:sha2", "boringtun/mock-instant", "dep:mock_instant", "dep:ring"]
 
 [dependencies]
 sift-wire = { path = "../sift-wire" }
@@ -37,7 +37,14 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 socket2 = "0.6"
 # The version boringtun brings through rand_core
 getrandom = "0.2"
+# TLS for the rules and updates (SPEC 6.7), with ring, which boringtun brings too. The other provider would be a second
+# library of C and assembly
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Whom to believe about a host: Mozilla's list, since the crawler can read no file of the system's
+webpki-roots = "1"
 mock_instant = { version = "0.3", default-features = false, optional = true }
+# The simulator's web server makes its keys and certificates with it, new in each test
+ring = { version = "0.17", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # For the tunnel's socket to take another address of this machine

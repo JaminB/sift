@@ -231,6 +231,27 @@ def socks():
     }
 
 
+def http():
+    # An answer: whether a day was asked with and how many cuts follow, the longest length, the cuts
+    ok = b"\0\x31\0\x40\1\7\x20HTTP/1.1 200 OK\r\n"
+    return {
+        "length": ok + b"Content-Type: moss\r\nContent-Length: 4\r\n\r\nplum",
+        "chunks": ok + b"Transfer-Encoding: chunked\r\n\r\n4;a=b\r\nplum\r\nA\r\n0123456789\r\n0\r\nmoss: x\r\n\r\n",
+        "until-the-end": ok + b"\r\nplum",
+        "too-long": ok + b"Content-Length: 65\r\n\r\nplum",
+        "both": ok + b"Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nplum",
+        "early": b"\0\0\0\x40HTTP/1.1 103 x\r\nLink: a\r\n\r\nHTTP/1.0 200\r\n\r\nplum",
+        "moved": b"\0\0\0\x40HTTP/1.1 302 Found\r\nLocation: https://moss.example:8443/plum?a=b\r\n\r\n",
+        "not-newer": b"\0\x01\0\x40HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+        "none": b"\0\0\0\x40HTTP/1.1 404 Not Found\r\n\r\n",
+        "place": b"\1https://moss.example/plum/pear?sig=a%2Fb#c",
+        "place-without-a-path": b"\1HTTPS://moss.example:1?a",
+        "place-here": b"\1/plum",
+        "place-elsewhere": b"\1//moss.example/plum",
+        "path": b"\2/plum/pear.bin?a=b",
+    }
+
+
 KEY = b"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 CONFIG = b"""[Interface]
 PrivateKey = %s
@@ -381,7 +402,7 @@ def peer():
     }
 
 
-ALL = [bencode, compiler, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
+ALL = [bencode, compiler, config, dns, http, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
 ALL += [socks, start, stored, tunnel, wireguard]
 
 

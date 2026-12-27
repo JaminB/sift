@@ -1570,6 +1570,9 @@ fn an_index_hears_of_a_damaged_torrent_that_went() {
     for store in [store, open_at(&new)] {
         let s = store.shelf().snapshot().unwrap();
         assert_eq!(s.changed(&mark, None, 9), Ok(Some(vec![Id(4)])));
+        // And only once
+        let now = s.mark().unwrap();
+        assert_eq!(s.changed(&now, None, 9), Ok(Some(vec![])));
         assert_eq!(s.record(Id(4)), Ok(None));
     }
 }
@@ -1740,4 +1743,48 @@ fn a_hash_that_is_there_twice_counts_once() {
     store.commit().unwrap();
     let snapshot = store.shelf().snapshot().unwrap();
     assert_eq!((snapshot.count(), snapshot.used()), (Ok(0), Ok(0)));
+}
+
+/// Each row that got lost is there again once the torrent was met again.
+#[test]
+fn a_lost_row_of_a_hybrid_comes_back() {
+    let ram = empty();
+    let mut r = torrent(1);
+    r.hashes = Hashes::Hybrid(InfoHash([7; 20]), V2Hash([8; 32]));
+    let mut store = open_at(&ram);
+    store.add(&r, ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    drop(store);
+    for lost in both(&r.hashes) {
+        change(&ram, |tx| {
+            let mut hashes = tx.open_table(HASHES).unwrap();
+            assert!(hashes.remove(&lost.0).unwrap().is_some());
+        });
+        let mut store = open_at(&ram);
+        store.add(&r, ONCE, NOW).unwrap();
+        let done = store.commit().unwrap();
+        assert_eq!((done.added, done.sighted), (0, 1));
+        let s = store.shelf().snapshot().unwrap();
+        assert_eq!(s.id(&lost), Ok(Some(Id(0))));
+    }
+}
+
+/// An id is not given twice, whatever the number in the file says.
+#[test]
+fn a_new_file_counts_on_from_its_last_id() {
+    let (bytes, _) = sample();
+    let ram = Ram::of(bytes);
+    change(&ram, |tx| {
+        tx.open_table(META).unwrap().insert(META_NEXT, 5).unwrap();
+    });
+    let new = Ram::default();
+    renew(ram.disk(), new.disk()).unwrap();
+    let mut store = open_at(&new);
+    store.add(&torrent(900), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!(
+        (s.count(), s.id(&torrent(900).hashes.key())),
+        (Ok(61), Ok(Some(Id(60))))
+    );
 }

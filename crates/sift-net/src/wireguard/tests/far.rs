@@ -23,11 +23,15 @@ use std::{
     collections::VecDeque,
     io,
     net::{Ipv4Addr, SocketAddrV4},
+    pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::time::{Instant, sleep};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex},
+    time::{Instant, sleep},
+};
 
 pub const OWN: Ipv4Addr = Ipv4Addr::new(10, 64, 1, 2);
 /// What a connection to each of these ports of any address meets. Any other is closed.
@@ -42,7 +46,9 @@ pub const DEAF: u16 = 6884;
 pub const GONE: u16 = 6885;
 /// Sends without end.
 pub const ENDLESS: u16 = 6886;
-const PORTS: [u16; 5] = [ECHO, RESET, FLOOD, DEAF, ENDLESS];
+/// Whatever [`Far::web`] is.
+pub const WEB: u16 = 443;
+const PORTS: [u16; 6] = [ECHO, RESET, FLOOD, DEAF, ENDLESS, WEB];
 
 pub fn flood() -> Vec<u8> {
     let mut rng = Rng::new(9);
@@ -202,6 +208,9 @@ impl Outer for Arc<Wire> {
 /// What answers datagrams: gets where one went and what it held, gives where answers come from and what they hold.
 pub type Answers = Box<dyn FnMut(SocketAddrV4, &[u8]) -> Vec<(SocketAddrV4, Vec<u8>)> + Send>;
 
+/// Gets every connection to [`WEB`], and the address it was made to.
+pub type Webs = Box<dyn FnMut(SocketAddrV4, DuplexStream) + Send>;
+
 pub struct Far {
     tunn: Tunn,
     start: Instant,
@@ -215,6 +224,9 @@ pub struct Far {
     /// Every IP packet Sift sent, as it left the tunnel here.
     pub inside: Vec<Vec<u8>>,
     pub answers: Answers,
+    pub web: Option<Webs>,
+    /// The connections it has, each with the end that is held here.
+    webs: Vec<(SocketHandle, DuplexStream)>,
     /// Of 1,000 messages in each direction, how many are lost.
     pub lossy: u64,
     pub shuffles: bool,
@@ -254,6 +266,8 @@ impl Far {
             silent: false,
             inside: Vec::new(),
             answers: Box::new(|to, data| vec![(to, data.to_vec())]),
+            web: None,
+            webs: Vec::new(),
             lossy: 0,
             shuffles: false,
             inject: Vec::new(),
@@ -403,8 +417,55 @@ impl Far {
                 ENDLESS if s.can_send() => {
                     s.send_slice(&[1; 32 * 1024]).unwrap();
                 }
+                WEB if s.may_send()
+                    && let Some(web) = &mut self.web
+                    && !self.webs.iter().any(|w| w.0 == *handle) =>
+                {
+                    let to = s.local_endpoint().unwrap();
+                    let IpAddress::Ipv4(ip) = to.addr;
+                    let (here, there) = duplex(16 << 10);
+                    web(SocketAddrV4::new(ip, to.port), there);
+                    self.webs.push((*handle, here));
+                }
                 _ => {}
             }
+        }
+        for (handle, stream) in &mut self.webs {
+            carry(self.sockets.get_mut::<Socket>(*handle), stream);
+        }
+    }
+}
+
+/// Moves what there is, and waits for nothing.
+fn carry(s: &mut Socket, stream: &mut DuplexStream) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut stream = Pin::new(stream);
+    while s.can_recv() {
+        let mut taken = 0;
+        let read = s.recv(|bytes| {
+            if let Poll::Ready(Ok(n)) = stream.as_mut().poll_write(&mut cx, bytes) {
+                taken = n;
+            }
+            (taken, ())
+        });
+        read.unwrap();
+        if taken == 0 {
+            break;
+        }
+    }
+    if !s.may_recv() && !s.can_recv() {
+        let _ = stream.as_mut().poll_shutdown(&mut cx);
+    }
+    while s.can_send() {
+        let mut bytes = vec![0; s.send_capacity() - s.send_queue()];
+        let mut into = ReadBuf::new(&mut bytes);
+        match stream.as_mut().poll_read(&mut cx, &mut into) {
+            Poll::Ready(Ok(())) if !into.filled().is_empty() => {
+                let n = s.send_slice(into.filled()).unwrap();
+                assert_eq!(n, into.filled().len());
+            }
+            Poll::Ready(_) => return s.close(),
+            Poll::Pending => return,
         }
     }
 }

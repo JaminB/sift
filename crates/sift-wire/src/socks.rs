@@ -232,7 +232,7 @@ impl To<'_> {
                 let text = name.text();
                 out.push(NAME);
                 out.push(text.len().try_into().expect("a name has 253 bytes at most"));
-                out.extend(text);
+                out.extend(text.into_bytes());
                 port
             }
         };

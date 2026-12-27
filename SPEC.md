@@ -1138,7 +1138,7 @@ different /16 networks, those that answered in an earlier interval, and the firs
 node named. In the third are those apart: a known node named them when it was asked for others. The first list goes first, then the second. A chain
 in which each node was named only by the one before it ends after two steps,
 once 500 nodes are known to answer or 5,000 were asked, whichever is first: naming costs nothing, so a host can invent nodes, or have many that name
-each other. The lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first or third takes the place of the latest of the second,
+each other. A node that answered before goes first, but no chain begins anew with it. The lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first or third takes the place of the latest of the second,
 and others are left out. When all are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
 second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still
 running. Within a list, whoever came first goes first (H10).

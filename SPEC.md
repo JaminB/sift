@@ -299,8 +299,9 @@ A deterministic rule engine, not a learned model. Stages:
    * **Paths.** A word can be cut in two by the `/` of a path. So the filter is told how deep each part stands, and
      reads it behind the end of the part before it, and the first one behind the torrent's name, which is the directory
      it lies in: `quok/kel` is `quokkel`. It does so in each of the ways of 4.1. A torrent of one file has no directory, so
-     its name is read once and not behind itself. Only with a second name that differs (`name.utf-8`) it is, since a
-     program may take one for the directory and the other for the file.
+     its name is read once and not behind itself. It is read behind itself with a second name that differs
+     (`name.utf-8`), since a program may take one for the directory and the other for the file, and with an empty
+     directory beside the file, whose name is read as well.
    * **A work budget.** What a torrent costs is counted in steps, not in time, so every machine decides alike. One
      that takes more than 2,000 million is refused whole. On a fast desktop of 2023, used by other builds at the same
      time, a step took 0.3 to 0.8 ns in the quieter hours and up to 1.2 in the busiest. So the worst torrents take 1.3 to

@@ -42,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
     let mut rest = data;
     let mut draft = Draft::new([data.len() as u8; 32], 1, [0, 1, 0]);
     let mut refusing = Vec::new();
+    let mut classes = false;
     let count = data.first().map_or(0, |n| n % 6);
     for _ in 0..count {
         let Some((kind, text)) = piece(&mut rest) else {
@@ -63,12 +64,19 @@ fuzz_target!(|data: &[u8]| {
             2 => draft.chain(&text.split('|').collect::<Vec<_>>(), ends, then),
             _ => draft.run(text, then),
         };
+        classes |= added.is_ok() && then != Then::Refuse;
         if added.is_ok() && then == Then::Refuse && kind % 4 != 2 {
             refusing.push(text);
         }
     }
-    let _ = draft.pair(1, 2);
-    let _ = draft.pair(2, 3);
+    // A class needs a partner and a rule, and rules that only refuse need no class
+    if classes {
+        for (text, class) in [("vonka", 1), ("mirda", 2), ("teppo", 3)] {
+            let _ = draft.whole(text, Then::Class(class), false);
+        }
+        let _ = draft.pair(1, 2);
+        let _ = draft.pair(2, 3);
+    }
     let Ok(file) = draft.finish() else {
         return;
     };

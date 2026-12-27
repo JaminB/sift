@@ -595,8 +595,8 @@ const ASKED: &str = "pub fn filter(self, filter: &mut impl Filter) -> Result<Cle
 /// What it is asked about: every string there is. A condition around one of them would be a way around as well.
 const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |place, raw: &[u8]| filter.read(place, \
     Readings::of(raw).all(raw)); for name in [Some(self.name), self.name_beside].into_iter().flatten() { \
-    show(Place::Name, name); } let alone = self.single && self.name_beside.is_none_or(|n| n == self.name); \
-    let parts = if alone { 0 } else { self.paths.parts.len() }; let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
+    show(Place::Name, name); } let is_name = |&(up, part): &(Option<u32>, &[u8])| up.is_none() && part == self.name; let alone = self.single && self.name_beside.is_none_or(|n| n == self.name) \
+    && self.paths.parts.iter().all(is_name); let parts = if alone { 0 } else { self.paths.parts.len() }; let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
     0..parts as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
     Some(part) = at.filter(|part| path.get(depth) != Some(part)) { missing.push(part); at = self.paths.parts[part \
     as usize].0; depth = depth.saturating_sub(1); } while let Some(part) = missing.pop() { let depth = \

@@ -574,6 +574,23 @@ fn the_name_of_a_file_alone_is_read_once() {
     assert_eq!(parts(beside(named(v2(&[("quo", 9)])), "quo")), 1);
 }
 
+/// No file lies in it, so the torrent still counts as one of a single file. Its name is a string of the torrent all the same.
+#[test]
+fn an_empty_directory_beside_a_file_alone_is_read() {
+    for empty in ["aab", "zorb"] {
+        let mut tree = v2(&[("kka vex", 9)]);
+        let Out::Dict(files) = tree.get_mut(&b"file tree"[..]).unwrap() else {
+            panic!("no tree")
+        };
+        files.insert(Cow::Borrowed(empty.as_bytes()), Out::Dict(Dict::new()));
+        let (r, seen) = both_of(&Out::Dict(with(tree, "name", text("kka vex"))).encode());
+        assert_eq!(r.files.len(), 1);
+        for part in [empty, "kka vex"] {
+            assert!(seen.contains(&(Place::Component { depth: 0 }, part.into())));
+        }
+    }
+}
+
 /// Some programs know only the plain key. What the file is by that name must not be lost, and the filter reads it.
 #[test]
 fn what_the_other_spelling_says_of_a_file_is_kept() {

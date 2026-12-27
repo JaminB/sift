@@ -820,8 +820,12 @@ impl<'a> Parts<'a> {
             show(Place::Name, name);
         }
         // A file alone lies in no directory, so its name does not stand behind itself. With a second name that differs, a
-        // program may still take one for the directory and the other for the file
-        let alone = self.single && self.name_beside.is_none_or(|n| n == self.name);
+        // program may still take one for the directory and the other for the file. An empty directory beside it has a name of
+        // its own, which must be read
+        let is_name = |&(up, part): &(Option<u32>, &[u8])| up.is_none() && part == self.name;
+        let alone = self.single
+            && self.name_beside.is_none_or(|n| n == self.name)
+            && self.paths.parts.iter().all(is_name);
         let parts = if alone { 0 } else { self.paths.parts.len() };
         // The parts shown last, one for each depth
         let (mut path, mut missing) = (Vec::new(), Vec::new());

@@ -479,6 +479,10 @@ impl Search {
     fn run(&mut self, form: &Form, before: &[Form], lengths: u64) -> Option<()> {
         let run = form.run().as_bytes();
         let own = form.joined(0, form.before()).map_or(0, str::len);
+        if !before.is_empty() {
+            self.spend(run.len() as u64)?;
+        }
+        // Nothing may end this while it is out of the place where it is wiped
         let mut new = mem::take(&mut self.news);
         new.clear();
         match before {
@@ -487,7 +491,6 @@ impl Search {
             }
             // Mostly the form before is the one most like it, else the first
             [first, rest @ ..] => {
-                self.spend(run.len() as u64)?;
                 let last = rest.last().unwrap_or(first);
                 let few = news(run, last.run().as_bytes(), &mut new);
                 if !rest.is_empty() && few > 1 {

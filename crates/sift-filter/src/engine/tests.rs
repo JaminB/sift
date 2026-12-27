@@ -545,6 +545,22 @@ fn what_was_found_stays_where_it_is_wiped() {
     assert!(e.holds_nothing());
 }
 
+/// Wherever the budget ends, the buffer with the stretches is where it is wiped.
+#[test]
+fn a_budget_that_ends_anywhere_loses_no_buffer() {
+    let mut e = engine(|d| d.run("blick", Then::Refuse));
+    let name = alike("bl0ck vel dr0x");
+    e.read(Place::Name, name);
+    let (work, held) = (e.search.work, e.search.news.capacity());
+    assert!(held > 0 && e.passes());
+    for left in 0..work {
+        e.search.work = BUDGET - left;
+        e.read(Place::Name, name);
+        assert!(e.search.news.capacity() >= held, "{left}");
+        assert!(!e.passes());
+    }
+}
+
 #[test]
 fn a_refused_torrent_leaves_nothing_in_memory() {
     let mut e = filled();

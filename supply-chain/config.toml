@@ -24,6 +24,11 @@ version = "0.5.2"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
+[[exemptions.arbitrary]]
+version = "1.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because libfuzzer-sys needs it. In fuzz/Cargo.lock only, never in Sift."
+
 [[exemptions.bitflags]]
 version = "2.13.2"
 criteria = "safe-to-deploy"
@@ -144,10 +149,20 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
 
+[[exemptions.jobserver]]
+version = "0.1.32"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because cc needs it to build libfuzzer-sys. In fuzz/Cargo.lock only, never in Sift."
+
 [[exemptions.libc]]
 version = "0.2.192"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it is the Rust project's own binding to the C library. Sift uses geteuid from it, and cpufeatures needs it on ARM and on 64-bit LoongArch Linux. Google audited all of 0.2.86 and of 0.2.146, but only as safe to run; the other imported audits cover changes."
+
+[[exemptions.libfuzzer-sys]]
+version = "0.4.13"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the fuzz targets run on it. It brings LLVM's libFuzzer and builds it. In fuzz/Cargo.lock only, never in Sift."
 
 [[exemptions.lock_api]]
 version = "0.4.14"

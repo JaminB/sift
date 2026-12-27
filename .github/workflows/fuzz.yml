@@ -1,0 +1,44 @@
+name: Fuzz
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+# A newer push to a PR replaces the run under way. The night's run is not disturbed by one of main.
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit. The Rust version comes from rust-toolchain.toml.
+jobs:
+  fuzz:
+    name: Fuzz every target
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
+      - run: bash scripts/offline.sh cargo clippy --offline --manifest-path fuzz/Cargo.toml --bins --lib --locked -- -D warnings
+      # A run that finds nothing says something only if it would have found what is there
+      - run: bash scripts/offline.sh bash scripts/fuzz.sh --self-test
+      # A minute each, and at night half an hour. The log says where a failure is and gives its input in base64
+      - run: bash scripts/offline.sh bash scripts/fuzz.sh "$SECONDS_EACH"
+        env:
+          SECONDS_EACH: ${{ contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && 1800 || 60 }}

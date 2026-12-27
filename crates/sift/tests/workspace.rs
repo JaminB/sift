@@ -1701,8 +1701,55 @@ fn no_crate_can_be_published_by_accident() {
     }
 }
 
+/// The fuzz targets have a lock file of their own. A package that is in both and has another version there would be one
+/// that nobody runs, and the one Sift is built with would go untried.
+#[test]
+fn what_is_fuzzed_is_what_sift_is_built_with() {
+    let ours = read(&root().join("Cargo.lock"));
+    let fuzzed = read(&root().join("fuzz/Cargo.lock"));
+    let other = other_versions(&ours, &fuzzed);
+    assert!(
+        other.is_empty(),
+        "in fuzz/, `cargo update -p NAME --precise VERSION` as in Cargo.lock for {other:?}"
+    );
+}
+
+/// The packages of `fuzzed` that `ours` holds too, but in other versions.
+fn other_versions(ours: &str, fuzzed: &str) -> Vec<String> {
+    let versions = |lock: &str| {
+        let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for package in lock.split("[[package]]").skip(1) {
+            let field = |name: &str| {
+                let start = format!("{name} = \"");
+                let line = package.lines().find_map(|l| l.strip_prefix(&start));
+                line.unwrap().trim_end_matches('"').to_owned()
+            };
+            let versions = all.entry(field("name")).or_default();
+            versions.insert(field("version"));
+        }
+        all
+    };
+    let ours = versions(ours);
+    let mut fuzzed = versions(fuzzed);
+    fuzzed.retain(|name, versions| ours.get(name).is_some_and(|o| !versions.is_subset(o)));
+    fuzzed.into_keys().collect()
+}
+
 #[test]
 fn the_scans_see_what_they_look_for() {
+    let lock = |all: &[(&str, &str)]| -> String {
+        let one = |(n, v)| format!("[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n");
+        all.iter().copied().map(one).collect()
+    };
+    let ours = lock(&[("a", "1.0.0"), ("b", "1.0.0"), ("b", "2.0.0")]);
+    for (fuzzed, other) in [
+        (lock(&[("a", "1.0.0"), ("b", "2.0.0"), ("c", "9.0.0")]), 0),
+        (lock(&[("a", "1.0.1"), ("b", "2.0.0")]), 1),
+        (lock(&[("b", "2.0.0"), ("b", "2.0.1")]), 1),
+    ] {
+        assert_eq!(other_versions(&ours, &fuzzed).len(), other);
+    }
+
     let m = "[package]\npublish = false\n[lints]\nworkspace = true\n";
     assert!(has(m, "[lints]", "workspace = true"));
     assert!(!has(m, "[package]", "workspace = true"));

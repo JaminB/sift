@@ -75,7 +75,7 @@ impl Tcp {
         self.ports.contains_key(&port)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "sim"))]
     pub fn len(&self) -> usize {
         self.conns.len()
     }

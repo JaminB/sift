@@ -487,9 +487,12 @@ new set; matches are deleted from the store and the index and added to the do-no
 the new set take effect for search and the crawler resume. A re-scan cut off by a crash starts again at the
 next start, and search stays closed (`503`) until it completes.
 
-Deletion is honest about its limits: redb reuses freed pages and Tantivy drops deleted documents at a merge,
-so bytes can remain in the files until then. A purge therefore forces a merge of the affected index segments,
-and `sift compact` rewrites the store file. Backups and filesystem snapshots are outside Sift's reach; the
+Deletion is honest about its limits. After the commit no read finds the torrent any more, but **its name, its files and
+its hash are still in the bytes of `store.redb`**, in pages that are free, until redb happens to use them again; nothing says
+when. A test shows that they are there. Tantivy drops deleted documents at a merge. A purge therefore forces a merge of the
+affected index segments, and `sift compact` writes the store into a new file, which holds only what is stored (tested over
+all its bytes), and takes the old one away. The disk may still hold the old file's blocks: Sift does not write over them.
+A deletion also removes the copy that an upgrade keeps (8.8), which has the torrent too. Backups and filesystem snapshots are outside Sift's reach; the
 docs say so.
 
 ### 4.6 At search and on report
@@ -546,6 +549,8 @@ content in either direction.
 | No rule set that can be used (below) | does not start | `503 rules` |
 | Re-scan after an update not finished | paused | `503 rules` |
 | `install.key`, the do-not-fetch set or `files.bin` unreadable; `install.key` missing beside one of the two, or not the one it was made with | does not start; the file is left as it is and never replaced by a guess | allowed |
+| `store.redb` damaged, of a newer Sift, or open to other accounts | does not start; the file is left as it is | nothing to search |
+| The do-not-fetch set or the store cannot be saved (a full disk) | tried again every 5 s; after 60 s it is stopped, and Sift ends | until then |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 **Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
@@ -1253,7 +1258,7 @@ crawler and G in the keeper; the pipe between them (3) is F's queue.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; drain F; G commits
 the store, then the index, then writes the node cache; exit. On loss of egress, A, C and E stop at once and
-F and G drain. A hard kill loses at most the last group commit and never leaves the index ahead of the store
+F and G drain. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 
 **The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
@@ -1519,16 +1524,63 @@ power cut.
 * **Quick repair on.** After a kill redb otherwise reads the whole file before it opens. With 200,000 torrents that took
   0.8 s at best, and 44 to 215 ms with quick repair, for which a commit wrote 4% more. With 1 M and without it, 2.5 s
   with the file in the system's cache, so about 25 s with 10 M [EST], and longer from the disk.
-* **File lists.** redb gives a value that does not fit a page its own pages, in powers of two, so 624 bytes of list take 885.
+* **File lists.** redb gives a value that does not fit a page its own pages, in powers of two.
 * **After a kill** the index is behind the store: the store commits first and keeps a list of what changed until the
   index has it. Each engine was killed 12 times in the middle of adding, sightings and deletions, with 20,000 torrents:
   each new torrent was as the steps that were told had left it, and the tables and the index agreed for all torrents.
   The index learns of new torrents by the id it has come to, so an id must never be used again.
 
-Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `identity -> ids`, `meta`. File lists are
-zstd blobs with a trained dictionary. One document per torrent in the index: the name with positions (phrase
-queries), path tokens without positions, and fast fields for size, counts, dates, type, risk and estimates.
-The store commits first; the index is derived and can be rebuilt (`sift reindex`).
+**The tables** of `store.redb` (schema 1):
+
+| Table | From | To |
+| --- | --- | --- |
+| `meta` | a name | schema, which store this is, next id, next change, number of the last commit, bytes in use |
+| `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
+| `records` | id | the record without its files |
+| `lists` | id | the files, by zstd with the dictionary below, or as they are where that gains nothing |
+| `seen` | id | first and last seen, how often, by how many nodes, and the last number of peers with its time |
+| `titles` | title key and id | |
+| `prints` | kind of identity, its first 128 bits and id (5.1) | whether it is the torrent's main file |
+| `changed` | id | the number of the last change, until the index has it |
+
+* **What gets in** is a record, which only the filter's yes makes and the pipe checks once more, and beside it a sighting,
+  which is three small numbers: how often, how many nodes, how many peers. No type here has room for an address, so no row
+  can join one to a torrent, and nothing about a refusal has a table.
+* **Ids** count up, and none is used again, also not after a deletion or in a file that was written anew.
+* **One writer, group commit.** What is added waits in memory, 16 MiB at most, and is written in one transaction. After an
+  error it still waits, the file is closed and opened again, and the same commit is tried again. A commit that said it
+  failed may have reached the disk; each has a number, so none is done twice.
+* **A record that takes a hash of another torrent** and not both of its hashes is not stored: both cannot be true, and the
+  first one stays.
+* **Families** are read from `prints` for one torrent at a time: those that claim the same main file as this one, without
+  hybrids that contradict it. The claims of a claim are never followed (5.1).
+* **What is read back is not believed.** Each value ends in four bytes of SHA-256 over its table, its id and itself, and a
+  record is held to all that one from the pipe is. A list says how long it is, and that is held to 16 MiB before memory is
+  taken for it. The four bytes find accidents; who can write the file can make them.
+* **A damaged file** is refused, not repaired: there is nothing to repair it from. redb checks the checksums of its pages only when it
+  is told to read the whole file, which Sift does before it writes one anew, and not at each start. Of 1,500 places changed in a small
+  file 1,206 did not matter, 231 were refused, and at 63 redb ended the process. No wrong record came out. With the whole
+  file read first none of the 1,500 ended the process.
+* **Bytes in use** are counted row by row as they are written, since redb can only tell by reading the whole file. The
+  count was 4% below what redb says after loading 100,000 torrents, and 11% below after a tenth was deleted, whose places in
+  half-empty pages are used again.
+
+**The dictionary** for file lists is 16 KiB, trained by `sift-bench dictionary` with the lists of 20,000 invented torrents of
+`bench/`, and with nothing real. It is in the repository, and its hash belongs to the schema: with another one no old list
+could be read. It makes a list of invented files 541 bytes instead of 583; one of 112 KiB would make it 530. What it does for real
+lists is [UNK].
+
+**The index** (#36) asks from a mark it keeps in its own commits: which store, the first id and the first change it does not
+have. The store tells it what was seen again or deleted since, and new torrents are those from that id on. When the index has
+committed it says so, and those rows go. A mark of another store, or of a later state than this one, says that the index
+has to be built anew. One document per torrent: the name with positions (phrase queries), path tokens without positions,
+and fast fields for size, counts, dates, type, risk and estimates. The index is derived and can be rebuilt (`sift reindex`).
+
+**The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
+each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
+keeper makes it at each start with a new random salt and keeps no copy. Measured, it takes 0.8% of the hashes that are not
+stored for stored ones when it is full, and 1.6% with a second part. Such a torrent is not fetched in that run; the
+next has another salt. A deleted torrent stays in it until the next start.
 
 Bytes per torrent, measured in #34 with 1 M invented torrents of 33 files on average (950,660,089 files in 28,606,694
 torrents [PAPER]) and lists compressed by zstd with a trained dictionary:
@@ -1563,7 +1615,7 @@ For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports a
 for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 12.5 MB per 10 M torrents, in each process; in-flight metadata 64 MiB; index writer 64 MiB; retry
+= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler only (@@FILTER@@); store @@STORE@@; in-flight metadata 64 MiB; index writer 64 MiB; retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
 why there is none. With 10 M torrents and a full set that is about 365 MB, over the 256 MiB target; with 10 M torrents and 10 M
@@ -1599,13 +1651,16 @@ owner searches.
 
 ### 8.8 Growth, age and a full disk
 
-* `store.max_gb` (default 20) bounds the store and index together. At 90% Sift stops fetching and says so; it
+* `store.max_gb` (default 20) bounds the store and index together, by the bytes in use and not by the length of the file,
+  which redb doubles up to 4 GiB and then grows 4 GiB at a time (8.6). At 90% Sift stops fetching and says so; it
   deletes nothing by itself. `sift prune --older-than --seeders-below` does it on request, showing the count first.
 * Below 2 GB free on the volume the crawler pauses, whatever the setting.
 * Estimates go stale: each is stored with its time and shown with it. A hash that is sampled again gets a new
   estimate from the same `get_peers` answer; nothing is asked only to refresh a number.
-* The store carries a schema version. An upgrade migrates in a new file and swaps, keeping the old one until the
-  next clean start; a newer schema than the binary knows is refused, not guessed at.
+* The store carries a schema version. An upgrade writes a new file, `store.redb.new`, and swaps, keeping the old one as
+  `store.redb.old` until the next clean start, or until a torrent is deleted, which would else stay in it. Cut off at any
+  step, the next start does it again from the old file. It needs as much room again as is in use. A newer schema than the
+  binary knows is refused, not guessed at.
 * `sift export` writes accepted records as JSON lines, and `sift import` reads them back through the filter.
 
 ### 8.9 Commands
@@ -1819,7 +1874,8 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 
 | File | Holds | Sensitive |
 | --- | --- | --- |
-| `store.redb`, `index/` | accepted torrents | the owner's index |
+| `store.redb`, `index/` | accepted torrents, and what was deleted until the file is compacted (4.5); owner-only. In the folder of `store.dir` if that is set, which then has a `sift.lock` too | the owner's index |
+| `store.redb.new`, `store.redb.old` | a store being written; the one before an upgrade (8.8); owner-only | as the store |
 | `shape.redb` | daily counts for the plates (10.4) | no address, id or hash |
 | `deny.bin`, `files.bin` | the do-not-fetch set (4.4); marked file identities, if 4.11 is built | not listable |
 | `install.key` | key for `deny.bin`; owner-only | yes |
@@ -1926,6 +1982,10 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
+| Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more | the keeper commits before it takes more |
+| File list read from the store | 16 MiB unpacked, looked at before memory is taken | the store is damaged |
+| Stored-hash filter | 100 M hashes, 125 MB | more are not added: a stored torrent may be fetched again and is then a sighting |
+| Saving the store or the do-not-fetch set fails | for 60 s, tried every 5 s | the crawler stops, and Sift ends |
 | One rule-source entry, compiled | 4,096 alternatives, 4 windows, 3 characters of fixed text at least | the rule build fails |
 
 "Refused" means refused whole and added to the do-not-fetch set (rule 2 of 4.1). Every row has a test for
@@ -2026,12 +2086,16 @@ loopback, so an accidental public send fails the build.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, query
   parser, config, manifest, the answers of a name server and of a proxy, the WireGuard config, datagrams from outside to the tunnel's
-  socket, IP packets into the tunnel stack, and `nodes.bin`. A target asserts what has to hold, not only that nothing panics: what has
+  socket, IP packets into the tunnel stack, `nodes.bin`, and a record as the store keeps it. A target asserts what has to hold, not only that nothing panics: what has
   one written form is the same when written again, what is taken is bounded by what came, no address the filter of
   section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
   by a script. What is fuzzed has the versions Sift is built with. A log says where a failure is and gives its input in
   base64, never as text: a panic may quote what looks like a name.
 * **Property:** a stored record round-trips; the index never returns an id the store lacks.
+* **The store** on a disk in memory: cut off after each step that reaches the disk, as by a kill and as by a power cut that
+  keeps any part of what was not synced; an error at each step, also one that is told although the work was done; a full
+  disk. And on a real one: a keeper killed again and again while it adds, sights and deletes. Each time all torrents and all their
+  numbers are held against a model, so that one sighting too few or too many shows.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
@@ -2093,7 +2157,8 @@ and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mo
 would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
 exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No code is taken from any project without a
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
-licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would
+licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. zstd is the C library, built with Sift: a list
+of files takes a quarter of the room with it, where the lists are invented ones (8.6). A compressor in Rust alone was not compared. A Unicode crate is not used there, since it would
 bring a Unicode version of its own.
 
 **getrandom 0.2, a copy.** boringtun and ring need this version, the last of its line, which links `bcrypt.dll` on

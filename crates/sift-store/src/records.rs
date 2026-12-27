@@ -775,13 +775,14 @@ fn room(record: &[u8], list: &[u8], hashes: usize, title: Option<[u8; 16]>, prin
 const SEEN_ROW: usize = 20;
 const PAGE: usize = 4096;
 
-/// A row by an id. One that does not fit a page beside another has pages of its own, in powers of two.
+/// A row by an id: its share of a page that holds as many of its length as fit. One that does not fit beside another has
+/// pages of its own, in powers of two.
 fn row(len: usize) -> usize {
-    let len = len + 12;
+    let len = len + 16;
     if len > PAGE / 2 {
-        (len + 16).next_power_of_two().max(PAGE)
+        len.next_power_of_two().max(PAGE)
     } else {
-        len * 11 / 10
+        PAGE / (PAGE / len)
     }
 }
 

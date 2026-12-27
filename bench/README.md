@@ -66,3 +66,9 @@ at the top of `src/sqlite.rs` and `src/tantive.rs`.
   was last seen. The two compute BM25 a little differently, so for these questions the matches are compared and the order
   is not.
 
+
+## The store of Sift itself (issue #35)
+
+`cargo run --release -- dictionary FILE` trains the dictionary for file lists again; it has to be the bytes of
+`crates/sift-store/src/records/paths.dict`. `cargo run --release -- store --torrents 100000 --floor 20` fills a store through
+`sift-store` as the keeper would, times commits, a start after a kill and a rewrite, and prints what each table takes.

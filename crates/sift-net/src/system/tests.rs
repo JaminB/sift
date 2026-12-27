@@ -134,9 +134,9 @@ fn what_comes_in_during_a_loss_is_not_handed_on() {
 fn nodes_that_are_not_there_do_not_hide_the_others() {
     live(async {
         let system = system().await;
-        let (gone, nobody) = node().await;
-        drop(gone);
         let (node, at) = node().await;
+        // Not a port that was let go: the system could give it to another test, which would hear from this one
+        let nobody = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), at.port());
         for n in 0..100u8 {
             system.send(nobody, b"x").unwrap();
             if n % 10 == 0 {
@@ -152,6 +152,85 @@ fn nodes_that_are_not_there_do_not_hide_the_others() {
             node.send_to(&[n], from).await.unwrap();
             assert_eq!(system.recv().await, (at, vec![n]));
         }
+    });
+}
+
+/// What is thrown away at a loss, and what comes in during one, is inspected all the same.
+#[test]
+fn every_datagram_is_inspected_and_one_can_end_all_sending() {
+    live(async {
+        let bad = |system: &System| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let all = seen.clone();
+            system.inspect(Box::new(move |from, packet| {
+                all.lock().unwrap().push((from, packet.to_vec()));
+                packet == b"bad"
+            }));
+            seen
+        };
+        for unread in [true, false] {
+            let system = system().await;
+            let seen = bad(&system);
+            let (node, at) = node().await;
+            let own = system.udp.local_addr().unwrap();
+            node.send_to(b"fine", own).await.unwrap();
+            assert_eq!(system.recv().await.1, b"fine");
+            if !unread {
+                system.lose(None);
+            }
+            node.send_to(b"bad", own).await.unwrap();
+            node.send_to(b"later", own).await.unwrap();
+            tokio::time::sleep(50 * MS).await;
+            if unread {
+                system.lose(None);
+            }
+            // Handed on is none of them
+            assert!(timeout(100 * MS, system.recv()).await.is_err());
+            let want = [&b"fine"[..], b"bad", b"later"].map(|p| (at, p.to_vec()));
+            assert_eq!(*seen.lock().unwrap(), want);
+            system.ready();
+            assert_eq!(*system.state().borrow(), State::Lost);
+        }
+    });
+}
+
+/// Whoever crawls for a week opens millions.
+#[test]
+fn connections_that_are_over_are_forgotten() {
+    live(async {
+        let system = system().await;
+        for _ in 0..20 {
+            drop(pair(&system).await);
+        }
+        assert!(system.core().connections.len() <= 1);
+    });
+}
+
+/// Requests are small, and each would wait for the one before it.
+#[test]
+fn a_connection_does_not_hold_small_writes_back() {
+    live(async {
+        let (near, _far) = pair(&system().await).await;
+        let inside = near.connection.inside();
+        let Slot::Open(tcp) = &inside.slot else {
+            panic!("not open");
+        };
+        assert!(tcp.nodelay().unwrap());
+    });
+}
+
+/// Linux and macOS refuse a datagram to port 0; Windows takes it.
+#[cfg(unix)]
+#[test]
+fn a_datagram_that_cannot_be_sent_calls_for_a_look() {
+    live(async {
+        let system = system().await;
+        let (_node, at) = node().await;
+        system.send(at, b"x").unwrap();
+        assert!(timeout(50 * MS, system.trouble()).await.is_err());
+        let nowhere = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        assert_eq!(system.send(nowhere, b"x"), Ok(()));
+        timeout(100 * MS, system.trouble()).await.unwrap();
     });
 }
 
@@ -273,8 +352,10 @@ fn an_attempt_does_not_outlive_a_loss() {
 fn a_refused_connection_says_so_without_the_address_and_calls_for_a_look() {
     live(async {
         let system = system().await;
-        let (listener, at) = listener().await;
-        drop(listener);
+        // Taken, so that no other test gets it, and nobody listens
+        let taken = TcpSocket::new_v4().unwrap();
+        taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let at = v4(taken.local_addr().unwrap());
         let e = system.connect(at).await.err().unwrap();
         assert!(!format!("{e} {e:?}").contains("127."), "{e:?}");
         timeout(100 * MS, system.trouble()).await.unwrap();
@@ -298,6 +379,8 @@ fn a_build_for_tests_reaches_this_machine_only() {
 #[test]
 fn the_system_says_where_packets_would_leave_from() {
     assert!(look() == Look::From(Ipv4Addr::LOCALHOST));
+    // A shortage of sockets says nothing about the way
+    assert!(ask(Err(io::ErrorKind::QuotaExceeded.into())) == Look::Unknown);
     let (inside, home) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 1, 2));
     let there = Ipv4Addr::new(192, 0, 2, 1);
     assert!(leaves_from(home, there) == Look::From(home));

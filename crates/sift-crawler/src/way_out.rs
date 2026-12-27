@@ -3,7 +3,12 @@
 use crate::pipe::{NotSent, Outbox};
 use sift_core::pipe::{Event, Settings};
 use sift_net::{direct::Direct, gate::State, guard::Guarded, transport::Transport};
-use std::io;
+use std::{
+    future::{Future, poll_fn},
+    io,
+    pin::pin,
+    task::Poll,
+};
 
 /// Opens it, and sends nothing. None if the settings name none: then no socket is opened and nothing can be sent.
 pub async fn open(settings: &Settings) -> io::Result<Option<Guarded<Direct>>> {
@@ -18,10 +23,11 @@ pub async fn open(settings: &Settings) -> io::Result<Option<Guarded<Direct>>> {
 /// good, or the keeper is gone.
 pub async fn report<T: Transport>(way: &Guarded<T>, out: &Outbox) -> Result<(), NotSent> {
     let mut state = way.state();
+    let mut hit = way.hit();
     let mut said = None;
     loop {
         let now = *state.borrow_and_update();
-        if now == State::Lost && way.hit() {
+        if *hit.borrow_and_update() {
             return out.event(Event::AddressForbidden).await;
         }
         if said == Some(now) && now == State::Ready {
@@ -36,7 +42,13 @@ pub async fn report<T: Transport>(way: &Guarded<T>, out: &Outbox) -> Result<(), 
             .await?;
         }
         said = Some(now);
-        if state.changed().await.is_err() {
+        // Whichever comes first: the guard can speak up during a loss too
+        let (mut other, mut stopped) = (pin!(state.changed()), pin!(hit.changed()));
+        let news = poll_fn(|cx| match stopped.as_mut().poll(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            _ => other.as_mut().poll(cx),
+        });
+        if news.await.is_err() {
             return Ok(());
         }
     }

@@ -6,7 +6,7 @@ use sift_wire::{
     addr::{Contact, Filter},
     egress::{Prefix4, Understood},
     id::NodeId,
-    krpc::{Query, Tx},
+    krpc::{self, Query, Tx},
 };
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -45,10 +45,12 @@ fn without_the_owners_words_there_is_no_way_out() {
 struct Home;
 
 impl World for Home {
-    fn datagram(&mut self, from: SocketAddrV4, _: &[u8], _: Duration) -> Vec<Reply> {
+    fn datagram(&mut self, from: SocketAddrV4, asked: &[u8], _: Duration) -> Vec<Reply> {
+        let tx = krpc::asked(asked).unwrap().0;
+        let data = [b"d2:ip4:\xc6\x33\x64\x091:t4:", &tx[..], b"1:y1:ee"].concat();
         vec![Reply {
             from,
-            data: b"d2:ip4:\xc6\x33\x64\x091:y1:ee".to_vec(),
+            data,
             after: Duration::ZERO,
         }]
     }
@@ -86,6 +88,38 @@ fn told(frames: &mut Frames) -> Vec<Event> {
         all.push(event);
     }
     all
+}
+
+/// The state does not change then.
+#[test]
+fn the_keeper_hears_of_a_forbidden_address_during_a_loss() {
+    run(async {
+        let sim = Sim::new(1, Link::default(), Home);
+        let forbid = vec![Prefix4::parse("198.51.100.0/24").unwrap()];
+        let way = Guarded::new(sim.clone(), forbid);
+        let (out, mut frames) = Outbox::new(100, 10_000);
+        let steps = async {
+            way.send(node(), &question()).unwrap();
+            sleep(SEC / 2).await;
+            sim.set(State::Lost);
+            sleep(SEC / 2).await;
+            timeout(SEC, way.recv()).await.unwrap_err();
+        };
+        let mut steps = std::pin::pin!(steps);
+        let mut report = std::pin::pin!(report(&way, &out));
+        let mut looked = false;
+        let reported = std::future::poll_fn(|cx| {
+            looked = looked || steps.as_mut().poll(cx).is_ready();
+            report.as_mut().poll(cx)
+        });
+        timeout(10 * SEC, reported).await.unwrap().unwrap();
+        let want = [
+            Event::WayOutReady,
+            Event::WayOutLost,
+            Event::AddressForbidden,
+        ];
+        assert_eq!(told(&mut frames), want);
+    });
 }
 
 #[test]

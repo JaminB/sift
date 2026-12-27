@@ -465,6 +465,10 @@ async fn work(address: &str) {
     assert!(begun.elapsed() >= Duration::from_millis(40));
 }
 
+/// Questions, as far as the guard looks at them.
+const FIRST: &[u8] = b"d1:t4:aaaa1:y1:qe";
+const SECOND: &[u8] = b"d1:t4:bbbb1:y1:qe";
+
 /// The way out of `direct` mode, from the settings that came over the pipe. `there` are a node and a peer, on 127.0.0.1.
 async fn use_direct(there: &str, start: &Start, out: &Outbox) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -472,10 +476,10 @@ async fn use_direct(there: &str, start: &Start, out: &Outbox) {
     let (node, peer) = there.split_once('+').unwrap();
     let (node, peer) = (contact(node), contact(peer));
     let way = way_out::open(&start.settings).await.unwrap().unwrap();
-    way.send(node, b"first").unwrap();
+    way.send(node, FIRST).unwrap();
     assert_eq!(
         way.recv().await,
-        (node.addr(), b"d2:ip4:\x7f\0\0\x01e".to_vec())
+        (node.addr(), b"d2:ip4:\x7f\0\0\x011:t4:aaaa1:y1:re".to_vec())
     );
     let mut buffer = [0; 64];
     let mut stream = way.connect(peer).await.unwrap();
@@ -484,11 +488,11 @@ async fn use_direct(there: &str, start: &Start, out: &Outbox) {
     assert_eq!(&buffer[..n], b"answer");
     drop(stream);
     let mut stream = way.connect(peer).await.unwrap();
-    way.send(node, b"second").unwrap();
+    way.send(node, SECOND).unwrap();
     let late = tokio::time::timeout(Duration::from_secs(1), way.recv()).await;
-    assert!(late.is_err() && way.hit());
+    assert!(late.is_err() && *way.hit().borrow());
     assert!(stream.write_all(b"question").await.is_err());
-    assert!(way.send(node, b"third").is_err());
+    assert!(way.send(node, SECOND).is_err());
     assert!(way.connect(peer).await.is_err());
     way_out::report(&way, out).await.unwrap();
     out.count(Counter::PeersTried, 1).await.unwrap();
@@ -1108,10 +1112,10 @@ fn direct() {
     let node = thread::spawn(move || {
         let mut heard = Vec::new();
         let mut buffer = [0; 100];
-        for seen in [*b"\x7f\0\0\x01", *b"\xc6\x33\x64\x09"] {
+        for (tx, seen) in [(b"aaaa", b"\x7f\0\0\x01"), (b"bbbb", b"\xc6\x33\x64\x09")] {
             let (n, from) = node.recv_from(&mut buffer).unwrap();
             heard.push(buffer[..n].to_vec());
-            let answer = [&b"d2:ip4:"[..], &seen, b"e"].concat();
+            let answer = [&b"d2:ip4:"[..], seen, b"1:t4:", tx, b"1:y1:re"].concat();
             node.send_to(&answer, from).unwrap();
         }
         node.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1138,7 +1142,7 @@ fn direct() {
     let (result, seen) = keep(&role, start, limits(), |_, _| {});
     assert_eq!(result, Err(Fault::Left));
     assert_eq!((seen.counted, seen.events), (1, 1));
-    assert_eq!(node.join().unwrap(), [&b"first"[..], b"second"]);
+    assert_eq!(node.join().unwrap(), [FIRST, SECOND]);
     peer.join().unwrap();
 }
 

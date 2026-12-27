@@ -7,16 +7,15 @@
 
 use crate::{
     gate::{Gate, Lost, Outage, State},
-    transport::{MAX_DATAGRAM, MAX_SENT},
+    transport::{Inspect, MAX_DATAGRAM, MAX_SENT},
 };
 use socket2::SockRef;
 use std::{
     future::{Future, poll_fn},
-    io,
-    mem::MaybeUninit,
+    io::{self, Read},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -74,7 +73,11 @@ pub(crate) enum Look {
 /// Asks the system which address it would send from. To connect a socket for datagrams sends nothing: the system only looks
 /// the way up. A new one each time, since Linux ties a socket to the first answer.
 pub(crate) fn look() -> Look {
-    let Ok(socket) = std::net::UdpSocket::bind((HERE, 0)) else {
+    ask(std::net::UdpSocket::bind((HERE, 0)))
+}
+
+fn ask(socket: io::Result<std::net::UdpSocket>) -> Look {
+    let Ok(socket) = socket else {
         return Look::Unknown;
     };
     match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {
@@ -96,6 +99,9 @@ fn leaves_from(own: Ipv4Addr, to: Ipv4Addr) -> Look {
 
 pub(crate) struct System {
     udp: UdpSocket,
+    /// Held while a datagram is read, last of all locks: at a loss the sender and the bytes are read one after the other.
+    reading: Mutex<()>,
+    inspect: OnceLock<Inspect>,
     gate: Gate,
     /// Always locked before a connection, and a connection before the gate.
     core: Mutex<Core>,
@@ -121,6 +127,8 @@ impl System {
         udp.writable().await?;
         Ok(Self {
             udp,
+            reading: Mutex::default(),
+            inspect: OnceLock::new(),
             gate: Gate::default(),
             core: Mutex::new(Core {
                 lost: Some((Instant::now(), None)),
@@ -171,7 +179,7 @@ impl System {
         self.gate.set(State::Lost);
         let since = core.lost.map_or_else(Instant::now, |(since, _)| since);
         if core.lost.replace((since, why)).is_none() {
-            self.forget_unread();
+            core.stopped |= self.forget_unread();
         }
         let all = std::mem::take(&mut core.connections);
         all.iter()
@@ -179,17 +187,35 @@ impl System {
             .for_each(|c| c.break_off());
     }
 
-    /// What waits to be read answers questions from before the loss. Asked of the system itself: tokio may not know yet that
-    /// something came.
-    fn forget_unread(&self) {
+    /// What waits to be read answers questions from before the loss: it is thrown away, though not before it was inspected.
+    /// True if one of them ends all sending. Asked of the system itself, since tokio may not know yet that something came.
+    fn forget_unread(&self) -> bool {
+        let mut buffer = [0; MAX_DATAGRAM + 1];
+        let mut ends = false;
+        let _alone = self.reading();
         let socket = SockRef::from(&self.udp);
         for _ in 0..UNREAD {
-            let read = socket.recv_from(&mut [MaybeUninit::uninit(); 1]);
-            // One that is longer is an error on Windows, and gone all the same
-            if read.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock) {
-                return;
+            let sender = socket.peek_sender().map(|from| from.as_socket_ipv4());
+            match (sender, (&*socket).read(&mut buffer)) {
+                (Ok(Some(from)), Ok(n)) => ends |= self.ends(from, &buffer[..n]),
+                (_, Err(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
+                // Windows: one that is too long, or a node that is not there
+                _ => {}
             }
         }
+        ends
+    }
+
+    fn reading(&self) -> MutexGuard<'_, ()> {
+        self.reading.lock().expect("no panic while it was held")
+    }
+
+    pub fn inspect(&self, by: Inspect) {
+        assert!(self.inspect.set(by).is_ok(), "there is one already");
+    }
+
+    fn ends(&self, from: SocketAddrV4, packet: &[u8]) -> bool {
+        self.inspect.get().is_some_and(|look| look(from, packet))
     }
 
     pub fn state(&self) -> watch::Receiver<State> {
@@ -215,17 +241,25 @@ impl System {
         let mut buffer = [0; MAX_DATAGRAM + 1];
         let mut errors = 0u32;
         loop {
-            match self.udp.recv_from(&mut buffer).await {
-                Ok((n, SocketAddr::V4(from))) => {
+            let mut into = ReadBuf::new(&mut buffer);
+            let from = poll_fn(|cx| {
+                let _alone = self.reading();
+                self.udp.poll_recv_from(cx, &mut into)
+            });
+            match (from.await, into.filled().len()) {
+                (Ok(SocketAddr::V4(from)), n) => {
                     errors = 0;
+                    if self.ends(from, &buffer[..n]) {
+                        self.stop();
+                    }
                     // What comes in during a loss belongs to questions from before it
                     if n <= MAX_DATAGRAM && self.gate.pass(|| ()).is_ok() {
                         return (from, buffer[..n].to_vec());
                     }
                 }
-                Ok(_) => {}
+                (Ok(_), _) => {}
                 // Windows reports here that a node is not there. One that stays must not keep a processor busy
-                Err(_) => {
+                (Err(_), _) => {
                     errors += 1;
                     if errors.is_multiple_of(64) {
                         sleep(Duration::from_millis(10)).await;

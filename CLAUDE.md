@@ -122,6 +122,9 @@ What was run, where, and what never was. Do not paper over them.
   address of the machine was run by hand on Linux alone, in and out of the sandbox, in a network namespace with two made-up
   cards and nothing behind them. On Windows and macOS only invented answers of the system were tried, never a real card, VPN or
   sleep. No capture on a real interface was taken.
+* `direct` watches the way to one address, `192.0.2.1`. A VPN whose routes leave it out can drop unnoticed (SPEC 6.4).
+* Nothing looks at the system's limit of open files. Where it is below the budget of connections (macOS: 256 by default) the
+  attempts beyond it fail and look like peers that could not be reached. Never tried.
 * The emission check sees only what goes through the simulator, and what a node and a peer on `127.0.0.1` get from the system's
   sockets. The tunnel has tests of its own for what leaves it; a proxy, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have

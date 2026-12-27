@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, TcpSocket, UdpSocket},
 };
 
 const GONE: Look = Look::Nowhere(io::ErrorKind::NetworkUnreachable);
@@ -114,6 +114,25 @@ fn it_is_ready_when_the_system_has_a_way_and_says_each_change() {
     });
 }
 
+/// The filter of addresses has to refuse it, whichever it is by now.
+#[test]
+fn it_says_its_own_address_before_it_is_ready() {
+    live(async {
+        let (direct, look) = on(GONE).await;
+        let (own, mut state) = (direct.own(), direct.state());
+        assert_eq!(*own.borrow(), None);
+        for (now, want) in [(ONE, [192, 168, 1, 2]), (OTHER, [10, 8, 0, 2])] {
+            *look.lock().unwrap() = now;
+            state.changed().await.unwrap();
+            state.wait_for(|s| *s == State::Ready).await.unwrap();
+            assert_eq!(*own.borrow(), Some(want.into()));
+        }
+        *look.lock().unwrap() = GONE;
+        direct.own().wait_for(Option::is_none).await.unwrap();
+        assert_eq!(*direct.state().borrow(), State::Lost);
+    });
+}
+
 #[test]
 fn another_address_breaks_what_was_open() {
     live(async {
@@ -142,9 +161,10 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
         });
         let direct = direct.await.unwrap();
         assert_eq!(looks.load(SeqCst), 1);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let nobody = contact(listener.local_addr().unwrap());
-        drop(listener);
+        // Taken, so that no other test gets it, and nobody listens
+        let taken = TcpSocket::new_v4().unwrap();
+        taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let nobody = contact(taken.local_addr().unwrap());
         assert!(direct.connect(nobody).await.is_err());
         let (begun, before) = (Instant::now(), looks.load(SeqCst));
         while looks.load(SeqCst) == before {
@@ -165,12 +185,17 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
 #[test]
 fn dropping_it_ends_everything() {
     live(async {
-        let (direct, _look) = on(ONE).await;
+        let (direct, look) = on(ONE).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let to = contact(listener.local_addr().unwrap());
         let mut stream = direct.connect(to).await.unwrap();
+        assert_eq!(Arc::strong_count(&look), 2);
         drop(direct);
         assert!(stream.write(b"x").await.is_err());
+        // Nobody looks any more
+        while Arc::strong_count(&look) > 1 {
+            sleep(MS).await;
+        }
     });
 }
 
@@ -391,6 +416,25 @@ fn what_is_not_in_the_table_is_found_in_the_recording() {
     });
 }
 
+/// The answer that says so waits unread when the address changes.
+#[test]
+fn an_unread_answer_counts_when_the_address_changes() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let (direct, look) = on(ONE).await;
+        let way = Guarded::new(direct, vec![Prefix4::parse("192.0.2.7").unwrap()]);
+        let mut rng = Rng::new(9);
+        let target = NodeId(random(&mut rng));
+        let query = Query::FindNode { target };
+        let query = query.encode(&NodeId(random(&mut rng)), Tx(random(&mut rng)));
+        way.send(far.node, &query).unwrap();
+        *look.lock().unwrap() = OTHER;
+        let mut hit = way.hit();
+        hit.wait_for(|hit| *hit).await.unwrap();
+        assert_eq!(*way.state().borrow(), State::Lost);
+    });
+}
+
 /// The guard of `egress.forbid`, with real sockets.
 #[test]
 fn an_address_that_must_not_be_seen_ends_all_sending() {
@@ -400,7 +444,7 @@ fn an_address_that_must_not_be_seen_ends_all_sending() {
         let (direct, _look) = on(ONE).await;
         let fine = Guarded::new(direct, forbid("198.51.100.0/24"));
         crawl(&fine, far.node).await;
-        assert!(!fine.hit());
+        assert!(!*fine.hit().borrow());
 
         let (direct, look) = on(ONE).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -415,7 +459,7 @@ fn an_address_that_must_not_be_seen_ends_all_sending() {
         let query = query.encode(&NodeId(random(&mut rng)), Tx(random(&mut rng)));
         way.send(far.node, &query).unwrap();
         assert!(timeout(500 * MS, way.recv()).await.is_err(), "handed on");
-        assert!(way.hit());
+        assert!(*way.hit().borrow());
         // At once: nobody touched `open`
         let mut end = Vec::new();
         let _ = timeout(1000 * MS, other_end.read_to_end(&mut end))

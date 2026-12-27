@@ -380,7 +380,7 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
     assert_eq!(
         lines_with(&system, &told),
         [
-            "let Ok(socket) = std::net::UdpSocket::bind((HERE, 0)) else {",
+            "ask(std::net::UdpSocket::bind((HERE, 0)))",
             "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
             "let udp = UdpSocket::bind((HERE, 0)).await?;",
             "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
@@ -388,6 +388,19 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
         ]
     );
     assert_eq!(system.matches("        fence(to);\n").count(), 2);
+    assert_eq!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES);
+    // Not only the ways to send that somebody thought of
+    for planted in [
+        "let _ = self.udp.poll_send_to(cx, packet, to);",
+        "SockRef::from(&self.udp).connect(to);",
+        "let Self { udp, .. } = self;",
+        "tcp.try_write(data)",
+        "socket.sendmsg(&message, 0)",
+        "SockRef::from(socket).send_to(packet, to)",
+    ] {
+        let system = format!("{system}\n{planted}\n");
+        assert_ne!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES, "{planted}");
+    }
     let makes = ["new_v4(", "new_v6(", "from_std("];
     let socket = ["let socket = TcpSocket::new_v4()?;"];
     assert_eq!(lines_with(&system, &makes), socket);
@@ -400,6 +413,39 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
         ]
     );
 }
+
+/// What the sockets are called in `system.rs`.
+const SOCKET_NAMES: [&str; 4] = ["udp", "tcp", "socket", "SockRef"];
+/// Every line there that names one. A new line needs a reason: what is sent passes the gate and the fence.
+const SOCKET_USES: [&str; 27] = [
+    "use socket2::SockRef;",
+    "fn ask(socket: io::Result<std::net::UdpSocket>) -> Look {",
+    "let Ok(socket) = socket else {",
+    "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+    "udp: UdpSocket,",
+    "let udp = UdpSocket::bind((HERE, 0)).await?;",
+    "let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);",
+    "udp.writable().await?;",
+    "udp,",
+    "let (since, socket) = self.core().lost?;",
+    "socket,",
+    "let socket = SockRef::from(&self.udp);",
+    "let sender = socket.peek_sender().map(|from| from.as_socket_ipv4());",
+    "match (sender, (&*socket).read(&mut buffer)) {",
+    "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
+    "self.udp.poll_recv_from(cx, &mut into)",
+    "let socket = TcpSocket::new_v4()?;",
+    "socket.set_zero_linger()?;",
+    "socket.set_nodelay(true)?;",
+    "socket.connect(to.into()).await",
+    "Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {",
+    "*slot = Slot::Open(tcp);",
+    "Slot::Open(tcp) => f(Pin::new(tcp), cx),",
+    "self.on(READER, cx, |tcp, cx| tcp.poll_read(cx, buf))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_write(cx, data))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_flush(cx))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_shutdown(cx))",
+];
 
 /// Without comments.
 fn lines_with<'a>(source: &'a str, words: &[&str]) -> Vec<&'a str> {

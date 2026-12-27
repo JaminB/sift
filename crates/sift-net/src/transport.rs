@@ -14,6 +14,11 @@ pub const MAX_DATAGRAM: usize = 2048;
 /// The longest datagram Sift sends. Its queries are far shorter; a longer one would be cut into fragments on the way.
 pub const MAX_SENT: usize = 1200;
 
+/// Is shown a datagram that arrived and the address it came from. True ends all sending for good.
+///
+/// The way out calls it with its own locks held, so it must not call the way out.
+pub type Inspect = Box<dyn Fn(SocketAddrV4, &[u8]) -> bool + Send + Sync>;
+
 /// A way out. All of Sift's traffic with nodes and peers goes through one of these, and a node or peer can only be named
 /// by a [`Contact`], so its address has been through the filter.
 ///
@@ -40,4 +45,8 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Ends all sending for good: a loss that never ends. When it returns nothing is being sent.
     fn stop(&self);
+
+    /// Has every datagram shown to `by` before anything else is done with it, also one that comes in during a loss or is
+    /// thrown away unread at one. Once, before the first is sent.
+    fn inspect(&self, by: Inspect);
 }

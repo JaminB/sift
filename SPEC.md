@@ -762,15 +762,22 @@ nothing for it and asks no service what its address is.
 * One UDP socket for the run and one TCP socket for each connection, all IPv4. The system picks the ports. None listens.
 * Ready: the system knows a way to the network. Sift asks it by connecting a UDP socket of its own to `192.0.2.1`, an address
   set aside for documents, which looks the way up and sends nothing. It asks every 2 s, and within 0.1 s when a packet or
-  a connection fails. So a machine whose routes leave out that address cannot use `direct`. Run by hand on Linux, in a
+  a connection fails. So a machine whose routes leave out that address cannot use `direct`.
+  Sift knows of that one address only. A VPN whose routes leave it out, on a machine that has another way for the rest, goes
+  unseen: Sift then watches the address of the other card, and does not notice when the VPN goes and packets for the network
+  leave from there too. A VPN that takes the default route, or both halves of it, is seen. Run by hand on Linux, in a
   network namespace with two made-up cards: a new way, another address and a lost card were each noticed within 2 s, in the
   sandbox too.
 * Lost: there is no way. All sending stops, and every connection is closed at that moment, which costs each one
   reset. Datagrams not read yet are thrown away. How long it lasts and what the system says is told as for the tunnel. It is ready
   again when there is a way.
 * Another address of this machine than before, as when a VPN comes or goes, is a loss too, though a short one: what was open
-  is broken, and Sift goes on from the new address. Whether it may go on is for the look at the VPN above to say (#102, not built).
+  is broken, and Sift goes on from the new address, which the filter of addresses then has to refuse too (12; the wiring is #24). Whether it may go on is for the look at the VPN above to say (#102, not built).
 * Between two looks, up to 2 s, the system sends as it likes.
+* When the system has no socket to spare, the look says nothing and changes nothing. Each connection takes one, and
+  nothing raises the system's limit of open files. macOS allows 256 for a program unless told otherwise, Linux often 1,024. With a
+  budget of connections above the limit the attempts beyond it fail at once and count as peers that could not be
+  reached; the socket for datagrams is there from the start and goes on.
 * Names cannot be looked up in this mode yet: the DNS question of 6.5 is only sent through the tunnel so far.
 
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
@@ -856,10 +863,18 @@ Facts and unknowns:
 * **Second guard, no extra packets.** DHT responses may carry the requester's address as the responder saw it
   (the `ip` key, BEP 42 [SPEC]). If any response reports an address inside `egress.forbid` (the owner's home
   address or prefix, optional), Sift stops sending at once and says so. It works only after the first
-  packets, so it backs the binding up and does not replace it. Every datagram is looked at before anything else is done with it, also a refusal
-  and one that nobody asked for. The stop holds until Sift is started again, also when the network changes, and closes every
-  connection. Anybody who knows the owner's address can stop Sift that way; the other mistake would be worse. The log says that it
-  happened, without the address.
+  packets, so it backs the binding up and does not replace it.
+  * Every datagram is shown to the guard before anything else is done with it, also one that comes in during a loss of the way
+    out or is thrown away unread at one. In `wireguard` mode that is what the tunnel still opens.
+  * Believed is only the answer to an open question: from the address that was asked, with the id that was sent, once, within
+    3 s. A refusal counts as an answer. Else a stranger who knows Sift's address and port could send guesses at the owner's
+    address, one in each packet, and Sift falling silent would confirm the right one.
+  * A node that was asked still has one guess for each question, and Sift falls silent for all if it is right. Whoever runs many
+    nodes has many guesses. Not setting `forbid` takes that away, and the guard with it.
+  * At most 4,096 questions are kept, answered ones included; the largest budget asks 1,200 in 3 s. One too many is
+    not sent, and counted: an answer nobody can look at would be a hole in the guard.
+  * The stop holds until Sift is started again, also when the network changes, and closes every connection. The log says that
+    it happened, without the address.
 * A Linux network namespace whose only route is a kernel WireGuard interface gives the same guarantee from
   the kernel, with the OS's own TCP stack, and works with `direct`. It needs root to set up and exists on one
   OS, so it is documented, not built in.

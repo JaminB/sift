@@ -786,6 +786,35 @@ fn dropping_it_ends_everything() {
     });
 }
 
+/// Also when nobody reads.
+#[test]
+fn every_datagram_is_inspected_and_one_can_end_all_sending() {
+    run(async {
+        let pair = Pair::ready().await;
+        let mut stream = pair.connect(ECHO).await.unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let all = seen.clone();
+        pair.sift.inspect(Box::new(move |from, packet| {
+            all.lock().unwrap().push((from, packet.to_vec()));
+            packet == b"bad"
+        }));
+        pair.far().answers = Box::new(|to, data| vec![(to, data.to_vec())]);
+        for packet in [&b"fine"[..], b"bad"] {
+            assert_eq!(pair.state(), State::Ready);
+            pair.sift.send(peer(1), packet).unwrap();
+            sleep(seconds(1)).await;
+        }
+        let want = [&b"fine"[..], b"bad"].map(|p| (peer(1).addr(), p.to_vec()));
+        assert_eq!(*seen.lock().unwrap(), want);
+        assert_eq!(pair.state(), State::Lost);
+        assert!(stream.write(b"x").await.is_err());
+        let before = pair.wire.lines().sent.len();
+        sleep(seconds(600)).await;
+        assert_eq!(pair.state(), State::Lost);
+        assert_eq!(pair.wire.lines().sent.len(), before);
+    });
+}
+
 /// By the guard of `egress.forbid`. The driver goes on, and the endpoint would answer.
 #[test]
 fn a_stopped_tunnel_sends_nothing_more_and_does_not_come_back() {

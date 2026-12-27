@@ -8,7 +8,7 @@
 use crate::{
     gate::{Lost, Outage, State},
     system::{Look, Stream, System, look},
-    transport::Transport,
+    transport::{Inspect, Transport},
 };
 use sift_wire::{addr::Contact, egress::Understood};
 use std::{
@@ -31,6 +31,7 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// Dropping it ends everything.
 pub struct Direct {
     system: Arc<System>,
+    own: watch::Receiver<Option<Ipv4Addr>>,
     looking: JoinHandle<()>,
 }
 
@@ -43,8 +44,8 @@ impl Direct {
 
     async fn over(mut look: impl FnMut() -> Look + Send + 'static) -> io::Result<Self> {
         let system = Arc::new(System::open().await?);
-        let mut own = None;
-        follow(&system, &mut own, look());
+        let (tell, own) = watch::channel(None);
+        follow(&system, &tell, look());
         let looking = tokio::spawn({
             let system = system.clone();
             async move {
@@ -52,11 +53,22 @@ impl Direct {
                     sleep(PAUSE).await;
                     // Whichever comes first
                     let _ = timeout(EVERY - PAUSE, system.trouble()).await;
-                    follow(&system, &mut own, look());
+                    follow(&system, &tell, look());
                 }
             }
         });
-        Ok(Self { system, looking })
+        Ok(Self {
+            system,
+            own,
+            looking,
+        })
+    }
+
+    /// The address of this machine that packets leave from, by the last look; none while there is no way out. It is there
+    /// before the state says `Ready`. The filter of addresses needs it (SPEC 12): on a machine with a public address a node
+    /// could name Sift itself.
+    pub fn own(&self) -> watch::Receiver<Option<Ipv4Addr>> {
+        self.own.clone()
     }
 
     /// How long this way out has been lost, and what the system says of it. `None` while it is there.
@@ -66,17 +78,20 @@ impl Direct {
 }
 
 /// `own` is the address that packets leave from; none while the way out is lost.
-fn follow(system: &System, own: &mut Option<Ipv4Addr>, seen: Look) {
-    let now = after(*own, seen);
+fn follow(system: &System, own: &watch::Sender<Option<Ipv4Addr>>, seen: Look) {
+    let before = *own.borrow();
+    let now = after(before, seen);
+    let tell = || own.send_if_modified(|own| std::mem::replace(own, now) != now);
     if let Look::Nowhere(why) = seen {
         system.lose(Some(why));
-    } else if now != *own {
-        if own.is_some() {
+        tell();
+    } else if now != before {
+        if before.is_some() {
             system.lose(None);
         }
+        tell();
         system.ready();
     }
-    *own = now;
 }
 
 fn after(own: Option<Ipv4Addr>, seen: Look) -> Option<Ipv4Addr> {
@@ -108,6 +123,10 @@ impl Transport for Direct {
 
     fn stop(&self) {
         self.system.stop();
+    }
+
+    fn inspect(&self, by: Inspect) {
+        self.system.inspect(by);
     }
 }
 

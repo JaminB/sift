@@ -525,33 +525,35 @@ find what is done to many torrents without care.
 
 | Signal | Points | Seen when | Left out, because honest torrents have it |
 | --- | --- | --- | --- |
-| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, can run code or is a shortcut; or it has something to start and no media or archive at all; or a file to start has such a name itself | names that are only a title: nothing tells "Glass Road" the film from the program |
+| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, can run code or is a shortcut; or it has something to start and no media or archive at all; or a file to start has such a name itself. Where only the largest file has such a name and is media, the half does not count: a program can bring a film about itself | names that are only a title: nothing tells "Glass Road" the film from the program |
 | Something to start beside media | 25 | such a name, with media in it, and a program, installer, shortcut or script that opens by itself | links to an address; scripts that open in an editor, which courses are full of; `autorun.inf`; documents with macros |
 | A second ending | 40, macros 15 | `x.mp3.exe`: the ending of a film, song, picture or text before the real one, also behind spaces or in letters that only look alike | archives (`x.zip.exe` unpacks itself); packages named by domain (`com.quill.mp3.apk`); libraries and links; `table.html.js`, unless it is the largest file |
 | A long gap in a name | 40, macros 15 | 10 or more characters that show nothing, in the name of something to start | the same in any other file |
 | Text written backwards | 60, else 10 | U+202E in the path of a file that can run code or is a shortcut; 10 in any other name | the other marks for direction, which Hebrew and Arabic names need |
 | Control characters in a name | 10 | in the name of something to start | any other name: old names in a wrong encoding have them |
-| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 13 languages | a "readme", which every second archive has |
+| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 14 languages; 20 too if the torrent has that word in its own name, as a film can | a "readme", which every second archive has |
 | A shortcut far too large | 45 | a shortcut of any kind over 1 MiB; an ordinary one has a few KiB | |
-| Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone |
+| Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone; a packed film with a sample beside it |
 | Hashes that contradict each other | 40 | the halves of a hybrid differ (5.1); no honest program makes that | |
 | Known file hash in an imported set | the band "known bad" | the two cases of 5.1 | |
 | Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | decided with the import (#52) | a claim, weak either way | |
 
 **A media release's name** has a season with an episode, or three of: a year, lines (`1080p`), a source (`BluRay`), a
-video codec, an audio codec or book format. Two are enough if one is the lines, the source, or a format in brackets, and no
-word of software stands beside them ("Quill 1080p Recorder 2023"). This is stricter than the guesses of 7, and the
-warning rests on it alone. An empty file counts for nothing: it cannot run, and people mark torrents with empty files
+video codec, an audio codec or book format. Two are enough if one is the lines, the source, or a format in brackets. With
+a word of software or a version among them ("Quill 1080p H.264 AAC Capture 2023") it takes four, one of them the source.
+A program whose own name has even those (a ripper, say) is still taken for a release. This is stricter than the guesses
+of 7, and the warning rests on it alone. An empty file counts for nothing: it cannot run, and people mark torrents with empty files
 called like web sites.
 
-**Held to honest torrents.** The tests have a table of about 50 torrents as honest people make them (programs, games,
-systems, films, courses, music, books, other scripts), all invented. 48 get no signal. Two get "unusual" for a program beside a film or a course, one for shared archives with their password beside them. One is a false
-alarm that is left: a program called `Quill.PDF.exe` is suspicious. How often each signal comes on real torrents is [UNK]
-until the first live run (#43).
+**Held to honest torrents.** The tests have a table of 57 torrents as honest people make them (programs, games, systems,
+films, courses, music, books, other scripts), all invented. 51 get no signal. Three get "unusual" for a program beside a
+film, a course or a film about that program, two for archives with a file beside them that is called after a password. One
+is a false alarm that is left: a program called `Quill.PDF.exe` is suspicious. How often each signal comes on real
+torrents is [UNK] until the first live run (#43).
 
 **Kept and worked out.** The record keeps what the signals are made of: names, lengths, attributes, whether the halves
-differ, and for the torrent's name and each path whether a mark for direction, U+202E, or a control character was taken out of it. Only the
-crawler sees those characters, so it has to say; the keeper checks only that the cleaned name can come from it. Everything
+differ, and for the torrent's name and each path whether a mark for direction, U+202E, or a control character was taken
+out of it. Only the crawler sees those characters, so it has to say; the keeper checks only that the cleaned name can come from it. Everything
 else the keeper works out from the record, and no signal, score or label comes over the pipe. A torrent's page works
 them out when it is shown. Searching and sorting need them at hand, so the index holds a copy (`risk`, `code`) with the number
 of the rules it was made by (`RULES` in `risk.rs`); when that is an older one, the index's copy is made again from the store. So

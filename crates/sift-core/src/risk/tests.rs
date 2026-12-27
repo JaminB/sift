@@ -6,6 +6,10 @@ use crate::{
 };
 use Sign::*;
 
+/// The path of a file and its length.
+type Named = (&'static str, u64);
+type Scored = (Sign, u8);
+
 const K: u64 = 1 << 10;
 const M: u64 = 1 << 20;
 const G: u64 = 1 << 30;
@@ -57,7 +61,7 @@ fn signs(r: &Record) -> Vec<Sign> {
 fn honest_torrents() {
     let film = "Glass.Road.2011.1080p.BluRay.x264-QUILL";
     #[rustfmt::skip]
-    let table: &[(&str, &[(&str, u64)], &[Sign])] = &[
+    let table: &[(&str, &[Named], &[Sign])] = &[
         // Programs
         ("Quill-Setup-2.1.exe", &[("Quill-Setup-2.1.exe", 80 * M)], &[]),
         ("Quill 2.1 Portable (x64)", &[("Quill.exe", 40 * M), ("quill.dll", 90 * M), ("readme.txt", K)], &[]),
@@ -69,6 +73,9 @@ fn honest_torrents() {
         ("Quill 1080p Recorder 2023", &[("setup.exe", 90 * M), ("tutorial.mp4", 20 * M)], &[]),
         ("Quill x265 v3.1 1080p", &[("x265.exe", 9 * M)], &[]),
         ("4K Quill HEVC 2024", &[("quill.exe", 9 * M)], &[]),
+        // Three signs of a release, but it says itself that it is a program
+        ("Quill Codec Pack 2023 x264 AAC", &[("quill-codecs.exe", 9 * M)], &[]),
+        ("Quill 1080p H.264 AAC Capture 2023.exe", &[("Quill 1080p H.264 AAC Capture 2023.exe", 9 * M)], &[]),
         ("Quill FLAC MP3 Converter", &[("Quill.exe", 9 * M)], &[]),
         ("Quill Password Vault 4", &[("quill-password-vault.zip", 9 * M), ("LICENSE.txt", K)], &[]),
         ("quill-web-1.2", &[("src/table.html.js", 9 * K), ("src/song.mp3.js", 9 * K), ("app.js", M), ("test/a.txt.sh", K)], &[]),
@@ -87,6 +94,8 @@ fn honest_torrents() {
         // Films and shows
         (film, &[("Glass.Road.mkv", 9 * G), ("Subs/en.srt", 90 * K), ("quill.nfo", 4 * K), ("Sample/sample.mkv", 20 * M)], &[]),
         (film, &[("Glass.Road.mkv", 9 * G), ("www.quill.example.url", 120), ("Read me.txt", K), ("poster.jpg", 90 * K)], &[]),
+        // Packed, with a short sample beside it
+        (film, &[("glass.rar", 50 * M), ("glass.r00", 50 * M), ("Sample/sample.mkv", M)], &[]),
         // An empty file called like a web site is no program
         (film, &[("Glass.Road.mkv", 9 * G), ("downloaded from quill.com", 0)], &[]),
         (film, &[("glass.rar", 50 * M), ("glass.r00", 50 * M), ("glass.r01", 50 * M), ("glass.sfv", K)], &[]),
@@ -96,6 +105,8 @@ fn honest_torrents() {
         ("Glass Road DVD", &[("VIDEO_TS/VTS_01_1.VOB", G), ("autorun.inf", 90), ("Player.exe", 3 * M)], &[]),
         // A player beside a film. Few honest releases have one, and what it gets is "unusual"
         (film, &[("Glass.Road.mkv", 9 * G), ("player/setup.exe", 30 * M)], &[BesideMedia]),
+        // A program whose largest file is a film about it
+        ("Quill 2.1", &[("Quill.exe", 40 * M), ("quill.dll", 40 * M), ("Tutorial 2023 1080p.mp4", 50 * M)], &[BesideMedia]),
         // Courses, half of which are code. One that is also called like a release gets "unusual" for a program
         ("Quill Academy - Learn Weaving", &[("01/01 Welcome.mp4", 90 * M), ("01/loom.py", K), ("01/run.bat", K), ("tools/setup.exe", 50 * M)], &[]),
         ("Quill Academy - Weaving 2024 1080p", &[("01/01 Welcome.mp4", 90 * M), ("01/loom.py", K), ("01/loom.js", K), ("01/x.sh", K)], &[]),
@@ -121,6 +132,8 @@ fn honest_torrents() {
         ("Mara Vell", &[("01            Tide.mp3", 5 * M)], &[]),
         // Shared archives with their password beside them. That does happen, and gets "unusual"
         ("Quill Fonts", &[("fonts.rar", 90 * M), ("password.txt", 20)], &[Password]),
+        // A film of that name, with the text that lies beside each release
+        ("Password.2011.1080p.BluRay.x264-QUILL", &[("password.rar", 9 * G), ("password.nfo", 4 * K)], &[Password]),
         // A false alarm that is left: nothing tells this name from "invoice.pdf.exe"
         ("Quill.PDF.exe", &[("Quill.PDF.exe", 9 * M)], &[SecondEnding]),
     ];
@@ -131,7 +144,7 @@ fn honest_torrents() {
         quiet += usize::from(want.is_empty());
         suspicious += usize::from(risk(&r).band() == Band::Suspicious);
     }
-    assert_eq!((table.len(), quiet, suspicious), (52, 48, 1));
+    assert_eq!((table.len(), quiet, suspicious), (57, 51, 1));
 }
 
 /// Each signal where it must come, with its points, and beside it the smallest change after which it must not.
@@ -139,7 +152,7 @@ fn honest_torrents() {
 fn torrents_made_to_deceive() {
     let film = "Glass.Road.2011.1080p.BluRay.x264-QUILL";
     #[rustfmt::skip]
-    let table: Vec<(&str, Vec<(&str, u64)>, Vec<(Sign, u8)>)> = vec![
+    let table: Vec<(&str, Vec<Named>, Vec<Scored>)> = vec![
         // Instead of media
         ("Glass Road 2011 1080p.exe", vec![("Glass Road 2011 1080p.exe", M)], vec![(InsteadOfMedia, 60)]),
         ("Glass Road.exe", vec![("Glass Road.exe", M)], vec![]),
@@ -153,6 +166,8 @@ fn torrents_made_to_deceive() {
         // The name of the file is enough, however much lies beside it
         ("new", vec![("new.exe", 9 * M), ("Lantern Harbor S01E02.exe", M), ("new.mkv", G)], vec![(InsteadOfMedia, 60)]),
         ("new", vec![("Lantern Harbor S01E02.url", M), ("Lantern Harbor S01E02.py", M), ("new.mkv", G)], vec![]),
+        // The largest is enough, with less than half
+        (film, vec![("a.exe", 4 * M), ("a.mkv", 3 * M), ("b.mkv", 3 * M)], vec![(InsteadOfMedia, 60)]),
         // Half of the bytes is enough, one less is not
         (film, vec![("a.mkv", 6 * M), ("a.exe", 3 * M), ("b.exe", 3 * M)], vec![(InsteadOfMedia, 60)]),
         (film, vec![("a.mkv", 6 * M), ("a.exe", 3 * M), ("b.exe", 3 * M - 1)], vec![(BesideMedia, 25)]),
@@ -160,6 +175,15 @@ fn torrents_made_to_deceive() {
         (film, vec![("data.bin", 4 * G), ("play.exe", M)], vec![(InsteadOfMedia, 60)]),
         (film, vec![("data.bin", 4 * G), ("quill.dll", M)], vec![]),
         (film, vec![("film.iso", 4 * G), ("play.exe", M)], vec![(BesideMedia, 25)]),
+        // Words of programs do not help a name that has all signs of a release, and are words of titles too
+        ("The Game 2011 1080p BluRay x264", vec![("play.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Glass Road 2011 1080p BluRay x264 Player.exe", vec![("Glass Road 2011 1080p BluRay x264 Player.exe", M)], vec![(InsteadOfMedia, 60)]),
+        ("Quill BluRay Ripper 2011 x264", vec![("Quill.exe", M)], vec![]),
+        ("Quill 1080p x264 AAC Capture 2011", vec![("Quill.exe", M)], vec![]),
+        // Only the largest file has such a name: it has to be the one that runs, or to be no media
+        ("a", vec![("Glass Road 2011 1080p.mkv", 5 * M), ("a.exe", 3 * M), ("b.exe", 3 * M)], vec![(BesideMedia, 25)]),
+        ("a", vec![("Glass Road 2011 1080p.py", 5 * M), ("a.mkv", 3 * M)], vec![(InsteadOfMedia, 60)]),
+        ("a", vec![("Glass Road 2011 1080p.bin", 5 * M), ("a.exe", M)], vec![(InsteadOfMedia, 60)]),
         // Beside media
         (film, vec![("a.mkv", 9 * G), ("codec.exe", M), ("b/codec.msi", M)], vec![(BesideMedia, 25)]),
         (film, vec![("a.mkv", 9 * G), ("subs.lnk", K)], vec![(BesideMedia, 25)]),
@@ -180,6 +204,8 @@ fn torrents_made_to_deceive() {
         ("Tide.jpegs.exe", vec![("Tide.jpegs.exe", M)], vec![]),
         ("Tide mp3.exe", vec![("Tide mp3.exe", M)], vec![]),
         ("mp3.exe", vec![("mp3.exe", M)], vec![]),
+        ("_.mp3.exe", vec![("_.mp3.exe", M)], vec![]),
+        ("Tide.mp3.url", vec![("Tide.mp3.url", K)], vec![]),
         // Behind what shows nothing, and in letters that only look right: full width, Cyrillic, another dot
         ("Tide.mp3 _ .exe. .", vec![("Tide.mp3 _ .exe. .", M)], vec![(SecondEnding, 40)]),
         ("Tide.mp3\0.exe", vec![("Tide.mp3\0.exe", M)], vec![(SecondEnding, 40), (Unreadable, 10)]),
@@ -209,11 +235,13 @@ fn torrents_made_to_deceive() {
         ("Glass Road 2011 720p.mkv", vec![("Glass Road 2011 720p.mkv", 2 * M)], vec![]),
         ("Glass Road 2011 576p.mkv", vec![("Glass Road 2011 576p.mkv", M)], vec![]),
         ("Glass Road 720p.mkv", vec![("Glass Road 720p.mkv", M)], vec![]),
+        (film, vec![("a.mkv", M), ("a.zip", K)], vec![]),
         // Passwords
         (film, vec![("a.rar", G), ("Password.txt", K)], vec![(Password, 45)]),
         ("Tide", vec![("a.7z.001", G), ("a.7z.002", G), ("ПАРОЛЬ.txt", K)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", G), ("解压密码.url", K)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", G), ("readme.txt", K)], vec![]),
+        ("Password 2011 1080p", vec![("a.zip", G), ("password.txt", K)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", G), ("password.txt", M + 1)], vec![]),
         ("Tide", vec![("a.zip", M), ("a.mkv", M + 1), ("password.txt", 0)], vec![]),
         ("Tide", vec![("a.iso", G), ("password.txt", K)], vec![]),
@@ -416,9 +444,9 @@ fn no_word_promises_anything() {
     }
     assert!(promises("This looks Safe."));
     // Nor does the source hold one that this test does not reach
-    let source = include_str!("../risk.rs");
-    let code = source.lines().filter(|l| !l.trim_start().starts_with("//"));
-    for line in code {
+    let sources = [include_str!("../risk.rs"), include_str!("../code.rs")];
+    let lines = sources.iter().flat_map(|s| s.lines());
+    for line in lines.filter(|l| !l.trim_start().starts_with("//")) {
         assert!(!promises(line), "{line}");
     }
 }
@@ -521,6 +549,13 @@ fn time_of_signals() {
         ("scripts in long paths", &*long, ".js"),
         ("gaps of 1 KiB before an ending", &*blank, ".exe"),
         ("texts beside an archive", &*long, ".txt"),
+        ("words of one letter", &*"a.".repeat(120), "exe"),
+        ("many endings", &*".mp3".repeat(60), ".exe"),
+        ("many numbers", &*".1".repeat(120), ""),
+        ("dots that only look so", &*"\u{2024}".repeat(80), ".exe"),
+        ("passwords, nearly", &*"passwor".repeat(34), ".txt"),
+        ("letters that grow", &*"\u{130}".repeat(120), ".txt"),
+        ("another script", &*"夜港".repeat(40), ".mp3.scr"),
     ] {
         let paths: Vec<_> = (0..crate::info::MAX_FILES)
             .map(|n| format!("{n:06}{stem}{end}"))

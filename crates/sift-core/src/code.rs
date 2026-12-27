@@ -1,8 +1,8 @@
 //! Which files can run code, and which are shortcuts, by the endings of their names (SPEC 5.4).
 //!
-//! The one list of this, for the labels "can run code" and "has a shortcut", the signals of SPEC 5 and the choice of files that keep an
-//! identity. That a file is on it says nothing against it, and that one is not says nothing for it: an archive or a disc
-//! image can hold anything.
+//! The one list of this, for the labels "can run code" and "has a shortcut", the signals of SPEC 5 and the choice of files
+//! that keep an identity. That a file is on it says nothing against it, and that one is not says nothing for it: an
+//! archive or a disc image can hold anything.
 
 use crate::record::File;
 

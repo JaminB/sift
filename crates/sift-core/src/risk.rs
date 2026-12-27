@@ -159,7 +159,7 @@ impl Signal {
                 "Going by a name this is a film, a show, music or a book, but what has that name is {what}."
             ),
             Sign::BesideMedia => format!(
-                "The name is that of a film, a show, music or a book, but the torrent also has {what}. \
+                "Going by its name this is a film, a show, music or a book, but the torrent also has {what}. \
                  Media can be played or read without one."
             ),
             Sign::SecondEnding => format!(
@@ -213,7 +213,8 @@ impl std::fmt::Display for Capital {
 pub fn risk(r: &Record) -> Risk {
     let largest = r.derived.largest;
     let main = r.files.get(largest as usize);
-    let torrent = claim(&r.name).or(claim(main.map_or("", name_of)));
+    let own = claim(&r.name);
+    let torrent = own.or(claim(main.map_or("", name_of)));
 
     let mut seen = Seen::default();
     // The largest of those that could take the place of media, of those that a person would start, and of those that are
@@ -222,7 +223,7 @@ pub fn risk(r: &Record) -> Risk {
     let (mut beside, mut code_bytes) = (0, 0);
     // All video, and the largest file of it
     let (mut film, mut films) = (0, None);
-    let mut has_media = false;
+    let (mut has_media, mut packed) = (false, false);
     for (n, f) in (0..).zip(&r.files) {
         // Nothing runs that is empty, and people mark torrents with empty files that are called like web sites
         let code = code(f).filter(|_| f.length > 0);
@@ -241,7 +242,8 @@ pub fn risk(r: &Record) -> Risk {
                     films = films.max(Some((f.length, Reverse(n))));
                     has_media = true;
                 }
-                Kind::Audio | Kind::Book | Kind::Archive => has_media = true,
+                Kind::Audio | Kind::Book => has_media = true,
+                Kind::Archive => (has_media, packed) = (true, true),
                 _ => {}
             }
             continue;
@@ -286,19 +288,27 @@ pub fn risk(r: &Record) -> Risk {
         (_, Some((_, Reverse(n), code))) if !has_media => Some((n, code)),
         _ => None,
     };
-    let instead = mostly.filter(|_| torrent.media);
+    // Where only the largest file is called like media, and is some, nothing pretends: it lies beside a program
+    let instead =
+        mostly.filter(|(n, _)| own.media || torrent.media && (*n == largest || !has_media));
     if let Some((n, code)) = instead.or(named.map(|(_, Reverse(n), code)| (n, code))) {
         seen.add(Sign::InsteadOfMedia, 60, Some(code), n);
     } else if let Some((_, Reverse(n), code)) = started.filter(|_| torrent.media) {
         seen.add(Sign::BesideMedia, 25, Some(code), n);
         seen.0.last_mut().expect("just added").files = beside;
     }
-    if let Some((_, Reverse(n))) = films.filter(|_| film < SHORTEST_FILM && torrent.high) {
+    if let Some((_, Reverse(n))) = films.filter(|_| film < SHORTEST_FILM && torrent.high && !packed)
+    {
         seen.add(Sign::TinyFilm, 15, None, n);
     }
     if let Some((n, files)) = password_file(r) {
-        // Archives of films with a password beside them: nobody who gives a film away needs one
-        let points = if torrent.media { 45 } else { 20 };
+        // Archives of films with a password beside them: nobody who gives a film away needs one. But a film can be called
+        // so itself, and then the texts beside it are too
+        let points = if torrent.media && !names_password(&r.name) {
+            45
+        } else {
+            20
+        };
         seen.add(Sign::Password, points, None, n);
         seen.0.last_mut().expect("just added").files = files;
     }
@@ -309,8 +319,8 @@ pub fn risk(r: &Record) -> Risk {
         file: None,
         files: 0,
     };
-    // The name of a torrent of one file is that file's
-    if r.oddities.backwards && !r.single && !seen.0.iter().any(|s| s.sign == Sign::Backwards) {
+    // The name of a torrent of one file is that file's, which has shown it already
+    if r.oddities.backwards && !seen.0.iter().any(|s| s.sign == Sign::Backwards) {
         seen.0.push(whole(Sign::Backwards, 10));
     }
     if r.halves_differ {
@@ -351,8 +361,8 @@ fn name_of(f: &File) -> &str {
     f.path.rsplit('/').next().unwrap_or_default()
 }
 
-/// Scripts that Windows, or macOS for the last, starts when they are opened. Others open in an editor, or belong to a programming course or a web
-/// site that was saved with its files.
+/// Scripts that Windows, or macOS for the last, starts when they are opened. Others open in an editor, or belong to a
+/// programming course or a web site that was saved with its files.
 const STARTED: [&str; 9] = [
     "bat", "cmd", "vbs", "vbe", "jse", "wsf", "wsh", "hta", "command",
 ];
@@ -475,8 +485,8 @@ impl Claim {
     }
 }
 
-/// Words of programs that have to do with media. Where one stands, two signs of a release are not enough: `Quill 1080p
-/// Recorder 2023` is no film.
+/// Words of programs that have to do with media. Where one stands, it takes four signs of a release with its source among
+/// them: `Quill 1080p H.264 AAC Capture 2023` is no film. Some are words of titles too.
 const TOOLS: [&str; 52] = [
     "setup",
     "install",
@@ -573,7 +583,11 @@ fn claim(name: &str) -> Claim {
         .filter(|s| **s)
         .count();
     let strong = lines || taken || sound_apart;
-    claim.media |= signs >= 3 || signs == 2 && strong && !tool;
+    claim.media |= if tool {
+        signs >= 4 && taken
+    } else {
+        signs >= 3 || signs == 2 && strong
+    };
     claim
 }
 
@@ -598,6 +612,11 @@ const PASSWORD: [&str; 18] = [
     "パスワード",
     "비밀번호",
 ];
+
+fn names_password(name: &str) -> bool {
+    let name = name.to_lowercase();
+    PASSWORD.iter().any(|p| name.contains(p))
+}
 
 /// The first file that is called after a password, and how many there are, if most of the torrent is archives that can have
 /// one.
@@ -637,10 +656,9 @@ fn password_file(r: &Record) -> Option<(u32, u32)> {
                     | "jpg"
             )
         };
-        f.length <= LONGEST_PASSWORD_FILE && extension(&f.path).is_some_and(text) && {
-            let name = name_of(f).to_lowercase();
-            PASSWORD.iter().any(|p| name.contains(p))
-        }
+        f.length <= LONGEST_PASSWORD_FILE
+            && extension(&f.path).is_some_and(text)
+            && names_password(name_of(f))
     });
     let (first, _) = found.next()?;
     Some((first, 1 + found.count() as u32))

@@ -140,8 +140,8 @@ What was run, where, and what never was. Do not paper over them.
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield
   measured there says how two crawlers compare, not what a real one gets.
 * The fuzz targets run without AddressSanitizer in CI. Only `info`, `outside`, `peer` and `tunnel` ever ran with it, once
-  for 15 minutes or less. `outside` and `tunnel` do a handshake for every input, so they get about 200 to 400 runs a second
-  where others get up to a million. They call what the tunnel's driver calls, but the driver itself, and a socket without
+  for 15 minutes or less. `outside` and `tunnel` do a handshake for every input, so they get 100 to 300 runs a second
+  where others get up to 700,000. They call what the tunnel's driver calls, but the driver itself, and a socket without
   room, are not fuzzed. The `direct` way out has no target. Nothing notices when a changed format makes a seed useless: after a
   change to one, look whether its seeds in `scripts/fuzz_seeds.py` still get through.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

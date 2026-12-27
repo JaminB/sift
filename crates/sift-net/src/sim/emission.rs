@@ -69,6 +69,9 @@ rules! {
     LocalDiscovery: "local service discovery",
     PortMapping: "a port mapping request",
     Utp: "a uTP packet",
+    // Names
+    NameQuestion: "sent to a name server, and no question for the IPv4 address of a name in the config",
+    NameId: "ids of questions about names that are constant or counted",
     // Any message
     NotBencode: "no bencode where there must be some",
     Trailing: "bytes after the end of a message",
@@ -165,6 +168,9 @@ pub enum Event {
     Sent(Sent),
     /// A datagram that reached Sift, and where it came from.
     Heard(SocketAddrV4, Vec<u8>),
+    /// The config names this server and these names: it may be asked for their IPv4 addresses, and nothing else may reach
+    /// it. The owner's word, so it need not be a public address.
+    Names(SocketAddrV4, Vec<String>),
     /// This connection broke, by a loss of the way out, a reset or a failed write: it may end inside a message.
     Failed(u64),
 }
@@ -177,6 +183,7 @@ pub fn check(events: &[Event], waived: &[Rule]) -> Result<(), Broken> {
         match e {
             Event::Sent(sent) => checker.sent(sent),
             Event::Heard(from, data) => checker.heard(*from, data),
+            Event::Names(server, names) => checker.may_ask(*server, names),
             Event::Failed(id) => checker.failed(*id),
         }
     }
@@ -312,6 +319,9 @@ pub struct Checker {
     named: Set,
     peers: Set,
     streams: HashMap<u64, Stream>,
+    /// Name servers, each with the names it may be asked for, as the program gets them from the config.
+    servers: Vec<(SocketAddrV4, Vec<String>)>,
+    name_ids: Vec<u16>,
 }
 
 impl Default for Checker {
@@ -347,6 +357,8 @@ impl Checker {
             named: Set::default(),
             peers: Set::default(),
             streams: HashMap::new(),
+            servers: Vec::new(),
+            name_ids: Vec::new(),
         }
     }
 
@@ -369,6 +381,11 @@ impl Checker {
     /// One more name that may never be sent, of 4 bytes or more: a shorter one turns up in random bytes by chance.
     pub fn never(&mut self, name: &[u8]) {
         self.names.add(name);
+    }
+
+    /// See [`Event::Names`].
+    pub fn may_ask(&mut self, server: SocketAddrV4, names: &[String]) {
+        self.servers.push((server, names.to_vec()));
     }
 
     /// To compare with other runs, unless that is waived.
@@ -407,6 +424,13 @@ impl Checker {
         }
         (self.at, self.to) = (sent.at, Some(sent.to));
         match &sent.what {
+            What::Datagram(data) if self.servers.iter().any(|(at, _)| *at == sent.to) => {
+                let mut may = self.servers.iter().filter(|(at, _)| *at == sent.to);
+                match may.find_map(|(_, names)| shape::name_question(data, names)) {
+                    Some(id) => self.name_ids.push(id),
+                    None => self.fault(Rule::NameQuestion),
+                }
+            }
             What::Datagram(data) => {
                 self.destination(sent.to);
                 self.datagram(sent.to, data);
@@ -625,6 +649,12 @@ impl Checker {
         }
         if !self.peer_ids.random() {
             self.fault(Rule::PeerId);
+        }
+        // Chance gives four ids with the same step between them once in thousands of millions of runs
+        let steps = self.name_ids.windows(2).map(|w| w[1].wrapping_sub(w[0]));
+        let steps: Vec<_> = steps.collect();
+        if steps.len() >= 3 && steps.iter().all(|s| *s == steps[0]) {
+            self.fault(Rule::NameId);
         }
         self.so_far()
     }

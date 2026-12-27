@@ -2,7 +2,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use sift_keeper::config::{MAX_LIST, parse};
+use sift_keeper::config::{Egress, MAX_LIST, parse};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -16,6 +16,9 @@ fuzz_target!(|data: &[u8]| {
             assert!((1 << 20..=16 << 20).contains(&b.info_dict_bytes));
             assert!(b.info_dict_bytes <= b.metadata_bytes);
             assert!(c.api.port >= 1024 && c.store.max_bytes >= 1 << 30);
+            if let Egress::Direct { dns, .. } | Egress::Interface { dns, .. } = &c.egress {
+                assert!(dns.is_none_or(|d| !d.addr().ip().is_loopback()));
+            }
             for list in [c.forbid.len(), c.api.origins.len(), c.bootstrap.len()] {
                 assert!(list <= MAX_LIST);
             }

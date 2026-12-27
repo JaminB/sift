@@ -235,6 +235,92 @@ fn query(t: &mut Tape, args: &str, name: &str, rest: &str) {
 
 const TARGET: &str = "6:target20:AbCdEfGh01234567+/xy";
 
+/// A name server of the config, which is place 5, with these packets sent to it.
+fn asked_names(packets: &[Vec<u8>]) -> Tape {
+    let mut t = Tape::new(5);
+    let names = ["start.example", "b.example"].map(str::to_owned);
+    t.events.push(Event::Names(addr(5), names.into()));
+    packets.iter().for_each(|p| t.send(5, p.clone()));
+    t
+}
+
+/// The question of RFC 1035 for `start.example`, by hand.
+const ASKS: &[u8] =
+    b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05start\x07example\x00\x00\x01\x00\x01";
+
+fn asks_with(id: u16) -> Vec<u8> {
+    [&id.to_be_bytes(), &ASKS[2..]].concat()
+}
+
+/// Of everything else that could reach a name server, each byte that could differ, and a whole other message.
+#[test]
+fn a_name_server_gets_the_one_question_and_nothing_else() {
+    let other = [b"\x9a\xbc", &ASKS[2..12], b"\x01b", &ASKS[18..]].concat();
+    let fine = asked_names(&[ASKS.to_vec(), other]);
+    assert_eq!(check(&fine.events, &[]), Ok(()));
+    for at in 2..ASKS.len() {
+        for bit in 0..8 {
+            let mut p = ASKS.to_vec();
+            p[at] ^= 1 << bit;
+            assert_eq!(rules(&asked_names(&[p]).events), [Rule::NameQuestion]);
+        }
+    }
+    let record = b"\0\0\x29\x04\xd0\0\0\0\0\0\0";
+    for p in [
+        ASKS[..ASKS.len() - 1].to_vec(),
+        [ASKS, b"\0"].concat(),
+        [ASKS, record].concat(),
+        vec![1],
+        vec![],
+    ] {
+        assert_eq!(rules(&asked_names(&[p]).events), [Rule::NameQuestion]);
+    }
+    // What nodes are asked is not for it
+    let mut t = asked_names(&[]);
+    t.sample(5);
+    assert_eq!(rules(&t.events), [Rule::NameQuestion]);
+    // Nor is its question for a node, or for one that the config does not name
+    let mut t = asked_names(&[]);
+    t.send(1, ASKS.to_vec());
+    assert_eq!(rules(&t.events), [Rule::NotBencode]);
+    let mut t = Tape::new(5);
+    t.send(5, ASKS.to_vec());
+    assert_eq!(rules(&t.events), [Rule::NotBencode]);
+    // It is no peer
+    let mut t = asked_names(&[]);
+    t.push(5, What::Connect(1));
+    assert_eq!(rules(&t.events), [Rule::Stranger]);
+}
+
+#[test]
+fn a_name_server_may_have_a_private_address() {
+    let at = "192.168.1.1:53".parse().unwrap();
+    let what = What::Datagram(ASKS.to_vec());
+    let sent = Event::Sent(Sent {
+        at: Duration::ZERO,
+        to: at,
+        what,
+    });
+    let names = Event::Names(at, vec!["start.example".into()]);
+    assert_eq!(check(&[names, sent.clone()], &[]), Ok(()));
+    let rules = rules(&[sent]);
+    assert_eq!(rules, [Rule::Destination, Rule::NotBencode]);
+}
+
+#[test]
+fn ids_of_name_questions_are_random() {
+    let rule = |ids: &[u16]| {
+        let packets: Vec<_> = ids.iter().map(|id| asks_with(*id)).collect();
+        rules(&asked_names(&packets).events)
+    };
+    assert_eq!(rule(&[7, 0x9123, 0x4567, 0xf00d]), []);
+    // Too few to say
+    assert_eq!(rule(&[7, 8, 9]), []);
+    for ids in [[7; 4], [7, 8, 9, 10], [0xffff, 0, 1, 2], [9, 6, 3, 0]] {
+        assert_eq!(rule(&ids), [Rule::NameId]);
+    }
+}
+
 /// Every way to break the table, once each.
 fn planted() -> Vec<(Rule, Tape)> {
     let mut all = Vec::new();
@@ -636,6 +722,11 @@ fn planted() -> Vec<(Rule, Tape)> {
             t.write(20 + n as u64, 9, &hello);
         }
     });
+    let mut other = ASKS.to_vec();
+    // `starr`
+    other[17] = b'r';
+    all.push((NameQuestion, asked_names(&[other])));
+    all.push((NameId, asked_names(&[7, 8, 9, 10].map(asks_with))));
     all
 }
 
@@ -818,7 +909,7 @@ fn a_higher_setting_allows_two_rounds_of_it() {
             match e {
                 Event::Sent(s) => checker.sent(s),
                 Event::Heard(from, data) => checker.heard(*from, data),
-                Event::Failed(_) => panic!(),
+                Event::Failed(_) | Event::Names(..) => panic!(),
             }
         }
         checker.finish().is_ok()

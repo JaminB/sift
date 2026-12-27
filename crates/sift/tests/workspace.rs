@@ -372,28 +372,46 @@ fn sockets_are_opened_nowhere_else() {
     assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
 }
 
-/// The system's sockets are told where to in three places: a datagram and a connection, whose address the way out gives and
-/// the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has nothing but contacts.
+/// The system's sockets are told where to in four places: a datagram, a connection and a question about a name, whose address
+/// the way out gives and the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has
+/// nothing but contacts and, for names, the server of the config.
 #[test]
-fn the_systems_sockets_are_told_an_address_in_three_places() {
+fn the_systems_sockets_are_told_an_address_in_four_places() {
     let net = crates()["sift-net"].join("src");
     let system = read(&net.join("system.rs"));
-    let told = [".try_send_to(", ".send_to(", ".connect(", "bind("];
+    let told = [
+        ".try_send_to(",
+        ".send_to(",
+        ".connect(",
+        "bind(",
+        "asking(",
+    ];
     assert_eq!(
         lines_with(&system, &told),
         [
             "ask(std::net::UdpSocket::bind((HERE, 0)))",
             "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+            "fn asking(udp: std::net::UdpSocket, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {",
+            "udp.connect(to)?;",
+            // To the server's address, to see that it is not this machine's
+            "let bound = std::net::UdpSocket::bind((*to.ip(), 0)).map(drop);",
             "let udp = UdpSocket::bind((HERE, 0)).await?;",
             "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
             "socket.connect(to.into()).await",
+            // A server on this machine is refused, but for a build for tests, which has no other
+            "let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;",
+            "asking(udp, to, !FENCED)",
+            "let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, question)));",
+            "poll_fn(|cx| held.asking(READER, cx, |udp, cx| udp.poll_recv_from(cx, &mut into)));",
         ]
     );
-    assert_eq!(system.matches("        fence(to);\n").count(), 2);
+    assert_eq!(system.matches("        fence(to);\n").count(), 3);
     assert_eq!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES);
     // Not only the ways to send that somebody thought of
     for planted in [
         "let _ = self.udp.poll_send_to(cx, packet, to);",
+        "poll_fn(|cx| held.asking(WRITER, cx, |s, cx| s.poll_send(cx, packet))).await",
+        "Slot::Asking(s) => s.try_send(packet),",
         "SockRef::from(&self.udp).connect(to);",
         "let Self { udp, .. } = self;",
         "tcp.try_write(data)",
@@ -404,12 +422,16 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
         assert_ne!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES, "{planted}");
     }
     let makes = ["new_v4(", "new_v6(", "from_std("];
-    let socket = ["let socket = TcpSocket::new_v4()?;"];
-    assert_eq!(lines_with(&system, &makes), socket);
+    let made = [
+        "UdpSocket::from_std(udp)",
+        "let socket = TcpSocket::new_v4()?;",
+    ];
+    assert_eq!(lines_with(&system, &makes), made);
     let direct = read(&net.join("direct.rs"));
     assert_eq!(
-        lines_with(&direct, &["system.send(", "system.connect("]),
+        lines_with(&direct, &["system.send(", "system.connect(", "system.ask("]),
         [
+            "self.system.ask(server, &packet, answer).await",
             "self.system.send(to.addr(), packet)",
             "self.system.connect(to.addr()).await",
         ]
@@ -417,13 +439,18 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
 }
 
 /// What the sockets are called in `system.rs`.
-const SOCKET_NAMES: [&str; 4] = ["udp", "tcp", "socket", "SockRef"];
+const SOCKET_NAMES: [&str; 5] = ["udp", "tcp", "socket", "SockRef", "sking("];
 /// Every line there that names one. A new line needs a reason: what is sent passes the gate and the fence.
-const SOCKET_USES: [&str; 27] = [
+const SOCKET_USES: [&str; 40] = [
     "use socket2::SockRef;",
     "fn ask(socket: io::Result<std::net::UdpSocket>) -> Look {",
     "let Ok(socket) = socket else {",
     "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+    "fn asking(udp: std::net::UdpSocket, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {",
+    "udp.connect(to)?;",
+    "let own = udp.local_addr()?.ip();",
+    "udp.set_nonblocking(true)?;",
+    "UdpSocket::from_std(udp)",
     "udp: UdpSocket,",
     "let udp = UdpSocket::bind((HERE, 0)).await?;",
     "let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);",
@@ -440,9 +467,17 @@ const SOCKET_USES: [&str; 27] = [
     "socket.set_zero_linger()?;",
     "socket.set_nodelay(true)?;",
     "socket.connect(to.into()).await",
+    "let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;",
+    "asking(udp, to, !FENCED)",
+    "let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, question)));",
+    "poll_fn(|cx| held.asking(READER, cx, |udp, cx| udp.poll_recv_from(cx, &mut into)));",
+    "Asking(UdpSocket),",
     "Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {",
     "*slot = Slot::Open(tcp);",
+    "Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),",
     "Slot::Open(tcp) => f(Pin::new(tcp), cx),",
+    "Slot::Opening(_) | Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),",
+    "Slot::Asking(udp) => f(udp, cx).map(Ok),",
     "self.on(READER, cx, |tcp, cx| tcp.poll_read(cx, buf))",
     "self.on(WRITER, cx, |tcp, cx| tcp.poll_write(cx, data))",
     "self.on(WRITER, cx, |tcp, cx| tcp.poll_flush(cx))",
@@ -473,7 +508,24 @@ fn nothing_opens_a_way_out_yet() {
     ];
     let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
     let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
-    assert_eq!(lines, ["let direct = Direct::open(understood).await?;"]);
+    assert_eq!(
+        lines,
+        ["let direct = Direct::open(understood, settings.dns).await?;"]
+    );
+}
+
+/// A name server for tests is on this machine, which the program never asks. As for the filter below.
+#[test]
+fn only_tests_ask_a_name_server_on_this_machine() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f) && names(&read(f), &["only_here"]).is_some());
+    assert_eq!(files, [dir.join("sift-wire").join("src").join("egress.rs")]);
+    let source = read(&files[0]);
+    let guarded = "#[cfg(any(test, feature = \"testkit\"))]\n    pub fn only_here(";
+    assert!(source.replace('\r', "").contains(guarded));
+    assert_eq!(lines_with(&source, &["only_here"]).len(), 1);
 }
 
 /// The address filter for tests lets this machine through. The program is built without it, which the compiler sees only when
@@ -590,7 +642,37 @@ fn only_the_config_names_the_endpoint_and_the_resolvers() {
             .collect()
     };
     assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
-    assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
+    assert_eq!(all("Resolver"), [""; 0]);
+    let egress = read(&crates()["sift-wire"].join("src/egress.rs"));
+    let body = egress.split_once("impl Resolver {").unwrap().1;
+    let body = body.split_once("\n}").unwrap().0;
+    assert_eq!(
+        lines_with(body, &["Self"]),
+        [
+            "pub fn new(address: Ipv4Addr) -> Option<Self> {",
+            "fine.then(|| Self(SocketAddrV4::new(address, 53)))",
+            "pub fn only_here(at: SocketAddrV4) -> Self {",
+            "Self(at)",
+        ]
+    );
+
+    // `sift.toml`, the config of a tunnel, and the pipe, over which the first of them comes
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f));
+    files.sort();
+    let files: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let makes = ["Resolver::", "Resolver as "];
+    let makers: Vec<_> = files.iter().flat_map(|s| lines_with(s, &makes)).collect();
+    assert_eq!(
+        makers,
+        [
+            "1 => Some(Resolver::new(r.array::<4>()?.into())?),",
+            "|s| s.parse().ok().and_then(Resolver::new),",
+            "if let Some(resolver) = one.parse().ok().and_then(Resolver::new) {",
+        ]
+    );
 }
 
 /// The tunnel's socket is only ever told the endpoint's address, which a config named.
@@ -1467,7 +1549,7 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 24] = [
+const WAIVERS: [(&str, &str); 27] = [
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",
@@ -1484,6 +1566,15 @@ const WAIVERS: [(&str, &str); 24] = [
     (
         "sift-net/src/direct/tests.rs",
         "assert_eq!(broken.faults[0].rule, Rule::Ping);",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "fn judge_names(seen: &[Seen], events: &[Event]) -> Result<(), emission::Broken> {",
+    ),
+    ("sift-net/src/direct/tests.rs", "emission::check(&all, &[])"),
+    (
+        "sift-net/src/direct/tests.rs",
+        "assert_eq!((broken.all, broken.faults[0].rule), (1, Rule::NameQuestion));",
     ),
     (
         "sift-net/src/sim/dht/tests.rs",

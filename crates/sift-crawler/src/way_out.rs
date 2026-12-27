@@ -15,7 +15,7 @@ pub async fn open(settings: &Settings) -> io::Result<Option<Guarded<Direct>>> {
     let Some(understood) = settings.direct else {
         return Ok(None);
     };
-    let direct = Direct::open(understood).await?;
+    let direct = Direct::open(understood, settings.dns).await?;
     Ok(Some(Guarded::new(direct, settings.forbid.clone())))
 }
 

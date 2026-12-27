@@ -141,6 +141,11 @@ def pipe():
     }
 
 
+def planted():
+    # One byte away. Without it a minute was too short once in four runs of CI
+    return {"near": be({b"p": b"marble"})}
+
+
 def start():
     def message(kind, body=b""):
         return bytes([kind]) + struct.pack(">H", len(body)) + body
@@ -288,7 +293,7 @@ def peer():
     }
 
 
-ALL = [bencode, config, dns, info, krpc, normaliser, outside, packet, peer, pipe, start, tunnel, wireguard]
+ALL = [bencode, config, dns, info, krpc, normaliser, outside, packet, peer, pipe, planted, start, tunnel, wireguard]
 
 
 def main():

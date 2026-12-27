@@ -1792,9 +1792,14 @@ loopback, so an accidental public send fails the build.
   recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
 * **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
   factor of it; with invented hashes injected it rises, and the test records by how much.
-* **Fuzz** (cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes, `ut_metadata` message,
-  info dict to record, messages of the pipe, normaliser, rule-set file, query parser, config, manifest, WireGuard and IP packets
-  into the tunnel stack.
+* **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
+  `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, query
+  parser, config, manifest, the answer of a name server, the WireGuard config, datagrams from outside to the tunnel's
+  socket, and IP packets into the tunnel stack. A target asserts what has to hold, not only that nothing panics: what has
+  one written form is the same when written again, what is taken is bounded by what came, no address the filter of
+  section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
+  by a script. What is fuzzed has the versions Sift is built with. A log says where a failure is and gives its input in
+  base64, never as text: a panic may quote what looks like a name.
 * **Property:** a stored record round-trips; the index never returns an id the store lacks.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
@@ -1809,11 +1814,15 @@ Mote does: what was run, where, and what never was.
 
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
 loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
-and advisories; a 60 s smoke run of each fuzz target. Every crate of Sift's own has `#![forbid(unsafe_code)]`
+and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
-line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks. A nightly schedule runs the fuzz targets longer.
+line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
 Concurrency and permissions as in Mote's `ci.yml` (`contents: read`, superseded PR runs cancelled). No Pages
 deploy: Sift has no site.
+
+`fuzz.yml`, with the same permissions and also without a network, first shows that a planted panic is found, then runs
+each fuzz target for 60 s; a nightly schedule runs each for 30 minutes. It uses the pinned stable compiler, so without
+AddressSanitizer: `unsafe` is only in `sift-sys`, which no target reaches, and in dependencies.
 
 ### 16.2 `release.yml` (tag `vX.Y.Z` matching `Cargo.toml`; PRs build only)
 

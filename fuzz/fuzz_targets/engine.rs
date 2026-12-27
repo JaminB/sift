@@ -32,7 +32,11 @@ fn answer(engine: &mut Engine, mut strings: &[u8]) -> bool {
             }
         };
         let half = text.len() / 2;
-        let other = if kind & 0x80 != 0 { &text[half..] } else { text };
+        let other = if kind & 0x80 != 0 {
+            &text[half..]
+        } else {
+            text
+        };
         engine.read(place, [text, text, other, text, other]);
     }
     engine.passes()

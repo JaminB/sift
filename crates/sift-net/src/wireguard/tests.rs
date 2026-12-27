@@ -440,25 +440,56 @@ fn signs_of_life_that_waited_at_a_loss_do_not_leave() {
     });
 }
 
-/// Nor one that is due in the very moment in which the loss is noticed.
+/// Nor one that is due, or waits, in the very moment in which the loss is noticed: by the clock, or by something that
+/// comes.
 #[test]
 fn a_loss_is_noticed_before_anything_leaves() {
+    run(async {
+        for waits in [false, true] {
+            let mut config = plain("");
+            config.keepalive = Some(1);
+            let pair = Pair::with(config, Far::new(2, false, MTU));
+            pair.until(State::Ready).await;
+            pair.far().silent = true;
+            pair.wire.lines().full = waits;
+            sleep(seconds(3)).await;
+            assert_eq!(pair.sift.shared.core().link.waits(), waits);
+            pair.wire.lines().fails = Some(ErrorKind::ConnectionRefused);
+            pair.sift.send(peer(1), b"marble").unwrap();
+            pair.wire.lines().fails = None;
+            pair.wire.lines().full = false;
+            if waits {
+                pair.wire.deliver(vec![9]);
+            }
+            let before = pair.wire.lines().sent.len();
+            // As when the machine slept: nothing ran in between
+            tokio::time::advance(seconds(9)).await;
+            pair.until(State::Lost).await;
+            sleep(seconds(1)).await;
+            assert_eq!(only_attempts(&pair, before), 1);
+        }
+    });
+}
+
+/// With the room, and not with the tunnel's next tick.
+#[test]
+fn what_waited_for_room_leaves_at_once() {
     run(async {
         let mut config = plain("");
         config.keepalive = Some(1);
         let pair = Pair::with(config, Far::new(2, false, MTU));
-        pair.until(State::Ready).await;
-        sleep(seconds(6)).await;
-        pair.far().silent = true;
-        pair.wire.lines().fails = Some(ErrorKind::ConnectionRefused);
-        pair.sift.send(peer(1), b"marble").unwrap();
-        pair.wire.lines().fails = None;
-        let before = pair.wire.lines().sent.len();
-        // As when the machine slept: nothing ran in between
-        tokio::time::advance(seconds(9)).await;
-        pair.until(State::Lost).await;
-        sleep(seconds(1)).await;
-        assert_eq!(only_attempts(&pair, before), 1);
+        // First a handshake waits, then a sign of life
+        for kind in [1, 4] {
+            pair.wire.lines().full = true;
+            pair.wire.lines().sent.clear();
+            sleep(Duration::from_millis(2_100)).await;
+            assert!(pair.wire.lines().sent.is_empty());
+            pair.wire.has_room();
+            sleep(Duration::from_millis(1)).await;
+            let sent = pair.wire.lines().sent.first().map(|(_, m)| m[0]);
+            assert_eq!(sent, Some(kind));
+            pair.until(State::Ready).await;
+        }
     });
 }
 

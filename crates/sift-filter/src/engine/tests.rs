@@ -20,7 +20,7 @@ const BOTH: Ends = Ends {
     end: true,
 };
 
-fn rules(fill: impl FnOnce(&mut Draft) -> Result<(), BadRule>) -> Arc<RuleSet> {
+pub(crate) fn rules(fill: impl FnOnce(&mut Draft) -> Result<(), BadRule>) -> Arc<RuleSet> {
     let mut draft = Draft::new([9; 32], 1, [0, 0, 1]);
     fill(&mut draft).expect("rules");
     let file = draft.finish().expect("a rule set");
@@ -470,6 +470,11 @@ pub(super) fn spent() {
     let left = PANIC_IN.get();
     PANIC_IN.set(left.wrapping_sub(1));
     assert!(left != 0, "wanted");
+}
+
+/// Panics after so much more counting, in this thread. Gives what was left of the last one.
+pub(crate) fn panic_in(places: u64) -> u64 {
+    PANIC_IN.replace(places)
 }
 
 thread_local! {
@@ -1167,7 +1172,7 @@ mod reference {
 }
 
 /// Whole info dicts, fetched and parsed as the crawler does it, with this engine as the filter.
-mod through_the_parser {
+pub(crate) mod through_the_parser {
     use super::*;
     use sha2::{Digest, Sha256};
     use sift_core::{
@@ -1180,7 +1185,7 @@ mod through_the_parser {
     };
 
     /// The dict as a peer would send it: only a finished fetch makes a `Verified`.
-    fn fetched(dict: &[u8]) -> Verified {
+    pub(crate) fn fetched(dict: &[u8]) -> Verified {
         let hash = InfoHash(Sha256::digest(dict)[..20].try_into().unwrap());
         let (mut fetch, _) = Fetch::new(hash, &PeerId([1; 20]), 1 << 22);
         let hello = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", dict.len());
@@ -1208,7 +1213,7 @@ mod through_the_parser {
     }
 
     /// A v2 dict with `extra` among its keys, which all come between "name" and "piece length", and these paths.
-    fn torrent(extra: &[(&str, &[u8])], name: &[u8], paths: &[&str]) -> Vec<u8> {
+    pub(crate) fn torrent(extra: &[(&str, &[u8])], name: &[u8], paths: &[&str]) -> Vec<u8> {
         #[derive(Default)]
         struct Tree(std::collections::BTreeMap<Vec<u8>, Tree>);
         let mut tree = Tree::default();

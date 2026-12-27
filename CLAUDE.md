@@ -86,8 +86,11 @@ To come, each with its issue: `ui/` (the interface), `bench/`.
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet. `sift run` starts keeper and crawler, which wait for Ctrl+C: nothing is crawled or
-  stored yet.
+* No Sift has ever sent a packet. `sift run` ends at once, since there is no key and no rule set yet (#40, SPEC 4.9). In
+  tests, with a key of their own, keeper and crawler start and wait for Ctrl+C: nothing is crawled or stored yet.
+* A panic in the filter was tried with planted ones. No input is known that makes the engine panic.
+* On Windows a program that links `getrandom` 0.2 (it imports `bcrypt.dll`) does not start in the sandbox: found when a
+  test program did. `sift` links none today. The WireGuard tunnel in `sift-net` does, and it belongs in the crawler.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
 * The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker

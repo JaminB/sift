@@ -7,7 +7,8 @@ Usage: sift run
        sift setup <file>
        sift <option>
 
-  run            start Sift; Ctrl+C ends it. It does not crawl yet and sends nothing
+  run            start Sift; Ctrl+C ends it. It does not crawl yet and sends nothing. Without a
+                 signed rule set it does not start, and there is none yet
   setup <file>   import the WireGuard config in this file. Nothing is sent
   --version      print the version
   --help         print this text

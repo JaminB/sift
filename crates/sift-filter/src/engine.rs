@@ -607,4 +607,4 @@ fn lies(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

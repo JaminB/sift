@@ -10,6 +10,7 @@
 //! platform. The crawl then has [`GRACE`] to end by itself.
 
 use sift_core::{
+    caught,
     mark::Mark,
     pipe::{
         Counter, Event, Gather, Heard, MAX_RECORD, Start, ToKeeper,
@@ -153,8 +154,13 @@ pub fn process<F: Future<Output = ()>>(
     crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
 ) -> ExitCode {
     // A panic message can hold what a stranger sent, and an abort can leave a memory dump with all of it on the disk
-    // (SPEC 4.1). So a panic, in any thread, only ends the process, and the keeper sees that it is gone.
-    panic::set_hook(Box::new(|_| process::exit(101)));
+    // (SPEC 4.1). So a panic, in any thread, only ends the process, and the keeper sees that it is gone. One in the filter
+    // refuses the torrent that was being read, and is as silent (4.9).
+    panic::set_hook(Box::new(|_| {
+        if !caught::excused() {
+            process::exit(101);
+        }
+    }));
     let Ok(held) = sandbox else {
         let none = ToKeeper::NoSandbox.frame().expect("an empty body fits");
         // Where it cannot be written the keeper is gone

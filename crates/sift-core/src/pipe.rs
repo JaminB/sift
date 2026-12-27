@@ -255,7 +255,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 closed! {
     /// The long parts of the start message. Their formats belong to the crates that make and read them.
     Part {
-        /// The signed, compiled rule set.
+        /// The compiled rule set, whose signature the keeper checked (SPEC 4.9). Without its signature.
         Rules = 0,
         /// The node cache.
         Nodes = 1,

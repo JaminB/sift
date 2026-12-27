@@ -207,7 +207,7 @@ notes = "Not audited by us and not read; exempted because boringtun's locks need
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because boringtun seals and opens packets with it. It holds C and assembly. Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+notes = "Not audited by us and not read; exempted because boringtun seals and opens packets with it, and Sift checks the signature of a rule set with it. It holds C and assembly. Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
 
 [[exemptions.scopeguard]]
 version = "1.2.0"

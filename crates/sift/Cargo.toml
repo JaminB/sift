@@ -16,6 +16,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "signal"] }
 
 [dev-dependencies]
 sift-core = { path = "../sift-core", features = ["testkit"] }
+sift-keeper = { path = "../sift-keeper", features = ["testkit"] }
 sift-sys = { path = "../sift-sys", features = ["testkit"] }
 sift-wire = { path = "../sift-wire" }
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }

@@ -90,8 +90,12 @@ What was run, where, and what never was. Do not paper over them.
   stored yet.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
-* Until there is a sandbox (issue #16), a crawler that was taken over can write to the terminal Sift was started from: it
-  can attach to the keeper's console on Windows and open `/dev/tty` elsewhere.
+* The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker
+  container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. No whole
+  crawl ran in it, since there is none yet: a system call that one needs and the list lacks fails with `EPERM`.
+  `no_more_sockets` has a test and no caller.
+* On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
+  and outlive its keeper.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.

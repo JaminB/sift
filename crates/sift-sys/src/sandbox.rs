@@ -88,6 +88,12 @@ impl Child {
         self.0.kill();
     }
 
+    /// Whether the system has halted the whole process, all of its threads at once. Windows does that to one that crashed
+    /// by an abort, until its service for crash reports has looked at it. Always false elsewhere.
+    pub fn is_frozen(&self) -> bool {
+        self.0.is_frozen()
+    }
+
     /// Halts the child, then this process, as Ctrl+Z asks for. Returns when both go on: a crawler in a session of its own
     /// hears nothing of the terminal's keys.
     #[cfg(target_os = "linux")]

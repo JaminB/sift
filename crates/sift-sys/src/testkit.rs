@@ -266,12 +266,15 @@ mod system {
     use std::{
         ffi::CStr,
         os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
+        sync::mpsc,
+        thread::{self, JoinHandle},
     };
     use windows_sys::Win32::{
         Foundation::{HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, SetHandleInformation},
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
             Console::{AllocConsole, AttachConsole, FreeConsole},
+            Diagnostics::Debug::{DebugActiveProcess, DebugActiveProcessStop},
             LibraryLoader::{GetProcAddress, LoadLibraryA},
             Memory::{MEM_COMMIT, MEM_RELEASE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree},
             Pipes::CreateNamedPipeW,
@@ -389,6 +392,34 @@ mod system {
         }),
     ];
 
+    /// Halts another process as Windows does one that crashed by an abort: until this is dropped its threads stand still, and
+    /// it does not end by itself. It is what a debugger does that has heard of something and does not answer.
+    pub struct Hold(Option<mpsc::Sender<()>>, Option<JoinHandle<()>>);
+
+    impl Hold {
+        pub fn on(process: u32) -> Self {
+            let (let_go, wait) = mpsc::channel();
+            let (tell, told) = mpsc::channel();
+            // The thread that begins has to be the one that ends it
+            let thread = thread::spawn(move || {
+                // SAFETY: no pointers.
+                tell.send(unsafe { DebugActiveProcess(process) }).unwrap();
+                let _ = wait.recv();
+                // SAFETY: no pointers.
+                unsafe { DebugActiveProcessStop(process) };
+            });
+            assert_ne!(told.recv().unwrap(), 0);
+            Self(Some(let_go), Some(thread))
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            let _ = self.1.take().map(JoinHandle::join);
+        }
+    }
+
     /// Not among the others: where it works, a window appears.
     pub fn console() -> bool {
         // SAFETY: no pointers.
@@ -396,4 +427,4 @@ mod system {
     }
 }
 #[cfg(windows)]
-pub use system::{console, pipe};
+pub use system::{Hold, console, pipe};

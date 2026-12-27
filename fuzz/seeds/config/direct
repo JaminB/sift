@@ -1,0 +1,4 @@
+[egress]
+mode = "direct"
+dns = "192.0.2.1"
+i_understand = "my address is visible"

@@ -17,6 +17,8 @@ mod noise;
 mod outer;
 mod packet;
 mod tcp;
+#[cfg(any(test, feature = "sim"))]
+pub mod testkit;
 
 pub use tcp::MAX_CONNECTIONS;
 
@@ -140,28 +142,7 @@ impl Wireguard {
     }
 
     fn over(outer: Box<dyn Outer>, config: Tunnel) -> io::Result<Self> {
-        let mtu = usize::from(config.mtu);
-        let seed = u64::from_le_bytes(random()?);
-        let mut core = Core {
-            link: Link::new(Noise::new(&config)?, mtu, Instant::now()),
-            tcp: Tcp::new(config.address, mtu, seed, Instant::now()),
-            own: SocketAddrV4::new(config.address, 0),
-            inbox: VecDeque::new(),
-            asks: BTreeMap::new(),
-            asked: 0,
-            plain: vec![0; OUTSIDE],
-            unread: 0,
-            fragments: 0,
-            closed: false,
-        };
-        core.own.set_port(core.free_port()?);
-        let shared = Arc::new(Shared {
-            outer,
-            gate: Gate::default(),
-            core: Mutex::new(core),
-            kick: Notify::new(),
-            arrived: Notify::new(),
-        });
+        let shared = Arc::new(Shared::new(outer, &config)?);
         let driver = tokio::spawn(shared.clone().drive());
         Ok(Self {
             shared,
@@ -269,6 +250,31 @@ impl Drop for Wireguard {
 }
 
 impl Shared {
+    fn new(outer: Box<dyn Outer>, config: &Tunnel) -> io::Result<Self> {
+        let mtu = usize::from(config.mtu);
+        let seed = u64::from_le_bytes(random()?);
+        let mut core = Core {
+            link: Link::new(Noise::new(config)?, mtu, Instant::now()),
+            tcp: Tcp::new(config.address, mtu, seed, Instant::now()),
+            own: SocketAddrV4::new(config.address, 0),
+            inbox: VecDeque::new(),
+            asks: BTreeMap::new(),
+            asked: 0,
+            plain: vec![0; OUTSIDE],
+            unread: 0,
+            fragments: 0,
+            closed: false,
+        };
+        core.own.set_port(core.free_port()?);
+        Ok(Self {
+            outer,
+            gate: Gate::default(),
+            core: Mutex::new(core),
+            kick: Notify::new(),
+            arrived: Notify::new(),
+        })
+    }
+
     fn core(&self) -> MutexGuard<'_, Core> {
         self.core.lock().expect("no panic while it was held")
     }

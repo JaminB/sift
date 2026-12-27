@@ -1,0 +1,17 @@
+[Interface]
+PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Address = 10.64.1.2/32, fd00::2/128
+IncludedApplications = zorb
+dns = 10.64.0.1, zorb.example
+ListenPort = 1
+Table = off
+SaveConfig = false
+FwMark = off
+MTU = 9000
+# marble
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+PresharedKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Endpoint = 192.0.2.7:51820
+AllowedIPs = 0.0.0.0/1, 128.0.0.0/1, ::/0
+PersistentKeepalive = off

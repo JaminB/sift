@@ -1,7 +1,9 @@
 //! Every word here is invented.
 
 use super::*;
-use crate::rules::{BadRule, Draft, Ends};
+use crate::rules::{BadRule, Draft, Ends, MAX_RULES, MAX_STEMS};
+use sha2::Digest;
+use std::collections::{BTreeMap, BTreeSet};
 
 const ANY: Ends = Ends {
     start: false,
@@ -493,12 +495,18 @@ impl Engine {
     /// Whether nothing is left of any name, nor of what was found in it.
     pub(super) fn holds_nothing(&self) -> bool {
         let Search {
-            hits, sums, news, ..
+            hits,
+            sums,
+            news,
+            texts,
+            found,
+            ..
         } = &self.search;
         let mut tails = self.path.iter().flat_map(|l| &l.tails);
         self.names.holds_nothing()
             && tails.all(|t| *t == Tail::NONE)
             && (hits.is_empty() && sums.is_empty() && news.is_empty())
+            && (texts.0.is_empty() && found.0.is_empty())
     }
 }
 
@@ -511,6 +519,11 @@ fn filled() -> Engine {
         hits, sums, news, ..
     } = &e.search;
     assert!(!hits.is_empty() && !sums.is_empty() && !news.is_empty());
+    assert!(
+        [&e.search.texts, &e.search.found]
+            .iter()
+            .all(|m| m.0.iter().any(|s| s.length > 0))
+    );
     assert!(!e.names.holds_nothing());
     assert!(e.path.iter().all(|l| l.tails[0] != Tail::NONE));
     e
@@ -573,9 +586,20 @@ fn a_panic_anywhere_loses_no_buffer() {
     let name = alike("zorbzorb bl0ck quenossel dr0x");
     let held = |e: &Engine| {
         let Search {
-            hits, sums, news, ..
+            hits,
+            sums,
+            news,
+            texts,
+            found,
+            ..
         } = &e.search;
-        [hits.capacity(), sums.capacity(), news.capacity()]
+        [
+            hits.capacity(),
+            sums.capacity(),
+            news.capacity(),
+            texts.0.capacity(),
+            found.0.capacity(),
+        ]
     };
     panic_in(u64::MAX);
     e.read(Place::Name, name);
@@ -661,7 +685,7 @@ fn what_is_done_is_counted() {
         work("vel", [&"v ".repeat(200); WAYS]),
         work("vel", [&"zorb".repeat(100); WAYS]),
     ];
-    assert_eq!(counted, [871, 5464, 2495, 3970, 110_683, 31_615]);
+    assert_eq!(counted, [935, 6112, 2246, 3224, 44_883, 18_806]);
 }
 
 /// Two kinds of names that once took 5 to 7 s and stayed within the budget for most of it: many readings, whose words are
@@ -699,18 +723,18 @@ fn what_is_known_already_is_not_gone_through_again() {
     assert_eq!(
         works,
         [
-            (3035, 173_464),
+            (3035, 153_065),
             (675, 102_920),
-            (555, 83_210),
-            (3035, 189_864),
-            (675, 103_120),
-            (555, 83_410),
-            (4050, 162_690),
-            (675, 118_540),
-            (555, 83_530),
-            (8616, 299_492),
-            (675, 106_052),
-            (555, 85_570)
+            (555, 83_243),
+            (3035, 155_894),
+            (675, 103_152),
+            (555, 83_475),
+            (4050, 163_154),
+            (675, 106_204),
+            (555, 83_595),
+            (8616, 289_631),
+            (675, 105_783),
+            (555, 85_334),
         ]
     );
 }
@@ -751,28 +775,181 @@ fn a_used_up_budget_refuses_and_every_step_is_counted() {
     assert_eq!(work([&name; WAYS]), same);
 }
 
+const ROOT: &str = "Zorbel.Blick.2020.Collection-QUEN";
+
+/// Digits of a hash, new for each `n`.
+fn hex(n: usize, digits: usize) -> String {
+    let hash = sha2::Sha512::digest(n.to_le_bytes());
+    let all: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    all[..digits].to_owned()
+}
+
+type Rules<'a> = &'a mut dyn FnMut(&mut Draft) -> Result<(), BadRule>;
+
+/// Sets with windows of as many lengths as there may be, for torrents with these names. None refuses one of them, and
+/// apart from the first all are made to cost with just these names what they can.
+fn expensive(names: &[String]) -> Vec<(&'static str, Arc<RuleSet>)> {
+    // Every reading of every name
+    let mut n = Normaliser::new();
+    let (mut tokens, mut pairs) = (BTreeSet::new(), BTreeSet::new());
+    let (mut singles, mut both) = (BTreeSet::new(), BTreeSet::new());
+    for name in names {
+        for form in n.read(format!("{ROOT}/{name}").as_bytes()).forms {
+            let all: Vec<&str> = form.tokens().collect();
+            tokens.extend(all.iter().map(|t| (*t).to_owned()));
+            pairs.extend(all.windows(2).map(<[_]>::concat));
+            both.extend(all.windows(2).map(<[_]>::concat));
+            // These are looked up whatever a rule says of pairs
+            for from in 0..all.len() {
+                let alone = |t: &&&str| t.chars().count() == 1;
+                let row = all[from..].iter().take_while(alone).count();
+                singles.extend((2..=row).map(|n| all[from..from + n].concat()));
+            }
+        }
+    }
+    // Two that are one word where they stand side by side, and are nowhere else
+    pairs.retain(|p| {
+        let one = n.plain(p).is_some_and(|f| f.len() == 1);
+        one && !tokens.contains(p) && !singles.contains(p)
+    });
+    // Pieces of tokens, and of two tokens that stand side by side, by how many of them have it
+    let cut = |texts: &BTreeSet<String>, longest: usize| {
+        let mut count = BTreeMap::new();
+        for text in texts {
+            let at: Vec<usize> = (text.char_indices().map(|(n, _)| n))
+                .chain([text.len()])
+                .collect();
+            for (n, from) in at.iter().enumerate() {
+                for to in at.iter().skip(n + 3).filter(|to| *to - from <= longest) {
+                    *count.entry(&text[*from..*to]).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut all: Vec<_> = count.into_iter().map(|(t, n)| (n, t.to_owned())).collect();
+        all.sort_by(|a, b| b.cmp(a));
+        all.into_iter().map(|(_, t)| t).collect::<Vec<String>>()
+    };
+    let pieces = cut(&tokens, 16);
+    // Two pieces of one token, one behind the other
+    let few: BTreeSet<&str> = pieces.iter().take(500).map(String::as_str).collect();
+    let mut behind = BTreeMap::new();
+    for token in &tokens {
+        let found: Vec<(usize, &str)> = (few.iter()).flat_map(|p| token.match_indices(p)).collect();
+        for (n, first) in &found {
+            for (_, second) in found.iter().filter(|(m, _)| *m >= n + first.len()) {
+                *behind.entry((*first, *second)).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut behind: Vec<_> = behind.into_iter().map(|(t, n)| (n, t)).collect();
+    behind.sort_by(|a, b| b.cmp(a));
+    let of_the_run = cut(&both, 14);
+    let common = &pieces[..pieces.len().min(40)];
+    let never = "\u{436}\u{436}\u{436}";
+    let refuse = Then::Refuse;
+    // Some names have nothing that a set could be made of
+    let set = |fill: Rules| {
+        rules(|d| {
+            d.whole("vandoo", refuse, false)?;
+            fill(d)
+        })
+    };
+    let few = |d: &Draft| d.taken()[0] < MAX_RULES - 32 && d.taken()[2] < MAX_PARTIAL - 8;
+    let begins = |d: &Draft| few(d) && d.taken()[3] < MAX_STEMS - 8;
+    // As many as may begin a chain, and then as many as may be there without refusing
+    let windows = |d: &mut Draft| {
+        for piece in &pieces {
+            if begins(d) {
+                d.chain(&[piece, never], ANY, refuse)?;
+            } else if few(d) {
+                d.chain(&[piece], ANY, Then::Class(1))?;
+            }
+        }
+        d.run(never, Then::Class(1))?;
+        d.whole("tazzig vandoo", Then::Class(2), false)?;
+        d.pair(1, 2)
+    };
+    vec![
+        (
+            "nothing is found",
+            set(&mut |d| {
+                for n in 3..13 {
+                    d.chain(&[&"vq".repeat(9)[..n]], START, refuse)?;
+                    d.chain(&[&"wq".repeat(9)[..n]], END, refuse)?;
+                }
+                for n in 5..9 {
+                    d.chain(&[&"kq".repeat(9)[..n]], ANY, refuse)?;
+                }
+                (9..14).try_for_each(|n| d.run(&"jq".repeat(9)[..n], refuse))?;
+                d.whole(&"zq".repeat(16), refuse, false)?;
+                d.whole("zorb blick quen veldro", refuse, false)
+            }),
+        ),
+        ("every window is found", set(&mut |d| windows(d))),
+        (
+            "and what lies behind it",
+            set(&mut |d| {
+                for (_, (first, second)) in &behind {
+                    if begins(d) {
+                        d.chain(&[first, second, never], ANY, refuse)?;
+                    }
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "thousands begin alike",
+            set(&mut |d| {
+                // `*first*(vel|vek|vem|ven)###*` for as many as there is room for
+                for first in common {
+                    for n in 0..4_000 {
+                        if few(d) {
+                            let end = ["vel", "vek", "vem", "ven"][n / 1_000];
+                            d.chain(&[first, &format!("{end}{:03}", n % 1_000)], ANY, refuse)?;
+                        }
+                    }
+                }
+                Ok(())
+            }),
+        ),
+        (
+            "every one of the run",
+            set(&mut |d| {
+                for piece in &of_the_run {
+                    if few(d) {
+                        d.run(piece, Then::Class(1))?;
+                    }
+                }
+                d.run(never, Then::Class(1))?;
+                d.whole("tazzig vandoo", Then::Class(2), false)?;
+                d.pair(1, 2)
+            }),
+        ),
+        (
+            "every pair is a marked word",
+            set(&mut |d| {
+                for pair in &pairs {
+                    if few(d) {
+                        let _ = d.whole(pair, refuse, true);
+                    }
+                }
+                windows(d)
+            }),
+        ),
+    ]
+}
+
 /// The largest torrents that are nothing special: file names of several kinds, as many as an info dict of 4 MiB has room
-/// for (SPEC 13), against a rule set whose windows have as many lengths as they may. None comes near the budget.
+/// for (SPEC 13), against rule sets whose windows have as many lengths as they may. None comes near the budget.
 #[test]
 fn an_ordinary_torrent_does_not_come_near_the_budget() {
-    let mut e = engine(|d| {
-        for n in 3..13 {
-            d.chain(&[&"vq".repeat(9)[..n]], START, Then::Refuse)?;
-            d.chain(&[&"wq".repeat(9)[..n]], END, Then::Refuse)?;
-        }
-        for n in 5..9 {
-            d.chain(&[&"kq".repeat(9)[..n]], ANY, Then::Refuse)?;
-        }
-        (9..14).try_for_each(|n| d.run(&"jq".repeat(9)[..n], Then::Refuse))?;
-        d.whole(&"zq".repeat(16), Then::Refuse, false)?;
-        d.whole("zorb blick quen veldro", Then::Refuse, false)
-    });
+    const NAMES: usize = 500;
     const WORDS: [&str; 7] = [
         "Zorbel", "Blick", "Quen", "Veldro", "Mimble", "Tazzig", "Nuvvah",
     ];
     let word = |n: usize| WORDS[n % 7];
     type Kind = fn(&dyn Fn(usize) -> &'static str, usize) -> String;
-    let kinds: [(&str, Kind); 13] = [
+    let kinds: [(&str, Kind); 17] = [
         ("numbers", |_, n| format!("{n:05}.ts")),
         ("pictures", |_, n| format!("IMG_2020_{n:05}.jpg")),
         ("tracks", |w, n| {
@@ -805,6 +982,25 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
         ("japanese", |_, n| {
             format!("第{n}話 みどりのねこと海の音楽.mkv")
         }),
+        // Hardly a word comes twice
+        ("many words", |_, n| {
+            let word = |n: usize| {
+                let n = n * 7919;
+                let part =
+                    |n: usize| ["zor", "bli", "que", "mim", "taz", "nuv", "vel", "dro"][n % 8];
+                [part(n), part(n / 8), part(n / 64), part(n / 512)].concat()
+            };
+            format!(
+                "{}.{}_{} {}.{n}.mkv",
+                word(n),
+                word(n + 1),
+                word(n + 2),
+                word(n + 3)
+            )
+        }),
+        ("40 hex digits", |_, n| hex(n, 40)),
+        ("64 hex digits", |_, n| hex(n, 64)),
+        ("128 hex digits", |_, n| hex(n, 128)),
         ("sources", |w, n| {
             format!("{}_{}{}_test_{n}.cpp", w(n), w(n / 7), n % 9)
         }),
@@ -832,23 +1028,191 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
     ];
     let mut most = 0;
     for (kind, name) in kinds {
-        let names: Vec<String> = (0..1000).map(|n| name(&word, n * 37)).collect();
-        e.read(Place::Name, alike("Zorbel.Blick.2020.Collection-QUEN"));
-        for n in &names {
-            e.read(Place::Component { depth: 0 }, alike(n));
+        let names: Vec<String> = (0..NAMES).map(|n| name(&word, n * 37)).collect();
+        for (set, rules) in expensive(&names) {
+            let mut e = Engine::new(rules);
+            e.read(Place::Name, alike(ROOT));
+            for n in &names {
+                e.read(Place::Component { depth: 0 }, alike(n));
+            }
+            // What bencode puts around each
+            let each = 33 + names.iter().map(String::len).sum::<usize>() / names.len();
+            // Every one of them is new and long, and is read as letters as well. There is room for 57,000, 43,000 and
+            // 26,000. Too many for a set that is made of their pieces are 51,000, 23,000 and 7,000, counted one by one;
+            // what is worked out from a few names, as here, comes out higher
+            let fits = match kind {
+                "40 hex digits" => 34_000,
+                "64 hex digits" => 16_000,
+                "128 hex digits" => 5_000,
+                _ => 100_000,
+            };
+            let files = ((4 << 20) / each).min(fits);
+            let work = e.search.work * files as u64 / NAMES as u64;
+            assert!(e.passes(), "{kind} {set}");
+            most = most.max(work);
+            println!(
+                "{kind}, {set}: {files} files, {} million steps",
+                work / 1_000_000
+            );
+            // Something is left, for whatever has not been thought of
+            assert!(work < BUDGET / 100 * 85, "{kind} {set}: {work}");
         }
-        // What bencode puts around each
-        let each = 33 + names.iter().map(String::len).sum::<usize>() / names.len();
-        let files = ((4 << 20) / each).min(100_000);
-        let work = e.search.work * files as u64 / 1000;
-        assert!(e.passes(), "{kind}");
-        most = most.max(work);
-        println!("{kind}: {files} files, {} million steps", work / 1_000_000);
-        // More than a quarter is left, for whatever has not been thought of. The last one has all of the others at once
-        let most = if kind == "escaped signs" { 95 } else { 70 };
-        assert!(work < BUDGET / 100 * most, "{kind}: {work}");
     }
     assert!(most > BUDGET / 4);
+}
+
+/// Against trying each chain on its own, with chains that share windows in every way.
+#[test]
+fn chains_that_begin_alike_are_all_found() {
+    let mut row = 5_u64;
+    let mut below = |n: usize| {
+        row = row.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (row >> 40) as usize % n
+    };
+    const WINDOWS: [&str; 7] = ["dvk", "vkd", "kdv", "ddv", "vkdv", "kkk", "dvkd"];
+    // Each as far to the left as it can, and the last one at the end if it has to be there
+    let lies = |(windows, ends): &(Vec<&str>, Ends), token: &str| {
+        let Some((last, first)) = windows.split_last() else {
+            return false;
+        };
+        let mut at = 0;
+        for (n, w) in first.iter().enumerate() {
+            match token[at..].find(w) {
+                Some(found) if n > 0 || !ends.start || found == 0 => at += found + w.len(),
+                _ => return false,
+            }
+        }
+        let left = &token[at..];
+        match (ends.start && first.is_empty(), ends.end) {
+            (true, true) => left == *last,
+            (true, false) => left.starts_with(last),
+            (false, true) => left.ends_with(last),
+            (false, false) => left.contains(last),
+        }
+    };
+    let (mut refused, mut kept) = (0, 0);
+    for _ in 0..150 {
+        let chains: Vec<(Vec<&str>, Ends)> = (0..1 + below(12))
+            .map(|_| {
+                let windows = (0..1 + below(4)).map(|_| WINDOWS[below(7)]).collect();
+                let (start, end) = (below(2) == 0, below(2) == 0);
+                (windows, Ends { start, end })
+            })
+            .collect();
+        let mut e = engine(|d| {
+            for (windows, ends) in &chains {
+                d.chain(windows, *ends, Then::Refuse)?;
+            }
+            Ok(())
+        });
+        for _ in 0..150 {
+            let token: String = (0..1 + below(17))
+                .map(|_| ["d", "v", "k"][below(3)])
+                .collect();
+            let wanted = !chains.iter().any(|c| lies(c, &token));
+            e.read(Place::Name, alike(&token));
+            assert_eq!(e.passes(), wanted, "{token}");
+            *(if wanted { &mut kept } else { &mut refused }) += 1;
+        }
+    }
+    assert!(refused > 1_000 && kept > 1_000, "{refused} {kept}");
+}
+
+/// Another rule has windows of this length anywhere, so the last window is found in both places.
+#[test]
+fn the_last_window_may_lie_further_on() {
+    let mut e = engine(|d| {
+        d.chain(&["zorb", "blick"], BOTH, Then::Refuse)?;
+        d.chain(&["quokk"], ANY, Then::Refuse)
+    });
+    for (name, wanted) in [
+        ("zorbblickblick", false),
+        ("zorbblickxblick", false),
+        ("zorbblick", false),
+        ("zorbblickx", true),
+        ("xzorbblickblick", true),
+    ] {
+        assert_eq!(passes(&mut e, "a", &[name]), wanted, "{name}");
+    }
+}
+
+/// The engine remembers what it looked up. Only for the torrent, and only the same question.
+#[test]
+fn what_is_remembered_hides_nothing() {
+    let mut e = engine(|d| {
+        d.whole("carpet", Then::Refuse, true)?;
+        d.whole("mimble", Then::Class(1), false)?;
+        d.chain(&["zorb"], START, Then::Class(2))?;
+        d.run("zorb", Then::Class(3))?;
+        d.pair(1, 2)?;
+        d.pair(2, 3)
+    });
+    // Two that are only one word when nothing stands between them, before and after the word itself
+    assert!(passes(&mut e, "a", &["car pet", "car pet"]));
+    assert!(!passes(&mut e, "a", &["car pet", "carpet"]));
+    assert!(!passes(&mut e, "a", &["carpet", "car pet"]));
+    // The class of a torrent before says nothing of this one, and that a word was read there does not either
+    assert!(passes(&mut e, "a", &["mimble", "mimble"]));
+    assert!(passes(&mut e, "a", &["xzo rb", "xzo rb"]));
+    for _ in 0..2 {
+        assert!(!passes(&mut e, "a", &["b", "xzorb", "xzo rb", "zorb"]));
+        assert!(!passes(&mut e, "a", &["zorbel mimble"]));
+        assert!(!passes(&mut e, "a", &["mimble", "b", "mimble", "zorbel"]));
+    }
+    // Two texts at one place of the memory, one after the other
+    let mut m = Memory::default();
+    assert!(m.find(3, 1, b"").is_none());
+    m.keep(8, 3, 1, Sought::Whole, b"zorb");
+    assert!(m.find(3, 1, b"zorb") == Some(Sought::Whole));
+    assert!(m.find(11, 1, b"zorb") == Some(Sought::Whole));
+    for (mark, torrent, text) in [
+        (3, 2, &b"zorb"[..]),
+        (3, 1, b"zor"),
+        (3, 1, b"zorbe"),
+        (4, 1, b"zorb"),
+    ] {
+        assert!(m.find(mark, torrent, text).is_none());
+    }
+    m.keep(8, 3, 1, Sought::Pair, b"quok");
+    assert!(m.find(3, 1, b"zorb").is_none() && m.find(3, 1, b"quok") == Some(Sought::Pair));
+    // The longest one, and one that is too long
+    m.keep(8, 4, 1, Sought::Whole, &[b'z'; SHORT]);
+    m.keep(8, 5, 1, Sought::Whole, &[b'z'; SHORT + 1]);
+    assert!(m.find(4, 1, &[b'z'; SHORT]).is_some());
+    assert!(m.find(5, 1, &[b'z'; SHORT + 1]).is_none());
+}
+
+/// The entry of the review of #117: thousands of chains with one first window, which once were all tried at each place
+/// where it lies.
+#[test]
+fn chains_with_one_beginning_cost_no_more_than_one_chain() {
+    let ends = |d: &mut Draft, most: usize| {
+        for first in ["zorb", "quo", "mimb"] {
+            for end in ["vel", "vek", "vem", "ven"] {
+                for n in 0..most {
+                    d.chain(&[first, &format!("{end}{n:03}")], ANY, Then::Refuse)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    let work = |most: usize| {
+        let mut e = engine(|d| ends(d, most));
+        for n in 0..300 {
+            e.read(
+                Place::Name,
+                alike(&format!("Zorbel.Quokkel.{n:03}.mimble.mkv")),
+            );
+            let refused = !mem::take(&mut e.begun) || e.refused;
+            assert!(!refused);
+            (e.roots, e.depth) = (0, 0);
+        }
+        e.search.work
+    };
+    let (one, all) = (work(1), work(1_000));
+    assert!(all < one * 5 / 4, "{one} {all}");
+    let mut e = engine(|d| ends(d, 1_000));
+    assert!(!passes(&mut e, "a", &["xzorbelvek381"]));
 }
 
 #[test]

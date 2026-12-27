@@ -72,7 +72,10 @@ fn a_set_is_read_as_it_was_written() {
         "nuvvah",
     ] {
         let sum = r.sums(text.as_bytes()).last().unwrap();
-        let window = r.may_hold_windows(&[0], &[sum], text.len()).count() == 1;
+        let window = r
+            .may_hold_windows(&[0], &[sum], text.len(), text == "nuvvah")
+            .count()
+            == 1;
         assert!(window || r.may_hold(text.as_bytes()), "{text}");
     }
     let l = r.lengths();
@@ -81,14 +84,28 @@ fn a_set_is_read_as_it_was_written() {
         (1 << 3, 1 << 5, 1 << 5, 1 << 5)
     );
     // A window is no token, nor the other way round
-    assert_eq!((r.window(b"quokkel"), r.whole(b"veld")), (None, None));
-    let chains = r.chains(r.window(b"veld").unwrap());
+    assert_eq!(
+        (r.window(b"quokkel", false), r.whole(b"veld")),
+        (None, None)
+    );
+    let chains = &r.all_chains()[r.chains(r.window(b"veld", false).unwrap())];
     assert_eq!(chains.len(), 1);
-    assert!(chains[0].at_start() && chains[0].at_end() && !chains[0].in_run());
-    assert_eq!(chains[0].steps().nth(1), r.window(b"mimble"));
-    assert!(r.chains(r.window(b"mimble").unwrap()).is_empty());
+    assert!(chains[0].at_start() && chains[0].at_end());
+    assert_eq!(chains[0].steps().nth(1), r.window(b"mimble", false));
+    assert!(r.chains(r.window(b"mimble", false).unwrap()).is_empty());
     assert!(r.chains(99).is_empty() && r.chains(u32::MAX).is_empty());
-    assert!(r.chains(r.window(b"nuvvah").unwrap())[0].in_run());
+    assert_eq!(
+        r.all_chains()[r.chains(r.window(b"nuvvah", true).unwrap())][0].place,
+        IN_RUN
+    );
+    // One of the run is none of a token, nor the other way round, and is not even asked for in earnest
+    let windows = [(&b"nuvvah"[..], true), (b"veld", false), (b"mimble", false)];
+    for (text, run) in windows {
+        assert_eq!(r.window(text, !run), None);
+        let sum = r.sums(text).last().unwrap();
+        let worth = |run| r.may_hold_windows(&[0], &[sum], text.len(), run).count();
+        assert_eq!((worth(run), worth(!run)), (1, 0));
+    }
     assert_eq!(
         (r.partners(1), r.partners(2), r.partners(3)),
         (1 << 2, 1 << 1, 0)
@@ -101,9 +118,9 @@ fn a_set_is_read_as_it_was_written() {
 #[test]
 fn the_format_stays_what_it_is() {
     let file = draft().finish().unwrap();
-    assert_eq!(&file[..10], b"SIFTRULE\x01\x00");
+    assert_eq!(&file[..10], b"SIFTRULE\x02\x00");
     let digest = word(&Sha256::digest(&file)[..8]);
-    assert_eq!(digest, 0x6114_0346_79a6_93e2, "{} bytes", file.len());
+    assert_eq!(digest, 0x1ee1_a5a7_9e02_dcbb, "{} bytes", file.len());
 }
 
 #[test]
@@ -126,14 +143,14 @@ fn a_mark_differs_with_the_key_and_with_every_byte() {
 #[test]
 fn a_window_has_one_mark_wherever_it_stands() {
     let sums = Sums::new([3, 4]);
-    let alone = |sums: &Sums, w: &[u8]| sums.mark(w.len())(0, sums.of(w).last().unwrap());
+    let alone = |sums: &Sums, w: &[u8]| sums.mark(w.len(), false)(0, sums.of(w).last().unwrap());
     let text: Vec<u8> = (0..90).map(|n: u8| n.wrapping_mul(n) | 1).collect();
     let all: Vec<u64> = std::iter::once(0).chain(sums.of(&text)).collect();
     assert_eq!(all.len(), text.len() + 1);
     for length in 1..=MAX_WINDOW {
         for at in 0..=text.len() - length {
             let window = &text[at..at + length];
-            let mark = sums.mark(length)(all[at], all[at + length]);
+            let mark = sums.mark(length, false)(all[at], all[at + length]);
             assert_eq!(mark, alone(&sums, window), "{at} {length}");
             assert_ne!(mark, alone(&Sums::new([12, 4]), window));
             assert_ne!(mark, alone(&Sums::new([3, 6]), window));
@@ -167,7 +184,9 @@ fn the_bitmap_lets_few_through() {
         for length in [3, 9, 40] {
             let sums: Vec<u64> = r.sums(&name).collect();
             let of = name.len() + 1 - length;
-            let through = r.may_hold_windows(&sums, &sums[length..], length).count();
+            let through = r
+                .may_hold_windows(&sums, &sums[length..], length, false)
+                .count();
             assert!(
                 through < of / 64 * 3 / 2,
                 "{rules} {length}: {through} of {of}"
@@ -195,13 +214,15 @@ fn a_damaged_file_is_refused_wherever_it_is_damaged() {
     assert_eq!(refusal(&[&file[..], b"\0"].concat()), Unusable::Damaged);
     assert_eq!(refusal(b""), Unusable::NotRules);
     assert_eq!(refusal(MAGIC), Unusable::Format);
-    assert_eq!(refusal(b"SIFTRULE\x01\x00"), Unusable::Damaged);
+    assert_eq!(refusal(b"SIFTRULE\x02\x00"), Unusable::Damaged);
 }
 
 #[test]
 fn a_set_for_something_else_is_refused() {
     let file = draft().finish().unwrap();
-    assert_eq!(refusal(&with(&file, 8, &[2])), Unusable::Format);
+    for format in [1, 3] {
+        assert_eq!(refusal(&with(&file, 8, &[format])), Unusable::Format);
+    }
     for v in [normalise::VERSION - 1, normalise::VERSION + 1] {
         assert_eq!(
             refusal(&with(&file, 10, &v.to_le_bytes())),
@@ -217,11 +238,112 @@ fn a_set_for_something_else_is_refused() {
 #[test]
 fn an_empty_set_is_no_set() {
     assert_eq!(Draft::new(KEY, 1, NOW).finish().err(), Some(BadRule::Empty));
-    let mut body = b"SIFTRULE\x01\x00".to_vec();
+    let mut body = b"SIFTRULE\x02\x00".to_vec();
     body.extend_from_slice(&normalise::VERSION.to_le_bytes());
     // Zeros for everything, and the one word a bitmap has at least
     body.resize(HEAD + 8, 0);
     assert_eq!(refusal(&sealed(body)), Unusable::Empty);
+}
+
+/// Whoever makes the next set has to know the version of the last one, also when it is for another Sift.
+#[test]
+fn the_version_can_be_read_of_a_set_that_cannot_be_used() {
+    let file = draft().finish().unwrap();
+    let version = RuleSet::load(&file, NOW).unwrap().version();
+    assert_eq!(version_of(&file), Some(version));
+    for (at, bytes) in [(8, &[1][..]), (10, &[99]), (14, &[9, 9, 9, 9, 9, 9])] {
+        let other = with(&file, at, bytes);
+        assert!(RuleSet::load(&other, NOW).is_err());
+        assert_eq!(version_of(&other), Some(version));
+    }
+    assert_eq!(
+        version_of(&with(&file, 20, &[77])),
+        Some(version & !0xff | 77)
+    );
+    // A format that is not known yet, another kind of file, and damage
+    assert_eq!(version_of(&with(&file, 8, &[3])), None);
+    assert_eq!(version_of(&with(&file, 0, b"T")), None);
+    let mut damaged = file.clone();
+    damaged[20] ^= 1;
+    for bad in [
+        &damaged[..],
+        &file[1..],
+        &file[..file.len() - 1],
+        &file[..30],
+        b"",
+    ] {
+        assert_eq!(version_of(bad), None);
+    }
+    assert_eq!(version_of(&sealed(file[..27].to_vec())), None);
+}
+
+type Add<'a> = &'a dyn Fn(&mut Draft, usize);
+
+/// Each of these would be a way around the budget: SPEC 4.3.
+#[test]
+fn only_so_many_windows_say_nothing_yet_and_only_so_many_chains_begin() {
+    let never = Then::Refuse;
+    let full = |most: usize, add: Add| {
+        let mut d = Draft::new(KEY, 1, NOW);
+        d.whole("mimble", Then::Class(2), false).unwrap();
+        d.whole("tazzig", Then::Class(1), false).unwrap();
+        d.pair(1, 2).unwrap();
+        (0..most).for_each(|n| add(&mut d, n));
+        let file = d.finish().unwrap();
+        assert!(RuleSet::load(&file, NOW).is_ok());
+        add(&mut d, most);
+        let why = d.finish().err().unwrap();
+        // A file that somebody signed all the same
+        assert_eq!(refusal(&d.written().unwrap()), Unusable::Invalid);
+        why
+    };
+    let w = |n: usize| format!("z{n:04}");
+    let (start, end) = (
+        Ends {
+            start: true,
+            end: false,
+        },
+        Ends {
+            start: false,
+            end: true,
+        },
+    );
+    let any = Ends::default();
+    let partial: [Add; 5] = [
+        &|d, n| d.chain(&[&w(n)], start, never).unwrap(),
+        &|d, n| d.chain(&[&w(n)], end, never).unwrap(),
+        &|d, n| d.chain(&[&w(n)], any, Then::Class(1)).unwrap(),
+        &|d, n| d.run(&w(n), Then::Class(1)).unwrap(),
+        // The first one takes one of them for itself
+        &|d, n| d.chain(&["quok", &w(n.max(1))], any, never).unwrap(),
+    ];
+    for add in partial {
+        assert_eq!(full(MAX_PARTIAL, add), BadRule::TooManyPartial);
+    }
+    let stems: [Add; 3] = [
+        &|d, n| d.chain(&[&w(n), "quok"], any, never).unwrap(),
+        &|d, n| {
+            d.chain(&["quok", &w(n.max(1)), "quok"], any, never)
+                .unwrap()
+        },
+        &|d, n| {
+            d.chain(&["quok", &w(n.max(1))], any, Then::Class(1))
+                .unwrap()
+        },
+    ];
+    for add in stems {
+        assert_eq!(full(MAX_STEMS, add), BadRule::TooManyStems);
+    }
+    // What refuses wherever it lies costs only the torrent that has it, and the ends of chains are not counted
+    let mut d = Draft::new(KEY, 1, NOW);
+    for n in 0..=MAX_PARTIAL {
+        d.chain(&[&w(n)], any, never).unwrap();
+        d.run(&w(n), never).unwrap();
+    }
+    for n in 0..=MAX_STEMS {
+        d.chain(&["quok", &w(n)], any, never).unwrap();
+    }
+    assert!(RuleSet::load(&d.finish().unwrap(), NOW).is_ok());
 }
 
 /// Every name pays for each length.
@@ -402,6 +524,42 @@ fn a_window_no_chain_has_is_no_rule() {
     assert!(RuleSet::load(&steps(0, 1), NOW).is_ok());
     assert_eq!(refusal(&steps(0, 0)), Unusable::Invalid);
     assert_eq!(refusal(&steps(1, 1)), Unusable::Invalid);
+}
+
+/// The windows of the run are hashed apart from those of tokens, so one of the two chains would never match.
+#[test]
+fn a_window_is_of_tokens_or_of_the_run() {
+    let mut draft = Draft::new([3; 32], 1, NOW);
+    let any = Ends::default();
+    draft.run("quokkel", Then::Refuse).unwrap();
+    draft.run("tazzigo", Then::Refuse).unwrap();
+    draft
+        .chain(&["quokkel", "tazzigo"], any, Then::Refuse)
+        .unwrap();
+    // One text in both places is two windows
+    let file = draft.finish().unwrap();
+    let rules = RuleSet::load(&file, NOW).unwrap();
+    // One chain more, of a single window, with all else as it has to be
+    let more = |window: &[u8], run: bool, place: u8| {
+        let mut chain = [0xff; CHAIN];
+        let number = rules.window(window, run).unwrap();
+        chain[..4].copy_from_slice(&number.to_le_bytes());
+        chain[16..].copy_from_slice(&[place, 0]);
+        let mut body = file[..file.len() - DIGEST].to_vec();
+        let chains = body.len() - 3 * CHAIN;
+        let mut all: Vec<[u8; CHAIN]> = body[chains..].as_chunks().0.to_vec();
+        all.push(chain);
+        all.sort_by_key(|c| [0, 4, 8, 12].map(|n| word(&c[n..n + 4])));
+        body.truncate(chains);
+        body.extend(all.iter().flatten());
+        body[102] += 1;
+        RuleSet::load(&sealed(body), NOW).err()
+    };
+    for window in [b"quokkel", b"tazzigo"] {
+        assert_eq!(more(window, false, 0), None);
+        assert_eq!(more(window, false, IN_RUN), Some(Unusable::Invalid));
+        assert_eq!(more(window, true, 0), Some(Unusable::Invalid));
+    }
 }
 
 /// Whether a text is marked cannot be seen in the file without the text.

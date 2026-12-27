@@ -231,6 +231,24 @@ def wireguard():
     }
 
 
+def compiler():
+    def lines(*entries):
+        rows = (["a-%d" % n, "marble", kind, pattern] for n, (kind, pattern) in enumerate(entries))
+        return "".join("\t".join(row) + "\n" for row in rows).encode()
+
+    globs = ["zorb(el|ix)?", "quok#", "blik*ckel|blick*", "*tazzig*", "qu\u00e9n ?zorb", "\\mimble"]
+    return {
+        "whole": lines(("word", "quokkel"), ("phrase", "zorb blick"), ("glob", "taz(zig|zel)*")) + b"\0quok\nkel\n",
+        "globs": lines(*(("glob", g) for g in globs)),
+        "windows": lines(("glob", "*abc*def*ghi*jkl*"), ("word", "\u592d\u592c\u592f")),
+        "faults": lines(("glob", "zo*"), ("glob", "zorb+"), ("word", "zorb blick"), ("zorb", "blick"), ("glob", "((")),
+        "letters": lines(("word", "\u039doxe"), ("glob", "zorb\u2488*"), ("glob", "\ud55c\ud55c*"), ("word", "z\u043erb")),
+        "digits": lines(("glob", "##"), ("phrase", "a b")) + b"\0-\n",
+        "columns": b"a-1\tmarble\tword\n\nzorb blick\n",
+        "many": lines(("glob", "zorb###"), ("glob", "a?b?c?d?e?f?g?h?quok")),
+    }
+
+
 def config():
     whole = b"""[egress]
 mode = "wireguard"
@@ -336,7 +354,7 @@ def peer():
     }
 
 
-ALL = [bencode, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
+ALL = [bencode, compiler, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
 ALL += [socks, start, tunnel, wireguard]
 
 

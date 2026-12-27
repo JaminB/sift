@@ -1,7 +1,7 @@
 //! The other end of a tunnel: boringtun, used without Sift's code. Its clock is the one Sift's end last set.
 
 use boringtun::{
-    noise::{Tunn, TunnResult, rate_limiter::RateLimiter},
+    noise::{Tunn, TunnResult, errors::WireGuardError, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
 use sift_net::{
@@ -43,6 +43,8 @@ impl Far {
                 TunnResult::WriteToNetwork(m) => back.push(m.to_vec()),
                 TunnResult::WriteToTunnelV4(packet, _) => inside.push(packet.to_vec()),
                 TunnResult::Done => {}
+                // Of a session this end has put another in the place of: it keeps eight, those it only began included
+                TunnResult::Err(WireGuardError::WrongIndex) => {}
                 _ => panic!("Sift sent what the other end cannot read"),
             }
         }

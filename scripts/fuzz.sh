@@ -17,6 +17,7 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 programs=fuzz/target/$host/release
 
 build() {
+  python3 scripts/fuzz_seeds.py
   RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
     -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
     -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-simplifycfg-branch-fold-threshold=0 \
@@ -24,7 +25,7 @@ build() {
     cargo build --manifest-path fuzz/Cargo.toml --locked --release --target "$host" --bins
 }
 
-# One target. What was found before stays in the corpus, which is not in the repository; the seeds are.
+# One target. What a run adds stays in the corpus on this machine.
 run() {
   local target=$1 seconds=$2 out
   mkdir -p "$corpus/$target" "$artifacts/$target"

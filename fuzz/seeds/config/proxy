@@ -1,7 +1,0 @@
-[egress]
-mode = "socks5"
-proxy = "127.0.0.1:1080"
-[rules]
-auto = false
-[bootstrap]
-nodes = []

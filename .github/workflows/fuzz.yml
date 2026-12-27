@@ -37,7 +37,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
-      - run: python3 scripts/fuzz_seeds.py --check
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
       - run: cargo fetch --manifest-path fuzz/Cargo.toml --locked
       - run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --lib --locked -- -D warnings

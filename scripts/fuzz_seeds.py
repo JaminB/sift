@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
 """Writes the seeds of the fuzz targets, fuzz/seeds/TARGET/NAME: inputs a target begins with, so that a short run gets
-past the first checks.
-
-    python scripts/fuzz_seeds.py            writes them
-    python scripts/fuzz_seeds.py --check    fails when those in the repository are others
+past the first checks. scripts/fuzz.sh runs it. The files themselves are not in the repository: here they can be read.
 
 All of it is made up here and nothing was recorded: invented words, addresses of documentation ranges and of 9.9.9.9 as in
 the tests, keys of one byte. What a target takes its input for is said at the top of its file.
 """
 
 import struct
-import sys
 from pathlib import Path
 
 SEEDS = Path(__file__).resolve().parent.parent / "fuzz" / "seeds"
@@ -297,19 +293,11 @@ ALL = [bencode, config, dns, info, krpc, normaliser, outside, packet, peer, pipe
 
 
 def main():
-    want = {SEEDS / make.__name__ / name: data for make in ALL for name, data in make().items()}
-    if sys.argv[1:] == ["--check"]:
-        there = {p: p.read_bytes() for p in SEEDS.rglob("*") if p.is_file()}
-        # Another target may bring seeds of its own
-        there = {p: data for p, data in there.items() if p in want or p.parent.name in {m.__name__ for m in ALL}}
-        if there != want:
-            sys.exit("fuzz/seeds is not what scripts/fuzz_seeds.py writes")
-        return
-    if sys.argv[1:]:
-        sys.exit(__doc__)
-    for path, data in want.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+    for make in ALL:
+        folder = SEEDS / make.__name__
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data in make().items():
+            (folder / name).write_bytes(data)
 
 
 if __name__ == "__main__":

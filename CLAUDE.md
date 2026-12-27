@@ -41,8 +41,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
   `NotTheSampler`, and only that. A new kind of packet changes 6.2 and the checker in the same PR.
 * A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
   never follows from the order of a `HashMap`.
-* A new parser of bytes from outside gets a fuzz target that asserts what must hold, and seeds. A dependency that changes
-  in `Cargo.lock` changes in `fuzz/Cargo.lock` too (a test looks).
+* A new parser of bytes from outside gets a fuzz target that asserts what must hold, and seeds in
+  `scripts/fuzz_seeds.py`. A dependency that changes in `Cargo.lock` changes in `fuzz/Cargo.lock` too (a test looks).
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
   test that it can fail.
 * Measured numbers go in the issue. A number in the spec keeps its evidence label.
@@ -59,7 +59,6 @@ cargo deny --locked check          # licences, advisories, sources (deny.toml)
 cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
 python scripts/normaliser_table.py FOLDER --check  # the filter's Unicode table against Unicode's files (see the script)
 scripts/fuzz.sh 60 [TARGET...]     # Linux: the fuzz targets, each so many seconds; what a failure printed is base64 of its input
-python scripts/fuzz_seeds.py       # writes the seeds of the fuzz targets (--check compares)
 scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
 

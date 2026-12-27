@@ -76,6 +76,11 @@ impl Pair {
         out
     }
 
+    /// Whether anything waits for room. An assertion that held the lock itself would hide why it failed.
+    fn waits(&self) -> bool {
+        self.sift.shared.core().link.waits()
+    }
+
     fn connections(&self) -> usize {
         self.sift.shared.core().tcp.len()
     }
@@ -431,7 +436,7 @@ fn signs_of_life_that_waited_at_a_loss_do_not_leave() {
         pair.wire.lines().full = true;
         pair.sift.send(peer(1), b"marble").unwrap();
         sleep(seconds(3)).await;
-        assert!(pair.sift.shared.core().link.waits());
+        assert!(pair.waits());
         pair.until(State::Lost).await;
         let before = pair.wire.lines().sent.len();
         pair.wire.has_room();
@@ -453,7 +458,7 @@ fn a_loss_is_noticed_before_anything_leaves() {
             pair.far().silent = true;
             pair.wire.lines().full = waits;
             sleep(seconds(3)).await;
-            assert_eq!(pair.sift.shared.core().link.waits(), waits);
+            assert_eq!(pair.waits(), waits);
             pair.wire.lines().fails = Some(ErrorKind::ConnectionRefused);
             pair.sift.send(peer(1), b"marble").unwrap();
             pair.wire.lines().fails = None;

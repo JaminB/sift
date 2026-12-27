@@ -24,10 +24,7 @@ use std::{
     io,
     net::SocketAddrV4,
     pin::{Pin, pin},
-    sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     task::Poll,
     time::Duration,
 };
@@ -97,6 +94,9 @@ fn pause(first: Duration, failed: u32, trouble: Trouble) -> Duration {
 }
 
 /// Dropping it ends everything.
+///
+/// Somebody has to call `recv` all the time: an answer that nobody reads is neither shown to the guard nor heard as a sign
+/// of the relay, which then counts as silent.
 pub struct Socks {
     shared: Arc<Shared>,
     driver: JoinHandle<()>,
@@ -109,9 +109,19 @@ struct Shared {
     login: Option<Login>,
     relayed: Arc<Relayed>,
     trouble: watch::Sender<Option<Trouble>>,
-    /// The proxy did not take the login on some connection. So it is wrong by now, and must not be sent again and again.
-    rejected: AtomicBool,
+    /// Locked before everything else, and while a relay is taken into use or given up for a refused login.
+    turn: Mutex<Turn>,
     look: Notify,
+}
+
+/// Which relay it is.
+#[derive(Default)]
+struct Turn {
+    /// How many there have been.
+    number: u64,
+    /// The proxy did not take the login on some connection since. So it is wrong by now, and must not be sent again and
+    /// again.
+    rejected: bool,
 }
 
 /// What goes through the relay, and what is known of it.
@@ -132,9 +142,18 @@ struct Now {
 }
 
 impl Relayed {
-    /// Held only for a moment, and nothing else is locked meanwhile.
+    /// Held only for a moment, and nothing but the gate is locked meanwhile.
     fn now(&self) -> MutexGuard<'_, Now> {
         self.now.lock().expect("no panic while it was held")
+    }
+
+    /// Sends something to the relay. Until that is done no other relay takes its place, and no answer to something earlier
+    /// stops the clock that starts here.
+    fn send(&self, send: impl FnOnce(Relay) -> Result<(), Lost>) -> Result<(), Lost> {
+        let mut now = self.now();
+        let relay = now.relay.ok_or(Lost)?;
+        now.waits.get_or_insert_with(Instant::now);
+        send(relay)
     }
 
     /// What the relay passes on, and from whom as it says. Nothing that came from another address.
@@ -229,7 +248,7 @@ impl Socks {
             login,
             relayed,
             trouble: watch::Sender::new(None),
-            rejected: AtomicBool::new(false),
+            turn: Mutex::default(),
             look: Notify::new(),
         });
         let driver = tokio::spawn(shared.clone().drive());
@@ -254,14 +273,9 @@ impl Socks {
     }
 
     fn send_to(&self, to: To, packet: &[u8]) -> Result<(), Lost> {
-        let relay = {
-            let mut now = self.shared.relayed.now();
-            // Before it leaves, since the answer can be quick
-            now.waits.get_or_insert_with(Instant::now);
-            now.relay.ok_or(Lost)?
-        };
-        let front = socks::front(to);
-        self.shared.system.send_behind(relay.addr(), &front, packet)
+        let (system, front) = (&self.shared.system, socks::front(to));
+        let relayed = &self.shared.relayed;
+        relayed.send(|relay| system.send_behind(relay.addr(), &front, packet))
     }
 }
 
@@ -274,6 +288,10 @@ impl Guarded<Socks> {
 }
 
 impl Shared {
+    fn turn(&self) -> MutexGuard<'_, Turn> {
+        self.turn.lock().expect("no panic while it was held")
+    }
+
     /// Runs until all sending is ended for good.
     async fn drive(self: Arc<Self>) {
         let mut failed = 0;
@@ -327,13 +345,17 @@ impl Shared {
     }
 
     fn begin(&self, relay: Relay) {
+        let mut turn = self.turn();
         // What the last relay sent belongs to questions from before the loss
         self.system.forget();
         *self.relayed.now() = Now {
             relay: Some(relay),
             ..Now::default()
         };
-        self.rejected.store(false, SeqCst);
+        *turn = Turn {
+            number: turn.number + 1,
+            rejected: false,
+        };
         self.trouble.send_replace(None);
         self.system.ready();
     }
@@ -344,6 +366,17 @@ impl Shared {
             self.trouble.send_if_modified(news);
         }
         self.system.lose(why);
+    }
+
+    /// The login was refused on a connection that was begun with the relay of this number. When this returns nothing is sent
+    /// any more. It says nothing of a later relay, for which the proxy took the login again.
+    fn refused(&self, number: u64) {
+        let mut turn = self.turn();
+        if turn.number == number {
+            turn.rejected = true;
+            self.lose(Trouble::Login, None);
+            self.look.notify_one();
+        }
     }
 
     /// Waits until something is wrong.
@@ -371,7 +404,7 @@ impl Shared {
             if let Some(trouble) = news.await {
                 return trouble;
             }
-            if self.rejected.load(SeqCst) {
+            if self.turn().rejected {
                 return Trouble::Login;
             }
             let waits = self.relayed.now().waits;
@@ -382,6 +415,7 @@ impl Shared {
     }
 
     async fn connect(&self, to: To<'_>) -> io::Result<Stream> {
+        let number = self.turn().number;
         let mut stream = self.system.connect(self.proxy.addr()).await.map_err(|e| {
             // Else it would look as if the peer had refused
             match e.kind() {
@@ -396,8 +430,7 @@ impl Shared {
         };
         let asked = asked.await;
         if matches!(asked, Err(Failed::Bad(Bad::Login))) {
-            self.rejected.store(true, SeqCst);
-            self.look.notify_one();
+            self.refused(number);
         }
         asked?;
         Ok(stream)

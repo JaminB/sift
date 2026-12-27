@@ -400,7 +400,7 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
             &format!("started, version {}", env!("CARGO_PKG_VERSION")),
             "no way out is chosen: nothing is sent",
             "the crawler sent something that is no message and was ended",
-            "the way out is lost: nothing is sent",
+            "the way out is lost: nothing is sent but to bring it back",
             "4 events of the crawler were left out",
         ]
     );

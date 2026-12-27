@@ -63,7 +63,7 @@ fn why(trouble: Trouble) -> Event {
 }
 
 /// Tells the keeper how it stands with the way out and each time that changes, and what is wrong with a proxy, once for each
-/// reason. Returns when the guard has stopped it for good, or the keeper is gone.
+/// reason in one loss. Returns when the guard has stopped it for good, or the keeper is gone.
 pub async fn report<T: Transport>(
     way: &Guarded<T>,
     mut trouble: watch::Receiver<Option<Trouble>>,
@@ -97,9 +97,11 @@ pub async fn report<T: Transport>(
         }
         said = Some(now);
         let wrong = *trouble.borrow_and_update();
-        if now == State::Ready {
+        if now == State::Ready || news {
+            // Also when it was there too briefly to be seen
             told = None;
-        } else if wrong != told {
+        }
+        if now == State::Lost && wrong != told {
             told = wrong;
             if let Some(wrong) = wrong {
                 out.event(why(wrong)).await?;

@@ -455,14 +455,15 @@ fn behind_a_proxy_the_sockets_are_told_its_address_only() {
 }
 
 /// Every line of `socks.rs` that names the system's sockets. A new line that sends needs a reason.
-const SOCKS_USES: [&str; 18] = [
+const SOCKS_USES: [&str; 19] = [
     "system::{Stream, System},",
     "system: Arc<System>,",
     "let system = Arc::new(System::open().await?);",
     "system.inspect(Box::new(move |from, packet| sees.sees(from, packet)));",
     "system,",
     "self.shared.system.outage()",
-    "self.shared.system.send_behind(relay.addr(), &front, packet)",
+    "let (system, front) = (&self.shared.system, socks::front(to));",
+    "relayed.send(|relay| system.send_behind(relay.addr(), &front, packet))",
     "if self.system.stopped() {",
     "let control = self.system.control(self.proxy.addr()).await;",
     "self.system.forget();",

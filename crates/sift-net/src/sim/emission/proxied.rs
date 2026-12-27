@@ -209,7 +209,16 @@ fn destination(bytes: &[u8], agreed: &Agreed) -> Result<Option<(SocketAddrV4, us
             let to = known.map(|(_, to)| *to).next().ok_or(Wrong::Destination)?;
             Ok(Some((to, 4 + usize::from(n))))
         }
-        [1 | 3, ..] => Ok(None),
+        [1, ..] => Ok(None),
+        // Not whole. It must still be able to become one of them
+        [3, ref rest @ ..] => {
+            let mut whole = agreed.names.iter().map(|(host, to)| {
+                let length = [host.len() as u8];
+                [&length, host.as_bytes(), &to.port().to_be_bytes()].concat()
+            });
+            let known = whole.any(|w| w.starts_with(rest));
+            known.then_some(None).ok_or(Wrong::Destination)
+        }
         _ => Err(Wrong::Destination),
     }
 }

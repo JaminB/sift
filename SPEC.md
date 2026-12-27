@@ -871,7 +871,7 @@ Mote measures: how many of them relay UDP, without which nothing can be crawled.
   for a peer is a loss too, or it would be tried again with each peer.
 * **A silent proxy is noticed from the silence alone.** Sift sends nothing to ask: no keepalive, no probe. While it sends
   nothing there is no telling, and no harm. The 20 s begin with the first datagram that nothing followed, and anything whole
-  from the relay ends them. Two things look the same: a proxy that is gone, and nodes that all stay silent. The second is
+  from the relay ends them, once it is read: so whoever holds the way out reads all the time, as the second guard needs too. Two things look the same: a proxy that is gone, and nodes that all stay silent. The second is
   taken for the first, which costs a new relay and what was open. That connections fail while the relay works is no loss:
   each counts as a peer that could not be reached.
 * **At a loss** all sending stops and every connection is closed at that moment, as in `direct` mode, and the state stays "lost"

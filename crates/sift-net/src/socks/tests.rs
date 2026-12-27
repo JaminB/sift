@@ -19,7 +19,7 @@ use sift_wire::{
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
-    sync::atomic::AtomicU64,
+    sync::atomic::{AtomicU64, Ordering::SeqCst},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -691,8 +691,17 @@ fn a_login_that_is_refused_later_stops_all_sending() {
         let (_listener, peer) = listener().await;
         fake.set(|how| how.login = Some((USER, "another")));
         assert!(way.connect(peer).await.is_err());
-        // Before the next look at the silence
-        timeout(HASTY.silence / 2, lost(&way)).await.unwrap();
+        // At once, before anything else had its turn
+        assert_eq!(way.send(peer, b"question"), Err(Lost));
+        assert_eq!(*way.state().borrow(), State::Lost);
+        // And the next relay is asked for without waiting for the look at the silence
+        let before = fake.connections();
+        let again = async {
+            while fake.connections() == before {
+                sleep(5 * MS).await;
+            }
+        };
+        timeout(HASTY.silence / 2, again).await.unwrap();
         assert_eq!(trouble(&way).await, Trouble::Login);
         // The proxy has it as before
         fake.set(|how| how.login = login);
@@ -702,6 +711,58 @@ fn a_login_that_is_refused_later_stops_all_sending() {
         let mut state = way.state();
         let changed = timeout(HASTY.silence * 3 / 2, state.changed()).await;
         assert!(changed.is_err());
+    });
+}
+
+/// It was read before the loss and is told after it.
+#[test]
+fn a_refused_login_says_nothing_of_the_next_relay() {
+    live(async {
+        let fake = Fake::new(How::default()).await;
+        let way = fake.way().await;
+        ready(&way).await;
+        let old = way.shared.turn().number;
+        fake.hang_up();
+        lost(&way).await;
+        ready(&way).await;
+        way.shared.refused(old);
+        assert_eq!(*way.state().borrow(), State::Ready);
+        way.shared.refused(old + 1);
+        assert_eq!(*way.state().borrow(), State::Lost);
+        ready(&way).await;
+    });
+}
+
+/// Else an answer to something earlier could stop the clock of what leaves, or it could go to a relay that is no more.
+#[test]
+fn nothing_changes_while_something_is_sent_to_the_relay() {
+    let relayed = Relayed::default();
+    assert_eq!(relayed.send(|_| panic!("there is no relay")), Err(Lost));
+    assert!(relayed.now().waits.is_none());
+    let proxy = Proxy::new(NOBODY).unwrap();
+    relayed.now().relay = proxy.relay(NOBODY);
+    let sent = relayed.send(|relay| {
+        assert_eq!(relay.addr(), NOBODY);
+        let now = relayed.now.try_lock();
+        assert!(now.is_err(), "somebody else can change it");
+        Ok(())
+    });
+    assert_eq!(sent, Ok(()));
+    assert!(relayed.now().waits.is_some());
+}
+
+/// What waits unread was not shown to the guard either, so the way out ends rather than going on like that.
+#[test]
+fn a_relay_that_nobody_listens_to_counts_as_silent() {
+    live(async {
+        let mut fake = Fake::new(How::default()).await;
+        fake.times = HASTY;
+        let way = fake.way().await;
+        ready(&way).await;
+        let (node, _tasks) = echo().await;
+        way.send(node, b"question").unwrap();
+        lost(&way).await;
+        assert_eq!(trouble(&way).await, Trouble::Silent);
     });
 }
 

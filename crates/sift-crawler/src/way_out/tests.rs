@@ -229,6 +229,13 @@ fn the_keeper_hears_what_is_wrong_with_a_proxy() {
                 sleep(SEC).await;
                 assert_eq!(told(&mut frames), [WayOutLost, ProxyClosed]);
             }
+            // There again and lost again before anyone looked
+            say.send_replace(None);
+            sim.set(State::Ready);
+            say.send_replace(Some(Trouble::Closed));
+            sim.set(State::Lost);
+            sleep(SEC).await;
+            assert_eq!(told(&mut frames), [ProxyClosed]);
         };
         let mut steps = std::pin::pin!(steps);
         let mut report = std::pin::pin!(report(&way, trouble, &out));

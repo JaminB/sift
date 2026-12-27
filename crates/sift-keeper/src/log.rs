@@ -104,7 +104,7 @@ impl fmt::Display for Event {
             }
             Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
             Event::Crawler(pipe::Event::WayOutLost) => {
-                f.write_str("the way out is lost: nothing is sent")
+                f.write_str("the way out is lost: nothing is sent but to bring it back")
             }
             Event::Crawler(pipe::Event::AddressForbidden) => f.write_str(
                 "a node saw Sift at an address that egress.forbid names: nothing is sent until Sift is started again",

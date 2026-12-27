@@ -74,6 +74,12 @@ fn what_is_allowed_comes_out_without_the_proxys_part() {
     let without = stream(&[&[5, 2, 0, 2], PEER, b"hello"], &agreed);
     assert_eq!(without, Ok(hello()));
 
+    // It may end anywhere in it
+    for n in 0..name.len() {
+        let cut = stream(&[&[5, 2, 0, 2], &name[..n]], &agreed);
+        assert_eq!(cut, Ok(vec![]));
+    }
+
     for front in [&PEER[3..], &name[3..]] {
         let datagram = [&[0, 0, 0], front, b"question"].concat();
         let want = What::Datagram(b"question".to_vec());
@@ -114,6 +120,18 @@ fn what_is_not_allowed_is_named() {
         (
             &[begin, b"\x05\x01\x00\x03\x03fig\x00\x01"],
             &NOTHING,
+            Wrong::Destination,
+        ),
+        // The connection ended before it was whole
+        (&[begin, b"\x05\x01\x00\x03"], &NOTHING, Wrong::Destination),
+        (
+            &[both, b"\x05\x01\x00\x03\x0cplum.exom"],
+            &not_asked,
+            Wrong::Destination,
+        ),
+        (
+            &[both, b"\x05\x01\x00\x03\x0cplum.example\x00"],
+            &not_asked,
             Wrong::Destination,
         ),
         (

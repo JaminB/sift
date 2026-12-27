@@ -275,6 +275,7 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
         install_key: Some(InstallKey::new([7; 32])),
         tunnel: Some(b"invented".to_vec().into()),
         direct: None,
+        dns: None,
         forbid: vec![],
         budget: config.budget,
     };
@@ -301,12 +302,13 @@ fn the_crawler_hears_of_direct_only_with_the_owners_words() {
     };
     let words = "i_understand = 'my address is visible'";
     let unset = settings(words).unwrap();
-    assert!(unset.direct.is_none() && unset.tunnel.is_none());
+    assert!(unset.direct.is_none() && unset.tunnel.is_none() && unset.dns.is_none());
     assert_eq!(settings("mode = 'direct'"), None);
     assert_eq!(settings("mode = 'direct'\ni_understand = 'yes'"), None);
     let chosen = settings(&format!("mode = 'direct'\n{words}")).unwrap();
     assert!(chosen.direct.is_some() && chosen.tunnel.is_none());
     assert_eq!(chosen.forbid.len(), 1);
+    assert_eq!(chosen.dns.unwrap().addr().to_string(), "10.0.0.1:53");
 }
 
 /// SPEC 4.9: then there is no crawler.

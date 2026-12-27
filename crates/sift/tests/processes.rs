@@ -209,7 +209,7 @@ fn play(role: &str) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         "old-way" if address == "free" => return println!("{}", testkit::old_way()),
         #[cfg(target_os = "linux")]
-        "hostile-old" => testkit::without(&["landlock"]).unwrap(),
+        "hostile-old" | "silent-panic-old" => testkit::without(&["landlock"]).unwrap(),
         _ => {}
     }
     let held = sandbox::enter();
@@ -302,7 +302,7 @@ fn play(role: &str) {
             eprintln!("{INVENTED}");
             silent_panic(held);
         }
-        "silent-panic" => silent_panic(held),
+        "silent-panic" | "silent-panic-old" => silent_panic(held),
         "connected" => {
             let mut alive = connect(address);
             real(held, async |_, _, mut stopping: Stopping| {
@@ -407,8 +407,12 @@ async fn work(address: &str) {
     let n = tcp.read(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..n], b"answer");
     tcp.shutdown().await.unwrap();
-    // Nobody listens there
-    net::TcpStream::connect(own).await.unwrap_err();
+    // Taken, so that nobody else can listen there
+    let quiet = net::TcpSocket::new_v4().unwrap();
+    quiet.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let nobody = quiet.local_addr().unwrap();
+    net::TcpStream::connect(nobody).await.unwrap_err();
+    drop(quiet);
     sleep(Duration::from_millis(20)).await;
 
     // More than an allocator keeps at hand, given back and taken again, in several threads
@@ -482,8 +486,12 @@ fn stay_offline() {
     udp.send_to(b"x", own).unwrap();
     // A machine may refuse rings to everybody, so not all of them
     assert!(!testkit::refused()[..6].contains(&true));
+    #[cfg(target_arch = "x86_64")]
+    assert!(!testkit::refused_x32()[..6].contains(&true));
     sandbox::no_connections().unwrap();
     assert_eq!(testkit::refused(), [true; 7]);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(testkit::refused_x32(), [true; 7]);
     // What is open cannot be pointed at anybody either
     assert_refused(udp.send_to(b"x", own));
     assert_refused(udp.connect(own));
@@ -630,12 +638,18 @@ fn slow_keeper() {
 }
 
 fn crash() {
-    let begun = Instant::now();
-    let (result, seen) = keep("crash", Start::default(), limits(), |_, _| {});
-    // With a token that could reach the service for crash reports, Windows held on to it for a minute
-    assert!(begun.elapsed() < Duration::from_secs(40));
+    // The last thing before it crashes is a record. What came before is the time that a program needs to start
+    let (tell, told) = std::sync::mpsc::channel();
+    let (result, seen) = keep("crash", Start::default(), limits(), move |seen, _| {
+        if seen.finished == 0 {
+            tell.send(Instant::now()).unwrap();
+        }
+    });
+    let took = told.recv().unwrap().elapsed();
     assert_eq!(result, Err(Fault::Died));
     assert_eq!(seen.sizes, [1]);
+    // With a token that could reach the service for crash reports, Windows held on to it for a minute
+    assert!(took < Duration::from_secs(40), "{took:?}");
 }
 
 fn leaves() {
@@ -781,8 +795,14 @@ fn child_holds() {
 
 /// What the keeper sends to the null device is looked at here.
 fn panics() {
+    panics_as("silent-panic");
+    #[cfg(target_os = "linux")]
+    panics_as("silent-panic-old");
+}
+
+fn panics_as(role: &str) {
     let mut crawler = Command::new(myself())
-        .arg(format!("{ROLE}silent-panic"))
+        .arg(format!("{ROLE}{role}"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -796,8 +816,11 @@ fn panics() {
     let out = crawler.wait_with_output().unwrap();
     drop(to);
     assert_eq!(out.status.code(), Some(101));
-    // Nothing but "ready", if it came to that
-    assert!(frame(ToKeeper::Ready).bytes().starts_with(&out.stdout));
+    // Nothing but "ready" and what the kernel lacks, if it came to that
+    let ready = frame(ToKeeper::Ready);
+    let lacks = frame(ToKeeper::Event(Event::NoLandlock));
+    let may = [ready.bytes(), lacks.bytes()].concat();
+    assert!(may.starts_with(&out.stdout), "{:?}", out.stdout);
     // The coverage build says there that it could not write its file
     let words = String::from_utf8(out.stderr).unwrap();
     let mut words = words.lines().filter(|l| !l.starts_with("LLVM Profile"));
@@ -939,7 +962,9 @@ fn control() {
     let text = String::from_utf8(out.stdout).unwrap();
     for t in tries() {
         let got = text.lines().any(|l| l == format!("true {}", t.name));
-        println!("  without a sandbox: {}: {got}", t.name);
+        // What this machine does not let anybody do says nothing about the sandbox when it fails there too
+        let word = if got { "works" } else { "NOT SHOWN HERE" };
+        println!("  without a sandbox: {}: {word}", t.name);
         assert!(got || !t.sure, "{}", t.name);
     }
 }

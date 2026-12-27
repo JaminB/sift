@@ -330,10 +330,12 @@ impl Watch<'_> {
                 }
                 Ok(Notice::StopNow) => {}
                 Ok(Notice::Halt) => {
-                    let begun = Instant::now();
+                    let (begun, excused) = (Instant::now(), self.slack.spent());
                     is_gone(true);
-                    // Neither could do anything meanwhile
-                    until = until.map(|(at, fault)| (at + begun.elapsed(), fault));
+                    // Neither could do anything meanwhile. While the sink is busy that is given back already
+                    let twice = self.slack.spent() - excused;
+                    let more = begun.elapsed().saturating_sub(twice);
+                    until = until.map(|(at, fault)| (at + more, fault));
                 }
                 Ok(Notice::Over(result)) => break result,
                 Err(_) => {}

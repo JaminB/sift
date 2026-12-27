@@ -8,7 +8,7 @@ use crate::{
     files::{self, Data, Error, Kept},
 };
 use sift_core::pipe;
-use sift_sys::owner_only;
+use sift_sys::{owner_only, sandbox};
 use std::{
     fmt,
     fs::{File, OpenOptions},
@@ -109,7 +109,10 @@ impl fmt::Display for Event {
             Event::Crawler(pipe::Event::NoLandlock) => {
                 f.write_str("this kernel has no Landlock: one of two locks on files is missing")
             }
-            Event::Sandboxed => f.write_str("the crawler runs in its sandbox"),
+            Event::Sandboxed if sandbox::THERE => f.write_str("the crawler runs in its sandbox"),
+            Event::Sandboxed => {
+                f.write_str("the crawler runs, and the system does not hold it in a sandbox")
+            }
             Event::NotOffline => f.write_str("the system did not take the network from the keeper"),
             Event::CrawlerCutShort(n) => write!(f, "{n} events of the crawler were left out"),
             Event::CrawlerEnded(fault) => fault.fmt(f),

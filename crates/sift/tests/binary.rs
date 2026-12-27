@@ -222,7 +222,12 @@ fn run_says_what_holds_the_crawler() {
     .iter()
     .find_map(|d| find(home.join(d)));
     fs::remove_dir_all(&home).unwrap();
-    assert!(log.unwrap().contains("the crawler runs in its sandbox"));
+    let word = if cfg!(target_os = "macos") {
+        "the crawler runs, and the system does not hold it in a sandbox"
+    } else {
+        "the crawler runs in its sandbox"
+    };
+    assert!(log.unwrap().contains(word));
 }
 
 /// The crawler that this keeper started.

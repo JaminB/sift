@@ -5,10 +5,10 @@
 use super::Held;
 use libc::{c_long, c_ulong};
 use seccompiler::{
-    BpfProgram, SeccompAction,
+    BackendError, BpfProgram, SeccompAction,
     SeccompCmpArgLen::{Dword, Qword},
     SeccompCmpOp::{Eq, MaskedEq},
-    SeccompCondition, SeccompFilter, SeccompRule as Form, TargetArch,
+    SeccompCondition, SeccompFilter, SeccompRule as Form, TargetArch, sock_filter,
 };
 use std::io;
 
@@ -42,10 +42,44 @@ pub fn no_more_sockets() -> io::Result<()> {
 }
 
 pub fn no_connections() -> io::Result<()> {
+    install(&offline().map_err(io::Error::other)?)
+}
+
+/// What the keeper is held to. It refuses a list and lets the rest pass, so it has to know every number a call can have.
+fn offline() -> Result<BpfProgram, BackendError> {
     // Opens and connects sockets past any filter
     let mut calls = vec![(libc::SYS_io_uring_setup, vec![])];
     calls.extend(sockets());
-    apply(calls, EPERM, SeccompAction::Allow)
+    let mut program = if cfg!(target_arch = "x86_64") {
+        no_x32()
+    } else {
+        vec![]
+    };
+    program.extend(compile(calls, EPERM, SeccompAction::Allow)?);
+    Ok(program)
+}
+
+/// On x86-64 many kernels take the calls of a second kind of program, x32. A filter sees both as the same system, and
+/// there every call has another number: bit 30 is set, and some differ in the rest too (`sendmsg` is 46 here and 518 there).
+/// Kernels before 5.4 also took those that differ without the bit. Nothing of Sift is such a program, so all of them are
+/// refused. Goes in front of another program, which gets every other call.
+fn no_x32() -> BpfProgram {
+    use libc::{BPF_ABS, BPF_JGE, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    const X32: u32 = 1 << 30;
+    let is = |code: u32, k: u32, jt: u8, jf: u8| sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    vec![
+        // The number of the call comes first in what a filter is given
+        is(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+        is(BPF_JMP | BPF_JGE | BPF_K, X32, 2, 0),
+        is(BPF_JMP | BPF_JGE | BPF_K, 548, 2, 0),
+        is(BPF_JMP | BPF_JGE | BPF_K, 512, 0, 1),
+        is(BPF_RET | BPF_K, EPERM.into(), 0, 0),
+    ]
 }
 
 const EPERM: SeccompAction = SeccompAction::Errno(libc::EPERM as u32);
@@ -193,8 +227,9 @@ fn to_an_address(there: bool) -> SeccompCondition {
 /// All that the crawler may ask for. `own` is its process id.
 ///
 /// A file, a program, a process, another way to talk to one on this machine: none of it is here. Nor is anything a socket
-/// could be used for beside UDP and TCP over IPv4 to somewhere else: no listening, no other family, no joining of
-/// multicast groups. A socket of the Unix family would reach the programs that start others (D-Bus, Docker).
+/// could be used for beside UDP and TCP over IPv4: no listening, no other family, no joining of multicast groups. A socket
+/// of the Unix family would reach the programs that start others (D-Bus, Docker). To which address it sends or connects is
+/// not held, since a filter cannot see it: this machine and multicast addresses are among them.
 fn crawler(own: u32) -> Calls {
     let every = [
         // The pipes and open sockets
@@ -332,15 +367,18 @@ fn sockets() -> Calls {
 
 /// From now on, in every thread: `these` for the calls given, `others` for all else.
 pub(super) fn apply(calls: Calls, these: SeccompAction, others: SeccompAction) -> io::Result<()> {
-    let program = compile(calls, these, others).map_err(io::Error::other)?;
-    seccompiler::apply_filter_all_threads(&program).map_err(io::Error::other)
+    install(&compile(calls, these, others).map_err(io::Error::other)?)
+}
+
+fn install(program: &BpfProgram) -> io::Result<()> {
+    seccompiler::apply_filter_all_threads(program).map_err(io::Error::other)
 }
 
 fn compile(
     calls: Calls,
     these: SeccompAction,
     others: SeccompAction,
-) -> Result<BpfProgram, seccompiler::BackendError> {
+) -> Result<BpfProgram, BackendError> {
     let rules = calls.into_iter().map(|(call, forms)| {
         let forms = forms.into_iter().map(Form::new);
         // On some systems the numbers are 32 bits long

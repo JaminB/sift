@@ -362,3 +362,31 @@ fn time_that_was_halted_does_not_count() {
     assert_eq!((result, halted), (Err(Fault::NotStarted), 1));
     assert!(begun.elapsed() >= SHORT * 7 / 2, "{:?}", begun.elapsed());
 }
+
+/// The sink was at work when both were halted: that time is excused already, and is not given back a second time.
+#[test]
+fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
+    let limits = Limits {
+        stop: SHORT,
+        ..ALL_LONG
+    };
+    let took = || {
+        let slack = Slack::default();
+        slack.busy(1);
+        let begun = Instant::now();
+        let notices = [Notice::Ready, Notice::Stop, Notice::Halt];
+        let (result, _) = watched(&notices, limits, &slack, |halt| {
+            if halt {
+                thread::sleep(SHORT * 10);
+                slack.idle();
+            }
+            false
+        });
+        assert_eq!(result, Err(Fault::NotStopped));
+        begun.elapsed()
+    };
+    // Given back twice it is never less than 21. A machine that stands still may take longer than 11 now and then
+    let took: Vec<_> = (0..3).map(|_| took()).collect();
+    assert!(took.iter().all(|t| *t >= SHORT * 21 / 2), "{took:?}");
+    assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
+}

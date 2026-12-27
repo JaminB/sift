@@ -46,6 +46,9 @@ pub enum Held {
     WithoutLandlock,
 }
 
+/// Whether this system holds the crawler in one at all.
+pub const THERE: bool = cfg!(any(target_os = "linux", windows));
+
 /// What this system holds the two processes to, for people. True once the crawler has started, since it does not start
 /// without.
 pub const WORDS: &str = if cfg!(target_os = "linux") {

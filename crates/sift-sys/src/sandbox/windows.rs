@@ -1,7 +1,8 @@
 //! Windows: the crawler is made with all of it, so there is no moment in which it runs without.
 //!
 //! * **Token.** No privileges, and this account counts only where something is denied. What it opens must also be open to
-//!   one of a few wide groups, so the account's own files are out of reach. At low integrity it writes to nothing of others.
+//!   one of a few wide groups, so the account's own files are out of reach. At low integrity it writes to nothing
+//!   that is above that, which is nearly everything.
 //! * **Job.** One process, which ends when the keeper does: the keeper has the only handle.
 //! * **No console**, and no windows: calls to that part of the kernel are refused.
 //! * **Handles.** Only the three standard ones are handed on.

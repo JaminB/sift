@@ -163,22 +163,26 @@ the network. None of it needs administrator rights, and none of it changes anyth
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Open, make, change or list a file | refused twice: Landlock with no exception, and a filter that knows only the system calls the crawler needs | refused for this account's files, and all writing: a restricted token at low integrity | not enforced by the OS |
+| Open, make, change or list a file | refused twice: Landlock with no exception, and a filter that knows only the system calls the crawler needs | refused for this account's files, and writing to nearly everything: a restricted token at low integrity (exceptions below) | not enforced by the OS |
 | Start a program or a process | refused | refused: a job of one process, and a policy | not enforced |
 | The terminal | refused; a session of its own | refused: no console, and none to be had | not enforced |
 | The keeper: its memory, handles, a signal | refused | refused | not enforced |
 | Outlive the keeper | killed with it, as is one that is halted | the job ends with its last handle, which only the keeper has | not enforced; one that behaves ends after 5 s |
 | Files the keeper was started with | closed | not handed on | not closed |
 | Memory dump of a crash | none | asked not to report it; a machine set up to keep dumps was not tried | none |
-| Sockets | IPv4, UDP and TCP; no listening, broadcast, multicast or sockets to programs here | not limited | not limited |
+| Sockets | IPv4, UDP and TCP, to any address; no listening, no broadcast, no joining of multicast groups, no sockets of the Unix kind | not limited | not limited |
 | Memory that runs as code | refused | refused | not enforced |
 | Windows, clipboard, input | none | refused in the kernel | not enforced |
 
 * **`wireguard` mode, Linux:** once its one socket is open the crawler also gives up `socket`, `connect`, `bind` and any
   send that names an address, so that socket is the only way out. Tested, and to be called by whoever opens the tunnel in
   the crawler.
+* **To whom, Linux:** a filter cannot see an address. In every other mode a crawler that was taken over can connect to a
+  program that listens on this machine, Sift's own interface included, and send datagrams to a multicast address where
+  the machine has a route for it.
 * **The keeper, Linux:** when the crawler has started, the keeper gives up `socket`, `connect`, `bind`, `sendmsg`,
-  `sendmmsg`, `sendto` with an address, and `io_uring`. A listener it holds goes on accepting. So the order is fixed:
+  `sendmmsg`, `sendto` with an address, and `io_uring`, and on x86-64 every call by the numbers of x32, a second
+  way to make the same calls that a filter by number would miss. A listener it holds goes on accepting. So the order is fixed:
   every socket of the keeper is bound and listening before the crawler starts. On the other systems the keeper is not
   held, but the same order goes for them, and the split forbids it to connect there too: whatever Sift fetches,
   rules and updates included (6.7), goes through the crawler's way out.
@@ -190,7 +194,9 @@ the network. None of it needs administrator rights, and none of it changes anyth
   one exception is a call made the way programs for 32 bits make it: that ends the process.
   Memory use, processor time and holes in the kernel itself are not held.
 * **Not held on Windows:** reading what every account may read, which is much of `C:\Windows` and often whole drives beside
-  `C:`; reading and writing on a volume without permissions (FAT, exFAT), by reasoning and not tried; listening, and
+  `C:`; reading and writing on a volume without permissions (FAT, exFAT), by reasoning and not tried;
+  writing to what is itself marked as of low integrity and open to all users, since low integrity protects only what is
+  above it, by reasoning and not tried; listening, and
   connecting to this machine; making named pipes and listing them. It cannot open another program's pipe that has the
   access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
   AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
@@ -1448,7 +1454,10 @@ loopback, so an accidental public send fails the build.
   `ack`; the hidden count; no output containing "safe".
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
   Linux and Windows a hostile crawler, started by the real keeper, tries what it gave up and must fail. The same tries
-  without a sandbox must succeed, or a try that is wrong would pass. The crawl's own needs (sockets, timers, threads,
+  without a sandbox must succeed, or a try that is wrong would pass. The terminal, IPv6, `io_uring`, `pidfd_open` and the
+  clipboard are not there on every machine: where one fails without a sandbox too, the test says "not shown here", and its
+  refusal in the sandbox proves nothing there. So the two filters are also run in the test itself, over the calls they have
+  to refuse and to let through, whatever the kernel at hand allows. The crawl's own needs (sockets, timers, threads,
   memory) are exercised in the same sandbox, and kernels that lack Landlock or the filter are imitated.
 * **Simulated DHT, in process:** the `Transport` simulator, no sockets, paused tokio time, seeded. Node
   behaviours: honest, as the program it claims to be (one gives only filters for `scrape`, one never looks at it), without

@@ -73,10 +73,10 @@ pub const HERE: &[Try] = system::TRIES;
 /// Lets every program that is started from now on have this file too, as a careless one leaves it.
 pub use system::hand_on;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use linux::old_way;
 #[cfg(target_os = "linux")]
 pub use linux::{let_dumps_be_made, refused, ring, without};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use linux::{old_way, refused_x32};
 
 #[cfg(unix)]
 mod system {
@@ -194,13 +194,32 @@ mod linux {
             libc::SYS_sendmmsg,
             libc::SYS_io_uring_setup,
         ];
-        let refused = |call| {
-            // SAFETY: there is no file -1, no family -1 and no ring of -1 entries, so nothing follows the address, which
-            // is there to be seen by the filter.
-            let result = unsafe { libc::syscall(call, -1, 0usize, 0usize, 0usize, 1usize, 0usize) };
-            result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        };
-        calls.map(refused).to_vec()
+        calls.map(is_refused).to_vec()
+    }
+
+    fn is_refused(call: libc::c_long) -> bool {
+        // SAFETY: there is no file -1, no family -1 and no ring of -1 entries, so nothing follows the address, which is
+        // there to be seen by the filter.
+        let result = unsafe { libc::syscall(call, -1, 0usize, 0usize, 0usize, 1usize, 0usize) };
+        result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// The same with the numbers of x32, a second kind of program that many x86-64 kernels run. A kernel that does not says
+    /// so in another way than the filter.
+    #[cfg(target_arch = "x86_64")]
+    pub fn refused_x32() -> Vec<bool> {
+        const X32: libc::c_long = 1 << 30;
+        // The last two are `sendmsg` and `sendmmsg`, whose numbers differ in more than the bit
+        let calls = [
+            libc::SYS_socket,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_sendto,
+            518,
+            538,
+            libc::SYS_io_uring_setup,
+        ];
+        calls.map(|call| is_refused(call | X32)).to_vec()
     }
 
     /// Asks for the process id as programs for 32 bits do, where every call has another number.

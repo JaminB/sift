@@ -82,7 +82,7 @@ struct Fake {
     at: Proxy,
     times: Times,
     inside: Arc<Inside>,
-    _accepting: JoinSet<()>,
+    accepting: JoinSet<()>,
 }
 
 struct Inside {
@@ -119,7 +119,7 @@ impl Fake {
             at: Proxy::new(at).unwrap(),
             times: QUICK,
             inside,
-            _accepting: accepting,
+            accepting,
         }
     }
 
@@ -782,6 +782,8 @@ fn an_address_that_must_not_be_seen_ends_everything() {
             assert_eq!((fake.reached().len(), fake.connections()), before);
             assert_eq!(way.send(node, &question(4)), Err(Lost));
             assert_eq!(*way.way().trouble().borrow(), None);
+            // Nor does anything go on trying
+            assert!(way.way().driver.is_finished());
         }
     });
 }
@@ -919,6 +921,44 @@ fn what_the_other_end_says_first_is_not_lost_and_a_refusal_has_its_reason() {
         }
         // None of it is a reason to stop
         assert_eq!(*way.state().borrow(), State::Ready);
+    });
+}
+
+/// A proxy that takes no more connections, while the relay goes on. It must not look as if the peer had refused.
+#[test]
+fn a_proxy_that_refuses_a_connection_is_not_the_peer() {
+    live(async {
+        let mut fake = Fake::new(How::default()).await;
+        let way = fake.way().await;
+        ready(&way).await;
+        // The listener goes with it, and what relays hang on does not
+        fake.accepting.shutdown().await;
+        let e = way.connect(contact(NOBODY)).await.err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::NetworkUnreachable);
+        assert_eq!(*way.state().borrow(), State::Ready);
+    });
+}
+
+/// Also in the middle of a long pause: what is left would hold the login.
+#[test]
+fn dropping_it_during_a_pause_leaves_nothing_behind() {
+    live(async {
+        let mut fake = Fake::new(How {
+            method: Some(&[5, 0xff]),
+            ..How::default()
+        })
+        .await;
+        fake.times.pause = 60_000 * MS;
+        let way = fake.way().await;
+        assert_eq!(trouble(&way).await, Trouble::Login);
+        let shared = Arc::downgrade(&way.shared);
+        drop(way);
+        let gone = async {
+            while shared.strong_count() > 0 {
+                sleep(5 * MS).await;
+            }
+        };
+        timeout(5_000 * MS, gone).await.unwrap();
     });
 }
 

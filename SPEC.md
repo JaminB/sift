@@ -883,7 +883,8 @@ Mote measures: how many of them relay UDP, without which nothing can be crawled.
   the proxy's claim: it can invent any answer of any node, as every way out can. The second guard looks at what is inside.
 * **The login** (RFC 1929) stands in a file of its own, which `egress.proxy_login` names: the user name on the first line, the
   password on the second, in UTF-8. The file must be owner-only like `tunnel.conf`, and Sift does not start with one that is not.
-  `proxy.login` in the data directory is a fitting place; on Linux and macOS the owner sets its mode to 0600, on Windows a file made there is for its owner alone as it is (tried on one machine). The login is never in
+  `proxy.login` in the data directory is a fitting place; on Linux and macOS the owner sets its mode to 0600, on
+  Windows a file made there is for its owner alone as it is (tried on one machine). The login is never in
   `sift.toml`, the log or an error. It is offered, and sent only when the proxy asks for it, on every connection.
   **It reaches the proxy unencrypted, and so does everything else:** whoever is between this machine and the proxy can read
   the login, use it, and see which torrents Sift asks about. A login used nowhere else is the least to choose.
@@ -991,7 +992,9 @@ Facts and unknowns:
 ### 6.5 DNS, IPv6, bootstrap
 
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
-  through the egress: in `socks5` mode by a domain-typed destination, so the proxy looks it up (the answer of a node asked by its name says from which address it comes, a stranger's claim that has to pass the address filter), otherwise by Sift's own A query to
+  through the egress: in `socks5` mode by a domain-typed destination, so the proxy looks it up (the answer of a node
+  asked by its name says from which address it comes, a stranger's claim that has to pass the address filter),
+  otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
   names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
   marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks

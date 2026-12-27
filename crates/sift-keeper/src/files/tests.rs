@@ -295,7 +295,8 @@ fn the_caps_leave_room_for_what_the_spec_allows() {
     }
     // A million entries of three numbers of 8 bytes, and 2,000 addresses
     assert!(mb(Kept::Nodes) >= 25);
-    assert_eq!(Kept::Rules.max(), 4 << 20);
+    // 4 MiB and the signature
+    assert_eq!(Kept::Rules.max(), (4 << 20) + 64);
 }
 
 /// Whether the disk has the bytes cannot be seen from here, so the calls are looked for.
@@ -337,7 +338,13 @@ fn which_files_are_secret_and_which_are_never_set_aside() {
     assert_eq!(which(Kept::owner_only), ["install.key", "endpoint.json"]);
     assert_eq!(
         which(|k| !k.replaceable()),
-        ["rules/rules.bin", "install.key", "deny.bin", "files.bin"]
+        [
+            "rules/rules.bin",
+            "rules/seen",
+            "install.key",
+            "deny.bin",
+            "files.bin"
+        ]
     );
 }
 

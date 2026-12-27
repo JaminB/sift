@@ -8,5 +8,8 @@ pub mod deny;
 pub mod files;
 pub mod log;
 pub mod places;
+pub mod rules;
 pub mod run;
 pub mod setup;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;

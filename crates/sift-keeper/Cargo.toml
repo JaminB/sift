@@ -8,11 +8,18 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# For tests of other crates only: a key for signing and a rule set. A release build with it does not compile
+[features]
+testkit = []
+
 [lints]
 workspace = true
 
 [dependencies]
+# Checks the signature of a rule set. In the tree already, through boringtun
+ring = { version = "0.17.14", default-features = false }
 sift-core = { path = "../sift-core" }
+sift-filter = { path = "../sift-filter" }
 sift-store = { path = "../sift-store" }
 sift-sys = { path = "../sift-sys" }
 sift-wire = { path = "../sift-wire" }

@@ -1,6 +1,7 @@
 //! The files of the data directory (SPEC 4.9, 11): one instance, whole writes, and what happens to a file that cannot be
 //! read.
 
+use crate::rules;
 use sift_store::deny;
 use sift_sys::owner_only;
 use sift_wire::wiped::Wiped;
@@ -19,6 +20,8 @@ use std::{
 pub enum Kept {
     /// The signed rule set.
     Rules,
+    /// The version of the newest rule set that was ever in use.
+    RulesSeen,
     /// The key behind every mark in `Deny`. Without it they mean nothing, so it is made once and never replaced.
     InstallKey,
     /// The do-not-fetch set.
@@ -32,8 +35,9 @@ pub enum Kept {
 }
 
 impl Kept {
-    pub const ALL: [Kept; 6] = [
+    pub const ALL: [Kept; 7] = [
         Kept::Rules,
+        Kept::RulesSeen,
         Kept::InstallKey,
         Kept::Deny,
         Kept::Files,
@@ -44,6 +48,7 @@ impl Kept {
     pub fn name(self) -> &'static str {
         match self {
             Kept::Rules => "rules/rules.bin",
+            Kept::RulesSeen => "rules/seen",
             Kept::InstallKey => "install.key",
             Kept::Deny => "deny.bin",
             Kept::Files => "files.bin",
@@ -69,8 +74,8 @@ impl Kept {
     /// The most that is read into memory: SPEC 4.4 and 13, and room over the sizes in 6.5.
     fn max(self) -> u64 {
         match self {
-            Kept::InstallKey | Kept::Endpoint => 4 << 10,
-            Kept::Rules => 4 << 20,
+            Kept::InstallKey | Kept::Endpoint | Kept::RulesSeen => 4 << 10,
+            Kept::Rules => rules::MAX_FILE as u64,
             Kept::Nodes => 64 << 20,
             Kept::Deny | Kept::Files => deny::MAX_BYTES as u64,
         }
@@ -244,7 +249,7 @@ impl Data {
                 }
             }
             Kept::Deny | Kept::Files => self.was_read(file)?,
-            Kept::Rules => {
+            Kept::Rules | Kept::RulesSeen => {
                 fs::create_dir_all(self.dir.join("rules")).map_err(io(name))?;
                 sync_folder(&self.dir).map_err(io(name))?;
             }

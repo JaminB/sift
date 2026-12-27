@@ -1,5 +1,6 @@
 //! Ctrl+C and the other ways a system asks a program to end.
 
+use sift_keeper::crawler::Stopper;
 use std::{future::poll_fn, io, thread};
 
 /// How much time the system leaves.
@@ -34,6 +35,16 @@ pub fn each(then: impl Fn(Ask) + Send + 'static) -> io::Result<()> {
         .name("signals".to_owned())
         .spawn(run)?;
     Ok(())
+}
+
+/// In the keeper: each of them ends the crawler, and with it the keeper.
+pub fn stop(stopper: Stopper) -> io::Result<()> {
+    each(move |how| match how {
+        Ask::Stop => stopper.stop(),
+        Ask::Now => stopper.stop_now(),
+        #[cfg(target_os = "linux")]
+        Ask::Halt => stopper.halt(),
+    })
 }
 
 macro_rules! signals {

@@ -39,6 +39,15 @@ jobs:
       - run: bash scripts/offline.sh cargo llvm-cov --workspace --locked --offline --fail-under-lines 90
       # The coverage run leaves documentation tests out
       - run: bash scripts/offline.sh cargo test --workspace --locked --offline --doc
+      # What is only decided in a release build: it compiles, and not with what lets the key of a test count (SPEC 4.9)
+      - run: cargo check --release --locked --offline -p sift
+      - name: A release build takes no test key
+        run: |
+          if said=$(cargo check --release --locked --offline -p sift-keeper --features testkit 2>&1); then
+            echo "it compiles" >&2
+            exit 1
+          fi
+          grep -F 'in a release build only the built-in keys may count' <<<"$said"
 
   systems:
     name: Tests on ${{ matrix.os }}

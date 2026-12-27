@@ -94,8 +94,12 @@ To come, with its issue: `ui/` (the interface).
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet off the machine. `sift run` starts keeper and crawler, which wait for Ctrl+C: nothing is crawled or
-  stored yet.
+* No Sift has ever sent a packet off the machine. `sift run` ends at once, since there is no key and no rule set yet (#40, SPEC 4.9). In
+  tests, with a key of their own, keeper and crawler start and wait for Ctrl+C: nothing is crawled or stored yet.
+* A panic in the filter was tried with planted ones. No input is known that makes the engine panic.
+* On Windows a crawler that loads `bcrypt.dll` does not start: the DLL fails under the restricting groups of the crawler's
+  token (0xC0000142), most likely because it opens `\Device\KsecDD` for writing. `sift` loads none today; the WireGuard
+  tunnel, which belongs in the crawler, will.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
 * The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker

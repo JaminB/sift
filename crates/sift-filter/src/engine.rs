@@ -417,11 +417,8 @@ impl Search {
         if self.hits.is_empty() {
             return Some(());
         }
-        let mut hits = mem::take(&mut self.hits);
-        hits.sort_unstable();
-        let found = self.chains(&hits, start, end);
-        self.hits = hits;
-        found
+        self.hits.sort_unstable();
+        self.chains(start, end)
     }
 
     /// Looks up the windows of `length` bytes that begin at `from` and up to before `to`.
@@ -447,12 +444,15 @@ impl Search {
         self.spend(LOOK_UP * looked)
     }
 
-    /// The chains in the token that lies there, given all its windows in order.
-    fn chains(&mut self, hits: &[Hit], start: usize, end: usize) -> Option<()> {
+    /// The chains in the token that lies there. All its windows are in `hits`, in order, and stay there: a panic in here
+    /// must find them where they are wiped.
+    fn chains(&mut self, start: usize, end: usize) -> Option<()> {
         let rules = Arc::clone(&self.rules);
-        self.spend(ASK * hits.len() as u64)?;
-        for of_one in hits.chunk_by(|a, b| a.window == b.window) {
-            for chain in rules.chains(of_one[0].window) {
+        self.spend(ASK * self.hits.len() as u64)?;
+        let mut next = 0;
+        while let Some(&Hit { window, .. }) = self.hits.get(next) {
+            next += self.hits[next..].partition_point(|h| h.window == window);
+            for chain in rules.chains(window) {
                 self.spend(ASK * 4)?;
                 if chain.in_run() {
                     continue;
@@ -461,7 +461,7 @@ impl Search {
                 let lies = lies(
                     chain.steps(),
                     (chain.at_start(), chain.at_end()),
-                    hits,
+                    &self.hits,
                     (start, end),
                     &mut seen,
                 );
@@ -482,28 +482,25 @@ impl Search {
         if !before.is_empty() {
             self.spend(run.len() as u64)?;
         }
-        // Nothing may end this while it is out of the place where it is wiped
-        let mut new = mem::take(&mut self.news);
+        let new = &mut self.news;
         new.clear();
         match before {
             [] => {
-                push(&mut new, (own, run.len()));
+                push(new, (own, run.len()));
             }
             // Mostly the form before is the one most like it, else the first
             [first, rest @ ..] => {
                 let last = rest.last().unwrap_or(first);
-                let few = news(run, last.run().as_bytes(), &mut new);
+                let few = news(run, last.run().as_bytes(), new);
                 if !rest.is_empty() && few > 1 {
                     let end = new.len();
-                    match news(run, first.run().as_bytes(), &mut new) < few {
+                    match news(run, first.run().as_bytes(), new) < few {
                         true => new.drain(..end).for_each(drop),
                         false => new.truncate(end),
                     }
                 }
             }
         }
-        // Back where it is wiped, whatever comes now
-        self.news = new;
         self.hits.clear();
         for length in bits(lengths) {
             let Some(end) = (run.len() + 1).checked_sub(length) else {
@@ -607,4 +604,4 @@ fn lies(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

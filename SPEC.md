@@ -139,15 +139,15 @@ Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
-Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
-end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is
-then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
-to 1,024 messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it
-ends the keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays is
-killed before the last commit, so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
-error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
-abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the crawler does not hear the terminal, the keeper
-halts it and lets it go on.
+Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to end
+by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is then
+killed. The time the store takes for what the crawler hands over meanwhile does not count, up to 1,024 messages or 32
+MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it ends the keeper 5 s later,
+so there the crawler has 3 s, store included. A crawler that says it is done and stays is killed before the last commit,
+so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The
+crawler's standard error goes nowhere, since a panic message can quote what a stranger sent, and a panic outside the
+filter (4.9) ends the process without the abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the
+crawler does not hear the terminal, the keeper halts it and lets it go on.
 
 What the split does not do:
 
@@ -383,6 +383,11 @@ A readable term list in a public repository is a guide for the people it is mean
 * Tests use synthetic rule sets built in the test from invented tokens. CI never sees the real set's source.
 * The compiled set is signed with a rules key separate from the release key (16.3), carries a version and a
   minimum-binary version, and a baseline is compiled into the binary.
+* **The signature** is Ed25519, 64 bytes behind the compiled set, over exactly the bytes before it. It is checked before
+  anything in the file is read, its version included. The public keys are in `rules-keys.txt`, which is built in: 64 hex
+  digits a line, and one of them must fit. A point of small order is no key: anybody could sign for it. While that file
+  has no key, no rule set counts (4.9). The baseline is signed and checked in the same way. Tests make their keys when
+  they run; the code that lets one count does not compile in a release build.
 
 ### 4.4 What is remembered about a refusal
 
@@ -527,10 +532,44 @@ content in either direction.
 
 | Condition | Crawler | Search |
 | --- | --- | --- |
-| Rule set missing, unreadable, bad signature, or older than the binary's minimum | does not start | `503 rules` |
+| No rule set that can be used (below) | does not start | `503 rules` |
 | Re-scan after an update not finished | paused | `503 rules` |
 | `install.key`, the do-not-fetch set or `files.bin` unreadable; `install.key` missing beside one of the two, or not the one it was made with | does not start; the file is left as it is and never replaced by a guess | allowed |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
+
+**Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
+large, damaged, cut off, without a rule in it, not signed with a key of 4.3, made for another version of the normaliser or
+for a newer Sift is refused, and stays where it is. Of what is left the newer is used, the file when both are the same
+version, and never one that is older than what was used before:
+
+* `rules/seen` holds the version of the newest set that was ever used. It is written before the crawler starts, and when it
+  cannot be written the crawler does not start. So a set that is deleted, or replaced by an older one, is not followed by a
+  weaker one, whether that is the old file or the built-in set. A damaged `rules/seen` ends the start.
+* Only the version is compared. A set with the same version and other contents is used, if its signature is good: that
+  would be a mistake of the owner's, who signs both.
+* The built-in set takes the place of a file that is refused only if it is not older than that version. If there is a file
+  that cannot be read and no `rules/seen`, nothing says how new it was, so there is no rule set.
+* **What this does not stop.** Whoever can write in the data directory can delete `rules/seen` as well, or put back an old
+  one, and then use an older signed set or the built-in one. They cannot make a set of their own. They could as well
+  replace the program.
+* The log has one line for each set that is refused, with the reason, and one with the version in use. Neither says a rule.
+* **While no key and no set are built in** (until the first signed set exists) no set can be used, so `sift run` ends with
+  these words and starts no crawler.
+* There is no API yet, so today a start without a rule set ends Sift. With the API (9) the keeper stays, to say `503 rules`.
+
+**A panic in the filter** refuses the torrent it was reading, and the crawler goes on. The release is built with
+`panic = "unwind"`, and there is one place that stops a panic: around the reading of one torrent. The engine
+it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. Not wiped is what
+the standard library leaves behind when it puts a long message together (seen with names from 137 bytes on), and what
+stood on the stack: that stays in the crawler's memory until something else is written there. The torrent is
+marked like any other. A panic anywhere else ends the process, in the crawler without a word and in the keeper with its
+place in the source: the hook that each process sets when it starts sees to that, also in threads. A second panic while
+the first is cleaned up ends the process too.
+
+The other way was that a panic ends the crawler and its hash is marked before the next start. It was not taken: then the
+keeper would have to be told of every torrent before it is read; and whoever finds a name that panics could end every
+crawler with it, again and again under new hashes. Running out of memory or of stack still ends the
+process at once, and then nothing is marked. That the engine has no such input is for the fuzzer to look for (15).
 
 ### 4.10 Legal
 
@@ -1614,16 +1653,17 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `endpoint.json` | port and token; owner-only | yes |
 | `tunnel.conf` | the WireGuard config that `sift setup` imported (6.4); owner-only | yes: the tunnel's private key |
 | `nodes.bin` | DHT node addresses; the interval table (keyed hashes and times) | public infrastructure addresses |
-| `rules/` | the signed compiled rule set | obfuscated (4.3) |
+| `rules/rules.bin` | the signed compiled rule set | obfuscated (4.3) |
+| `rules/seen` | the version of the newest rule set that was ever used (4.9) | no |
 | `hashes/` | imported hash sets | no |
 | `sift.log`, `sift.log.1` | 1 MiB each, owner-only | see below |
 | `sift.lock` | one instance per data directory | no |
 
 Each JSON or binary file of Sift's own is written through a temporary name and renamed. One whose content is not what
-Sift writes there is damaged and is set aside as `<name>.unusable-<time>`, except rule sets, `install.key`, `deny.bin` and
-`files.bin`, where 4.9 applies. One that cannot be opened or read is not damaged: Sift tries again for a third of a
-second, then says so and leaves it. A link that leads nowhere counts as that, not as a missing file, so a disk that is
-not mounted is no first start.
+Sift writes there is damaged and is set aside as `<name>.unusable-<time>`, except rule sets, `rules/seen`,
+`install.key`, `deny.bin` and `files.bin`, where 4.9 applies. One that cannot be opened or read is not damaged: Sift
+tries again for a third of a second, then says so and leaves it. A link that leads nowhere counts as that, not as a
+missing file, so a disk that is not mounted is no first start.
 
 `install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
 written only after they were read, or found missing, in the same run. With the key there and no list, Sift says so in the
@@ -1694,7 +1734,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Tunnel: a name server's answer | 2,048 bytes | not read; the next server is asked |
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
-| Rule-set file / update download | 4 MiB / 64 MiB | refused |
+| Rule-set file / update download | 4 MiB, and 64 bytes for its signature / 64 MiB | refused |
 | Rule set: texts and chains / bytes of a text / tokens of a sequence / bytes of a window / count of window lengths (4.3) | 120,000 / 128 / 8 / 64 / 48 | the rule compiler fails, and Sift refuses the file |
 | Work of the filter on one torrent (4.2) | 2,000 million steps | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
@@ -1812,7 +1852,8 @@ Mote does: what was run, where, and what never was.
 ### 16.1 `ci.yml` (pushes to `main`, pull requests)
 
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
-loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
+loopback-only namespace; coverage with its thresholds; a check that a release build compiles, and does not with the
+feature that lets the key of a test count (4.9); a dependency check for licences (permissive only)
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
 line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
@@ -1833,7 +1874,7 @@ the signature against `release-keys.txt`, writes `SHA256SUMS`, and publishes. No
 also gets a GitHub build-provenance attestation (`actions/attest`; checked with `gh attestation verify`), and
 a second job rebuilds the Linux targets from the tag and fails if the bytes differ. Reproducible Windows and
 macOS builds are [UNK] and not promised. Release
-profile as Mote's, but `opt-level = 3` (speed over size) with `panic = "abort"`.
+profile as Mote's, but `opt-level = 3` (speed over size) and `panic = "unwind"`, which 4.9 needs.
 
 `sift update` (explicit only): fixed URLs, every redirect checked, signature before parsing, strictly newer
 version, SHA-256 of the download, exactly one regular file unpacked, swap with rollback; does nothing in a
@@ -1841,9 +1882,9 @@ debug build. This is Mote's `update.rs` contract.
 
 ### 16.3 Rule-set releases
 
-Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the
-binary), published as a release asset on the public repository. A rules signer cannot ship a binary and the
-release key cannot ship rules.
+Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the binary; file and
+signature are described in 4.3), published as a release asset on the public repository. A rules signer cannot ship a
+binary and the release key cannot ship rules.
 
 ### 16.4 Git workflow
 
@@ -1852,13 +1893,14 @@ the packet table or the filter's order says so in its description.
 
 ## 17. Dependencies (intended; each confirmed by the licence check)
 
-tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand,
-hyper with rustls over the `Transport` (rule and program updates only, so they too go through the tunnel), an Ed25519 verifier (aws-lc-rs, as Mote), boringtun and
-smoltcp (6.4; boringtun brings ring, whose C and assembly seal the packets), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
-or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
-The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
-`NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
-of its own.
+tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand, hyper with rustls over the `Transport` (rule
+and program updates only, so they too go through the tunnel), boringtun and smoltcp (6.4; boringtun brings ring, whose C
+and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mote: ring is there already, and aws-lc-rs
+would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
+exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No code is taken from any project without a
+licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
+licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would
+bring a Unicode version of its own.
 
 ## 18. Milestones
 

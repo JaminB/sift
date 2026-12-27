@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 use sift_core::{
     mark::InstallKey,
-    nodes::{self, Cache, Interval, MAX_NODES},
+    nodes::{self, Cache, Interval, MAX_INTERVALS, MAX_NODES},
 };
 
 const MAGIC: &[u8] = b"siftnod1";
@@ -22,7 +22,7 @@ fuzz_target!(|data: &[u8]| {
     let sound = data.split_first_chunk().is_some_and(|(count, rest)| {
         let nodes = usize::from(u16::from_le_bytes(*count));
         let left = rest.len().checked_sub(6 * nodes);
-        nodes <= MAX_NODES && left.is_some_and(|left| left % 14 == 0)
+        nodes <= MAX_NODES && left.is_some_and(|l| l % 14 == 0 && l / 14 <= MAX_INTERVALS)
     });
     let Some(cache) = Cache::read(&file, &key) else {
         assert!(!sound, "a sound file refused");

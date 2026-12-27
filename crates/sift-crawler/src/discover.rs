@@ -296,7 +296,8 @@ impl<O: Order> Discover<O> {
     }
 
     fn begin(&mut self, at: Contact, answered: bool) {
-        if self.known.len() < KNOWN || self.rarer(at) {
+        // Nobody makes room for one that has not answered: of the bootstrap list it is asked first, and comes in then
+        if self.known.len() < KNOWN || (answered && self.rarer(at)) {
             self.make_room(at);
             self.note(at, answered);
         }
@@ -716,7 +717,8 @@ impl<O: Order> Discover<O> {
         self.heard[0] = (Some(net16), now);
         if self.back.len() < BACK {
             self.back.insert(net16);
-        } else if now >= self.lost.saturating_add(AGAIN) {
+        }
+        if self.back.len() >= BACK && now >= self.lost.saturating_add(AGAIN) {
             self.lost_pause = LOST;
         }
         let another = |k: &Known| k.answered && k.at != at && net(k.at) == net(at);

@@ -1022,7 +1022,7 @@ Facts and unknowns:
   when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it, and not before 2 hours after the last pause was over: a way
   out that was up for 10 s and down for 70 s in turn had it asked for every 2 minutes before, and 10 times in 6 hours with this.
 * The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
-  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one takes the place of the oldest of
+  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one that answered takes the place of the oldest of
   the /16 that has most of them, or of its own /16 if that has as many: one every 5 s at most, but at once if its /16 has fewer. So a crowded /16 can fill
   places that are free, and never pushes out one of a rarer /16.
 * **An outage costs no node.** A node is forgotten when it was silent twice in a row, and a silence counts only if a node of another

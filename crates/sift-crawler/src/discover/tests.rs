@@ -878,6 +878,14 @@ fn the_pause_between_two_bootstraps_grows_and_no_single_network_shortens_it() {
     assert_eq!(b.d.lost_pause, LOST);
     b.d.unanswered = 0;
     assert_eq!(lost(&mut b), 60);
+    // The last of so many networks is enough, without one more answer
+    let mut eight = Bench::new();
+    eight.d.lost_pause = LOST_MOST;
+    for n in 1..=BACK {
+        assert_eq!(eight.d.lost_pause, LOST_MOST);
+        eight.d.heard(at(&format!("90.{n}.1.1:1")), AGAIN);
+    }
+    assert_eq!(eight.d.lost_pause, LOST);
     // Those that answered before do not count the next time
     b.d.heard(at("91.1.1.1:1"), SEC);
     b.d.heard(at("91.1.1.1:1"), SEC);
@@ -1175,11 +1183,12 @@ fn whoever_is_of_a_rare_network_pushes_out_one_of_the_most_crowded() {
     let has = |b: &Bench, c: &str| b.d.known.iter().any(|k| k.at == at(c));
     assert_eq!(of(&b, "70.0."), 101);
     assert!(has(&b, "70.0.101.1:1") && !has(&b, "70.0.102.1:1") && !has(&b, "70.0.0.1:1"));
-    // And a bootstrap list pushes out nobody who answered for one that is no rarer
+    // A bootstrap list pushes out nobody: they have not answered. Once they have, the rare one comes in
     let before: Vec<_> = b.d.known.iter().map(|k| k.at).collect();
-    b.d.bootstrap([at("70.0.180.1:1")]);
+    let rare = at("80.5.1.1:1");
+    b.d.bootstrap([at("70.0.180.1:1"), rare]);
     assert!(b.d.known.iter().map(|k| k.at).eq(before));
-    b.d.bootstrap([at("80.5.1.1:1")]);
+    b.looked_at(rare, &[], SEC);
     assert!(has(&b, "80.5.1.1:1") && of(&b, "70.0.") == 100);
 }
 

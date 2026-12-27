@@ -55,6 +55,9 @@ fn a_sealed_file_is_held_to_its_form() {
     assert!(!sealed(1, 7));
     assert!(sealed(2000, 12_000));
     assert!(!sealed(2001, 12_006));
+    // Fewer nodes leave room for more intervals than there may be
+    assert!(sealed(0, 14 * MAX_INTERVALS));
+    assert!(!sealed(0, 14 * (MAX_INTERVALS + 1)));
 }
 
 #[test]

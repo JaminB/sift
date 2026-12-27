@@ -53,7 +53,8 @@ impl<'a> Cache<'a> {
         let (intervals, []) = intervals.as_chunks() else {
             return None;
         };
-        (count <= MAX_NODES).then_some(Self { nodes, intervals })
+        let few = count <= MAX_NODES && intervals.len() <= MAX_INTERVALS;
+        few.then_some(Self { nodes, intervals })
     }
 
     /// In the compact form of BEP 5, for the address filter: what may be contacted can have changed since.

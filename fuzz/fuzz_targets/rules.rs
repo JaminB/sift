@@ -26,6 +26,21 @@ fn sound() -> Result<Vec<u8>, BadRule> {
     d.whole("quokkel", Then::Refuse, false)?;
     d.whole("zorb blick", Then::Class(1), true)?;
     d.chain(&["zorb", "quen"], Ends { start, end }, Then::Class(2))?;
+    // They share the first window, the first two, the last one and those between
+    let any = Ends::default();
+    d.chain(&["zorb", "tazz"], any, Then::Refuse)?;
+    d.chain(&["zorb", "quen", "vel"], any, Then::Refuse)?;
+    d.chain(&["zorb", "quen", "vel", "dro"], any, Then::Class(2))?;
+    d.chain(
+        &["zorb", "quen", "mim", "dro"],
+        Ends { start, end: false },
+        Then::Refuse,
+    )?;
+    d.chain(
+        &["mim", "quen", "vel"],
+        Ends { start: false, end },
+        Then::Refuse,
+    )?;
     d.chain(&["blic"], Ends::default(), Then::Class(1))?;
     d.run("tazzig", Then::Refuse)?;
     d.pair(1, 2)?;
@@ -58,7 +73,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut engine = Engine::new(Arc::new(rules));
-    for text in [&b"z0rb bl1ck zorbxquen/tazzig"[..], name] {
+    let row = &b"zorbxzorbquenquenmimvelxdro mimquenvelvel"[..];
+    for text in [&b"z0rb bl1ck zorbxquen/tazzig"[..], row, name] {
         engine.read(Place::Name, [text; 5]);
         engine.read(Place::Component { depth: 0 }, [text; 5]);
         engine.passes();

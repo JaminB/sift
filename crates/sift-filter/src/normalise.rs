@@ -87,6 +87,11 @@ pub fn is_letter(c: char) -> bool {
     matches!(Kind::of(c), Kind::Letter | Kind::Alone | Kind::Mark(_))
 }
 
+/// Whether marks of the same letter that come before or after `c` change places with it.
+pub(crate) fn is_moved_mark(c: char) -> bool {
+    matches!(Kind::of(c), Kind::Mark(1..))
+}
+
 /// What the table says of a character.
 #[derive(Clone, Copy)]
 enum Kind {

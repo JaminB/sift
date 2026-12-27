@@ -1,0 +1,19 @@
+[package]
+name = "sift-rules"
+description = "Compiles and signs the rule set of Sift. Never shipped with it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Makes the key, the salt and the signature. In the tree already, where the keeper checks with it
+ring = { version = "0.17.14", default-features = false }
+sift-filter = { path = "../sift-filter" }
+sift-sys = { path = "../sift-sys" }
+sift-wire = { path = "../sift-wire" }
+
+[lints]
+workspace = true

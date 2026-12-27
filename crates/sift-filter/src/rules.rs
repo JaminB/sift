@@ -794,6 +794,15 @@ impl Draft {
         Ok(())
     }
 
+    /// How many different texts and chains it has so far.
+    pub fn len(&self) -> usize {
+        self.wholes.len() + self.chains.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// The file, to be signed.
     pub fn finish(&self) -> Result<Vec<u8>, BadRule> {
         let given = (self.wholes.values().map(|a| a & !APART))
@@ -900,11 +909,7 @@ impl Draft {
 impl fmt::Debug for Draft {
     /// Never a rule.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a draft of {} rules",
-            self.wholes.len() + self.chains.len()
-        )
+        write!(f, "a draft of {} rules", self.len())
     }
 }
 

@@ -66,6 +66,29 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  bench:
+    name: The storage benchmark still builds and both engines agree
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: bench
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bench
+      - run: cargo fmt --check
+      - run: cargo clippy --release --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      # It fails if the engines answer differently, if a killed one lost a commit or if a file is damaged. The times of
+      # such a machine say nothing, so none is judged.
+      - run: cargo run --release --locked -- all --torrents 20000 --rounds 1 --kills 3 --floor 1 --seconds 1
+      - run: cargo run --release --locked -- variants --torrents 10000 --floor 1 --seconds 0 --data ../variants
+
   dependencies:
     name: Licences, advisories and vetting
     runs-on: ubuntu-latest
@@ -80,6 +103,9 @@ jobs:
           tool: cargo-deny@0.22.3,cargo-vet@0.10.5
       # Each runs even when the one before failed, so a PR sees every problem at once
       - run: cargo deny --locked check licenses bans sources
+      # A workspace of its own, never part of Sift: licences and sources count there too, vetting does not
+      - if: ${{ !cancelled() }}
+        run: cargo deny --manifest-path bench/Cargo.toml --config deny.toml --locked check
       - if: ${{ !cancelled() }}
         run: cargo deny --locked check advisories
       - if: ${{ !cancelled() }}

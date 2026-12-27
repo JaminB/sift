@@ -10,6 +10,7 @@
 //!
 //! No text made here holds a hash, an id or a byte of a packet: only its number, time, destination and the rule.
 
+pub mod proxied;
 mod shape;
 mod spread;
 

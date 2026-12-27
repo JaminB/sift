@@ -49,7 +49,7 @@ fn an_empty_file_sends_nothing_and_has_the_defaults_of_the_spec() {
 #[test]
 fn every_key_is_read() {
     let c = parse(&format!(
-        "\u{feff}[egress]\r\nmode = 'interface'\ninterface = 'tun0'\nwireguard = '{HERE}'\nproxy = '192.0.2.1:1080'\n\
+        "\u{feff}[egress]\r\nmode = 'interface'\ninterface = 'tun0'\nwireguard = '{HERE}'\nproxy = '192.0.2.1:1080'\nproxy_login = '{HERE}'\n\
          dns = '10.0.0.1'\nforbid = ['192.0.2.7', '198.51.100.9/24']\ni_understand = 'my address is visible'\n\
          [budget]\nqueries = 1_00\nconnections = 0x10\nmetadata_mb = 256\nlookups = 0\ninfo_dict_mb = 16\n\
          [rules]\nauto = false\n[api]\nport = 1024\norigins = ['https://example.org']\n\
@@ -105,6 +105,7 @@ fn there_is_no_key_for_either_filter() {
             "egress.wireguard",
             "egress.interface",
             "egress.proxy",
+            "egress.proxy_login",
             "egress.dns",
             "egress.forbid",
             "egress.i_understand",
@@ -219,10 +220,15 @@ fn a_way_out_needs_its_parts() {
         Egress::WireGuard { config }
     );
     // These two look names up themselves, so they need no resolver here
-    let proxy = "127.0.0.1:1080".parse().unwrap();
+    let proxy = Proxy::new("127.0.0.1:1080".parse().unwrap()).unwrap();
+    let socks = "mode = 'socks5'\nproxy = '127.0.0.1:1080'";
+    assert_eq!(way(socks).unwrap(), Egress::Socks5 { proxy, login: None });
     assert_eq!(
-        way("mode = 'socks5'\nproxy = '127.0.0.1:1080'").unwrap(),
-        Egress::Socks5 { proxy }
+        way(&format!("{socks}\nproxy_login = '{HERE}'")).unwrap(),
+        Egress::Socks5 {
+            proxy,
+            login: Some(HERE.into())
+        }
     );
     // Parts without a mode choose nothing
     let parts = "proxy = '192.0.2.1:1080'\ni_understand = 'my address is visible'";
@@ -265,6 +271,8 @@ fn values_that_are_no_way_out_are_refused() {
         "proxy = 'plum:pear@192.0.2.1:1080'",
         "proxy = '0.0.0.0:1080'",
         "proxy = '224.0.0.1:1080'",
+        "proxy_login = 'proxy.login'",
+        "proxy_login = ''",
         "dns = '10.0.0.1:53'",
         "dns = '127.0.0.53'",
         "dns = '0.0.0.0'",

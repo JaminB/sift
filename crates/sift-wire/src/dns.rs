@@ -45,6 +45,21 @@ impl Name {
         let number = last.bytes().all(|b| b.is_ascii_digit());
         (wire.len() <= MAX_NAME && !number).then_some(Name(wire))
     }
+
+    /// As people write it, for who looks it up without a question to a name server.
+    pub(crate) fn text(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len());
+        let mut rest = &self.0[..];
+        while let Some((&n @ 1.., after)) = rest.split_first() {
+            let (label, next) = after.split_at(n.into());
+            if !out.is_empty() {
+                out.push(b'.');
+            }
+            out.extend(label);
+            rest = next;
+        }
+        out
+    }
 }
 
 /// The question, asking the server to do the rest (`RD`).

@@ -27,6 +27,12 @@ fn holds(m: &ToKeeper) -> &'static str {
         ToKeeper::Count(Counter::PeersTried | Counter::InfoDictsFetched, _) => "a number",
         ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
         ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
+        ToKeeper::Event(Event::ProxyUnreachable | Event::ProxySilent) => "one of a list",
+        ToKeeper::Event(Event::ProxyClosed | Event::ProxyLogin) => "one of a list",
+        ToKeeper::Event(Event::ProxyNoDatagrams | Event::ProxyRefused | Event::ProxyRelay) => {
+            "one of a list"
+        }
+        ToKeeper::Event(Event::ProxyNonsense) => "one of a list",
     }
 }
 
@@ -145,6 +151,7 @@ fn start() -> Start {
         install_key: Some(InstallKey::new(KEY)),
         tunnel: Some(b"PrivateKey = zzz".to_vec().into()),
         direct: None,
+        proxy: None,
         dns: Resolver::new([192, 168, 1, 1].into()),
         forbid: ["192.0.2.7", "198.51.100.0/24", "0.0.0.0/0"]
             .map(|p| Prefix4::parse(p).unwrap())
@@ -316,6 +323,73 @@ fn a_name_server_on_this_machine_does_not_come_through() {
         bytes[at - 1] = 2;
     };
     assert_eq!(over_the_pipe(settings(), neither), None);
+}
+
+#[test]
+fn a_proxy_comes_through_with_its_login_and_alone() {
+    let at = Proxy::new("192.0.2.1:1080".parse().unwrap()).unwrap();
+    let proxy = |login: Option<&str>| Settings {
+        proxy: Some(ProxyWay {
+            at,
+            login: login.map(|l| Login::read(l.as_bytes()).unwrap()),
+        }),
+        ..Settings::default()
+    };
+    let longest = format!("{0}\n{0}", "z".repeat(255));
+    for login in [None, Some("plum\npear"), Some(&longest)] {
+        assert_eq!(over_the_pipe(proxy(login), |_| {}), Some(proxy(login)));
+    }
+    let shown = format!("{:?}", proxy(Some("plum\npear")));
+    assert!(!shown.contains("plum") && !shown.contains("192"), "{shown}");
+    let spoiled = |find: &'static [u8], n: usize, byte: u8| {
+        over_the_pipe(proxy(Some("plum\npear")), move |bytes| {
+            let at = bytes.windows(find.len()).position(|w| w == find);
+            bytes[at.unwrap() + n] = byte;
+        })
+    };
+    // No proxy, a port that is none, a login that is none
+    assert_eq!(spoiled(&[192, 0, 2, 1], 0, 0), None);
+    assert_eq!(
+        spoiled(&[192, 0, 2, 1], 4, 0)
+            .unwrap()
+            .proxy
+            .unwrap()
+            .at
+            .addr()
+            .port(),
+        1080 % 256
+    );
+    assert_eq!(spoiled(b"\x04plum", 0, 5), None);
+    assert_eq!(spoiled(b"plum", 0, b'\n'), None);
+    for other in [
+        Settings {
+            tunnel: Some(b"zzz".to_vec().into()),
+            ..proxy(None)
+        },
+        Settings {
+            direct: Understood::read(Understood::WORDS),
+            ..proxy(None)
+        },
+    ] {
+        assert_eq!(over_the_pipe(other, |_| {}), None);
+    }
+}
+
+/// With the longest of everything beside the tunnel config, the message is within its cap.
+#[test]
+fn the_longest_settings_fit() {
+    let line = "z".repeat(255);
+    let settings = Settings {
+        install_key: Some(InstallKey::new([1; 32])),
+        proxy: Some(ProxyWay {
+            at: Proxy::new("192.0.2.1:1080".parse().unwrap()).unwrap(),
+            login: Some(Login::read(format!("{line}\n{line}").as_bytes()).unwrap()),
+        }),
+        forbid: vec![Prefix4::parse("192.0.2.7").unwrap(); MAX_FORBID],
+        ..Settings::default()
+    };
+    let bytes = Start::new(settings).frames().unwrap().next().unwrap();
+    assert!(bytes.bytes().len() < 1000);
 }
 
 #[test]

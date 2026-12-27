@@ -1,4 +1,4 @@
-//! Bencode, KRPC, peer messages, DNS answers and the WireGuard config: bytes in, values out. No sockets and no clock (SPEC 6.2, 6.3, 12).
+//! Bencode, KRPC, peer messages, DNS answers, SOCKS5 and the WireGuard config: bytes in, values out. No sockets and no clock (SPEC 6.2, 6.3, 12).
 
 #![forbid(unsafe_code)]
 
@@ -13,5 +13,6 @@ pub mod encode;
 pub mod id;
 pub mod krpc;
 pub mod peer;
+pub mod socks;
 pub mod tunnel;
 pub mod wiped;

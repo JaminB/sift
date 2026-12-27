@@ -85,7 +85,12 @@ fuzz_target!(|data: &[u8]| {
                 assert!(there.eq(parts(&messages)), "other parts");
             }
             let settings = &start.settings;
-            assert!(settings.direct.is_none() || settings.tunnel.is_none());
+            let ways = [
+                settings.tunnel.is_some(),
+                settings.direct.is_some(),
+                settings.proxy.is_some(),
+            ];
+            assert!(ways.iter().filter(|w| **w).count() <= 1);
             assert!(settings.forbid.len() <= MAX_FORBID);
             if let Some(server) = settings.dns.map(|d| d.addr()) {
                 assert!((1..224).contains(&server.ip().octets()[0]) && server.port() == 53);

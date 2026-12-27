@@ -85,10 +85,13 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 `fuzz/` holds the fuzz targets, a workspace of its own. `fuzz.yml` runs each for a minute on a PR and half an hour at night.
 
+`bench/` holds the storage benchmark of SPEC 8.6, a workspace of its own too: `cargo vet` does not cover it, and nothing in
+it may become a dependency of Sift by way of it. CI runs it small, for its answers and its kills, not for its times.
+
 `third-party/getrandom` is getrandom 0.2.17 with another `src/windows.rs`, since `bcrypt.dll` keeps the crawler from starting in
 its sandbox (SPEC 3, 17). A test pins every byte of the folder: do not format or tidy it.
 
-To come, each with its issue: `ui/` (the interface), `bench/`.
+To come, with its issue: `ui/` (the interface).
 
 ## Known gaps
 
@@ -107,7 +110,7 @@ What was run, where, and what never was. Do not paper over them.
   and outlive its keeper.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
-  mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
+  mode says 0600: to the key, the tunnel config or the proxy's login. A volume without permissions (FAT, some shares) is refused by design and was never tried.
 * A data directory that was there before and that other accounts can write to is used without a word: they could swap a file.
 * Only a path written as a share is refused. A mapped drive, a link or a mount can lead to another machine, and opening it
   then sends packets outside the egress. `egress.dns` can be this machine's own LAN address, whose resolver asks onward.
@@ -133,10 +136,15 @@ What was run, where, and what never was. Do not paper over them.
   cards and nothing behind them. On Windows and macOS only invented answers of the system were tried, never a real card, VPN or
   sleep. No capture on a real interface was taken.
 * `direct` watches the way to one address, `192.0.2.1`. A VPN whose routes leave it out can drop unnoticed (SPEC 6.4).
+* The `socks5` way out (`sift-net/src/socks.rs`) only ever met the proxies its tests make, on `127.0.0.1`: never a program
+  others wrote, a paid proxy or a real network, and no capture was taken. How many real proxies name a relay at their own
+  address, the only one taken, is not known. In this mode, as in `direct`, nothing but Sift's code keeps the crawler from
+  other addresses, on every system (SPEC 3).
 * Nothing looks at the system's limit of open files. Where it is below the budget of connections (macOS: 256 by default) the
   attempts beyond it fail and look like peers that could not be reached. Never tried.
 * The emission check sees only what goes through the simulator, and what a node and a peer on `127.0.0.1` get from the system's
-  sockets. The tunnel has tests of its own for what leaves it; a proxy, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+  sockets, or in `socks5` mode at a proxy in the test. The tunnel has tests of its own for what leaves it; DNS and
+  HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
@@ -146,7 +154,8 @@ What was run, where, and what never was. Do not paper over them.
 * The fuzz targets run without AddressSanitizer in CI. Only `info`, `outside`, `peer` and `tunnel` ever ran with it, once
   for 15 minutes or less. `outside` and `tunnel` do a handshake for every input, so they get 100 to 300 runs a second
   where others get up to 700,000. They call what the tunnel's driver calls, but the driver itself, and a socket without
-  room, are not fuzzed. The `direct` way out has no target. Nothing notices when a changed format makes a seed useless: after a
+  room, are not fuzzed. The `direct` way out has no target;
+  `socks` has what a proxy answers, not the code that asks. Nothing notices when a changed format makes a seed useless: after a
   change to one, look whether its seeds in `scripts/fuzz_seeds.py` still get through.
 * What a gang can take of the questions about peers and of the torrents to fetch (8.2) was measured in a model without packets, where every
   node, hash and peer is a number. The memory of the queues is worked out from the sizes of their entries, not measured.

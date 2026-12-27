@@ -30,12 +30,12 @@ use tokio::{
 };
 
 const GONE: Look = Look::Nowhere(io::ErrorKind::NetworkUnreachable);
-const MS: Duration = Duration::from_millis(1);
+pub const MS: Duration = Duration::from_millis(1);
 const ONE: Look = Look::From(Ipv4Addr::new(192, 168, 1, 2));
 const OTHER: Look = Look::From(Ipv4Addr::new(10, 8, 0, 2));
 
 /// With the system's clock and sockets, and an end.
-pub(crate) fn live<T>(test: impl Future<Output = T>) -> T {
+pub fn live<T>(test: impl Future<Output = T>) -> T {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -43,7 +43,7 @@ pub(crate) fn live<T>(test: impl Future<Output = T>) -> T {
     rt.block_on(async { timeout(30_000 * MS, test).await.expect("it hangs") })
 }
 
-fn contact(at: SocketAddr) -> Contact {
+pub fn contact(at: SocketAddr) -> Contact {
     let SocketAddr::V4(at) = at else { panic!() };
     Filter::only_loopback().allow(at).unwrap()
 }
@@ -226,7 +226,7 @@ fn dropping_it_ends_everything() {
 /// What the far end of the sockets sees, in the order it happened, for the emission check. The senders here are the
 /// system's own sockets: nothing of this passes a simulator.
 #[derive(Clone)]
-struct Recording(Arc<Mutex<Vec<Event>>>, Instant);
+pub struct Recording(pub Arc<Mutex<Vec<Event>>>, Instant);
 
 impl Recording {
     fn sent(&self, to: SocketAddr, what: What) {
@@ -242,7 +242,7 @@ impl Recording {
         self.0.lock().unwrap().len()
     }
 
-    fn check(&self) -> Result<(), emission::Broken> {
+    pub fn check(&self) -> Result<(), emission::Broken> {
         emission::check(&self.0.lock().unwrap(), &[])
     }
 }
@@ -251,7 +251,7 @@ impl Recording {
 /// the address stands, and no rule has to be left out.
 const NAMED: Ipv4Addr = Ipv4Addr::new(185, 0, 0, 1);
 
-fn named(at: SocketAddr) -> SocketAddrV4 {
+pub fn named(at: SocketAddr) -> SocketAddrV4 {
     SocketAddrV4::new(NAMED, contact(at).addr().port())
 }
 
@@ -338,12 +338,12 @@ fn heard_number(hello: &[u8]) -> u8 {
     hello[at] - b'0'
 }
 
-struct Far {
-    node: Contact,
-    recording: Recording,
+pub struct Far {
+    pub node: Contact,
+    pub recording: Recording,
 }
 
-async fn far(seen: [u8; 4]) -> Far {
+pub async fn far(seen: [u8; 4]) -> Far {
     let recording = Recording(Arc::default(), Instant::now());
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -356,12 +356,12 @@ async fn far(seen: [u8; 4]) -> Far {
     }
 }
 
-fn random<const N: usize>(rng: &mut Rng) -> [u8; N] {
+pub fn random<const N: usize>(rng: &mut Rng) -> [u8; N] {
     std::array::from_fn(|_| rng.below(256) as u8)
 }
 
 /// Asks the node everything Sift ever asks, and gets the info dict from the peer it names.
-async fn crawl(way: &impl Transport, node: Contact) {
+pub async fn crawl(way: &impl Transport, node: Contact) {
     let mut rng = Rng::new(7);
     let own = NodeId(random(&mut rng));
     let filter = Filter::only_loopback();

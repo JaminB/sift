@@ -2,9 +2,13 @@
 
 use ring::{
     rand::{SecureRandom, SystemRandom},
-    signature::{Ed25519KeyPair, KeyPair},
+    signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey},
 };
-use sift_filter::compile::{Compiled, Fault, Report, Set, compile};
+use sift_filter::{
+    compile::{Compiled, Fault, Report, Set, compile},
+    normalise,
+    rules::{self, RuleSet, Unusable},
+};
 use sift_sys::owner_only;
 use sift_wire::wiped::Wiped;
 use std::{
@@ -19,12 +23,14 @@ pub const HELP: &str = "\
 Usage: sift-rules key <new file>
        sift-rules check --words <file> <rules>...
        sift-rules build --words <file> --key <file> --version <number> --oldest <x.y.z>
-                        --out <new file> <rules>...
+                        (--after <rule set> | --first) --out <new file> <rules>...
 
   key     make a key to sign rule sets with, and print its public half
   check   compile the rules and say what there is to know of them. Nothing is written
-  build   compile and sign them. The version must be higher than that of every set before;
-          --oldest is the first Sift that may use it
+  build   compile and sign them. --after is the last rule set that was published: a Sift that
+          used one takes no older one, so the version must be higher, by 1,000 at most.
+          --first says that there is none yet. --oldest is the first Sift that may use the
+          set, and no newer one than this program
 
 A line of a rules file has an id, a source, a kind (word, phrase or glob) and a pattern, with a
 tab between them. --words is a list of ordinary words, one a line: a rule for a word that two of
@@ -35,6 +41,13 @@ them make side by side does not refuse the two. Messages name ids, never pattern
 const MAX_SOURCE: u64 = 16 << 20;
 /// A key in PKCS #8 takes 85.
 const MAX_KEY: u64 = 1_024;
+/// Behind the rule set, as the keeper wants it.
+const SIGNATURE: usize = 64;
+/// How far a version may be from the last one, or from none. A slip such as a digit too many can never be taken back: no
+/// Sift that has seen that version takes a lower one.
+const MAX_STEP: u64 = 1_000;
+/// Whose signature counts, for a word about the key that signs. It decides nothing here.
+const KNOWN: &str = include_str!("../../../rules-keys.txt");
 
 /// Why nothing was made. It holds no text of a rule, and no path either.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +62,13 @@ pub enum Error {
     LooseKey,
     NotAKey,
     Random,
+    /// The file that `--after` names.
+    NoRuleSet,
+    /// Not above the last one, which had this version, or too far above it.
+    Version(u64),
+    /// No Sift like this one could use what was made.
+    Useless(Unusable),
+    BadSignature,
     Said(io::ErrorKind),
 }
 
@@ -58,6 +78,8 @@ pub enum What {
     Rules(usize),
     Words,
     Key,
+    /// The rule set before.
+    After,
     Out,
 }
 
@@ -76,6 +98,7 @@ impl fmt::Display for What {
             What::Rules(n) => write!(f, "rules file {n}"),
             What::Words => f.write_str("the list of ordinary words"),
             What::Key => f.write_str("the file with the key"),
+            What::After => f.write_str("the rule set before"),
             What::Out => f.write_str("the new rule set"),
         }
     }
@@ -99,6 +122,15 @@ impl fmt::Display for Error {
             ),
             Error::NotAKey => f.write_str("the file with the key holds none that this program made"),
             Error::Random => f.write_str("the system gives no random numbers"),
+            Error::NoRuleSet => f.write_str("the file of --after is no rule set, or is damaged"),
+            Error::Version(last) => write!(
+                f,
+                "the last version was {last}, so this one must be from {} to {}",
+                last.saturating_add(1),
+                last.saturating_add(MAX_STEP)
+            ),
+            Error::Useless(why) => write!(f, "no rule set was made: Sift would not use it, since {why}"),
+            Error::BadSignature => f.write_str("no rule set was made: its signature does not fit"),
             Error::Said(why) => write!(f, "the output is closed: {why}"),
         }
     }
@@ -114,6 +146,8 @@ enum Action {
         key: PathBuf,
         version: u64,
         oldest: [u16; 3],
+        /// The last rule set, if there is one.
+        after: Option<PathBuf>,
         out: PathBuf,
     },
 }
@@ -142,8 +176,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>, said: &mut impl Write) -> R
             key,
             version,
             oldest,
+            after,
             out,
         } => {
+            // Before all that takes time
+            let last = after.map_or(Ok(0), |path| version_of(&path))?;
+            if !follows(last, version) {
+                return Err(Error::Version(last));
+            }
             let pair = read_key(&key)?;
             let mut salt = [0; 32];
             SystemRandom::new()
@@ -157,14 +197,23 @@ pub fn run(args: impl IntoIterator<Item = OsString>, said: &mut impl Write) -> R
             let Compiled { mut file, report } = sources.compiled(&set)?;
             let signature = pair.sign(&file);
             file.extend_from_slice(signature.as_ref());
+            check(&file, pair.public_key().as_ref())?;
             // Never over a file that is there: it could be the rules
             let new = File::options().write(true).create_new(true).open(&out);
             fill(new, &out, What::Out, &file)?;
+            let own = public(&pair);
+            let counts = match is_known(&own, KNOWN) {
+                true => "It is one of the keys that Sift knows",
+                false => {
+                    "SIFT DOES NOT KNOW THIS KEY: no Sift uses the rule set until it is built with the key"
+                }
+            };
             format!(
-                "{}{} bytes were written, version {version}, signed with the key {}\n",
+                "{}{} bytes were written, version {version}, for version {} of the normaliser, \
+                 signed with the key {own}\n{counts}\n",
                 tell(&report),
                 file.len(),
-                public(&pair)
+                normalise::VERSION,
             )
         }
     };
@@ -189,13 +238,27 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'static st
         _ => return Err("Unknown command."),
     };
     let mut rules = Vec::new();
-    let mut given: [Option<OsString>; 5] = Default::default();
+    let mut given: [Option<OsString>; 6] = Default::default();
+    let mut first = false;
     while let Some(arg) = args.next() {
         if !is_option(&arg) {
             rules.push(PathBuf::from(arg));
             continue;
         }
-        let names = ["--words", "--key", "--version", "--oldest", "--out"];
+        if build && arg == "--first" {
+            if std::mem::replace(&mut first, true) {
+                return Err("An option is given twice.");
+            }
+            continue;
+        }
+        let names = [
+            "--words",
+            "--key",
+            "--version",
+            "--oldest",
+            "--out",
+            "--after",
+        ];
         let known = if build { &names[..] } else { &names[..1] };
         let n = known.iter().position(|name| arg == *name);
         let place = &mut given[n.ok_or("Unknown option.")?];
@@ -205,7 +268,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'static st
         let value = args.next().filter(|v| !is_option(v));
         *place = Some(value.ok_or("An option has no value.")?);
     }
-    let [words, key, version, oldest, out] = given;
+    let [words, key, version, oldest, out, after] = given;
     let sources = Sources {
         words: words.ok_or("--words is missing.")?.into(),
         rules,
@@ -218,12 +281,22 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action, &'static st
     }
     let version = version.ok_or("--version is missing.")?;
     let oldest = oldest.ok_or("--oldest is missing.")?;
+    if after.is_some() == first {
+        return Err(
+            "Either --after or --first has to be given: the rule set before, or that there is none.",
+        );
+    }
+    let oldest = (oldest.to_str().and_then(three)).ok_or("--oldest is three numbers: 0.1.0")?;
+    if oldest > sift_core::VERSION {
+        return Err("--oldest is newer than this program, which could not check what it makes.");
+    }
     Ok(Action::Build {
         sources,
         key: key.ok_or("--key is missing.")?.into(),
         version: (version.to_str().and_then(number).filter(|n| *n > 0))
             .ok_or("--version is a whole number from 1 on.")?,
-        oldest: (oldest.to_str().and_then(three)).ok_or("--oldest is three numbers: 0.1.0")?,
+        oldest,
+        after: after.map(PathBuf::from),
         out: out.ok_or("--out is missing.")?.into(),
     })
 }
@@ -245,24 +318,51 @@ fn three(text: &str) -> Option<[u16; 3]> {
 
 impl Sources {
     fn compiled(&self, set: &Set) -> Result<Compiled, Error> {
-        let words = read(&self.words, What::Words)?;
+        let words = read(&self.words, What::Words, MAX_SOURCE)?;
         let files = (1..).zip(&self.rules);
         let files: Vec<Vec<u8>> = files
-            .map(|(n, path)| read(path, What::Rules(n)))
+            .map(|(n, path)| read(path, What::Rules(n), MAX_SOURCE))
             .collect::<Result<_, _>>()?;
         let files: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
         compile(&files, &words, set).map_err(Error::Rules)
     }
 }
 
-fn read(path: &Path, what: What) -> Result<Vec<u8>, Error> {
+/// Of the last rule set, with its signature behind it. That one is not checked: it may be of a key that is gone, and
+/// whoever can change the file can leave it out as well.
+fn version_of(path: &Path) -> Result<u64, Error> {
+    let most = (rules::MAX_FILE + SIGNATURE) as u64;
+    let file = read(path, What::After, most)?;
+    let body = file.split_last_chunk::<SIGNATURE>().map(|(body, _)| body);
+    body.and_then(rules::version_of).ok_or(Error::NoRuleSet)
+}
+
+fn follows(last: u64, version: u64) -> bool {
+    version > last && version - last <= MAX_STEP
+}
+
+/// What the keeper does with the finished file, but that it asks for its own keys: the signature first, then all the rest.
+fn check(file: &[u8], public: &[u8]) -> Result<(), Error> {
+    let (body, signature) = (file.split_last_chunk::<SIGNATURE>()).ok_or(Error::BadSignature)?;
+    let key = UnparsedPublicKey::new(&ED25519, public);
+    key.verify(body, signature)
+        .map_err(|_| Error::BadSignature)?;
+    RuleSet::load(body, sift_core::VERSION).map_err(Error::Useless)?;
+    Ok(())
+}
+
+/// `keys` is the text of `rules-keys.txt`.
+fn is_known(public: &str, keys: &str) -> bool {
+    keys.lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(public))
+}
+
+fn read(path: &Path, what: What, most: u64) -> Result<Vec<u8>, Error> {
     let bad = |e: io::Error| Error::Read(what, e.kind());
     let mut bytes = Vec::new();
     let file = File::open(path).map_err(bad)?;
-    file.take(MAX_SOURCE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(bad)?;
-    match bytes.len() as u64 > MAX_SOURCE {
+    file.take(most + 1).read_to_end(&mut bytes).map_err(bad)?;
+    match bytes.len() as u64 > most {
         true => Err(Error::TooLarge(what)),
         false => Ok(bytes),
     }
@@ -273,6 +373,9 @@ fn tell(report: &Report) -> String {
         "{} entries make {} rules. {} ordinary words were given.\n",
         report.entries, report.rules, report.words
     );
+    if report.words == 0 {
+        text += "WITHOUT ORDINARY WORDS a rule for one word also refuses two that make it side by side.\n";
+    }
     for (ids, what) in [
         (
             &report.marked,
@@ -284,7 +387,15 @@ fn tell(report: &Report) -> String {
         ),
         (
             &report.short,
-            "have a word of one or two characters, which many names hold by accident",
+            "have a text whose words have one or two characters, which many names hold by accident",
+        ),
+        (
+            &report.digits,
+            "have a text of digits only, which many names hold by accident",
+        ),
+        (
+            &report.latin,
+            "are written with letters outside ASCII and mean the same as in plain ASCII",
         ),
     ] {
         text += &format!("{} {what}", ids.len());

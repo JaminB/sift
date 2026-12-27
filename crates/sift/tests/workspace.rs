@@ -1007,7 +1007,7 @@ fn nothing_can_turn_the_filter_off() {
 }
 
 /// Which file asks whose signature counts, and all it says about it. Another place would be a key beside the owner's.
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
     (
         "sift-keeper/src/rules.rs",
         "pub(crate) struct Keys(Vec<[u8; 32]>);",
@@ -1029,11 +1029,20 @@ const KEYS: [(&str, &str); 5] = [
         "sift-keeper/src/testkit.rs",
         "run::with_keys(places, crawler, program, argument, &Keys::read(keys))",
     ),
+    // The owner's tool says whether the key it signed with is one of them. It decides nothing by it
+    (
+        "sift-rules/src/tool.rs",
+        "const KNOWN: &str = include_str!(\"../../../rules-keys.txt\");",
+    ),
 ];
 
 /// The only readers of a rule set: the keeper, behind the signature, and the crawler, with what the keeper read. One that
-/// is read anywhere else could be anybody's.
-const READS_RULES: [&str; 2] = ["sift-crawler/src/lib.rs", "sift-keeper/src/rules.rs"];
+/// is read anywhere else could be anybody's. The owner's tool reads the one it has just made, to see that Sift will take it.
+const READS_RULES: [&str; 3] = [
+    "sift-crawler/src/lib.rs",
+    "sift-keeper/src/rules.rs",
+    "sift-rules/src/tool.rs",
+];
 
 /// Every check of a rule set, in its order: the signature before the first byte is looked at.
 const CHECKED: &str = "fn check(mut file: Vec<u8>, keys: &Keys) -> Result<Signed, Refused> { \
@@ -1177,6 +1186,23 @@ const MAKES_RULES: [&str; 4] = [
     "sift-rules/src/tool.rs",
 ];
 
+/// All that the filter's crate shows. Another line could give the compiler a name that no scan looks for.
+const FILTER_SHOWS: [&str; 5] = [
+    "pub mod compile;",
+    "pub mod engine;",
+    "pub mod normalise;",
+    "pub mod rules;",
+    "pub mod sieve;",
+];
+
+/// What is in the file apart from its attributes, a line each.
+fn items(source: &str) -> Vec<String> {
+    let code = code(source);
+    let lines = code.lines().map(str::trim);
+    let lines = lines.filter(|l| !l.is_empty() && !l.starts_with("#!["));
+    lines.map(str::to_owned).collect()
+}
+
 /// SPEC 4.3: the program holds no way to make rules or to read readable ones. The compiler is a pure part of the filter's
 /// crate, so nothing but this keeps the program from calling it.
 #[test]
@@ -1195,6 +1221,8 @@ fn only_the_owners_tool_makes_rules() {
     }
     found.sort();
     assert_eq!(found, MAKES_RULES);
+    let filter = read(&crates()["sift-filter"].join("src/lib.rs"));
+    assert_eq!(items(&filter), FILTER_SHOWS);
     let lock = read(&root().join("Cargo.lock"));
     assert!(!needs(&lock, "sift").contains("sift-rules"));
     // The tool is a program and no more, so there is nothing of it to be called
@@ -1208,6 +1236,9 @@ fn makes_rules(source: &str) -> bool {
         "Draft",
         "sift_filter::compile",
         "crate::compile",
+        "super::compile",
+        "self::compile",
+        "sift_filter::{self",
         "sift_filter::*",
         "sift_filter as",
         "rules::*",
@@ -2261,8 +2292,20 @@ fn the_scans_see_what_they_look_for() {
         "use sift_filter::rules::*;",
         "use sift_filter::*;",
         "use sift_filter as seam;",
+        "use sift_filter::{self as seam, engine};",
+        "pub use super::compile as seam;",
+        "pub use self::compile as seam;",
     ] {
         assert!(makes_rules(bad), "{bad}");
+    }
+    // In the crate's own file it needs no path
+    let filter = read(&root().join("crates/sift-filter/src/lib.rs"));
+    for bad in [
+        "pub use compile as seam;",
+        "mod seam { pub use super::*; }",
+        "pub(crate) use compile::compile as seam;",
+    ] {
+        assert_ne!(items(&format!("{filter}\n{bad}\n")), FILTER_SHOWS, "{bad}");
     }
     assert!(!makes_rules(
         "// Draft\ncompile_error!(\"\");\nuse sift_filter::rules::{self, RuleSet};"

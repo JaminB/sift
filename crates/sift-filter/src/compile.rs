@@ -33,19 +33,26 @@
 //! **The same normaliser as for names.** Each alternative is expanded as it was written and then brought into the plain
 //! form, as [`Draft`] does it: letters are small and without accents, a digit is a digit. The other readings a name has
 //! are not made of a rule. What would be lost on the way is refused, since the rule would become a wider one: a sign that
-//! may be a letter, any separator but the space, and a mark without its letter.
+//! may be a letter, any separator but the space, and a mark without its letter. So is a letter with two looks, such as
+//! the Greek capital that is drawn like an `N`: the plain form takes it for one of the two, and the pattern does not say
+//! which was meant.
 //!
 //! **Exactly, or not at all.** An entry that cannot be said fails the whole build. A [`Fault`] says which one and why. It
 //! has no room for text of the file, and nothing here that holds such text can be printed.
 
 use crate::{
-    normalise::{Normaliser, is_moved_mark},
-    rules::{BadRule, Draft, Ends, MAX_RULES, RuleSet, Then, Unusable},
+    normalise::{Form, Normaliser, is_moved_mark, separates, shown},
+    rules::{BadRule, Draft, Ends, RuleSet, Then, Unusable},
 };
 use std::{collections::BTreeSet, fmt};
 
 /// What one entry may expand to, SPEC 13.
 pub const MAX_ALTERNATIVES: u64 = 4_096;
+/// What all entries may expand to together, the same ones counted each time: more is only work, since a set has room for
+/// half as many.
+pub const MAX_ALL_ALTERNATIVES: usize = 240_000;
+/// How many entries are named when all of them together are too much.
+const MAX_BLAMED: usize = 5;
 /// Bytes of a pattern. Times [`MAX_ALTERNATIVES`] it is what one entry can take of memory.
 pub const MAX_PATTERN: usize = 1_024;
 /// Bytes of an id.
@@ -80,8 +87,13 @@ pub struct Report {
     pub marked: Vec<String>,
     /// They have a `*`, and windows lie within one word: written apart they are missed as well.
     pub windows: Vec<String>,
-    /// Some text of theirs has one or two characters and is one word. Many names have those by accident.
+    /// Every word in some text of theirs has one or two characters. Many names have those by accident.
     pub short: Vec<String>,
+    /// Some alternative of theirs has only digits. Many names have those as well.
+    pub digits: Vec<String>,
+    /// They are written with letters outside ASCII, and nothing but ASCII is left of some text of theirs: it is the same
+    /// rule as if it had been written so.
+    pub latin: Vec<String>,
 }
 
 /// Why there is no rule set, and where to look.
@@ -111,6 +123,8 @@ pub enum Why {
     NotUtf8,
     /// A file without a line.
     NoEntries,
+    /// A list of ordinary words that has something in it, and no word.
+    NoWords,
     Columns,
     Control,
     Id,
@@ -124,6 +138,8 @@ pub enum Why {
     /// A `phrase` without one.
     NotAPhrase,
     Separator,
+    /// A letter that is drawn like another one.
+    TwoLooks,
     /// A space at the edge or beside another one.
     Spaces,
     /// A mark at the beginning of a word, or after or before a `*`.
@@ -133,6 +149,8 @@ pub enum Why {
     Nested,
     Repeated,
     Alternatives,
+    /// All entries together have more than [`MAX_ALL_ALTERNATIVES`].
+    AllAlternatives,
     /// One of the alternatives has no text at all.
     Nothing,
     /// A `*` in an alternative of several words.
@@ -142,11 +160,23 @@ pub enum Why {
     Unusable(Unusable),
 }
 
+impl Why {
+    /// Which limit on all entries together it is, if it is one.
+    fn limit(self) -> Option<usize> {
+        match self {
+            Why::Rule(why) => why.limit(),
+            Why::AllAlternatives => Some(4),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Why {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Why::NotUtf8 => "this is not UTF-8",
             Why::NoEntries => "there is no entry in it",
+            Why::NoWords => "there is something in it and no word",
             Why::Columns => "a line has an id, a source, a kind and a pattern, with one tab between them",
             Why::Control => "it has a control character",
             Why::Id => "an id has 1 to 32 ASCII letters, digits, '-', '_' and '.'",
@@ -158,8 +188,11 @@ impl fmt::Display for Why {
             Why::NotOneWord => "a word has no space in it; this is a phrase",
             Why::NotAPhrase => "a phrase has a space in it; this is a word",
             Why::Separator => {
-                "it has a character that does nothing but separate words; write a space between words, \
-                 and wildcards only in a glob"
+                "it has a character that separates words, or that has such a one in it; write a space between \
+                 words, and wildcards only in a glob"
+            }
+            Why::TwoLooks => {
+                "it has a letter that is drawn like another one, so that it could be either; write the plain letter"
             }
             Why::Spaces => "a space stands at an edge or beside another space",
             Why::Mark => "a mark that belongs to a letter stands at the start of a word or beside a '*'",
@@ -167,6 +200,7 @@ impl fmt::Display for Why {
             Why::Nested => "a group stands within a group",
             Why::Repeated => "'+' allows any number of times, which no rule can say",
             Why::Alternatives => "it has more than 4096 alternatives",
+            Why::AllAlternatives => "all entries together have more than 240000 alternatives",
             Why::Nothing => "one of its alternatives is empty",
             Why::WildcardInPhrase => "a '*' stands in an alternative of several words",
             Why::Rule(why) => return why.fmt(f),
@@ -208,21 +242,35 @@ pub fn compile(files: &[&[u8]], ordinary: &[u8], set: &Set) -> Result<Compiled, 
         },
         ordinary,
         ids: BTreeSet::new(),
+        alternatives: 0,
     };
+    // What each entry took of the limits on all together
+    let mut brought = Vec::new();
     let mut faults = Vec::new();
     'files: for (file, bytes) in (1..).zip(files) {
         let mut lines = 0;
         for (line, bytes) in (1..).zip(lines_of(bytes)) {
             lines = line;
-            let mut id = None;
-            if let Err(why) = making.line(bytes, &mut id) {
-                let at = At::Line { file, line };
+            let (mut id, before) = (None, making.taken());
+            let done = making.line(bytes, &mut id);
+            let taken = making.taken();
+            let took: [usize; 5] = std::array::from_fn(|n| taken[n] - before[n]);
+            let at = At::Line { file, line };
+            brought.push((at, id.clone(), took));
+            let Err(why) = done else {
+                continue;
+            };
+            let Some(limit) = why.limit() else {
                 faults.push(Fault { at, id, why });
-                // Every further entry would say it again, and take memory
-                if why == Why::Rule(BadRule::TooMany) {
-                    break 'files;
-                }
-            }
+                continue;
+            };
+            // Those that took the most of it, and not whichever happened to be the last
+            brought.sort_by_key(|(_, _, took)| std::cmp::Reverse(took[limit]));
+            brought.retain(|(_, _, took)| took[limit] > 0);
+            let named = brought.drain(..).take(MAX_BLAMED);
+            faults.extend(named.map(|(at, id, _)| Fault { at, id, why }));
+            // Every further entry would say it again, and take memory
+            break 'files;
         }
         if lines == 0 {
             faults.push(whole(At::Line { file, line: 1 }, Why::NoEntries));
@@ -254,14 +302,18 @@ fn lines_of(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The words of the list as names have them. One that is more than a word there is of no use, and passed over.
 fn words(list: &[u8], names: &mut Normaliser) -> Result<BTreeSet<String>, Why> {
-    let mut all = BTreeSet::new();
+    let (mut all, mut lines) = (BTreeSet::new(), 0);
     for line in lines_of(list) {
+        lines += 1;
         let line = std::str::from_utf8(line).map_err(|_| Why::NotUtf8)?;
         if let Some(form) = names.plain(line).filter(|f| f.len() == 1) {
             all.insert(form.text().to_owned());
         }
     }
-    Ok(all)
+    match all.is_empty() && lines > 0 {
+        true => Err(Why::NoWords),
+        false => Ok(all),
+    }
 }
 
 struct Making {
@@ -270,6 +322,7 @@ struct Making {
     report: Report,
     ordinary: BTreeSet<String>,
     ids: BTreeSet<String>,
+    alternatives: usize,
 }
 
 /// What there is to say of one entry that is no fault.
@@ -278,9 +331,24 @@ struct Seen {
     marked: bool,
     windows: bool,
     short: bool,
+    digits: bool,
+    latin: bool,
+}
+
+impl Seen {
+    /// `form` is what became of an alternative, or of a piece of one.
+    fn letters(&mut self, written: &str, form: &str) {
+        self.latin |= !written.is_ascii() && form.is_ascii();
+    }
 }
 
 impl Making {
+    /// How much there is of what all entries together may have only so much of, as [`Why::limit`] counts it.
+    fn taken(&self) -> [usize; 5] {
+        let [rules, lengths, partial, stems] = self.draft.taken();
+        [rules, lengths, partial, stems, self.alternatives]
+    }
+
     /// Reads one entry. `id` gets its id as soon as it is known to be one.
     fn line(&mut self, line: &[u8], id: &mut Option<String>) -> Result<(), Why> {
         let line = std::str::from_utf8(line).map_err(|_| Why::NotUtf8)?;
@@ -311,18 +379,22 @@ impl Making {
             ("glob", _) => self.glob(pattern)?,
             _ => return Err(Why::Kind),
         };
+        self.alternatives += alternatives.len();
+        if self.alternatives > MAX_ALL_ALTERNATIVES {
+            return Err(Why::AllAlternatives);
+        }
         let mut seen = Seen::default();
         for alternative in &alternatives {
             self.add(alternative, &mut seen)?;
-            if self.draft.len() > MAX_RULES {
-                return Err(Why::Rule(BadRule::TooMany));
-            }
+            self.draft.fits().map_err(Why::Rule)?;
         }
         self.report.entries += 1;
         for (is, ids) in [
             (seen.marked, &mut self.report.marked),
             (seen.windows, &mut self.report.windows),
             (seen.short, &mut self.report.short),
+            (seen.digits, &mut self.report.digits),
+            (seen.latin, &mut self.report.latin),
         ] {
             if is {
                 ids.push(own.to_owned());
@@ -387,15 +459,20 @@ impl Making {
         }
     }
 
-    /// A character that stands for itself. Refused is what the plain form would drop, or take for a space.
+    /// A character that stands for itself. Refused is what the plain form would drop, or take for a space or for another
+    /// letter.
     fn letter(&mut self, c: char) -> Result<Sign, Why> {
-        let plain = |names: &mut Normaliser, text: &str| Some(names.plain(text)?.len());
         let mut alone = [0; 4];
-        let left = plain(&mut self.names, c.encode_utf8(&mut alone));
-        match left.ok_or(Why::Rule(BadRule::Signs))? {
-            // An accent, a mark or something invisible leaves the letters around it together
-            0 if plain(&mut self.names, &format!("a{c}a")) != Some(1) => Err(Why::Separator),
-            _ => Ok(Sign::Letter(c)),
+        let alone = c.encode_utf8(&mut alone);
+        if self.names.plain(alone).is_none() {
+            return Err(Why::Rule(BadRule::Signs));
+        }
+        if separates(c) {
+            return Err(Why::Separator);
+        }
+        match self.names.has_two_looks(alone) {
+            true => Err(Why::TwoLooks),
+            false => Ok(Sign::Letter(c)),
         }
     }
 
@@ -408,6 +485,10 @@ impl Making {
         if words.any(<[_]>::is_empty) {
             return Err(Why::Spaces);
         }
+        // A `*` between digits changes nothing
+        let letters = self.names.plain(&text(alternative));
+        let digits = |f: &Form| !f.is_empty() && f.run().bytes().all(|b| b.is_ascii_digit());
+        seen.digits |= letters.is_some_and(digits);
         if !alternative.contains(&Sign::Star) {
             return self.whole(alternative, seen);
         }
@@ -417,7 +498,7 @@ impl Making {
         let mut texts = Vec::new();
         for piece in alternative.split(|s| *s == Sign::Star) {
             if !piece.is_empty() {
-                texts.push(self.piece(piece)?);
+                texts.push(self.piece(piece, seen)?);
             }
         }
         if texts.is_empty() {
@@ -435,25 +516,30 @@ impl Making {
     }
 
     fn whole(&mut self, alternative: &[Sign], seen: &mut Seen) -> Result<(), Why> {
+        let mut short = true;
         for word in alternative.split(|s| *s == Sign::Space) {
             self.begins(word)?;
+            let word = self.names.plain(&text(word));
+            short &= word.is_some_and(|f| shown(f.run()) < 3);
         }
         let text = text(alternative);
         let form = self.names.plain(&text).ok_or(Why::Rule(BadRule::Signs))?;
         // Never so for a phrase, since no word of the list holds a space
         let apart = is_two(form.text(), &self.ordinary);
         seen.marked |= apart;
-        seen.short |= form.len() == 1 && form.text().chars().count() < 3;
+        seen.short |= short;
+        seen.letters(&text, form.text());
         self.draft
             .whole(&text, Then::Refuse, apart)
             .map_err(Why::Rule)
     }
 
     /// Fixed text beside a `*`. What it becomes must not depend on what the `*` stands for.
-    fn piece(&mut self, piece: &[Sign]) -> Result<String, Why> {
+    fn piece(&mut self, piece: &[Sign], seen: &mut Seen) -> Result<String, Why> {
         self.begins(piece)?;
         let text = text(piece);
         let form = self.names.plain(&text).ok_or(Why::Rule(BadRule::Signs))?;
+        seen.letters(&text, form.text());
         // Marks of the same letter are sorted, so another one could come before it
         match form.text().ends_with(is_moved_mark) {
             true => Err(Why::Mark),

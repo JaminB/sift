@@ -666,6 +666,7 @@ name = "sift-rules"
 version = "0.0.1"
 dependencies = [
  "ring",
+ "sift-core",
  "sift-filter",
  "sift-sys",
  "sift-wire",

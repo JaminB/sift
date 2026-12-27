@@ -2,7 +2,10 @@
 
 use super::*;
 use ring::signature::{ED25519, UnparsedPublicKey};
-use sift_filter::{compile::Why, rules::RuleSet};
+use sift_filter::{
+    compile::Why,
+    rules::{Draft, Then},
+};
 
 /// A folder of the test's own, gone afterwards.
 struct Dir(PathBuf);
@@ -51,7 +54,7 @@ fn args(words: &str) -> Vec<OsString> {
 }
 
 fn build(key: OsString, words: OsString, rules: OsString, out: OsString) -> Vec<OsString> {
-    let mut all = args("build --version 7 --oldest 0.0.1 --key");
+    let mut all = args("build --first --version 7 --oldest 0.0.1 --key");
     all.extend([key, "--words".into(), words, "--out".into(), out, rules]);
     all
 }
@@ -59,7 +62,9 @@ fn build(key: OsString, words: OsString, rules: OsString, out: OsString) -> Vec<
 const RULES: &str = "a-1\tmarble\tword\tquokkel\n\
                      a-2\tmarble\tglob\tzorb*\n\
                      a-3\tmarble\tphrase\tze blick\n\
-                     a-4\tmarble\tword\tze\n";
+                     a-4\tmarble\tword\tze\n\
+                     a-5\tmarble\tword\t7531\n\
+                     a-6\tmarble\tword\tvéldro\n";
 
 /// From nothing to a file the keeper takes: the rule set, and behind it 64 bytes signed with the key.
 #[test]
@@ -80,13 +85,17 @@ fn a_key_is_made_and_a_set_is_signed_with_it() {
     let said = asked(&ask).unwrap();
     let file = fs::read(&out).unwrap();
     let end = format!(
-        "{} bytes were written, version 7, signed with the key {half}\n",
-        file.len()
+        "{} bytes were written, version 7, for version {} of the normaliser, signed with the key {half}\n\
+         SIFT DOES NOT KNOW THIS KEY: no Sift uses the rule set until it is built with the key\n",
+        file.len(),
+        normalise::VERSION
     );
-    let report = "4 entries make 4 rules. 2 ordinary words were given.\n\
+    let report = "6 entries make 6 rules. 2 ordinary words were given.\n\
                   1 consist of two ordinary words, so they are missed when written apart: a-1\n\
                   1 have a '*', so they are missed when written apart: a-2\n\
-                  1 have a word of one or two characters, which many names hold by accident: a-4\n";
+                  1 have a text whose words have one or two characters, which many names hold by accident: a-4\n\
+                  1 have a text of digits only, which many names hold by accident: a-5\n\
+                  1 are written with letters outside ASCII and mean the same as in plain ASCII: a-6\n";
     assert_eq!(said, format!("{report}{end}"));
 
     let (body, signature) = file.split_at(file.len() - 64);
@@ -117,11 +126,125 @@ fn check_says_the_same_and_writes_nothing() {
     let (words, rules) = (dir.write("words", ""), dir.write("rules.tsv", RULES));
     let ask = ["check".into(), "--words".into(), words, rules];
     let said = asked(&ask).unwrap();
-    assert!(said.starts_with("4 entries make 4 rules. 0 ordinary words"));
+    assert!(said.starts_with("6 entries make 6 rules. 0 ordinary words"));
+    assert!(said.contains("\nWITHOUT ORDINARY WORDS a rule for one word"));
     assert!(
         said.contains("\n0 consist of two ordinary words, so they are missed when written apart\n")
     );
     assert_eq!(dir.holds(), ["rules.tsv", "words"]);
+}
+
+/// A folder with all that is needed to build.
+fn ready(name: &str) -> (Dir, impl Fn(&str, &str) -> Result<String, Error> + use<>) {
+    let dir = Dir::new(name);
+    let key = dir.path("key");
+    asked(&["key".into(), key.clone()]).unwrap();
+    dir.write("words", "quok\n");
+    dir.write("rules", RULES);
+    let at = dir.0.clone();
+    let ask = move |options: &str, out: &str| {
+        let mut all = args("build --oldest 0.0.1");
+        for (option, name) in [("--key", "key"), ("--words", "words"), ("--out", out)] {
+            all.extend([option.into(), at.join(name).into()]);
+        }
+        for word in options.split_whitespace() {
+            // Files are those of the folder
+            let file = word.strip_prefix('@').map(|name| at.join(name).into());
+            all.push(file.unwrap_or_else(|| word.into()));
+        }
+        all.push(at.join("rules").into());
+        asked(&all)
+    };
+    (dir, ask)
+}
+
+/// No Sift takes an older set than it has seen, so a version that is too high can never be taken back.
+#[test]
+fn a_version_follows_the_last_one_and_not_from_far() {
+    let (dir, ask) = ready("version");
+    assert_eq!(ask("--first --version 1001", "one"), Err(Error::Version(0)));
+    let most = u64::MAX.to_string();
+    assert_eq!(
+        ask(&format!("--first --version {most}"), "one"),
+        Err(Error::Version(0))
+    );
+    assert!(ask("--first --version 1000", "one").is_ok());
+    for bad in ["1", "999", "1000", "2001", &most] {
+        let options = format!("--after @one --version {bad}");
+        assert_eq!(ask(&options, "two"), Err(Error::Version(1_000)), "{bad}");
+    }
+    assert!(!dir.holds().contains(&"two".to_owned()));
+    for (version, out) in [("1001", "two"), ("2000", "three")] {
+        assert!(ask(&format!("--after @one --version {version}"), out).is_ok());
+    }
+    let last = ask("--after @three --version 2000", "four");
+    assert_eq!(
+        last.unwrap_err().to_string(),
+        "the last version was 2000, so this one must be from 2001 to 3000"
+    );
+    assert!(!follows(u64::MAX, u64::MAX) && !follows(u64::MAX, 1));
+    assert!(follows(u64::MAX - 1, u64::MAX));
+    // Not what a rule set is
+    let missing = Error::Read(What::After, io::ErrorKind::NotFound);
+    assert_eq!(ask("--after @none --version 7", "four"), Err(missing));
+    let file = fs::read(dir.path("one")).unwrap();
+    let mut damaged = file.clone();
+    damaged[20] ^= 1;
+    for bad in [
+        &b""[..],
+        b"zorb",
+        &damaged,
+        &file[..file.len() - 64],
+        &file[1..],
+    ] {
+        fs::write(dir.path("bad"), bad).unwrap();
+        assert_eq!(
+            ask("--after @bad --version 1001", "four"),
+            Err(Error::NoRuleSet)
+        );
+    }
+    File::create(dir.path("large"))
+        .unwrap()
+        .set_len((rules::MAX_FILE + 65) as u64)
+        .unwrap();
+    let large = Error::TooLarge(What::After);
+    assert_eq!(ask("--after @large --version 7", "four"), Err(large));
+}
+
+/// The finished file goes through what the keeper asks of it.
+#[test]
+fn a_set_no_sift_would_use_is_not_made() {
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
+    let set = |oldest: [u16; 3]| {
+        let mut draft = Draft::new([7; 32], 1, oldest);
+        draft.whole("quokkel", Then::Refuse, false).unwrap();
+        draft.finish().unwrap()
+    };
+    let signed = |body: &[u8]| [body, pair.sign(body).as_ref()].concat();
+    let public = pair.public_key().as_ref();
+    let good = signed(&set(sift_core::VERSION));
+    assert_eq!(check(&good, public), Ok(()));
+    let [x, y, z] = sift_core::VERSION;
+    let newer = signed(&set([x, y, z + 1]));
+    assert_eq!(check(&newer, public), Err(Error::Useless(Unusable::TooNew)));
+    assert_eq!(
+        check(&signed(b"zorb"), public),
+        Err(Error::Useless(Unusable::NotRules))
+    );
+    assert_eq!(check(&good, &[7; 32]), Err(Error::BadSignature));
+    for bad in [&good[1..], &good[..good.len() - 1], &good[..63], b""] {
+        assert_eq!(check(bad, public), Err(Error::BadSignature));
+    }
+}
+
+#[test]
+fn a_key_is_known_when_it_stands_in_the_list() {
+    let (one, two) = ("0a".repeat(32), "0b".repeat(32));
+    let list = format!("# {two}\n\n  {}\n", one.to_uppercase());
+    assert!(is_known(&one, &list));
+    assert!(!is_known(&two, &list) && !is_known(&one, "") && !is_known(&one, &one[1..]));
+    assert!(KNOWN.starts_with("# The keys that sign rule sets"));
 }
 
 #[test]
@@ -130,14 +253,14 @@ fn a_bad_entry_leaves_no_file_and_its_text_is_not_said() {
     let (key, out) = (dir.path("key"), dir.path("out"));
     asked(&["key".into(), key.clone()]).unwrap();
     let words = dir.write("words", "");
-    let rules = dir.write("rules", &format!("{RULES}a-5\tmarble\tglob\tquokkel+\n"));
+    let rules = dir.write("rules", &format!("{RULES}a-7\tmarble\tglob\tquokkel+\n"));
     let why = asked(&build(key, words, rules, out)).unwrap_err();
     let Error::Rules(faults) = &why else {
         panic!("{why:?}");
     };
     assert_eq!(faults[0].why, Why::Repeated);
     let said = why.to_string();
-    assert!(said.starts_with("file 1, line 5, id a-5: '+'"), "{said}");
+    assert!(said.starts_with("file 1, line 7, id a-7: '+'"), "{said}");
     assert!(said.ends_with("\nNo rule set was made."));
     assert!(!format!("{said}{why:?}").contains("quokk"));
     assert_eq!(
@@ -251,15 +374,20 @@ fn the_arguments_are_understood_or_refused() {
         words: "w".into(),
         rules: rules.iter().map(PathBuf::from).collect(),
     };
-    let fine = "build --words w --key k --version 7 --oldest 0.1.20 --out o r s";
+    let [x, y, z] = sift_core::VERSION;
+    let own = format!("{x}.{y}.{z}");
+    let fine = format!("build --words w --key k --version 7 --after a --oldest {own} --out o r s");
     let wanted = Action::Build {
         sources: sources(&["r", "s"]),
         key: "k".into(),
         version: 7,
-        oldest: [0, 1, 20],
+        oldest: [x, y, z],
+        after: Some("a".into()),
         out: "o".into(),
     };
-    assert_eq!(parse(args(fine)), Ok(wanted));
+    assert_eq!(parse(args(&fine)), Ok(wanted));
+    let first = parse(args(&fine.replace("--after a", "--first")));
+    assert!(matches!(first, Ok(Action::Build { after: None, .. })));
     assert_eq!(
         parse(args("check r --words w")),
         Ok(Action::Check(sources(&["r"])))
@@ -279,6 +407,7 @@ fn the_arguments_are_understood_or_refused() {
         "check --words w --words w r",
         "check --words w --key k r",
         "check --words w --quok r",
+        "check --words w --first r",
     ] {
         assert!(parse(args(bad)).is_err(), "{bad}");
     }
@@ -286,17 +415,24 @@ fn the_arguments_are_understood_or_refused() {
         ("--words w", ""),
         ("--key k", ""),
         ("--version 7", ""),
-        ("--oldest 0.1.20", ""),
+        ("--oldest", "--first --oldest"),
+        ("--after a", ""),
+        ("--after a", "--after"),
+        ("--after a", "--first --first"),
         ("--out o", ""),
         (" r s", ""),
         ("n 7", "n 0"),
         ("n 7", "n +7"),
         ("n 7", "n 99999999999999999999"),
-        ("0.1.20", "0.1"),
-        ("0.1.20", "0.1.2.3"),
-        ("0.1.20", "0.1.+2"),
-        ("0.1.20", "0.1.65536"),
-        ("0.1.20", "0..1"),
+        (&format!("--oldest {own}"), ""),
+        // Newer than the program that is to check it
+        (&own, &format!("{x}.{y}.{}", z + 1)),
+        (&own, &format!("{x}.{}.0", y + 1)),
+        (&own, "0.0"),
+        (&own, "0.0.1.0"),
+        (&own, "0.0.+1"),
+        (&own, "0.0.65536"),
+        (&own, "0..0"),
     ] {
         assert!(fine.contains(from));
         assert!(parse(args(&fine.replace(from, to))).is_err(), "{from} {to}");
@@ -326,6 +462,10 @@ fn a_closed_output_is_an_error() {
         Error::NotAKey,
         Error::LooseKey,
         Error::TooLarge(What::Words),
+        Error::NoRuleSet,
+        Error::Version(7),
+        Error::Useless(Unusable::TooNew),
+        Error::BadSignature,
     ] {
         assert_eq!(why.code(), 1);
         assert!(!why.to_string().is_empty());

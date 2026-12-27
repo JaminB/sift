@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::engine::Engine;
+use crate::rules::MAX_RULES;
 use sift_core::info::{Filter, Place};
 use std::sync::Arc;
 
@@ -152,6 +153,7 @@ fn patterns_are_normalised_as_names_are() {
 fn what_cannot_be_said_exactly_fails() {
     // SPEC 13
     assert_eq!((MAX_ALTERNATIVES, MAX_PATTERN, MAX_ID), (4_096, 1_024, 32));
+    assert_eq!(MAX_ALL_ALTERNATIVES, 240_000);
     use BadRule::*;
     let rule = |why| Some(Why::Rule(why));
     let most = "(ab|cd)".repeat(12);
@@ -174,6 +176,14 @@ fn what_cannot_be_said_exactly_fails() {
         ("glob", "*abc*def*ghi*jkl*", None),
         ("glob", "*abc*def*ghi*jkl*mno*", rule(ChainLength)),
         ("glob", "夭夬夯*", rule(WindowOfWords)),
+        // Three characters are what a reader sees: neither the letters of a syllable nor vowel signs
+        ("glob", "한*", rule(WindowLength)),
+        ("glob", "한한*", rule(WindowLength)),
+        ("glob", "한한한*", None),
+        ("glob", "\u{1112}\u{1161}\u{11ab}*", rule(WindowLength)),
+        ("glob", "कि*", rule(WindowLength)),
+        ("glob", "*खगि", rule(WindowLength)),
+        ("glob", "कखगि*", None),
         // Alternatives
         ("glob", &most, None),
         ("glob", &format!("{most}|quokkel"), Some(Why::Alternatives)),
@@ -226,6 +236,21 @@ fn what_cannot_be_said_exactly_fails() {
         // What the plain form drops, or makes a space of
         ("glob", "zorb-blick", Some(Why::Separator)),
         ("glob", "zorb\\*", Some(Why::Separator)),
+        // One character with a full stop, a bracket or a fraction bar in it
+        ("glob", "zorb⒈*", Some(Why::Separator)),
+        ("word", "zorb⑴", Some(Why::Separator)),
+        ("phrase", "zorb ½", Some(Why::Separator)),
+        // Letters that are drawn like another one: Greek capitals, also with accents, and forms of `s` and `c`
+        ("word", "ΝOXE", Some(Why::TwoLooks)),
+        ("glob", "zorb(Η|quok)", Some(Why::TwoLooks)),
+        ("phrase", "zorb Υel", Some(Why::TwoLooks)),
+        ("word", "zorbΉ", Some(Why::TwoLooks)),
+        ("word", "zorbΎ", Some(Why::TwoLooks)),
+        ("word", "Υ\u{301}zorb", Some(Why::TwoLooks)),
+        ("word", "zorbſ", Some(Why::TwoLooks)),
+        ("glob", "zorb\\ϲ*", Some(Why::TwoLooks)),
+        ("word", "Ϲzorb", Some(Why::TwoLooks)),
+        ("word", "nzorbhy", None),
         ("glob", "zorb\\ blick", Some(Why::Separator)),
         ("glob", "z%6frb", Some(Why::Separator)),
         ("word", "zorb*", Some(Why::Separator)),
@@ -369,6 +394,7 @@ fn every_reason_has_words_of_its_own() {
     let all = [
         Why::NotUtf8,
         Why::NoEntries,
+        Why::NoWords,
         Why::Columns,
         Why::Control,
         Why::Id,
@@ -380,12 +406,14 @@ fn every_reason_has_words_of_its_own() {
         Why::NotOneWord,
         Why::NotAPhrase,
         Why::Separator,
+        Why::TwoLooks,
         Why::Spaces,
         Why::Mark,
         Why::Syntax,
         Why::Nested,
         Why::Repeated,
         Why::Alternatives,
+        Why::AllAlternatives,
         Why::Nothing,
         Why::WildcardInPhrase,
         Why::Rule(BadRule::Signs),
@@ -398,6 +426,8 @@ fn every_reason_has_words_of_its_own() {
             .to_string()
             .contains(&MAX_ALTERNATIVES.to_string())
     );
+    let all_together = Why::AllAlternatives.to_string();
+    assert!(all_together.contains(&MAX_ALL_ALTERNATIVES.to_string()));
     assert!(Why::Id.to_string().contains(&MAX_ID.to_string()));
     let fault = |at| Fault {
         at,
@@ -417,7 +447,7 @@ fn every_reason_has_words_of_its_own() {
 /// SPEC 4.2: a word that two ordinary ones make is not looked for in neighbours.
 #[test]
 fn what_two_ordinary_words_make_is_marked() {
-    let ordinary = "\u{feff}Quok\r\nkel\nmim-ble\n$orb\n\nzorb\nfé\n";
+    let ordinary = "\u{feff}Quok\r\nkel\nmim-ble\n$orb\n\nzorb\nfé\nx\n";
     let lines = "a\tm\tword\tquokkel\n\
                  b\tm\tglob\t(quok|vel)(kel|tir)\n\
                  c\tm\tword\tquokki\n\
@@ -425,12 +455,16 @@ fn what_two_ordinary_words_make_is_marked() {
                  e\tm\tphrase\tquok kel\n\
                  f\tm\tword\tze\n\
                  g\tm\tword\tmimble\n\
-                 h\tm\tword\tzorbfe\n";
+                 h\tm\tword\tzorbfe\n\
+                 i\tm\tglob\tzo|quokki\n\
+                 k\tm\tword\txzorb\n";
     let made = made(lines, ordinary).ok().unwrap();
-    assert_eq!(made.report.words, 4);
-    assert_eq!(made.report.marked, ["a", "b", "h"]);
+    assert_eq!(made.report.words, 5);
+    // The first word of `k` has one letter
+    assert_eq!(made.report.marked, ["a", "b", "h", "k"]);
     assert_eq!(made.report.windows, ["d"]);
-    assert_eq!(made.report.short, ["f"]);
+    // Not only of the last alternative
+    assert_eq!(made.report.short, ["f", "i"]);
     let without = "a\tm\tword\tquokkel\nb\tm\tglob\t(quok|vel)(kel|tir)\nc\tm\tword\tquokki";
     let with = compile(&[without.as_bytes()], ordinary.as_bytes(), &SET);
     let mut e = engine(&with.ok().unwrap());
@@ -450,19 +484,111 @@ fn what_two_ordinary_words_make_is_marked() {
     assert_eq!((bad[0].at, bad[0].why), (At::Words, Why::NotUtf8));
 }
 
+/// What a rule writer should look at again. Each entry is named once, whichever of its alternatives it is.
 #[test]
-fn what_is_wrong_with_all_together_is_said_too() {
+fn what_many_names_hold_by_accident_is_named() {
+    let entries = [
+        ("short", "phrase", "a b"),
+        ("short", "phrase", "ze ba"),
+        ("short", "word", "夭夬"),
+        ("short", "glob", "ze|zorb"),
+        ("short", "word", "한한"),
+        ("", "word", "夭夬夭"),
+        ("", "phrase", "zorb ze"),
+        ("", "word", "한한한"),
+        ("digits", "glob", "###"),
+        ("digits", "glob", "zorb|7531"),
+        ("digits", "phrase", "2020 777"),
+        ("digits", "glob", "##7*777"),
+        ("digits", "word", "７７７"),
+        ("", "glob", "zorb###"),
+        ("latin", "word", "zоrb"),
+        ("latin", "glob", "zorb|quö*"),
+        ("latin", "word", "ｚｏｒｂ"),
+        ("", "word", "жzorb"),
+        ("", "word", "ZORB"),
+    ];
+    let lines = entries.iter().enumerate();
+    let lines = lines.map(|(n, (_, kind, pattern))| format!("e{n}\tm\t{kind}\t{pattern}\n"));
+    let report = made(&lines.collect::<String>(), "").ok().unwrap().report;
+    let ids = |what: &str| -> Vec<String> {
+        let of = entries.iter().enumerate().filter(|(_, e)| e.0 == what);
+        of.map(|(n, _)| format!("e{n}")).collect()
+    };
+    assert_eq!(report.short, ids("short"));
+    let mut latin = ids("latin");
+    // Written with wide digits
+    latin.insert(0, "e12".to_owned());
+    assert_eq!((report.digits, report.latin), (ids("digits"), latin));
+}
+
+#[test]
+fn a_list_without_a_word_is_a_mistake() {
+    let line = "a\tm\tword\tzorb";
+    for empty in ["", "\u{feff}"] {
+        assert_eq!(made(line, empty).ok().unwrap().report.words, 0);
+    }
+    for bad in ["\n", "$orb\n", "zorb blick\nquok-vel\n", "\u{feff}\r\n"] {
+        let faults = made(line, bad).err().unwrap();
+        assert_eq!((faults[0].at, faults[0].why), (At::Words, Why::NoWords));
+    }
+    assert_eq!(made(line, "zorb blick\nquok").ok().unwrap().report.words, 1);
+}
+
+/// Those that took the most of the limit are named, whichever entry was the last.
+#[test]
+fn what_is_wrong_with_all_together_names_who_brought_it() {
+    let ids = |lines: &str, why: Why| -> Vec<String> {
+        let faults = made(lines, "").err().unwrap();
+        assert!(faults.iter().all(|f| f.why == why), "{faults:?}");
+        faults.into_iter().map(|f| f.id.unwrap()).collect()
+    };
     // One length more than there may be. Each counts three times
-    let glob = |n: usize| format!("a{n}\tm\tglob\t*{}*\n", "z".repeat(n + 2));
-    let lines = |n: usize| (1..=n).map(glob).collect::<String>();
-    assert!(made(&lines(16), "").is_ok());
-    let faults = made(&lines(17), "").err().unwrap();
+    let z = |n: usize| "z".repeat(n + 2);
+    let glob = |n: usize| format!("a{n}\tm\tglob\t*{}*\n", z(n));
+    let mut lines: String = (1..14).map(glob).collect();
+    lines += &format!("b\tm\tglob\t*({}|{}|{})*\n", z(14), z(15), z(16));
+    assert!(made(&lines, "").is_ok());
+    lines += "none\tm\tword\tzorb\nc\tm\tglob\tquokkel*\nlater\tm\tword\tquok\n";
     let why = Why::Rule(BadRule::TooManyLengths);
-    assert_eq!((faults[0].at, faults[0].why), (At::Set, why));
+    assert_eq!(ids(&lines, why), ["b", "a1", "a2", "a3", "a4"]);
+    let first = &made(&lines, "").err().unwrap()[0];
     assert_eq!(
-        faults[0].to_string(),
-        "the rules together: their fixed texts have too many different lengths"
+        first.to_string(),
+        "file 1, line 14, id b: their fixed texts have too many different lengths"
     );
+    // Texts beside wildcards, and beginnings of chains
+    let few = "a\tm\tglob\tzorb#*\nb\tm\tglob\t*zorb*ve(l|k|m|n)###*\n";
+    assert!(made(few, "").is_ok());
+    let more = format!("{few}c\tm\tglob\t*mimble*ve(l|k|m|n)###*\n");
+    // The same ends once more take nothing
+    assert!(made(&more, "").is_ok());
+    let many = format!("{more}d\tm\tword\tquok\ne\tm\tglob\tblick###*\n");
+    let why = Why::Rule(BadRule::TooManyPartial);
+    assert_eq!(ids(&many, why), ["b", "e", "a", "c"]);
+    let few = "a\tm\tglob\t*zorb##*vel*\nb\tm\tglob\t*zorb##*vek*\nc\tm\tglob\t*vel*quok*\n";
+    let stems = |more: &str| format!("{few}d\tm\tglob\t*zorb{more}*vel*\n");
+    assert!(made(&stems("#7#"), "").is_ok());
+    let why = Why::Rule(BadRule::TooManyStems);
+    assert_eq!(ids(&stems("###"), why), ["d", "a", "c"]);
+}
+
+/// The same text again takes no room, and time all the same.
+#[test]
+fn all_entries_together_have_only_so_many_alternatives() {
+    let same = "(z|z)".repeat(12);
+    let entry = |n: usize| format!("e{n}\tm\tglob\t{same}\n");
+    let most = MAX_ALL_ALTERNATIVES / 4_096;
+    let mut lines: String = (0..most).map(entry).collect();
+    let left = MAX_ALL_ALTERNATIVES % 4_096;
+    assert_eq!(left, 128 * 19);
+    let rest = "(z|z)".repeat(7) + "(" + &"z|".repeat(18) + "z)";
+    lines += &format!("rest\tm\tglob\t{rest}\n");
+    assert!(made(&lines, "").is_ok());
+    let faults = made(&(lines + "last\tm\tword\tzorb\n"), "").err().unwrap();
+    assert_eq!(faults.len(), MAX_BLAMED);
+    assert!(faults.iter().all(|f| f.why == Why::AllAlternatives));
+    assert_eq!(faults[4].id.as_deref(), Some("e4"));
 }
 
 /// It ends at the entry that is one too many, before all the others take memory.
@@ -477,11 +603,12 @@ fn there_are_only_so_many_rules() {
     let mut lines: String = (0..most).map(line).collect();
     let made_all = made(&lines, "").ok().unwrap();
     assert_eq!(made_all.report.rules, MAX_RULES);
-    lines.push_str("last\tm\tword\tzorb\nmore\tm\tword\tquok\n");
+    lines.push_str("last\tm\tword\tzorb\nmore\tm\tword\tta$$ig\n");
     let faults = made(&lines, "").err().unwrap();
-    assert_eq!(faults.len(), 1);
-    assert_eq!(faults[0].id.as_deref(), Some("last"));
-    assert_eq!(faults[0].why, Why::Rule(BadRule::TooMany));
+    // Not that of the last line, which was never read
+    assert_eq!(faults.len(), MAX_BLAMED);
+    assert_eq!(faults[0].id.as_deref(), Some("e0"));
+    assert!(faults.iter().all(|f| f.why == Why::Rule(BadRule::TooMany)));
 }
 
 #[test]

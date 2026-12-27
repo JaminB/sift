@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 # Makes the key, the salt and the signature. In the tree already, where the keeper checks with it
 ring = { version = "0.17.14", default-features = false }
+sift-core = { path = "../sift-core" }
 sift-filter = { path = "../sift-filter" }
 sift-sys = { path = "../sift-sys" }
 sift-wire = { path = "../sift-wire" }

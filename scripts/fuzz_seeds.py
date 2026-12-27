@@ -208,6 +208,8 @@ def compiler():
         "globs": lines(*(("glob", g) for g in globs)),
         "windows": lines(("glob", "*abc*def*ghi*jkl*"), ("word", "\u592d\u592c\u592f")),
         "faults": lines(("glob", "zo*"), ("glob", "zorb+"), ("word", "zorb blick"), ("zorb", "blick"), ("glob", "((")),
+        "letters": lines(("word", "\u039doxe"), ("glob", "zorb\u2488*"), ("glob", "\ud55c\ud55c*"), ("word", "z\u043erb")),
+        "digits": lines(("glob", "##"), ("phrase", "a b")) + b"\0-\n",
         "columns": b"a-1\tmarble\tword\n\nzorb blick\n",
         "many": lines(("glob", "zorb###"), ("glob", "a?b?c?d?e?f?g?h?quok")),
     }

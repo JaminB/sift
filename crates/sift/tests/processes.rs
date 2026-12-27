@@ -487,7 +487,10 @@ fn stay_offline() {
     // A machine may refuse rings to everybody, so not all of them
     assert!(!testkit::refused()[..6].contains(&true));
     #[cfg(target_arch = "x86_64")]
-    assert!(!testkit::refused_x32()[..6].contains(&true));
+    if testkit::refused_x32()[..6].contains(&true) {
+        // A container may do that. What the filter does with them is tested by itself in sift-sys
+        eprintln!("  the calls of x32: NOT SHOWN HERE");
+    }
     sandbox::no_connections().unwrap();
     assert_eq!(testkit::refused(), [true; 7]);
     #[cfg(target_arch = "x86_64")]

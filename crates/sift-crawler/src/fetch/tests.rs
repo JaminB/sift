@@ -6,6 +6,7 @@ use crate::{
     way_out,
 };
 use sift_core::pipe::{ProxyWay, Settings, ToKeeper, frame::Decoder};
+use sift_net::direct::Leave;
 use sift_net::sim::{
     self, Link, Reply, Sim, World, run,
     web::{Act, Authority, Manner, Web, file as says, moved, noise, now},
@@ -18,6 +19,7 @@ use std::{
     sync::Arc,
     task::Poll,
 };
+use tokio::{sync::watch, time::Instant};
 
 const PATH: &str = "/JaminB/sift/releases/download/rules/rules.bin";
 const ASSET: &str = "/asset?sig=a%2Fb";
@@ -80,6 +82,24 @@ fn a_rule_set_comes_from_the_releases() {
     assert_eq!(end, Err(Fetched::Elsewhere));
 }
 
+/// SPEC 13: two minutes for all of it, however steadily it comes.
+#[test]
+fn a_rule_set_that_drips_is_given_up() {
+    let mut acts = vec![Act::Say(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n".to_vec(),
+    )];
+    for _ in 0..99 {
+        acts.extend([Act::Wait(Duration::from_secs(9)), Act::Say(vec![7])]);
+    }
+    let to = format!("https://{}{ASSET}", RELEASES[1]);
+    let (end, took) = run(async {
+        let begun = Instant::now();
+        (fetched(&to, acts, None).await, begun.elapsed())
+    });
+    assert_eq!(end, Err(Fetched::Slow));
+    assert_eq!(took, Duration::from_secs(120));
+}
+
 #[test]
 fn every_failure_has_a_name_of_its_own() {
     let all = [
@@ -138,6 +158,11 @@ fn live<T>(test: impl Future<Output = T>) -> T {
     runtime.block_on(test)
 }
 
+/// The keeper has just said yes.
+fn may_leave() -> Leave {
+    watch::channel(Some(Instant::now() + Duration::from_secs(5))).1
+}
+
 /// Through ways out that lead nowhere: this machine has no name server for them, and nothing listens where the proxy is.
 #[test]
 fn each_wish_gets_an_answer() {
@@ -149,7 +174,7 @@ fn each_wish_gets_an_answer() {
             direct: Understood::read("my address is visible"),
             ..Settings::default()
         };
-        let way = way_out::open(&mut settings).await.unwrap();
+        let way = way_out::open(&mut settings, may_leave()).await.unwrap();
         // Lost on a machine without a network
         let heard = asked(way.as_ref()).await;
         let none = [Fetched::NoAddress, Fetched::Lost].map(ToKeeper::Fetched);
@@ -165,7 +190,7 @@ fn each_wish_gets_an_answer() {
             }),
             ..Settings::default()
         };
-        let way = way_out::open(&mut settings).await.unwrap();
+        let way = way_out::open(&mut settings, may_leave()).await.unwrap();
         let heard = asked(way.as_ref()).await;
         assert_eq!(heard[0], ToKeeper::Fetched(Fetched::Lost));
     });

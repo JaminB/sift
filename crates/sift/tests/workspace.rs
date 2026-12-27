@@ -768,7 +768,7 @@ fn nothing_opens_a_way_out_yet() {
         lines,
         [
             "let socks = Socks::open(at, login).await?;",
-            "let direct = Direct::open(understood, settings.dns).await?;",
+            "let direct = Direct::open(understood, settings.dns, leave).await?;",
         ]
     );
 }
@@ -823,7 +823,16 @@ fn only_tests_choose_whom_certificates_are_believed_from() {
     let mut files = Vec::new();
     sources(&dir, &mut files);
     files.sort();
-    let words = ["trusting", "webpki_roots", "RootCertStore", "dangerous"];
+    // The last three would write the keys of TLS where `SSLKEYLOGFILE` says
+    let words = [
+        "trusting",
+        "webpki_roots",
+        "RootCertStore",
+        "dangerous",
+        "key_log",
+        "KeyLog",
+        "KeyLogFile",
+    ];
     files.retain(|f| !tests_only(&dir, f) && names(&read(f), &words).is_some());
     let net = dir.join("sift-net").join("src");
     // The second is compiled for tests only
@@ -1725,12 +1734,14 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 8] = [
+const ONLY_READ: [(&str, &str); 9] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
     // An IPv6 packet from inside the tunnel is thrown away
     ("sift-net/src/wireguard/noise.rs", "v6"),
+    // A field of what Windows says of a network card
+    ("sift-sys/src/network/windows.rs", "bitfield"),
     // The test that the sandbox does not let the crawler do it
     ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send
@@ -1943,7 +1954,7 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 37] = [
+const WAIVERS: [(&str, &str); 43] = [
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",
@@ -1996,6 +2007,16 @@ const WAIVERS: [(&str, &str); 37] = [
         "sift-net/src/sim/dht/tests.rs",
         "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
     ),
+    // What the web server of the tests has to find
+    ("sift-net/src/https/tests.rs", "emission::Rule,"),
+    (
+        "sift-net/src/https/tests.rs",
+        "(more, Some(Rule::HostRequest)),",
+    ),
+    (
+        "sift-net/src/https/tests.rs",
+        "(goodbye, Some(Rule::TlsRecord)),",
+    ),
     // Known hashes and fixed ids: the form of each message is still checked
     ("sift-net/src/sim/dht/tests.rs", "Rule::Unheard,"),
     ("sift-net/src/sim/dht/tests.rs", "Rule::NotTheSampler,"),
@@ -2016,8 +2037,20 @@ const WAIVERS: [(&str, &str); 37] = [
     ("sift-net/src/sim/dht/tests.rs", "sim.waive(Rule::ALL);"),
     // Bytes that only have to travel
     ("sift-net/src/sim/tests.rs", "sim.waive(Rule::ALL);"),
-    // The host's part of the check: the request, which only a web server can read
+    // The host's part of the check: what is sealed, which only a web server can read
     ("sift-net/src/sim/web.rs", "emission::{Rule, tls},"),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::TlsRecord);",
+    ),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::HostRequest);",
+    ),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::TlsRecord);",
+    ),
     (
         "sift-net/src/sim/web.rs",
         "inside.wrong = Some(Rule::HostRequest);",

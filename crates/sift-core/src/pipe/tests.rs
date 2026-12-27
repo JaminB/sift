@@ -503,3 +503,26 @@ fn a_file_goes_over_in_pieces_and_shows_nothing_of_itself() {
     let long = ToKeeper::Piece(Unchecked::new(vec![0; PIECE + 1]));
     assert!(long.frame().is_err());
 }
+
+#[test]
+fn packets_may_leave_for_five_seconds_at_most() {
+    let read = |body: &[u8]| {
+        let mut d = Decoder::<ToCrawler>::default();
+        d.feed(&[&(body.len() as u32).to_le_bytes()[..], &[0x86], body].concat());
+        d.next()
+    };
+    for (left, sent) in [(0, 0), (1, 1), (5000, 5000), (5001, 5000), (90_000, 5000)] {
+        let frame = may_leave(Duration::from_millis(left));
+        let sent = Duration::from_millis(sent);
+        assert_eq!(
+            read(&frame.bytes()[5..]),
+            Ok(Some(ToCrawler::MayLeave(sent)))
+        );
+        let heard = Gather::default().take(ToCrawler::MayLeave(sent));
+        assert_eq!(heard, Ok(Heard::MayLeave(sent)));
+    }
+    let longer = 5001u32.to_le_bytes();
+    for bad in [&[][..], &[1], &[1, 0, 0], &longer] {
+        assert!(read(bad).is_err());
+    }
+}

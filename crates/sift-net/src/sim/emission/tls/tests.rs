@@ -16,8 +16,14 @@ pub struct Hello {
     pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
+/// A key of so many bytes, as it is sent.
+fn curve(length: usize) -> Vec<u8> {
+    let first = if length == 32 { 9 } else { 4 };
+    [&[first][..], &vec![9; length - 1]].concat()
+}
+
 /// One key of this group, as an extension.
-fn share(group: u16, key: &[u8]) -> Vec<u8> {
+pub fn share(group: u16, key: &[u8]) -> Vec<u8> {
     let length = key.len() as u16;
     let parts = [length + 4, group, length].map(u16::to_be_bytes);
     [&parts.concat()[..], key].concat()
@@ -130,8 +136,7 @@ fn a_fetch_is_allowed_with_each_kind_of_tls() {
     // The host wanted a key of another kind
     for (group, length) in [(23, 65), (24, 97)] {
         let mut again = hello(1);
-        again.put(51, &share(group, &vec![5; length]));
-        again.put(44, b"\x00\x02hi");
+        again.put(51, &share(group, &curve(length)));
         let change = record(CHANGE, &[1]);
         let all = [&first[..], &change, &again.record(), &rest()[6..]].concat();
         assert_eq!(read(&all), Ok(()));
@@ -143,6 +148,10 @@ fn a_fetch_is_allowed_with_each_kind_of_tls() {
             |h: &mut Hello| h.random[0] ^= 1,
             |h: &mut Hello| h.session[0] ^= 1,
             |h: &mut Hello| h.put(42, &[]),
+            // No host here has asked for this
+            |h: &mut Hello| h.put(44, b"\x00\x02hi"),
+            // Half a point
+            |h: &mut Hello| h.put(51, &share(23, &[2; 65])),
         ] {
             let mut other = again.clone();
             spoil(&mut other);
@@ -156,7 +165,7 @@ fn a_fetch_is_allowed_with_each_kind_of_tls() {
     for point in [32, 65, 97] {
         let key = [
             &[CLIENT_KEY, 0, 0, point + 1, point][..],
-            &vec![4; point.into()],
+            &curve(point.into()),
         ]
         .concat();
         let key = record(HANDSHAKE, &key);
@@ -261,6 +270,10 @@ fn records_have_their_places_and_lengths() {
         &record(DATA, b"plum"),
         &record(CHANGE, &[2]),
         &record(HANDSHAKE, &[11, 0, 0, 0]),
+        // Keys that are none: too short, half a point, and one with more behind it
+        &record(HANDSHAKE, &[&[16, 0, 0, 32, 31][..], &[7; 31]].concat()),
+        &record(HANDSHAKE, &[&[16, 0, 0, 66, 65][..], &[7; 65]].concat()),
+        &record(HANDSHAKE, &[&[16, 0, 0, 34, 32][..], &[7; 33]].concat()),
         b"\x17\x03\x01\x00\x01a",
         b"GET / HTTP/1.1\r\n",
     ] {

@@ -159,8 +159,52 @@ enum Notice {
     /// Ctrl+Z.
     Halt,
     Fetch(Wanted, Option<Day>),
+    /// See [`Stopper::may_leave`].
+    MayLeave(Option<Instant>),
     /// The pipe from the crawler has ended, or is not worth reading any further.
     Over(Result<(), Fault>),
+}
+
+/// What the thread that waits for the crawler tells the one that writes to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Stop,
+    MayLeave(Option<Instant>),
+    Fetch(Wanted, Option<Day>),
+}
+
+/// What is still to be said to the crawler. While it does not read more comes, and of whether packets may leave only the last
+/// word is about now.
+#[derive(Default)]
+struct Waiting {
+    stop: bool,
+    leave: Option<Option<Instant>>,
+    fetch: Option<(Wanted, Option<Day>)>,
+}
+
+impl Waiting {
+    fn add(&mut self, ask: Ask) {
+        match ask {
+            Ask::Stop => self.stop = true,
+            Ask::MayLeave(until) => self.leave = Some(until),
+            // One is open at a time
+            Ask::Fetch(what, day) => self.fetch = Some((what, day)),
+        }
+    }
+
+    /// A stop goes before everything else and ends it, and no wish for a file is before the word on the way out.
+    fn next(&mut self) -> Option<Frame> {
+        if self.stop {
+            *self = Self::default();
+            return Some(pipe::stop());
+        }
+        if let Some(until) = self.leave.take() {
+            // What is used up while it waited here does not begin anew
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            return Some(pipe::may_leave(left.unwrap_or_default()));
+        }
+        self.fetch.take().map(|(what, day)| pipe::fetch(what, day))
+    }
 }
 
 /// Asks the crawler to stop, from any thread. Asking twice changes nothing.
@@ -176,6 +220,11 @@ impl Stopper {
     /// For when the system gives the keeper itself only seconds. Also after `stop`.
     pub fn stop_now(&self) {
         let _ = self.0.send(Notice::StopNow);
+    }
+
+    /// Tells the crawler until when packets may leave in `direct` mode (SPEC 6.4); none if they may not.
+    pub fn may_leave(&self, until: Option<Instant>) {
+        let _ = self.0.send(Notice::MayLeave(until));
     }
 
     /// Halts the crawler and then this whole process, until something lets it go on. Only on Linux, where the crawler does
@@ -365,12 +414,6 @@ impl Crawler {
     }
 }
 
-/// What the writer is to say to the crawler.
-enum Ask {
-    Stop,
-    Fetch(Wanted, Option<Day>),
-}
-
 /// The time limits.
 struct Watch<'a> {
     notices: &'a Receiver<Notice>,
@@ -411,6 +454,9 @@ impl Watch<'_> {
                     let _ = self.ask.send(Ask::Stop);
                 }
                 Ok(Notice::Stop) => {}
+                Ok(Notice::MayLeave(until)) => {
+                    let _ = self.ask.send(Ask::MayLeave(until));
+                }
                 Ok(Notice::StopNow) if !self.now => {
                     self.now = true;
                     self.slack.end();
@@ -591,7 +637,7 @@ fn gone_within(child: &mut Child, limit: Duration) -> bool {
 fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
     let mut put = |frame: &Frame| to.write_all(frame.bytes()).and_then(|()| to.flush());
     let Ok(frames) = start.frames() else { return };
-    let mut early = None;
+    let mut waiting = Waiting::default();
     for frame in frames {
         if put(&frame).is_err() {
             return;
@@ -599,20 +645,25 @@ fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
         match asked.try_recv() {
             Ok(Ask::Stop) => {
                 let _ = put(&pipe::stop());
-                let _ = asked.recv();
+                while asked.recv().is_ok() {}
                 return;
             }
-            // It takes this only behind the whole start message
-            Ok(Ask::Fetch(what, day)) => early = Some(Ask::Fetch(what, day)),
+            // It takes a wish only behind the whole start message
+            Ok(ask) => waiting.add(ask),
             Err(_) => {}
         }
     }
     // The keys and filters are not needed here any longer
     drop(start);
-    for ask in early.into_iter().chain(asked.iter()) {
-        let frame = match ask {
-            Ask::Stop => pipe::stop(),
-            Ask::Fetch(what, day) => pipe::fetch(what, day),
+    loop {
+        // Before each frame, so that a newer word overtakes what has not been said yet
+        asked.try_iter().for_each(|ask| waiting.add(ask));
+        let Some(frame) = waiting.next() else {
+            match asked.recv() {
+                Ok(ask) => waiting.add(ask),
+                Err(_) => return,
+            }
+            continue;
         };
         if put(&frame).is_err() {
             return;

@@ -6,7 +6,7 @@ use crate::{
 };
 use sift_core::pipe::{Event, Fetched, ProxyWay, Settings, Unchecked, Wanted};
 use sift_net::{
-    direct::Direct,
+    direct::{Direct, Leave},
     gate::State,
     guard::Guarded,
     https::Tls,
@@ -17,6 +17,7 @@ use sift_wire::{addr::Filter, http::Day};
 use std::{
     future::{Future, poll_fn},
     io,
+    net::Ipv4Addr,
     pin::pin,
     time::SystemTime,
 };
@@ -29,8 +30,9 @@ pub enum Way {
 }
 
 /// Opens it. Through `direct` nothing is sent yet; a proxy is asked for its relay. None if the settings name none: then no
-/// socket is opened and nothing can be sent. The login is taken out of the settings.
-pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
+/// socket is opened and nothing can be sent. The login is taken out of the settings. `leave` is for `direct`, which sends only
+/// while the keeper says that it may.
+pub async fn open(settings: &mut Settings, leave: Leave) -> io::Result<Option<Way>> {
     let forbid = settings.forbid.clone();
     if let Some(ProxyWay { at, login }) = settings.proxy.take() {
         let socks = Socks::open(at, login).await?;
@@ -39,7 +41,7 @@ pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
     let Some(understood) = settings.direct else {
         return Ok(None);
     };
-    let direct = Direct::open(understood, settings.dns).await?;
+    let direct = Direct::open(understood, settings.dns, leave).await?;
     Ok(Some(Way::Direct(Guarded::new(direct, forbid))))
 }
 
@@ -65,14 +67,18 @@ impl Way {
         let tls = Tls::new(now);
         match self {
             Way::Direct(way) => {
-                let own = *way.way().own().borrow();
-                let filter = Filter::new(own.into_iter().collect());
+                let filter = without_own(&way.way().own());
                 fetch::get(way, &tls, what, newer_than, &filter).await
             }
             // The proxy looks the names up, and no address comes back
             Way::Socks(way) => fetch::get(way, &tls, what, newer_than, &Filter::new(vec![])).await,
         }
     }
+}
+
+/// The filter of SPEC 12 with the address that packets leave from.
+fn without_own(own: &watch::Receiver<Option<Ipv4Addr>>) -> Filter {
+    Filter::new(own.borrow().into_iter().collect())
 }
 
 fn why(trouble: Trouble) -> Event {

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    direct::tests::{live, named, servers},
+    direct::tests::{live, named, servers, servers_with},
     names::tests::{From, Way, reply},
     sim::{
         Sent,
@@ -24,6 +24,7 @@ use crate::{
 use std::{sync::Mutex, task::Context};
 use tokio::{
     net::{TcpListener, UdpSocket},
+    sync::watch,
     time::interval,
 };
 
@@ -170,7 +171,14 @@ impl Hosts {
     }
 
     async fn get<T: Named>(&self, way: &T, filter: &Filter) -> Result<Got, Failed> {
-        fetch(way, &self.tls, &self.file, None, filter).await
+        let got = fetch(way, &self.tls, &self.file, None, filter).await;
+        // How a connection ends that was lost, the hosts may never hear
+        if got.is_ok() {
+            for web in &self.webs {
+                web.over().await;
+            }
+        }
+        got
     }
 
     fn asked(&self) -> [usize; 2] {
@@ -245,6 +253,44 @@ fn directly_until_the_way_out_is_lost() {
         assert_eq!(end, Err(Failed::Lost));
         assert_eq!(hosts.asked(), [1, 1]);
         way.lose().await;
+        let seen = way.seen().len();
+        assert_eq!(hosts.get(&way.direct, &filter).await, Err(Failed::Lost));
+        assert_eq!((hosts.asked(), way.seen().len()), ([1, 1], seen));
+        hosts.tape.check().unwrap();
+    });
+}
+
+/// In `direct` mode packets leave only while the keeper says that they may (SPEC 6.4).
+#[test]
+fn directly_until_the_keeper_takes_its_yes_back() {
+    live(async {
+        let hosts = Hosts::here(begins()).await;
+        let (say, leave) = watch::channel(None);
+        let may = Arc::new(Mutex::new(true));
+        let says = may.clone();
+        tokio::spawn(async move {
+            loop {
+                let yes = *says.lock().unwrap();
+                say.send_replace(yes.then(|| Instant::now() + 5 * SEC));
+                sleep(SEC / 50).await;
+            }
+        });
+        let way = servers_with(1, leave).await;
+        way.script(Box::new(|_, q| {
+            vec![(From::Asked, reply(q, &[[127, 0, 0, 1]]))]
+        }));
+        let mut state = way.direct.state();
+        state.wait_for(|s| *s == State::Ready).await.unwrap();
+        let filter = Filter::only_loopback();
+        let forbid = async {
+            hosts.busy().await;
+            *may.lock().unwrap() = false;
+        };
+        let begun = Instant::now();
+        let end = beside(hosts.get(&way.direct, &filter), forbid).await;
+        assert_eq!(end, Err(Failed::Lost));
+        // By the word itself, and neither because nothing came nor because a yes ran out
+        assert!(begun.elapsed() < 4 * SEC, "{:?}", begun.elapsed());
         let seen = way.seen().len();
         assert_eq!(hosts.get(&way.direct, &filter).await, Err(Failed::Lost));
         assert_eq!((hosts.asked(), way.seen().len()), ([1, 1], seen));
@@ -363,6 +409,12 @@ fn through_a_tunnel() {
         assert_eq!(hosts.get(&way, &filter).await, got(&long));
         assert_eq!(hosts.asked(), [1, 1]);
         hosts.tape.check().unwrap();
+
+        // Also here the filter of SPEC 12 has the last word on what a name server says
+        let before = hosts.webs[0].connections();
+        let ours = Filter::new(vec![*at(BEHIND[0]).ip()]);
+        assert_eq!(hosts.get(&way, &ours).await, Err(Failed::NoAddress));
+        assert_eq!(hosts.webs[0].connections(), before);
     });
 }
 

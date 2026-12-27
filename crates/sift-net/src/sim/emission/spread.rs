@@ -99,6 +99,8 @@ pub(super) struct Names {
     looked: u64,
     /// Short names found. They come up in random bytes too: 4 letters once in 16 million ids.
     short: u64,
+    /// The same, in what is sent once in a run: see [`Names::anywhere`].
+    rare: u64,
 }
 
 impl Names {
@@ -116,6 +118,7 @@ impl Names {
             addresses: Vec::new(),
             looked: 0,
             short: 0,
+            rare: 0,
         };
         names.add(b"sift");
         names.add(env!("CARGO_PKG_VERSION").as_bytes());
@@ -172,7 +175,8 @@ impl Names {
     }
 
     /// For values of 20 bytes or more, which the system's generator draws, so that a run cannot be repeated to look at it: a
-    /// name of 6 bytes counts at once, and a shorter one, which chance can write, when it comes a third time.
+    /// name of 6 bytes counts at once, and a shorter one when it comes a second time. Chance writes one of 4 letters into
+    /// the values of a connection once in some millions, and two into a run hardly ever.
     pub fn anywhere(&mut self, bytes: &[u8]) -> bool {
         let parts = bytes
             .windows(20)
@@ -180,8 +184,8 @@ impl Names {
         match parts.map(|part| self.find(part)).max() {
             None | Some(0) => false,
             Some(1..6) => {
-                self.short += 1;
-                self.short > 2
+                self.rare += 1;
+                self.rare > 1
             }
             Some(_) => true,
         }

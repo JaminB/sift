@@ -32,12 +32,12 @@ use crate::{
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
-    egress::{Prefix4, Resolver, Understood},
+    egress::{Prefix4, Resolver, Understood, YES_LASTS},
     http::Day,
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
-use std::{fmt, net::SocketAddrV4};
+use std::{fmt, net::SocketAddrV4, time::Duration};
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -559,6 +559,13 @@ pub fn fetch(what: Wanted, newer_than: Option<Day>) -> Frame {
     })
 }
 
+/// Says for how long from now on packets may leave in `direct` mode: [`YES_LASTS`] at most, and zero is a no (SPEC 6.4). A
+/// yes is as old as the look it comes from, and only the keeper knows how much of it is used up.
+pub fn may_leave(left: Duration) -> Frame {
+    let left = left.min(YES_LASTS).as_millis() as u32;
+    made(LEAVE, |w| w.u32(left))
+}
+
 fn empty(kind: u8) -> Frame {
     made(kind, |_| {})
 }
@@ -578,7 +585,20 @@ const PART: u8 = 0x82;
 const GO: u8 = 0x83;
 const STOP: u8 = 0x84;
 const PIECES: u8 = 0x85;
-const FETCH: u8 = 0x86;
+const LEAVE: u8 = 0x86;
+const FETCH: u8 = 0x87;
+/// One code for each: of two that are the same, the second message would be read as the first.
+const CODES: [u8; 7] = [SETTINGS, PART, GO, STOP, PIECES, LEAVE, FETCH];
+const _: () = {
+    let mut at = 1;
+    while at < CODES.len() {
+        assert!(
+            CODES[at - 1] < CODES[at],
+            "two messages with one code, or out of order"
+        );
+        at += 1;
+    }
+};
 
 /// From the keeper.
 #[derive(Debug, PartialEq, Eq)]
@@ -592,6 +612,8 @@ pub enum ToCrawler {
     Stop,
     /// See [`fetch`].
     Fetch(Wanted, Option<Day>),
+    /// Whether packets may leave, in `direct` mode. Comes again and again, and a yes is good for a while only.
+    MayLeave(Duration),
 }
 
 impl Message for ToCrawler {
@@ -603,6 +625,7 @@ impl Message for ToCrawler {
             PIECES => PIECE,
             GO | STOP => 0,
             FETCH => 1 + 1 + 4,
+            LEAVE => 4,
             _ => return None,
         })
     }
@@ -622,6 +645,10 @@ impl Message for ToCrawler {
                     _ => return None,
                 };
                 Self::Fetch(what, day)
+            }
+            LEAVE => {
+                let left = Duration::from_millis(r.u32()?.into());
+                Self::MayLeave((left <= YES_LASTS).then_some(left)?)
             }
             _ => return None,
         })
@@ -648,12 +675,14 @@ pub enum Heard {
     Start(Start),
     Stop,
     Fetch(Wanted, Option<Day>),
+    MayLeave(Duration),
 }
 
 impl Gather {
     pub fn take(&mut self, message: ToCrawler) -> Result<Heard, Bad> {
         match message {
             ToCrawler::Stop => return Ok(Heard::Stop),
+            ToCrawler::MayLeave(left) => return Ok(Heard::MayLeave(left)),
             // Before, nothing is known of a way out
             ToCrawler::Fetch(what, day) if self.started => return Ok(Heard::Fetch(what, day)),
             ToCrawler::Settings(s) if self.settings.is_none() => self.settings = Some(s),

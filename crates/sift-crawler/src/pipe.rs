@@ -18,6 +18,7 @@ use sift_core::{
     },
     record::Record,
 };
+use sift_net::direct::Leave;
 use sift_sys::sandbox::Held;
 use sift_wire::http::Day;
 use std::{
@@ -30,7 +31,10 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::Instant,
+};
 
 /// How long the crawler may outlive its keeper.
 pub const GRACE: Duration = Duration::from_secs(5);
@@ -125,15 +129,20 @@ impl Outbox {
     }
 }
 
-/// Tells when to stop.
+/// Tells when to stop, and in `direct` mode whether packets may leave.
 #[derive(Clone)]
-pub struct Stopping(watch::Receiver<bool>);
+pub struct Stopping(watch::Receiver<bool>, Leave);
 
 impl Stopping {
     /// Returns once the crawl should end: no more packets, then hand over what is there (SPEC 8.2).
     pub async fn wait(&mut self) {
         // An error means that the listener is gone, and with it the keeper
         let _ = self.0.wait_for(|stop| *stop).await;
+    }
+
+    /// For [`way_out::open`](crate::way_out::open).
+    pub fn leave(&self) -> Leave {
+        self.1.clone()
     }
 }
 
@@ -221,10 +230,11 @@ fn run<F: Future<Output = ()>>(
     let (started, start) = oneshot::channel();
     let (stop, stopping) = watch::channel(false);
     let (wish, wishes) = mpsc::channel(1);
+    let (may, allowed) = watch::channel(None);
     thread::Builder::new()
         .name("listener".to_owned())
         .spawn(move || {
-            listen(input, started, &stop, &wish);
+            listen(input, started, &stop, &may, &wish);
             thread::sleep(GRACE);
             leave();
         })
@@ -250,7 +260,8 @@ fn run<F: Future<Output = ()>>(
         runtime.block_on(async {
             // A keeper that is gone already is noticed below
             let _ = out.send(ToKeeper::Ready).await;
-            crawl(*start, out.clone(), Stopping(stopping), Wishes(wishes)).await;
+            let stopping = Stopping(stopping, allowed);
+            crawl(*start, out.clone(), stopping, Wishes(wishes)).await;
         });
         // Dropping it ends the tasks that were left, and with them their outboxes
     }
@@ -265,11 +276,12 @@ fn run<F: Future<Output = ()>>(
 type Started = oneshot::Sender<Result<Option<Box<Start>>, Bad>>;
 
 /// Hands over the start message (none when asked to stop before it was whole), then sets `stop` when the keeper says so.
-/// Returns when the keeper is gone.
+/// Whether packets may leave goes to `may`. Returns when the keeper is gone.
 fn listen(
     mut input: impl Read,
     started: Started,
     stop: &watch::Sender<bool>,
+    may: &watch::Sender<Option<Instant>>,
     wish: &mpsc::Sender<Wish>,
 ) {
     let mut started = Some(started);
@@ -293,6 +305,10 @@ fn listen(
             let start = match heard {
                 Ok(Heard::More) => continue,
                 Ok(Heard::Start(start)) => Some(Box::new(start)),
+                Ok(Heard::MayLeave(left)) => {
+                    may.send_replace((!left.is_zero()).then(|| Instant::now() + left));
+                    continue;
+                }
                 Ok(Heard::Fetch(what, day)) => match wish.try_send((what, day)) {
                     Err(mpsc::error::TrySendError::Full(_)) => break 'gone Some(Bad::Order),
                     // Also when the crawl is over and takes none
@@ -311,6 +327,7 @@ fn listen(
             }
         }
     };
+    may.send_replace(None);
     // A keeper that makes no sense is as good as gone
     stop.send_replace(true);
     if let (Some(started), Some(bad)) = (started, bad) {

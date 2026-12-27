@@ -19,12 +19,15 @@ const DATA: u8 = 23;
 const CLIENT_HELLO: u8 = 1;
 const CLIENT_KEY: u8 = 16;
 
-/// Of the first message: what was drawn for this connection, and must never be seen again.
-#[derive(Default, Clone, PartialEq, Eq)]
-pub(super) struct Drawn {
-    pub random: Vec<u8>,
-    pub session: Vec<u8>,
-    pub key: Vec<u8>,
+/// What was drawn for this connection and stands in the clear, 32 bytes or more each. None may ever be seen again.
+pub(super) type Drawn = Vec<Vec<u8>>;
+
+/// What was drawn for a first message.
+#[derive(Default)]
+struct Hello {
+    random: Vec<u8>,
+    session: Vec<u8>,
+    key: Vec<u8>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -48,15 +51,16 @@ enum Stage {
 pub(super) struct Stream {
     held: Vec<u8>,
     stage: Stage,
-    hello: Drawn,
+    random: Vec<u8>,
+    session: Vec<u8>,
     again: bool,
     sealed: usize,
 }
 
 impl Stream {
-    /// Reads on, on a connection to the host of one of these names. Gives what was drawn, once for a connection, or the
-    /// rule that is broken.
-    pub fn read(&mut self, data: &[u8], names: &[&str]) -> Result<Option<Drawn>, Rule> {
+    /// Reads on, on a connection to the host of one of these names. Gives each value that was drawn once, or the rule
+    /// that is broken.
+    pub fn read(&mut self, data: &[u8], names: &[&str]) -> Result<Drawn, Rule> {
         let read = self.records(data, names);
         if read.is_err() {
             self.stage = Stage::Lost;
@@ -64,12 +68,12 @@ impl Stream {
         read
     }
 
-    fn records(&mut self, data: &[u8], names: &[&str]) -> Result<Option<Drawn>, Rule> {
+    fn records(&mut self, data: &[u8], names: &[&str]) -> Result<Drawn, Rule> {
         if self.stage == Stage::Lost {
-            return Ok(None);
+            return Ok(Drawn::new());
         }
         self.held.extend(data);
-        let mut drawn = None;
+        let mut drawn = Drawn::new();
         loop {
             // Judged by the first bytes there are, not only when a record is whole
             let kind = match self.held.first() {
@@ -99,30 +103,34 @@ impl Stream {
                 return Ok(drawn);
             }
             let record: Vec<u8> = self.held.drain(..5 + length).collect();
-            if let Some(new) = self.record(kind, &record[5..], names)? {
-                drawn = Some(new);
-            }
+            drawn.extend(self.record(kind, &record[5..], names)?);
         }
     }
 
-    fn record(&mut self, kind: u8, body: &[u8], names: &[&str]) -> Result<Option<Drawn>, Rule> {
+    fn record(&mut self, kind: u8, body: &[u8], names: &[&str]) -> Result<Drawn, Rule> {
         use Stage::*;
+        let mut drawn = Drawn::new();
         self.stage = match (self.stage, kind) {
             (Hello, HANDSHAKE) => {
-                self.hello = client_hello(body, names, false)?;
-                self.stage = Open;
-                return Ok(Some(self.hello.clone()));
+                let hello = client_hello(body, names, false)?;
+                (self.random, self.session) = (hello.random.clone(), hello.session.clone());
+                drawn.extend([hello.random, hello.session, hello.key]);
+                Open
             }
             // The host asked for a key of another kind: the same again but for that key
             (Changed, HANDSHAKE) if body[0] == CLIENT_HELLO && !self.again => {
                 let hello = client_hello(body, names, true)?;
-                if hello.random != self.hello.random || hello.session != self.hello.session {
+                if hello.random != self.random || hello.session != self.session {
                     return Err(Rule::HelloField);
                 }
+                drawn.push(hello.key);
                 self.again = true;
                 Changed
             }
-            (Open, HANDSHAKE) if client_key(body) => Agreed,
+            (Open, HANDSHAKE) => {
+                drawn.push(client_key(body).ok_or(Rule::TlsRecord)?);
+                Agreed
+            }
             (Open, CHANGE) if body == [1] => Changed,
             (Agreed, CHANGE) if body == [1] => Finish,
             (Changed | Sealed, DATA) | (Finish, HANDSHAKE) => {
@@ -134,7 +142,7 @@ impl Stream {
             }
             _ => return Err(Rule::TlsRecord),
         };
-        Ok(None)
+        Ok(drawn)
     }
 
     pub fn end(&self) -> Result<(), Rule> {
@@ -145,14 +153,25 @@ impl Stream {
     }
 }
 
-/// TLS 1.2: one point of a curve, or 32 bytes, behind its length.
-fn client_key(body: &[u8]) -> bool {
-    let [CLIENT_KEY, 0, 0, whole, point, ..] = *body else {
-        return false;
+/// TLS 1.2: one key behind its length. The host has named the group, which cannot be seen here.
+fn client_key(body: &[u8]) -> Option<Vec<u8>> {
+    let mut r = Reader(body);
+    let head = r.take(4)?;
+    let whole = head == [CLIENT_KEY, 0, 0, r.0.len() as u8] && r.0.len() < 256;
+    let key = r.short()?;
+    let group = GROUPS.into_iter().find(|g| point(*g, key).is_some())?;
+    (whole && r.0.is_empty()).then(|| point(group, key))?
+}
+
+/// What was drawn of a key of this group. A point of P-256 or P-384 begins with a 4, which says that it is whole.
+fn point(group: u16, key: &[u8]) -> Option<Vec<u8>> {
+    let drawn = match group {
+        0x001d if key.len() == 32 => key,
+        0x0017 if key.len() == 65 => key.strip_prefix(&[4])?,
+        0x0018 if key.len() == 97 => key.strip_prefix(&[4])?,
+        _ => return None,
     };
-    usize::from(whole) + 4 == body.len()
-        && usize::from(point) + 1 == usize::from(whole)
-        && [32, 65, 97].contains(&point)
+    Some(drawn.to_vec())
 }
 
 /// The suites of `ring` for TLS 1.3 and 1.2, and the word that Sift renews nothing (RFC 5746).
@@ -210,7 +229,7 @@ fn fields<'a>(r: &mut Reader<'a>) -> Option<Fields<'a>> {
     Some((random, session, suites, rest, extensions))
 }
 
-fn client_hello(body: &[u8], names: &[&str], again: bool) -> Result<Drawn, Rule> {
+fn client_hello(body: &[u8], names: &[&str], again: bool) -> Result<Hello, Rule> {
     let mut r = Reader(body);
     let head = r.take(4).ok_or(Rule::NotTls)?;
     let length = u32::from_be_bytes([0, head[1], head[2], head[3]]) as usize;
@@ -222,10 +241,10 @@ fn client_hello(body: &[u8], names: &[&str], again: bool) -> Result<Drawn, Rule>
     if rest != (0x0303, &[0], 0) || !known {
         return Err(Rule::HelloField);
     }
-    let mut hello = Drawn {
+    let mut hello = Hello {
         random,
         session,
-        ..Drawn::default()
+        ..Hello::default()
     };
     let (mut r, mut seen, mut named) = (Reader(extensions), Vec::new(), false);
     while !r.0.is_empty() {
@@ -253,15 +272,14 @@ fn client_hello(body: &[u8], names: &[&str], again: bool) -> Result<Drawn, Rule>
             // Binds the key to the whole handshake (RFC 7627)
             23 => value.is_empty(),
             43 => value == [4, 3, 4, 3, 3] || value == [4, 3, 3, 3, 4],
-            // The host's own bytes, given back to it on the same connection
-            44 => again,
             // How a ticket could be used, if there were one
             45 => value == [1, 1],
             51 => {
                 hello.key = key_share(value, again).ok_or(Rule::HelloField)?;
                 true
             }
-            // Tickets (35, 41, 58), early data (42), protocols (16) and everything else
+            // Tickets (35, 41, 58), early data (42), protocols (16) and everything else. Also what a host wants back in
+            // the second message (44): no host of a test asks for that, so whatever stands there is not from it
             _ => false,
         };
         if !fine {
@@ -287,13 +305,9 @@ fn key_share(value: &[u8], again: bool) -> Option<Vec<u8>> {
     let mut r = Reader(value);
     let mut one = Reader(r.long()?);
     let (group, key) = (one.number()?, one.long()?);
-    let fits = match group {
-        0x001d => key.len() == 32,
-        0x0017 => again && key.len() == 65,
-        0x0018 => again && key.len() == 97,
-        _ => false,
-    };
-    (fits && one.0.is_empty() && r.0.is_empty()).then(|| key.to_vec())
+    let fits = group == GROUPS[0] || again;
+    let drawn = point(group, key)?;
+    (fits && one.0.is_empty() && r.0.is_empty()).then_some(drawn)
 }
 
 /// The request itself, for whoever plays the host: a GET of this path at this host, as it stands in the address, and

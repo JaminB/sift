@@ -589,8 +589,7 @@ impl Checker {
                 let names = self.hosts.iter().filter(|(at, _)| *at == to);
                 let names: Vec<_> = names.map(|(_, name)| name.as_str()).collect();
                 return match reader.read(data, &names) {
-                    Ok(None) => {}
-                    Ok(Some(drawn)) => self.drawn(&drawn),
+                    Ok(drawn) => self.drawn(&drawn),
                     Err(rule) => self.fault(rule),
                 };
             }
@@ -627,16 +626,16 @@ impl Checker {
     /// What stands in the clear in a connection to a host must say nothing of this machine or of another connection.
     fn drawn(&mut self, drawn: &tls::Drawn) {
         let mut used = false;
-        for value in [&drawn.random, &drawn.session, &drawn.key] {
-            let first = value.first_chunk().expect("32 bytes at least");
-            used |= plain(first) || !self.drawn.insert(short(first));
+        for value in drawn {
+            let ends = value.first_chunk().zip(value.last_chunk());
+            let (first, last) = ends.expect("32 bytes at least");
+            used |= plain(first) || plain(last) || !self.drawn.insert(short(first));
         }
         if used {
             self.fault(Rule::HelloReused);
         }
-        let all = [&drawn.random, &drawn.session, &drawn.key];
-        let named = all.map(|value| self.names.anywhere(value));
-        if named.contains(&true) {
+        let named = drawn.iter().filter(|value| self.names.anywhere(value));
+        if named.count() > 0 {
             self.fault(Rule::Name);
         }
     }

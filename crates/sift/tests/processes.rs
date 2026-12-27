@@ -26,6 +26,7 @@ use sift_crawler::{
 };
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
 use sift_net::{
+    direct::Leave,
     gate::State,
     guard::Guarded,
     sim::web::{Authority, Manner, Web},
@@ -52,7 +53,7 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     process::{self, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::RecvTimeoutError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -140,6 +141,7 @@ const TESTS: &[(&str, fn())] = &[
         "direct_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
         direct,
     ),
+    ("nothing_leaves_while_the_keeper_says_no", held),
     (
         "a_proxy_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
         proxy,
@@ -168,6 +170,7 @@ const TESTS: &[(&str, fn())] = &[
         "run_says_what_holds_the_crawler",
         whole::says_what_holds_the_crawler,
     ),
+    ("run_says_what_it_sees_of_a_vpn", whole::says_what_it_sees),
     #[cfg(unix)]
     (
         "run_ends_in_order_when_asked",
@@ -306,13 +309,12 @@ fn play(role: &str) {
             work(address).await;
             out.count(Counter::PeersTried, 1).await.unwrap();
         }),
-        "direct" | "socks" => real(held, async |start: Start, out: Outbox, _, _| {
-            use_way(address, start, &out).await;
-        }),
         "fetches" => real(
             held,
             async |mut start: Start, out: Outbox, mut stopping: Stopping, wishes| {
-                let way = way_out::open(&mut start.settings).await.unwrap();
+                let way = way_out::open(&mut start.settings, stopping.leave())
+                    .await
+                    .unwrap();
                 if let Some(Way::Socks(way)) = &way {
                     let mut state = way.state();
                     state.wait_for(|s| *s == State::Ready).await.unwrap();
@@ -326,15 +328,47 @@ fn play(role: &str) {
                 .await;
             },
         ),
+        "direct" | "socks" => real(
+            held,
+            async |start: Start, out: Outbox, stopping: Stopping, _| {
+                use_way(address, start, &out, stopping.leave()).await;
+            },
+        ),
+        "held" => real(
+            held,
+            async |mut start: Start, out: Outbox, mut stopping: Stopping, _| {
+                let way = way_out::open(&mut start.settings, stopping.leave());
+                let Some(Way::Direct(way)) = way.await.unwrap() else {
+                    panic!("another way out");
+                };
+                let node = Filter::only_loopback()
+                    .allow(address.parse().unwrap())
+                    .unwrap();
+                // Without a word nothing leaves
+                assert!(way.send(node, FIRST).is_err());
+                out.count(Counter::QueriesSent, 1).await.unwrap();
+                let mut state = way.state();
+                for want in [State::Ready, State::Lost, State::Ready] {
+                    state.wait_for(|s| *s == want).await.unwrap();
+                    assert_eq!(way.send(node, FIRST).is_ok(), want == State::Ready);
+                    out.count(Counter::QueriesSent, 1).await.unwrap();
+                }
+                stopping.wait().await;
+            },
+        ),
         "tunnel" => real(held, async |_, _, mut stopping: Stopping, _| {
             let _open = (open_tunnel(address).await, open_tunnel(address).await);
             stopping.wait().await;
         }),
-        "unset" => real(held, async |mut start: Start, out: Outbox, _, _| {
-            let way = way_out::open(&mut start.settings).await.unwrap();
-            let opened = u32::from(way.is_some());
-            out.count(Counter::QueriesSent, opened + 1).await.unwrap();
-        }),
+        "unset" => real(
+            held,
+            async |mut start: Start, out: Outbox, stopping: Stopping, _| {
+                let leave = stopping.leave();
+                let way = way_out::open(&mut start.settings, leave).await.unwrap();
+                let opened = u32::from(way.is_some());
+                out.count(Counter::QueriesSent, opened + 1).await.unwrap();
+            },
+        ),
         #[cfg(target_os = "linux")]
         "last-socket" => {
             held.unwrap();
@@ -556,10 +590,15 @@ const FIRST: &[u8] = b"d1:t4:aaaa1:y1:qe";
 const SECOND: &[u8] = b"d1:t4:bbbb1:y1:qe";
 
 /// The way out that the settings name which came over the pipe. `there` are a node and a peer, on 127.0.0.1.
-async fn use_way(there: &str, mut start: Start, out: &Outbox) {
-    let way = way_out::open(&mut start.settings).await.unwrap().unwrap();
+async fn use_way(there: &str, mut start: Start, out: &Outbox, leave: Leave) {
+    let way = way_out::open(&mut start.settings, leave);
+    let way = way.await.unwrap().unwrap();
     match &way {
-        Way::Direct(guarded) => use_it(guarded, there).await,
+        Way::Direct(guarded) => {
+            let mut state = guarded.state();
+            state.wait_for(|s| *s == State::Ready).await.unwrap();
+            use_it(guarded, there).await;
+        }
         Way::Socks(guarded) => {
             let mut state = guarded.state();
             state.wait_for(|s| *s == State::Ready).await.unwrap();
@@ -655,8 +694,15 @@ fn stay_offline() {
         // A container may do that. What the filter does with them is tested by itself in sift-sys
         eprintln!("  the calls of x32: NOT SHOWN HERE");
     }
+    let mut kernel = sift_sys::network::Kernel::open().unwrap();
     sandbox::no_connections().unwrap();
     assert_eq!(testkit::refused(), [true; 7]);
+    // It still sees the cards of the machine, through the socket it had. RTM_GETLINK, for all of them
+    let mut cards = [0; 32];
+    cards[0] = 32;
+    cards[4] = 18;
+    cards[6..8].copy_from_slice(&0x301u16.to_ne_bytes());
+    assert!(kernel.ask(&cards, 1 << 20).unwrap().len() > 100);
     #[cfg(target_arch = "x86_64")]
     assert_eq!(testkit::refused_x32(), [true; 7]);
     // What is open cannot be pointed at anybody either
@@ -767,6 +813,11 @@ fn crawl(
     crawler.run(&myself(), &role, start, sink, limits).unwrap()
 }
 
+/// Longer than any yes, which the pipe makes as long as one can be.
+fn yes() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(60))
+}
+
 fn keep(
     role: &str,
     start: Start,
@@ -776,7 +827,21 @@ fn keep(
     let crawler = Crawler::default();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let notes = Notes(seen.clone(), crawler.stopper(), then);
+    // As the keeper does it, for as long as the crawler runs
+    let (done, over) = std::sync::mpsc::channel::<()>();
+    if role.starts_with("direct@") {
+        let stopper = crawler.stopper();
+        thread::spawn(move || {
+            loop {
+                stopper.may_leave(yes());
+                if over.recv_timeout(Duration::from_secs(1)) != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
+    }
     let result = crawl(crawler, role, start, notes, limits);
+    drop(done);
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(seen.finished, 1, "the sink commits, however it ended");
     (result, seen)
@@ -1249,6 +1314,31 @@ fn works() {
     let (result, seen) = keep(&role, Start::default(), limits(), |_, _| {});
     assert_eq!((result, seen.counted), (Err(Fault::Left), 1));
     assert_eq!(peer.join().unwrap(), 0);
+}
+
+/// The keeper's word reaches the gate of a real crawler: yes, no, yes.
+fn held() {
+    let node = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let role = format!("held@{}", node.local_addr().unwrap());
+    let start = Start::new(Settings {
+        direct: Understood::read("my address is visible"),
+        ..Settings::default()
+    });
+    let (result, seen) = keep(&role, start, limits(), |seen, stopper| match seen.counted {
+        1 => stopper.may_leave(yes()),
+        2 => stopper.may_leave(None),
+        3 => stopper.may_leave(yes()),
+        _ => stopper.stop(),
+    });
+    assert_eq!((result, seen.counted), (Ok(()), 4));
+    let mut buffer = [0; 100];
+    node.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    for _ in 0..2 {
+        let n = node.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..n], FIRST);
+    }
+    assert!(node.recv(&mut buffer).is_err());
 }
 
 /// The real ways out, in a real crawler.

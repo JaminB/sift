@@ -4,10 +4,12 @@ mod real;
 
 use super::*;
 use crate::sim::{
-    self, Link, Reply, Sim, SimStream, What, World, run,
+    self, Link, Reply, Sim, SimStream, What, World,
+    emission::Rule,
+    run,
     web::{Act, Authority, Good, Manner, Web, file, moved, noise, now},
 };
-use std::net::SocketAddrV4;
+use std::{cell::Cell, net::SocketAddrV4, task::Context};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::{Instant, sleep},
@@ -74,6 +76,8 @@ struct Place {
     sim: Sim,
     tls: Tls,
     webs: Vec<Arc<Web>>,
+    /// When the last fetch was over.
+    ended: Cell<Instant>,
 }
 
 impl Place {
@@ -89,7 +93,13 @@ impl Place {
         sim.host(FILES, at(80));
         sim.host(OTHER, at(81));
         let tls = Tls::trusting(by.roots(), now());
-        Self { sim, tls, webs }
+        let ended = Cell::new(Instant::now());
+        Self {
+            sim,
+            tls,
+            webs,
+            ended,
+        }
     }
 
     /// One host, which does this with every request.
@@ -106,7 +116,13 @@ impl Place {
 
     async fn get(&self, file: &File, day: Option<Day>) -> Result<Got, Failed> {
         let filter = Filter::new(vec![]);
-        fetch(&self.sim, &self.tls, file, day, &filter).await
+        let got = fetch(&self.sim, &self.tls, file, day, &filter).await;
+        self.ended.set(Instant::now());
+        // Whether that was all that Sift said shows only now
+        for web in &self.webs {
+            web.over().await;
+        }
+        got
     }
 
     async fn plain(&self) -> Result<Got, Failed> {
@@ -458,7 +474,7 @@ fn a_host_that_stalls_is_left_whatever_it_was_doing() {
             let place = Place::with(manner, acts);
             let begun = Instant::now();
             assert_eq!(place.plain().await, Err(Failed::Slow));
-            let took = begun.elapsed();
+            let took = place.ended.get() - begun;
             assert!((STALL..STALL + 3 * SEC).contains(&took), "{took:?}");
         });
     }
@@ -469,6 +485,109 @@ fn a_host_that_stalls_is_left_whatever_it_was_doing() {
         assert_eq!(place.plain().await, Err(Failed::Slow));
         assert_eq!(begun.elapsed(), STALL);
     });
+}
+
+/// A connection that takes nothing, or takes it and never says that it is sent.
+struct Stuck {
+    writes: bool,
+}
+
+impl AsyncRead for Stuck {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Stuck {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.writes {
+            true => Poll::Ready(Ok(bytes.len())),
+            false => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn a_host_that_takes_nothing_is_left_too() {
+    for writes in [false, true] {
+        run(async {
+            let host = host(FILES, 443);
+            let tls = Secure::over(Stuck { writes }, &Tls::new(now()), &host).unwrap();
+            let begun = Instant::now();
+            // Not by the time for all of it, which is not running here
+            let mut answer = Answer::new(9, false);
+            let asking = tls.ask(b"", &mut answer);
+            let end = timeout(3 * STALL, asking).await.expect("it hangs");
+            assert_eq!(end, Err(Failed::Slow));
+            assert_eq!(begun.elapsed(), STALL);
+        });
+    }
+}
+
+/// What the web server of the tests finds in a connection that goes on after the request.
+#[test]
+fn whatever_follows_the_request_is_found() {
+    type Says = fn(&mut ClientConnection);
+    let nothing: Says = |_| {};
+    let more: Says = |tls| {
+        let more = b"GET /machine-name HTTP/1.1\r\n\r\n";
+        tls.writer().write_all(more).unwrap();
+    };
+    let goodbye: Says = |tls| tls.send_close_notify();
+    // An answer that is read, and one that fails to be written since nobody reads it
+    for acts in [file(b"moss"), file(&noise(1 << 20))] {
+        for (says, wrong) in [
+            (nothing, None),
+            (more, Some(Rule::HostRequest)),
+            (goodbye, Some(Rule::TlsRecord)),
+        ] {
+            run(async {
+                let by = Authority::default();
+                let (host, acts) = (host(FILES, 443), acts.clone());
+                let script = move |_: &str| acts.clone();
+                let manner = Manner::default();
+                let web = Web::new(&by, (FILES, 443), FILES, manner, &[PATH], script);
+                let (stream, there) = tokio::io::duplex(8 << 10);
+                let served = tokio::spawn(web.clone().serve(there));
+                let trusted = Tls::trusting(by.roots(), now());
+                let mut tls = Secure::over(stream, &trusted, &host).unwrap();
+                let plain = &mut Vec::new();
+                tls.push().await.unwrap();
+                while tls.tls.is_handshaking() {
+                    tls.pull(plain).await.unwrap();
+                    tls.push().await.unwrap();
+                }
+                let request = http::get(&host.name, 443, &Target::new(PATH).unwrap(), None);
+                tls.tls.writer().write_all(&request).unwrap();
+                tls.push().await.unwrap();
+                while plain.is_empty() {
+                    tls.pull(plain).await.unwrap();
+                }
+                says(&mut tls.tls);
+                tls.push().await.unwrap();
+                drop(tls);
+                web.over().await;
+                served.await.unwrap();
+                assert_eq!(web.wrong(), wrong);
+            });
+        }
+    }
 }
 
 #[test]
@@ -488,7 +607,7 @@ fn a_pause_that_is_not_too_long_is_waited_out_and_all_of_them_together_are_not()
         let place = Place::doing(slow(20));
         let begun = Instant::now();
         assert_eq!(place.plain().await, Err(Failed::Slow));
-        assert_eq!(begun.elapsed(), wanted(0).time);
+        assert_eq!(place.ended.get() - begun, wanted(0).time);
     });
 }
 
@@ -524,7 +643,7 @@ fn a_way_out_that_is_lost_ends_it() {
                 });
                 match place.plain().await {
                     Err(Failed::Lost) => {
-                        let ended = Instant::now();
+                        let ended = place.ended.get();
                         let (sent, at) = lost.await.unwrap();
                         assert_eq!(ended, at, "not at once");
                         sleep(60 * SEC).await;
@@ -583,8 +702,12 @@ fn a_few_addresses_of_a_host_are_tried_and_only_ordinary_ones() {
             sim.host(FILES, "127.0.0.1:443".parse().unwrap());
             all.iter().for_each(|(at, _)| sim.host(FILES, *at));
             let tls = Tls::trusting(by.roots(), now());
-            let webs = vec![];
-            let place = Place { sim, tls, webs };
+            let place = Place {
+                sim,
+                tls,
+                webs: vec![],
+                ended: Cell::new(Instant::now()),
+            };
             (place.plain().await, place.connects())
         })
     };

@@ -37,6 +37,13 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::Started,
         Event::Stopped,
         Event::NoWayOut,
+        Event::Way(Sign::Tunnel),
+        Event::Way(Sign::Proxy),
+        Event::Way(Sign::Vpn),
+        Event::Way(Sign::NoVpn),
+        Event::Way(Sign::NotKnown),
+        Event::VpnGone,
+        Event::WithoutVpn,
         Event::SetAside(Kept::Endpoint),
         Event::Unreadable(Kept::Deny),
         Event::Loose(Kept::InstallKey),
@@ -76,7 +83,7 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
     }
 }
 
-const FIELDS: [&str; 7] = [
+const FIELDS: [&str; 8] = [
     "Kept",
     "io::ErrorKind",
     "u64",
@@ -84,6 +91,7 @@ const FIELDS: [&str; 7] = [
     "Fault",
     "Source",
     "Refused",
+    "Sign",
 ];
 
 /// What the fields of `Event` may be. Anything else could carry a name, an address or a hash into the log.

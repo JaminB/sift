@@ -194,6 +194,13 @@ fn a_file_may_be_so_long_and_not_longer() {
     };
     assert_eq!(chunked(&fits), file(&fits));
     assert_eq!(chunked(&over), Err(Bad::TooLarge));
+    // What stands around chunks is no part of the head, however many there are
+    let many = "1\r\na\r\n".repeat(MAX_HEAD);
+    let all = format!("{OK}Transfer-Encoding: chunked\r\n\r\n{many}0\r\n\r\n");
+    let mut answer = Answer::new(MAX_HEAD as u64, false);
+    let mut took = Vec::new();
+    assert_eq!(answer.read(all.as_bytes(), &mut took), Ok(Step::Whole));
+    assert_eq!(took.len(), MAX_HEAD);
     let chunked = |length: &str| {
         read(&format!(
             "{OK}Transfer-Encoding: chunked\r\n\r\n{length}\r\n"
@@ -299,6 +306,7 @@ fn what_programs_read_differently_is_refused() {
         "A: b\nC: d",
         "A: b\rC: d",
         "A: \0",
+        "A: \u{7f}",
         "A\u{e9}: b",
     ] {
         assert_eq!(

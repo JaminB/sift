@@ -1,7 +1,8 @@
 //! A web server for tests, over any connection, with an authority and certificates that are made anew each time: no key is
 //! ever in the repository. TLS is `rustls` here too, but nothing of the code under test is used.
 //!
-//! It holds each request against the table (SPEC 6.2, rows 8 and 9), and fails the test when it does not fit.
+//! It holds each request against the table (SPEC 6.2, rows 8 and 9), and fails the test when it does not fit. It reads to the
+//! end of the connection, since one request is all that Sift may say on it, also behind the answer.
 
 use super::{
     Rng,
@@ -24,7 +25,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    time::sleep,
+    time::{sleep, timeout},
 };
 
 /// When the tests are, by the certificates: 2026-12-27, 12:00.
@@ -190,6 +191,8 @@ struct Inside {
     paths: Vec<String>,
     asked: Vec<String>,
     connections: usize,
+    /// How many of them are over.
+    over: usize,
     wrong: Option<Rule>,
 }
 
@@ -231,6 +234,7 @@ impl Web {
                 paths: paths.iter().map(|&p| p.to_owned()).collect(),
                 asked: Vec::new(),
                 connections: 0,
+                over: 0,
                 wrong: None,
             }),
         })
@@ -259,24 +263,51 @@ impl Web {
         self.inside().connections += 1;
         // Whatever Sift does to the connection is its good right
         let _ = self.speak(stream).await;
+        self.inside().over += 1;
+    }
+
+    /// Returns when every connection so far has been read to its end. Before that [`Web::wrong`] knows only a part.
+    pub async fn over(&self) {
+        while {
+            let inside = self.inside();
+            inside.over < inside.connections
+        } {
+            sleep(Duration::from_millis(1)).await;
+        }
     }
 
     async fn speak(&self, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
         let mut tls = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
+        if let Some(acts) = self.hear(&mut tls, &mut stream).await? {
+            // Sift may have gone in the middle of it. What it said before that counts all the same
+            let _ = self.act(acts, &mut tls, &mut stream).await;
+            self.nothing_more(&mut tls, &mut stream).await?;
+        }
+        Ok(())
+    }
+
+    /// What to do about the request, once it is whole. None if Sift has closed before.
+    async fn hear(
+        &self,
+        tls: &mut ServerConnection,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> io::Result<Option<Vec<Act>>> {
         let (mut said, mut left) = (Vec::new(), 0);
         while !self.fits(&said) {
             let mut buffer = [0; 4096];
             let n = stream.read(&mut buffer).await?;
             if n == 0 {
-                return Ok(());
+                return Ok(None);
             }
             let mut bytes = &buffer[..n];
             while !bytes.is_empty() {
                 tls.read_tls(&mut bytes)?;
                 let read = tls.process_new_packets();
                 // Also when it says why it wants no more
-                self.write(&mut tls, &mut stream, &mut left).await?;
-                read.map_err(io::Error::other)?;
+                self.write(tls, stream, &mut left).await?;
+                if read.map_err(io::Error::other)?.peer_has_closed() {
+                    self.inside().wrong = Some(Rule::TlsRecord);
+                }
                 match tls.reader().read_to_end(&mut said) {
                     Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e),
                     _ => {}
@@ -284,29 +315,69 @@ impl Web {
             }
         }
         let said = String::from_utf8(said).expect("it fits the form");
-        let acts = {
-            let mut inside = self.inside();
-            inside.asked.push(said.clone());
-            (inside.script)(&said)
-        };
+        let mut inside = self.inside();
+        inside.asked.push(said.clone());
+        Ok(Some((inside.script)(&said)))
+    }
+
+    async fn act(
+        &self,
+        acts: Vec<Act>,
+        tls: &mut ServerConnection,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> io::Result<()> {
+        // The handshake is over, so nothing of [`Manner`] is left to do
+        let mut left = 0;
         for act in acts {
             match act {
                 Act::Say(bytes) => {
                     for piece in bytes.chunks(8 << 10) {
                         tls.writer().write_all(piece)?;
-                        self.write(&mut tls, &mut stream, &mut left).await?;
+                        self.write(tls, stream, &mut left).await?;
                     }
                 }
-                Act::Wait(long) => sleep(long).await,
+                // Less if Sift does not wait for it
+                Act::Wait(long) => {
+                    if let Ok(end) = timeout(long, self.nothing_more(tls, stream)).await {
+                        return end;
+                    }
+                }
                 Act::Close => {
                     tls.send_close_notify();
-                    self.write(&mut tls, &mut stream, &mut left).await?;
+                    self.write(tls, stream, &mut left).await?;
                 }
             }
         }
         // Leaves the end to Sift where that is possible, so that nothing under way is lost
         stream.flush().await?;
         stream.shutdown().await
+    }
+
+    /// Reads until Sift has closed. Whatever it says is one thing too many, and so is a goodbye.
+    async fn nothing_more(
+        &self,
+        tls: &mut ServerConnection,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<()> {
+        let mut buffer = [0; 4096];
+        loop {
+            let n = stream.read(&mut buffer).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            let mut bytes = &buffer[..n];
+            while !bytes.is_empty() {
+                tls.read_tls(&mut bytes)?;
+                let read = tls.process_new_packets().map_err(io::Error::other)?;
+                let mut said = Vec::new();
+                let _ = tls.reader().read_to_end(&mut said);
+                if !said.is_empty() {
+                    self.inside().wrong = Some(Rule::HostRequest);
+                } else if read.peer_has_closed() {
+                    self.inside().wrong = Some(Rule::TlsRecord);
+                }
+            }
+        }
     }
 
     /// Whether the request is whole. One that is none stays the first one that is told.
@@ -330,7 +401,7 @@ impl Web {
     async fn write(
         &self,
         tls: &mut ServerConnection,
-        stream: &mut (impl AsyncWrite + Unpin),
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         left: &mut usize,
     ) -> io::Result<()> {
         while tls.wants_write() {
@@ -346,8 +417,11 @@ impl Web {
             }
             if *left >= mute {
                 stream.flush().await?;
-                // Longer than any test
-                sleep(Duration::from_secs(1 << 20)).await;
+                // Until Sift has had enough of it
+                return Err(match stream.read_to_end(&mut Vec::new()).await {
+                    Ok(_) => io::ErrorKind::BrokenPipe.into(),
+                    Err(e) => e,
+                });
             }
         }
         stream.flush().await

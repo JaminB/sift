@@ -301,21 +301,23 @@ fn the_forbidden_addresses_have_a_limit_and_real_lengths() {
         over_the_pipe(forbid(MAX_FORBID), |_| {}),
         Some(forbid(MAX_FORBID))
     );
-    assert_eq!(over_the_pipe(forbid(MAX_FORBID + 1), |_| {}), None);
-    let set = |from: [u8; 6], to: [u8; 6]| {
-        move |bytes: &mut Vec<u8>| {
-            let at = bytes.windows(6).position(|w| w == from).unwrap();
-            bytes[at..at + 6].copy_from_slice(&to);
-        }
+    assert!(Start::new(forbid(MAX_FORBID + 1)).frames().is_err());
+    // One more than a keeper would write, and nothing else wrong with it
+    let one = [192, 0, 2, 7, 32];
+    let more = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(5).position(|w| w == one).unwrap();
+        bytes[at - 1] += 1;
+        bytes.splice(at..at, one);
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) + 5;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
     };
-    let one = [1, 192, 0, 2, 7, 32];
-    let short = set(one, [1, 192, 0, 2, 7, 33]);
-    assert_eq!(over_the_pipe(forbid(1), short), None);
-    let many = forbid(MAX_FORBID + 1).forbid.len() as u8;
-    assert_eq!(
-        over_the_pipe(forbid(1), set(one, [many, 192, 0, 2, 7, 32])),
-        None
-    );
+    assert_eq!(over_the_pipe(forbid(1), more), Some(forbid(2)));
+    assert_eq!(over_the_pipe(forbid(MAX_FORBID), more), None);
+    let long = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(5).position(|w| w == one).unwrap();
+        bytes[at + 4] = 33;
+    };
+    assert_eq!(over_the_pipe(forbid(1), long), None);
 }
 
 #[test]

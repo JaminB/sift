@@ -153,11 +153,10 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
         assert!(begun.elapsed() < 1000 * MS);
         // All at once, as when the network is gone
         let (begun, before) = (Instant::now(), looks.load(SeqCst));
-        let many = (0..50).map(|_| direct.connect(nobody));
-        for attempt in many.map(Box::pin) {
-            let _ = timeout(5 * MS, attempt).await;
+        while begun.elapsed() < 500 * MS {
+            let _ = timeout(5 * MS, direct.connect(nobody)).await;
+            sleep(MS).await;
         }
-        sleep(300 * MS).await;
         let most = begun.elapsed().as_millis() as u32 / 100 + 2;
         assert!(looks.load(SeqCst) - before <= most);
     });

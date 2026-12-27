@@ -334,9 +334,14 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 11] = [
+const MAY_OPEN_SOCKETS: [&str; 14] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
+    // The far end, on 127.0.0.1
+    "sift-net/src/direct/tests.rs",
+    // The system's sockets, for the ways out that use them
+    "sift-net/src/system.rs",
+    "sift-net/src/system/tests.rs",
     // The one socket of the tunnel, connected to the endpoint of the owner's config
     "sift-net/src/wireguard/outer.rs",
     // Its tests, on 127.0.0.1
@@ -363,6 +368,138 @@ const MAY_OPEN_SOCKETS: [&str; 11] = [
 fn sockets_are_opened_nowhere_else() {
     let found = socket_users(&root().join("crates"));
     assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
+}
+
+/// The system's sockets are told where to in three places: a datagram and a connection, whose address the way out gives and
+/// the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has nothing but contacts.
+#[test]
+fn the_systems_sockets_are_told_an_address_in_three_places() {
+    let net = crates()["sift-net"].join("src");
+    let system = read(&net.join("system.rs"));
+    let told = [".try_send_to(", ".send_to(", ".connect(", "bind("];
+    assert_eq!(
+        lines_with(&system, &told),
+        [
+            "ask(std::net::UdpSocket::bind((HERE, 0)))",
+            "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+            "let udp = UdpSocket::bind((HERE, 0)).await?;",
+            "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
+            "socket.connect(to.into()).await",
+        ]
+    );
+    assert_eq!(system.matches("        fence(to);\n").count(), 2);
+    assert_eq!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES);
+    // Not only the ways to send that somebody thought of
+    for planted in [
+        "let _ = self.udp.poll_send_to(cx, packet, to);",
+        "SockRef::from(&self.udp).connect(to);",
+        "let Self { udp, .. } = self;",
+        "tcp.try_write(data)",
+        "socket.sendmsg(&message, 0)",
+        "SockRef::from(socket).send_to(packet, to)",
+    ] {
+        let system = format!("{system}\n{planted}\n");
+        assert_ne!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES, "{planted}");
+    }
+    let makes = ["new_v4(", "new_v6(", "from_std("];
+    let socket = ["let socket = TcpSocket::new_v4()?;"];
+    assert_eq!(lines_with(&system, &makes), socket);
+    let direct = read(&net.join("direct.rs"));
+    assert_eq!(
+        lines_with(&direct, &["system.send(", "system.connect("]),
+        [
+            "self.system.send(to.addr(), packet)",
+            "self.system.connect(to.addr()).await",
+        ]
+    );
+}
+
+/// What the sockets are called in `system.rs`.
+const SOCKET_NAMES: [&str; 4] = ["udp", "tcp", "socket", "SockRef"];
+/// Every line there that names one. A new line needs a reason: what is sent passes the gate and the fence.
+const SOCKET_USES: [&str; 27] = [
+    "use socket2::SockRef;",
+    "fn ask(socket: io::Result<std::net::UdpSocket>) -> Look {",
+    "let Ok(socket) = socket else {",
+    "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+    "udp: UdpSocket,",
+    "let udp = UdpSocket::bind((HERE, 0)).await?;",
+    "let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);",
+    "udp.writable().await?;",
+    "udp,",
+    "let (since, socket) = self.core().lost?;",
+    "socket,",
+    "let socket = SockRef::from(&self.udp);",
+    "let sender = socket.peek_sender().map(|from| from.as_socket_ipv4());",
+    "match (sender, (&*socket).read(&mut buffer)) {",
+    "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
+    "self.udp.poll_recv_from(cx, &mut into)",
+    "let socket = TcpSocket::new_v4()?;",
+    "socket.set_zero_linger()?;",
+    "socket.set_nodelay(true)?;",
+    "socket.connect(to.into()).await",
+    "Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {",
+    "*slot = Slot::Open(tcp);",
+    "Slot::Open(tcp) => f(Pin::new(tcp), cx),",
+    "self.on(READER, cx, |tcp, cx| tcp.poll_read(cx, buf))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_write(cx, data))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_flush(cx))",
+    "self.on(WRITER, cx, |tcp, cx| tcp.poll_shutdown(cx))",
+];
+
+/// Without comments.
+fn lines_with<'a>(source: &'a str, words: &[&str]) -> Vec<&'a str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//") && words.iter().any(|w| l.contains(w)))
+        .collect()
+}
+
+/// Nothing opens a way out by itself yet: `sift run` sends nothing. The change that starts the crawl takes this away.
+#[test]
+fn nothing_opens_a_way_out_yet() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f));
+    let opens = [
+        "Direct::open(",
+        "Wireguard::open(",
+        "way_out::open",
+        "way_out::{",
+        "way_out::*",
+    ];
+    let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
+    assert_eq!(lines, ["let direct = Direct::open(understood).await?;"]);
+}
+
+/// The address filter for tests lets this machine through. The program is built without it, which the compiler sees only when
+/// the program is built by itself.
+#[test]
+fn only_tests_use_the_filter_for_this_machine() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f) && names(&read(f), &["only_loopback"]).is_some());
+    assert_eq!(files, [dir.join("sift-wire").join("src").join("addr.rs")]);
+    // There, each time behind the feature
+    let source = read(&files[0]);
+    let lines: Vec<_> = source.lines().map(str::trim).collect();
+    let guard = "#[cfg(any(test, feature = \"testkit\"))]";
+    let used = [
+        "only_loopback: bool,",
+        "only_loopback: false,",
+        "pub fn only_loopback() -> Self {",
+        "if self.only_loopback {",
+    ];
+    for line in used {
+        let at = lines.iter().position(|l| *l == line).expect(line);
+        assert_eq!(lines[at - 1], guard, "{line}");
+    }
+    let all = lines_with(&source, &["only_loopback"]);
+    // And once inside the function
+    assert_eq!(all.len(), used.len() + 1, "{all:?}");
 }
 
 /// The files under `dir` that name a socket, in order.
@@ -584,6 +721,110 @@ fn only_the_filter_clears_a_torrent() {
     made.sort_by(|a, b| a.0.cmp(&b.0));
     let allowed = MAKERS.map(|(f, l)| (f.to_owned(), l.to_owned()));
     assert_eq!(made, allowed);
+}
+
+/// The one place that asks the filter, as it is there. With `if`, a feature or a setting beside it there would be a way
+/// around, and a line that reads differently has to be looked at again.
+const ASKED: &str = "pub fn filter(self, filter: &mut impl Filter) -> Result<Cleared<'a>, Refused> { \
+    self.parts.show(filter); match filter.passes() { true => Ok(Cleared { parts: self.parts, hashes: self.hashes, }), \
+    false => Err(Refused), } }";
+
+/// What it is asked about: every string there is. A condition around one of them would be a way around as well.
+const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |place, raw: &[u8]| filter.read(place, \
+    Readings::of(raw).all(raw)); for name in [Some(self.name), self.name_beside].into_iter().flatten() { \
+    show(Place::Name, name); } let is_name = |&(up, part): &(Option<u32>, &[u8])| up.is_none() && part == self.name; let alone = self.single && self.name_beside.is_none_or(|n| n == self.name) \
+    && self.paths.parts.iter().all(is_name); let parts = if alone { 0 } else { self.paths.parts.len() }; let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
+    0..parts as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
+    Some(part) = at.filter(|part| path.get(depth) != Some(part)) { missing.push(part); at = self.paths.parts[part \
+    as usize].0; depth = depth.saturating_sub(1); } while let Some(part) = missing.pop() { let depth = \
+    self.paths.depth(part); path.truncate(depth); path.push(part); show( Place::Component { depth }, \
+    self.paths.parts[part as usize].1, ); } } let others = [self.source, self.publisher, self.publisher_url]; for \
+    other in others .into_iter() .flatten() .chain(self.other_keys.iter().copied()) { show(Place::Other, other); \
+    } }";
+
+/// SPEC 4.1: no flag, no key, no build feature.
+#[test]
+fn nothing_can_turn_the_filter_off() {
+    let mut asked = Vec::new();
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir) {
+            let source = read(&f);
+            if f.ends_with("tests/workspace.rs") {
+                continue;
+            }
+            if name == "sift-filter" {
+                assert_eq!(switches(&source), Vec::<&str>::new(), "{}", f.display());
+            }
+            asked.extend(asks(&source));
+        }
+        if name == "sift-filter" {
+            let manifest = read(&dir.join("Cargo.toml"));
+            assert!(!has_features(&manifest), "features of the filter");
+        }
+    }
+    assert_eq!(asked, [ASKED]);
+    let info = read(&crates()["sift-core"].join("src/info.rs"));
+    assert_eq!(functions(&info, "fn show("), [SHOWN]);
+}
+
+/// Every function that asks a filter for its answer, on one line.
+fn asks(source: &str) -> Vec<String> {
+    functions(source, ".passes(")
+}
+
+/// Every function that has this in it, on one line, as often as it has it.
+fn functions(source: &str, what: &str) -> Vec<String> {
+    let code = code(source);
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+    for (at, _) in words.match_indices(what) {
+        // From the attributes before the function to where its braces close
+        let from = words[..at + what.len()].rfind("fn ").unwrap_or(0);
+        let from = words[..from].rfind(['}', ';', '{']).map_or(0, |n| n + 1);
+        let mut depth = 0;
+        let end = words[from..].char_indices().find(|(_, c)| {
+            depth += i32::from(*c == '{') - i32::from(*c == '}');
+            *c == '}' && depth == 0
+        });
+        let end = end.map_or(words.len(), |(n, _)| from + n + 1);
+        out.push(words[from..end].trim().to_owned());
+    }
+    out
+}
+
+/// Lines by which a build could differ from another, or a run.
+fn switches(source: &str) -> Vec<&str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            let test = l
+                .replace("#[cfg(test)]", "")
+                .replace("#[cfg_attr(test, ", "");
+            [
+                "cfg",
+                "env!",
+                "env::",
+                "feature",
+                "static mut",
+                "thread_local",
+                "Atomic",
+                "OnceLock",
+                "OnceCell",
+                "LazyLock",
+                "LazyCell",
+                "RwLock",
+                "Mutex",
+            ]
+            .iter()
+            .any(|w| test.contains(w))
+        })
+        .collect()
+}
+
+fn has_features(manifest: &str) -> bool {
+    let mut lines = manifest.lines().map(str::trim);
+    lines.any(|l| l.starts_with("[features") || l.contains("optional = true"))
 }
 
 /// Whether it implements a `Filter`, however the lines are broken, or gives the trait a name this would not find.
@@ -989,7 +1230,24 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 20] = [
+const WAIVERS: [(&str, &str); 24] = [
+    // Judges what real sockets sent and leaves nothing out
+    (
+        "sift-net/src/direct/tests.rs",
+        "emission::{self, Event, Rule},",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "fn check(&self) -> Result<(), emission::Broken> {",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "emission::check(&self.0.lock().unwrap(), &[])",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "assert_eq!(broken.faults[0].rule, Rule::Ping);",
+    ),
     (
         "sift-net/src/sim/dht/tests.rs",
         "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
@@ -1068,7 +1326,11 @@ fn waivers(source: &str) -> Vec<String> {
         .filter(|l| !l.starts_with("//"))
         .filter(|l| {
             let ways = ["waive", "waived", "allow_lookups"];
-            names(l, &ways).is_some() || l.contains("emission::") || l.contains("Rule::")
+            // `BadRule` is the filter's. Another name for `Rule` itself takes a line with `emission::`
+            let rule = l
+                .match_indices("Rule::")
+                .any(|(at, _)| !l[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+            names(l, &ways).is_some() || l.contains("emission::") || rule
         })
         .map(str::to_owned)
         .collect()
@@ -1088,6 +1350,8 @@ fn a_planted_waiver_is_found() {
         assert_eq!(waivers(bad), [bad]);
     }
     assert!(waivers("/// Nobody may waive( this").is_empty());
+    assert!(waivers("return Err(BadRule::Empty);").is_empty());
+    assert_eq!(waivers("(BadRule::Empty, Rule::Ping)").len(), 1);
 }
 
 /// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.
@@ -1400,6 +1664,62 @@ fn the_scans_see_what_they_look_for() {
     ] {
         assert!(is_a_filter(bad), "{bad}");
     }
+    let info = read(&root().join("crates/sift-core/src/info.rs"));
+    assert_eq!(asks(&info), [ASKED]);
+    for (from, to) in [
+        (
+            "    pub fn filter(self",
+            "    #[cfg(feature = \"filter\")]\n    pub fn filter(self",
+        ),
+        ("match filter.passes()", "match off || filter.passes()"),
+        (
+            "self.parts.show(filter);",
+            "if on { self.parts.show(filter); }",
+        ),
+        ("false => Err(Refused)", "false => Ok(other)"),
+    ] {
+        assert!(info.contains(from), "{from}");
+        assert_ne!(asks(&info.replace(from, to)), [ASKED], "{to}");
+    }
+    for (from, to) in [
+        (
+            "    fn show(&self",
+            "    #[cfg(feature = \"filter\")]\n    fn show(&self",
+        ),
+        (
+            "show(Place::Name, name);",
+            "if on { show(Place::Name, name); }",
+        ),
+        ("Place::Component { depth },", "Place::Other,"),
+        (".chain(self.other_keys.iter().copied())", ""),
+    ] {
+        assert!(info.contains(from), "{from}");
+        let changed = functions(&info.replace(from, to), "fn show(");
+        assert_ne!(changed, [SHOWN], "{to}");
+    }
+    assert_eq!(
+        asks("fn a() { x.passes() } fn b() { if y { y.passes() } }").len(),
+        2
+    );
+    for bad in [
+        "#[cfg(feature = \"lax\")]",
+        "if cfg!(debug_assertions) {",
+        "option_env!(\"LAX\")",
+        "static OFF: AtomicBool = AtomicBool::new(false);",
+        "if std::env::var(\"LAX\").is_ok() {",
+        "static OFF: RwLock<bool> = RwLock::new(false);",
+        "static OFF: LazyLock<bool> = LazyLock::new(lax);",
+        "static OFF: LazyCell<bool> = LazyCell::new(lax);",
+        "static OFF: Mutex<bool> = Mutex::new(false);",
+        "static OFF: OnceLock<bool> = OnceLock::new();",
+        "off: OnceCell<bool>,",
+    ] {
+        assert_eq!(switches(bad).len(), 1, "{bad}");
+    }
+    assert!(switches("#[cfg(test)]\n// a feature\n#[cfg_attr(test, derive(Clone))]").is_empty());
+    assert!(has_features("[features]\nlax = []"));
+    assert!(has_features("x = { version = \"1\", optional = true }"));
+    assert!(!has_features("sha2 = { version = \"1\", features = [] }"));
     for good in [
         "fn filter(self, f: &mut impl Filter) {",
         "// Filter for text",
@@ -1447,6 +1767,10 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(bytes_to_mark("impl From<[u8; 32]> for Mark {").len(), 1);
     assert_eq!(bytes_to_mark("Mark::from_pipe(b)\nMark::of(k, h)").len(), 1);
 
+    assert_eq!(
+        lines_with("s.send_to(b, a)\n// s.send_to(", &[".send_to("]).len(),
+        1
+    );
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
     assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));

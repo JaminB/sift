@@ -25,9 +25,8 @@ fn holds(m: &ToKeeper) -> &'static str {
         }
         ToKeeper::Count(Counter::QueriesSent | Counter::AnswersHeard, _) => "a number",
         ToKeeper::Count(Counter::PeersTried | Counter::InfoDictsFetched, _) => "a number",
-        ToKeeper::Event(Event::WayOutReady | Event::WayOutLost | Event::NoLandlock) => {
-            "one of a list"
-        }
+        ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
+        ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
     }
 }
 
@@ -145,6 +144,10 @@ fn start() -> Start {
     let mut start = Start::new(Settings {
         install_key: Some(InstallKey::new(KEY)),
         tunnel: Some(b"PrivateKey = zzz".to_vec().into()),
+        direct: None,
+        forbid: ["192.0.2.7", "198.51.100.0/24", "0.0.0.0/0"]
+            .map(|p| Prefix4::parse(p).unwrap())
+            .into(),
         budget: Budget {
             queries: 1,
             connections: 2,
@@ -249,6 +252,72 @@ fn a_start_message_out_of_order_or_too_long_is_refused() {
     };
     assert!(tunnel(MAX_TUNNEL).frames().is_ok());
     assert!(tunnel(MAX_TUNNEL + 1).frames().is_err());
+}
+
+/// The settings as they come out at the other end, if they do. `spoil` changes the bytes on the way.
+fn over_the_pipe(settings: Settings, spoil: impl Fn(&mut Vec<u8>)) -> Option<Settings> {
+    let start = Start::new(settings);
+    let mut frames = start.frames().ok()?;
+    let mut bytes = frames.next()?.bytes().to_vec();
+    spoil(&mut bytes);
+    let mut d = Decoder::<ToCrawler>::default();
+    d.feed(&bytes);
+    match d.next() {
+        Ok(Some(ToCrawler::Settings(s))) => Some(s),
+        _ => None,
+    }
+}
+
+#[test]
+fn direct_comes_through_with_the_owners_words_only() {
+    let direct = || Settings {
+        direct: Understood::read(Understood::WORDS),
+        ..Settings::default()
+    };
+    assert_eq!(over_the_pipe(direct(), |_| {}), Some(direct()));
+    let none = over_the_pipe(Settings::default(), |_| {}).unwrap();
+    assert_eq!(none.direct, None);
+    let spoil = |bytes: &mut Vec<u8>| {
+        let words = Understood::WORDS.as_bytes();
+        let at = bytes.windows(words.len()).position(|w| w == words);
+        bytes[at.unwrap()] = b'M';
+    };
+    assert_eq!(over_the_pipe(direct(), spoil), None);
+    // A tunnel is there to hide the address
+    let both = Settings {
+        tunnel: Some(b"zzz".to_vec().into()),
+        ..direct()
+    };
+    assert_eq!(over_the_pipe(both, |_| {}), None);
+}
+
+#[test]
+fn the_forbidden_addresses_have_a_limit_and_real_lengths() {
+    let forbid = |n| Settings {
+        forbid: vec![Prefix4::parse("192.0.2.7").unwrap(); n],
+        ..Settings::default()
+    };
+    assert_eq!(
+        over_the_pipe(forbid(MAX_FORBID), |_| {}),
+        Some(forbid(MAX_FORBID))
+    );
+    assert!(Start::new(forbid(MAX_FORBID + 1)).frames().is_err());
+    // One more than a keeper would write, and nothing else wrong with it
+    let one = [192, 0, 2, 7, 32];
+    let more = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(5).position(|w| w == one).unwrap();
+        bytes[at - 1] += 1;
+        bytes.splice(at..at, one);
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) + 5;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+    };
+    assert_eq!(over_the_pipe(forbid(1), more), Some(forbid(2)));
+    assert_eq!(over_the_pipe(forbid(MAX_FORBID), more), None);
+    let long = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(5).position(|w| w == one).unwrap();
+        bytes[at + 4] = 33;
+    };
+    assert_eq!(over_the_pipe(forbid(1), long), None);
 }
 
 #[test]

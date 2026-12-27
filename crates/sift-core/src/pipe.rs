@@ -28,7 +28,10 @@ use crate::{
     record::{self, Record},
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
-use sift_wire::wiped::Wiped;
+use sift_wire::{
+    egress::{Prefix4, Understood},
+    wiped::Wiped,
+};
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -39,6 +42,8 @@ const _: () = assert!(record::longest(INFO_DICT_BYTES as usize) <= MAX_RECORD);
 const INFO_DICT_BYTES: u64 = 4 << 20;
 /// The tunnel config is a text file of a few lines.
 pub const MAX_TUNNEL: usize = 64 << 10;
+/// What `egress.forbid` may hold.
+pub const MAX_FORBID: usize = 32;
 /// Long parts of the start message go in pieces of this size.
 const PIECE: usize = 1 << 20;
 
@@ -72,6 +77,8 @@ closed! {
         WayOutLost = 2,
         /// Linux: the kernel has no Landlock, so one of two locks on files is missing (SPEC 3).
         NoLandlock = 3,
+        /// A node saw Sift at an address of `egress.forbid`. Nothing leaves any more in this run (SPEC 6.4).
+        AddressForbidden = 4,
     }
 }
 
@@ -197,6 +204,10 @@ pub struct Settings {
     pub install_key: Option<InstallKey>,
     /// The imported tunnel config, private key included. Without a way out no packet is sent (SPEC 6.4).
     pub tunnel: Option<Wiped>,
+    /// The way out is `direct`, and the owner knows what that shows. Never beside a tunnel.
+    pub direct: Option<Understood>,
+    /// Where Sift must never be seen, at most [`MAX_FORBID`] of them.
+    pub forbid: Vec<Prefix4>,
     pub budget: Budget,
 }
 
@@ -212,6 +223,17 @@ impl Settings {
         w.u8(self.tunnel.is_some().into());
         if let Some(tunnel) = &self.tunnel {
             w.bytes(tunnel, MAX_TUNNEL)?;
+        }
+        // The words themselves, so that the crawler too opens nothing without them
+        let words = self.direct.map_or("", |_| Understood::WORDS);
+        w.bytes(words.as_bytes(), Understood::WORDS.len())?;
+        if self.forbid.len() > MAX_FORBID {
+            return Err(TooLong);
+        }
+        w.u8(self.forbid.len() as u8);
+        for prefix in &self.forbid {
+            w.raw(&prefix.network().octets());
+            w.u8(prefix.bits());
         }
         let b = &self.budget;
         w.u32(b.queries);
@@ -236,6 +258,20 @@ impl Settings {
             1 => Some(r.bytes(MAX_TUNNEL)?.to_vec().into()),
             _ => return None,
         };
+        let direct = match r.bytes(Understood::WORDS.len())? {
+            b"" => None,
+            words => Some(Understood::read(str::from_utf8(words).ok()?)?),
+        };
+        // Two ways out would mean that one of them was not chosen
+        if direct.is_some() && tunnel.is_some() {
+            return None;
+        }
+        let count = usize::from(r.u8()?);
+        if count > MAX_FORBID {
+            return None;
+        }
+        let prefix = |_| Prefix4::new(r.array::<4>()?.into(), r.u8()?);
+        let forbid = (0..count).map(prefix).collect::<Option<_>>()?;
         let budget = Budget {
             queries: r.u32()?,
             connections: r.u32()?,
@@ -246,6 +282,8 @@ impl Settings {
         Some(Self {
             install_key,
             tunnel,
+            direct,
+            forbid,
             budget,
         })
     }
@@ -398,6 +436,8 @@ pub struct Gather {
 }
 
 /// What a message from the keeper came to.
+// There is one start in a run
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Heard {
     /// The start message has more to come.

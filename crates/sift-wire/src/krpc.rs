@@ -19,7 +19,7 @@ pub const MAX_SAMPLES: usize = 100;
 pub const MAX_INTERVAL: u32 = 21_600;
 
 /// Ties an answer to its question. Four bytes from the operating system's generator, new for every query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tx(pub [u8; 4]);
 
 /// Everything Sift ever says to a node.
@@ -160,6 +160,22 @@ pub fn parse(packet: &[u8], filter: &Filter) -> Packet {
         seen_as: text(doc.root(), b"ip").and_then(seen_as),
         message: message(doc.root(), doc.strict_keys(), filter),
     }
+}
+
+/// The transaction id of a question of ours.
+pub fn asked(packet: &[u8]) -> Option<Tx> {
+    let doc = bencode::parse(packet, &Limits::PACKET).ok()?;
+    let question = text(doc.root(), b"y") == Some(b"q");
+    question.then(|| our_tx(doc.root()).ok()).flatten()
+}
+
+/// The transaction id of an answer or a refusal, and our address as the sender saw it ([`Packet::seen_as`]). Whatever else
+/// is wrong with it.
+pub fn answered(packet: &[u8]) -> Option<(Tx, Option<Seen>)> {
+    let doc = bencode::parse(packet, &Limits::PACKET).ok()?;
+    let answer = matches!(text(doc.root(), b"y"), Some(b"r" | b"e"));
+    let tx = answer.then(|| our_tx(doc.root()).ok()).flatten()?;
+    Some((tx, text(doc.root(), b"ip").and_then(seen_as)))
 }
 
 fn message(root: Value, strict_keys: bool, filter: &Filter) -> Result<Message, Dropped> {

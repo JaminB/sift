@@ -41,7 +41,7 @@ Main decisions:
 | --- | --- |
 | Protocol code | Sift's own minimal KRPC, BEP 10 and BEP 9 client. No BitTorrent library: a full client announces, answers and exchanges peers, and Sift must be able to prove it does not |
 | DHT role | One node, one socket, read-only (BEP 43), a random node id per run, never rotated within a run |
-| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `interface`, `socks5` or `direct`, chosen explicitly; unset means no network; loss of the egress stops all sending |
+| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `socks5` or `direct`, chosen explicitly; `interface` comes later; unset means no network; loss of the egress stops all sending |
 | Processes | two: one holds the sockets and cannot write a file, one holds the files and cannot open a connection (3) |
 | Address family | IPv4 only in v1; no IPv6 socket is opened |
 | Filter | Rule set compiled to keyed hashes, signed, built in plus updates; refusal remembered only in a keyed probabilistic set shared by every refusal reason |
@@ -684,9 +684,25 @@ heard of, or near one, which would tell a node what Sift is interested in, and n
 | --- | --- | --- |
 | unset | No socket is opened except the loopback API. `sift setup` and `sift doctor` list interfaces without sending anything | by definition |
 | `wireguard` | Sift is the tunnel client. `sift setup` imports a WireGuard config the owner got from a provider or their own server (Sift ships no tunnel and no account). The crawler opens one UDP socket, connected to the endpoint's address, and runs a WireGuard implementation and a TCP/IP stack in its own memory. Needs no admin rights and no system VPN | By construction: every packet of 6.2 is built inside the tunnel, and with no handshake nothing can be encrypted, so nothing is sent. No route, firewall or interface state is involved. On Linux the kernel also refuses the crawler any other socket (3). The endpoint must be an address. A config that names a host is refused, with the words to look the address up by hand: Sift never uses the system resolver (6.5) |
-| `interface` | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
-| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket |
-| `direct` | The default route, the owner's own address | Requires `egress.i_understand = "my address is visible"` |
+| `interface` (not in v1) | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
+| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket. That rests on the code and its tests: the system does not refuse other sockets here (3) |
+| `direct` | The default route: the owner's own address, or that of a VPN the system runs | Requires `egress.i_understand = "my address is visible"`. It does not fail closed: when the system's VPN drops, the system may send from the owner's own address before Sift sees it ("A VPN of the system", below) |
+
+Decided by the owner on 2026-12-27: v1 ships `wireguard`, `socks5` and `direct`. `interface` waits until someone needs it.
+
+**A VPN of the system.** In `direct` mode Sift looks at the machine's own interfaces and routes for signs of a VPN. It sends
+nothing for it and asks no service what its address is.
+
+* The interface shows a sign for `wireguard`, `socks5` and a VPN that was seen, with words that say which. If none was
+  seen in `direct` mode, it says that the owner's address is visible, and names `wireguard` and `socks5`.
+* Seeing one is a guess [HYP]: a VPN can look like any network card, and a tunnel can carry something other than the default
+  route. So the words are "a VPN seems to be on", never that the owner is hidden, anonymous or protected.
+* If a VPN was seen and is gone, Sift stops sending and says so, until it is back or the owner says to go on. This lowers the
+  risk and does not remove it, since packets can leave between two looks.
+
+**A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
+contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
+Mote measures: how many of them relay UDP, without which nothing can be crawled.
 
 Facts and unknowns:
 
@@ -1569,9 +1585,9 @@ of its own.
 | M3 | First live run, by the owner, through a tunnel, with the real rule set in place | 24 h run; every measure in 8.5 published and the coverage targets set; `Ns`, the share of torrents with a file identity and H1 to H6 and H9 to H12 decided; plate counts recorded from the first hour, so their history starts there |
 | M4 | API, malware signals and marks, families, saved searches, hash import, stats | API and malware tests, the must-not-mark cases included; a second program finds and queries Sift through `endpoint.json` |
 | M5 | Interface: search, results with portraits, first start, status, and the first seven plates | the rules of 10.1 tested; each plate compared by hand with the raw counts behind it; the tide kept or dropped on evidence |
-| M6 | Release pipeline, `sift update`, rule updates, docs | a signed release installed and updated by hand on Windows and Linux |
+| M6 | Release pipeline, `sift update`, rule updates, docs, the `socks5` egress | a signed release installed and updated by hand on Windows and Linux |
 | M7 | The benchmark (8.10) | run twice, published with its scripts, whatever it shows |
-| Later | Mote hook, Torznab, IPv6, encrypted peers, other egress modes as 21.14 decides, OS sandbox on macOS | each by its own decision |
+| Later | Mote hook, Torznab, IPv6, encrypted peers, the `interface` egress, a finder for free proxies (6.4), OS sandbox on macOS | each by its own decision |
 
 ## 19. Risks
 
@@ -1626,8 +1642,8 @@ code" label); and that trackers stay out entirely.
 
 Still open (13 to 16 are new in draft 4):
 
-5. **Offer `direct` egress?** Recommendation: yes, behind the typed acknowledgement, because a VPN-only
-   machine or namespace needs it.
+5. **Offer `direct` egress?** Decided 2026-12-27: yes, behind the typed acknowledgement, with a sign that says whether a
+   VPN of the system was seen (6.4).
 6. **Torznab?** Recommendation: after v1, off by default.
 7. **Use the MagnetDB dataset (CC BY 4.0) for benchmarks?** It holds real names of the kind Sift filters.
    Recommendation: synthetic data for CI; MagnetDB only locally, only through the ingest filter, never
@@ -1642,8 +1658,8 @@ Still open (13 to 16 are new in draft 4):
     crawler hides, how much it has not found.
 13. **WireGuard code:** boringtun (BSD-3-Clause, upstream in flux) or GotaTun (audited, MPL-2.0, needing an
     exception to the permissive-only rule)? Recommendation: boringtun pinned for M1; decide on M1's evidence.
-14. **Keep `interface` and `socks5` for v1?** Recommendation: ship `wireguard` and `direct`; add the others
-    when someone needs them and they are proven.
+14. **Which egress modes ship in v1?** Decided 2026-12-27: `wireguard`, `socks5` and `direct`. `interface` comes when someone
+    needs it and it is proven.
 15. **Refusal by file identity (4.11):** build it if M3's count passes 5%? Recommendation: yes.
 16. **The benchmark's candidates and where it is published.** Recommendation: as in 8.10, in this repository.
 

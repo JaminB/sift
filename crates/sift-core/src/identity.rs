@@ -20,7 +20,7 @@
 //! once at the end of a torrent and once with padding behind it, has another v1 print.
 
 use crate::{
-    code::code,
+    code::worst,
     info::{BLOCK, Cleared, Span},
     pipe::frame::{Reader, TooLong, Writer},
     record::{File, Hashes},
@@ -224,7 +224,7 @@ fn choose(files: &[File], hashes: &[Known], largest: u32) -> Vec<u32> {
         .zip(files.iter().zip(hashes))
         .filter(|(_, (f, h))| **h != Known::default() && keeps_one(f))
         .map(|(n, (f, h))| {
-            let rank = match code(f) {
+            let rank = match worst(f) {
                 _ if n == largest => 0,
                 Some(code) if code.is_started() => 1,
                 Some(_) => 2,
@@ -243,7 +243,7 @@ fn choose(files: &[File], hashes: &[Known], largest: u32) -> Vec<u32> {
 }
 
 fn keeps_one(f: &File) -> bool {
-    f.length > 0 && !f.attributes.symlink && (f.length >= LARGE || code(f).is_some())
+    f.length > 0 && !f.attributes.symlink && (f.length >= LARGE || worst(f).is_some())
 }
 
 pub(crate) fn write(identities: &[Identity], w: &mut Writer) -> Result<(), TooLong> {

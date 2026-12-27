@@ -2,6 +2,7 @@
 //! `workspace.rs` keeps the feature out of it.
 
 use crate::{
+    code::Beside,
     record::{Attributes, File, Hashes, Record, describe},
     text::Oddities,
 };
@@ -13,6 +14,8 @@ pub fn record(name: &str, size: u32) -> Record {
         path: name.to_owned(),
         length: size.into(),
         attributes: Attributes::default(),
+        oddities: Oddities::default(),
+        beside: Beside::Same,
     }];
     Record {
         hashes: Hashes::V1(InfoHash([1; 20])),

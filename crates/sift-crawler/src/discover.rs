@@ -6,15 +6,23 @@
 //! answer belongs to, and [`Discover::answered`] takes it.
 //!
 //! **Whom to believe.** An answer names nodes, and to name one costs nothing. So a node that two others named, from
-//! different /16 networks, is asked before one that only one did. A chain of nodes that each only the one before named
-//! ends after [`FAR`] steps: a host that invents nodes, or has a whole network of them, leads the walk that far and no
-//! further. Then it goes on from a node that is known to answer.
+//! different /16 networks, is asked before one that only one did, and so is one that has answered before. A chain of
+//! nodes that each only the one before named ends after [`FAR`] steps.
+//!
+//! **Who may say how much.** A node that wants to be asked again every minute would name 360 times as many as one that
+//! wants six hours, and could soon be the only voice. So a node is listened to once in [`LISTEN`], however often it gives
+//! samples, and a /16 names [`NAMED_BY`] new nodes a minute at most. What a host can put into the walk goes by how many
+//! addresses it has. And one question in [`APART`] goes past all that waits, to a node that a known one named when it
+//! was asked for others: whoever fills the lists cannot fill that.
+//!
+//! **When nobody answers** it is the way out and not the nodes. Then nothing is forgotten, nothing that waits is
+//! asked, and only a known node now and then ([`Discover::quiet`]).
 //!
 //! **What is kept** is bounded: [`NAMED`] nodes to ask, [`KNOWN`] that answered, and never more than a few of one /24.
 //! None of it is a hash: those go to whoever called.
 
 use crate::{
-    courtesy::net,
+    courtesy::{MAX_INTERVAL, Place as Spot, Table, net, place},
     open::Asked,
     pace::Ticket,
     queries::{Queries, Wait},
@@ -29,7 +37,8 @@ use sift_wire::{
     krpc::{Node, Query, Response, Samples},
 };
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fmt,
     time::Duration,
 };
 
@@ -44,15 +53,41 @@ const FAR: u8 = 2;
 /// No chain is ended before so many nodes are known, or so many were asked: in the first minute nearly everybody was named
 /// once. Without the second number a few hostile nodes to start from could keep it so for ever.
 const GROWN: usize = 500;
-const EARLY: u32 = 5000;
+const EARLY: u64 = 5000;
+
+/// How long a node is not listened to again when it wants to be asked sooner. Its hashes are welcome.
+const LISTEN: Duration = MAX_INTERVAL;
+/// How many such nodes are remembered. With more, nobody new who wants to be asked sooner than that is listened to.
+const LISTENED: usize = 1 << 16;
+/// New nodes that one /16 may name in a minute.
+const NAMED_BY: u16 = 256;
+const MINUTE: Duration = Duration::from_secs(60);
+/// One question in so many goes past the lists.
+const APART: u64 = 16;
 
 /// Nodes that answered, to go on from and for `nodes.bin`. One of each /24.
 const KNOWN: usize = nodes::MAX_NODES;
 /// When there are that many, the oldest makes room for a new one, but not more often than this: in a few minutes
 /// nobody can fill the list for the next start.
 const TURN: Duration = Duration::from_secs(5);
-/// A known node that is silent so often in a row is none any more. Once can be a lost packet.
+/// A known node that is silent so often in a row is none any more. Once can be a lost packet. It counts only when
+/// somebody of another /16 answered since.
 const SILENT: u8 = 2;
+
+/// Nobody answers when this long nobody did, to so many questions at least.
+const QUIET: Duration = Duration::from_secs(10);
+const UNANSWERED: u32 = 10;
+/// Nodes taken from one bootstrap list.
+const FIRST: usize = 64;
+/// The longest pause between two questions then.
+const PROBE: Duration = Duration::from_secs(30);
+/// After so long it may be that all the nodes are gone, and the bootstrap list is asked for.
+const GONE: Duration = Duration::from_secs(60);
+/// From one time to the next: the pause doubles each time, up to the longest.
+const LOST: Duration = Duration::from_secs(60);
+const LOST_MOST: Duration = Duration::from_secs(3600);
+/// It is short again once so many /16 networks answered.
+const BACK: usize = 8;
 
 /// A node that has to wait longer than this is dropped. It will be named again.
 const SOON: Duration = Duration::from_secs(10);
@@ -81,7 +116,7 @@ impl Order for Arrival {
 }
 
 /// A node to ask for samples.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Named {
     pub to: Contact,
     /// The first 12 bits of its id, as others say.
@@ -90,6 +125,15 @@ pub struct Named {
     by: Option<u16>,
     /// Steps from the last node that was believed.
     far: u8,
+    /// Named by a known one that was asked for others.
+    apart: bool,
+}
+
+impl fmt::Debug for Named {
+    /// Without anything: the networks and ids say who was asked, and who named it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Named")
+    }
 }
 
 /// What was asked, to come back with the answer.
@@ -106,8 +150,8 @@ pub enum Next {
     Ask(Asked<Step>, Ticket),
     /// Nothing before this time, unless an answer comes.
     Wait(Duration),
-    /// Nobody is known, unless an answer that is still to come names someone. Only now is it time for the
-    /// bootstrap list of the config, and only for its names may DNS be asked (SPEC 6.5).
+    /// Nobody is known, or nobody has answered for a while. Only now is it time for the bootstrap list of the config, and
+    /// only for its names may DNS be asked (SPEC 6.5). It comes once, and again after a pause that grows to an hour.
     Lost,
 }
 
@@ -123,8 +167,8 @@ pub struct Found {
 
 pub struct Discover<O = Arrival> {
     order: O,
-    /// Those to ask, by when they came: the ones that are believed, and the others.
-    waiting: [BTreeMap<u64, Named>; 2],
+    /// Those to ask, by when they came: the ones that are believed, those that one other named, and those apart.
+    waiting: [BTreeMap<u64, Named>; 3],
     /// Those whose address or network was asked a moment ago, by when they may be.
     resting: BTreeMap<(Duration, u64), Named>,
     /// Where each of them is.
@@ -134,12 +178,29 @@ pub struct Discover<O = Arrival> {
     known: VecDeque<Known>,
     count: u64,
     /// Requests for samples so far.
-    asked: u32,
+    asked: u64,
     /// When the oldest known one may make room again.
     turn: Duration,
     /// When the next `find_node` may leave, and the pause after it.
     look: Duration,
     pause: Duration,
+    /// How many new nodes each /16 named in this minute.
+    named_by: Vec<u16>,
+    minute: u64,
+    /// Those that want to be asked soon again and were listened to.
+    listened: Table<Spot>,
+    /// The latest answer of all, and the latest from another /16 than that.
+    heard: [(Option<u32>, Duration); 2],
+    /// Questions since the latest answer, and when the first of them was sent.
+    unanswered: u32,
+    since: Duration,
+    /// The bootstrap list, to be asked before all others.
+    first: VecDeque<Contact>,
+    /// When it may be said again that nobody is there, and the pause after that.
+    lost: Duration,
+    lost_pause: Duration,
+    /// The /16 networks that answered since it was said.
+    back: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -158,11 +219,13 @@ struct Known {
 
 const BELIEVED: usize = 0;
 const ONCE: usize = 1;
+const LOOKED: usize = 2;
 
 impl Named {
     fn list(&self) -> usize {
         match self.by {
             None => BELIEVED,
+            Some(_) if self.apart => LOOKED,
             Some(_) => ONCE,
         }
     }
@@ -182,6 +245,16 @@ impl<O: Order> Discover<O> {
             turn: Duration::ZERO,
             look: Duration::ZERO,
             pause: LOOK,
+            named_by: vec![0; 1 << 16],
+            minute: 0,
+            listened: Table::new(LISTENED),
+            heard: [(None, Duration::ZERO); 2],
+            unanswered: 0,
+            since: Duration::ZERO,
+            first: VecDeque::new(),
+            lost: Duration::ZERO,
+            lost_pause: LOST,
+            back: BTreeSet::new(),
         }
     }
 
@@ -194,9 +267,14 @@ impl<O: Order> Discover<O> {
         }
     }
 
-    /// The bootstrap list, after [`Next::Lost`].
+    /// The bootstrap list, after [`Next::Lost`]. It goes before all others, also while nobody answers.
     pub fn bootstrap(&mut self, nodes: impl IntoIterator<Item = Contact>) {
-        for at in nodes {
+        self.first.clear();
+        for at in nodes.into_iter().take(FIRST) {
+            if self.first.contains(&at) {
+                continue;
+            }
+            self.first.push_back(at);
             if self.known.iter().all(|k| k.at != at) {
                 self.begin(at, false);
             }
@@ -211,13 +289,19 @@ impl<O: Order> Discover<O> {
                 answered,
                 silent,
             });
-            self.add(Named {
-                to: at,
-                prefix: 0,
-                by: None,
-                far: 0,
-            });
         }
+        self.add(Named {
+            to: at,
+            prefix: 0,
+            by: None,
+            far: 0,
+            apart: false,
+        });
+    }
+
+    /// The way out was lost and is back. What was not answered before says nothing about it.
+    pub fn way_back(&mut self) {
+        self.unanswered = 0;
     }
 
     /// The next `nodes.bin`. `wall` is what the day's clock says now, since 1970.
@@ -239,9 +323,99 @@ impl<O: Order> Discover<O> {
         now: Duration,
         random: &mut dyn FnMut() -> u64,
     ) -> Next {
+        let next = self.pick(q, now, random);
+        if matches!(next, Next::Ask(..)) {
+            if self.unanswered == 0 {
+                self.since = now;
+            }
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
+        next
+    }
+
+    fn pick(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Next {
         self.wake(now);
-        // Every round takes one out of the waiting ones, or is the last
-        while let Some((list, n)) = self.choose(random) {
+        if self.quiet(now) {
+            let gone = self.since.saturating_add(GONE);
+            return match self.lose(now, gone) {
+                Ok(()) => Next::Lost,
+                Err(until) => match self.look(q, now, random) {
+                    Some(Next::Wait(next)) => Next::Wait(next.min(until)),
+                    Some(ask) => ask,
+                    None => Next::Wait(until),
+                },
+            };
+        }
+        if !self.first.is_empty()
+            && let Some(ask @ Next::Ask(..)) = self.look(q, now, random)
+        {
+            return ask;
+        }
+        // Whoever fills the lists has no part in this one
+        if self.asked % APART == APART - 1 && !self.lists_are_empty() {
+            let next = match self.waiting[LOOKED].is_empty() {
+                true => self.look(q, now, random),
+                false => self.sample(LOOKED, q, now, random),
+            };
+            if let Some(ask @ Next::Ask(..)) = next {
+                return ask;
+            }
+        }
+        for list in [BELIEVED, ONCE, LOOKED] {
+            if let Some(next) = self.sample(list, q, now, random) {
+                return next;
+            }
+        }
+        // Also while some rest, or a network that always names more of itself would be all there is
+        let resting = self.resting.first_key_value().map(|((until, _), _)| *until);
+        let next = match self.look(q, now, random) {
+            Some(Next::Wait(until)) => until,
+            Some(ask) => return ask,
+            // Nobody is known. Whoever rests may still name some
+            None => match resting {
+                Some(_) => Duration::MAX,
+                None => match self.lose(now, Duration::ZERO) {
+                    Ok(()) => return Next::Lost,
+                    Err(until) => until,
+                },
+            },
+        };
+        Next::Wait(resting.map_or(next, |r| r.min(next)))
+    }
+
+    fn lists_are_empty(&self) -> bool {
+        self.waiting.iter().all(BTreeMap::is_empty)
+    }
+
+    /// Whether nobody answers any more. What is asked then is lost, and each node asked for samples could not be asked
+    /// again for an hour or six.
+    fn quiet(&self, now: Duration) -> bool {
+        self.unanswered >= UNANSWERED && now >= self.since.saturating_add(QUIET)
+    }
+
+    /// Whether it may be said now that nobody is there, or when. Not before `from`.
+    fn lose(&mut self, now: Duration, from: Duration) -> Result<(), Duration> {
+        let from = from.max(self.lost);
+        if now < from {
+            return Err(from);
+        }
+        self.lost = now.saturating_add(self.lost_pause);
+        self.lost_pause = (self.lost_pause * 2).min(LOST_MOST);
+        self.back.clear();
+        Ok(())
+    }
+
+    /// Asks one of this list for samples. None when nobody of it can be asked.
+    fn sample(
+        &mut self,
+        list: usize,
+        q: &mut Queries,
+        now: Duration,
+        random: &mut dyn FnMut() -> u64,
+    ) -> Option<Next> {
+        // Every round takes one out, or is the last
+        while !self.waiting[list].is_empty() {
+            let n = self.order.choose(&self.waiting[list], random);
             let named = self.waiting[list][&n];
             if self.too_far(&named) {
                 self.take(list, n);
@@ -253,12 +427,12 @@ impl<O: Order> Discover<O> {
             match q.ask(named.to, &what, q.knows(named.to), now, random()) {
                 Ok(ticket) => {
                     self.take(list, n);
-                    self.asked = self.asked.saturating_add(1);
+                    self.asked += 1;
                     let tag = Step::Sample(named);
-                    let to = named.to;
-                    return Next::Ask(Asked { to, what, tag }, ticket);
+                    let (at, to) = (now, named.to);
+                    return Some(Next::Ask(Asked { at, to, what, tag }, ticket));
                 }
-                Err(Wait::Pace(until) | Wait::Full(until)) => return Next::Wait(until),
+                Err(Wait::Pace(until) | Wait::Full(until)) => return Some(Next::Wait(until)),
                 Err(Wait::Node(until)) => {
                     self.take(list, n);
                     if until <= now.saturating_add(SOON) {
@@ -268,37 +442,38 @@ impl<O: Order> Discover<O> {
                 }
             }
         }
-        // Also while some rest, or a network that always names more of itself would be all there is
-        let resting = self.resting.first_key_value().map(|((until, _), _)| *until);
-        match self.look(q, now, random) {
-            Next::Wait(until) => Next::Wait(resting.map_or(until, |r| r.min(until))),
-            Next::Lost => resting.map_or(Next::Lost, Next::Wait),
-            ask => ask,
-        }
+        None
     }
 
-    /// Asks a known node for others.
-    fn look(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Next {
-        if self.known.is_empty() {
-            return Next::Lost;
-        }
-        if now < self.look {
-            return Next::Wait(self.look);
-        }
-        let to = self.known[(random() % self.known.len() as u64) as usize].at;
+    /// Asks a known node for others. None when nobody is known.
+    fn look(
+        &mut self,
+        q: &mut Queries,
+        now: Duration,
+        random: &mut dyn FnMut() -> u64,
+    ) -> Option<Next> {
+        let at = now;
+        let first = self.first.front().copied();
+        let to = match first {
+            Some(to) => to,
+            None if self.known.is_empty() => return None,
+            None if now < self.look => return Some(Next::Wait(self.look)),
+            None => self.known[(random() % self.known.len() as u64) as usize].at,
+        };
         let what = Query::FindNode {
             target: target(random),
         };
-        match q.ask(to, &what, q.knows(to), now, random()) {
+        Some(match q.ask(to, &what, q.knows(to), now, random()) {
             Ok(ticket) => {
+                self.first.pop_front();
                 self.look = now.saturating_add(self.pause);
                 let tag = Step::Look;
-                Next::Ask(Asked { to, what, tag }, ticket)
+                Next::Ask(Asked { at, to, what, tag }, ticket)
             }
             // Another one may be free, and is drawn next time
             Err(Wait::Node(until)) => Next::Wait(until.min(now.saturating_add(LOOK_LEAST))),
             Err(Wait::Pace(until) | Wait::Full(until)) => Next::Wait(until),
-        }
+        })
     }
 
     /// Takes the answer to a question of [`next`](Self::next). `None` is an error in place of an answer: the node is there, and
@@ -312,21 +487,26 @@ impl<O: Order> Discover<O> {
         random: &mut dyn FnMut() -> u64,
     ) -> Option<Found> {
         let by = asked.to;
-        let far = match asked.tag {
-            Step::Look => 0,
+        let (far, listen) = match asked.tag {
+            Step::Look => (0, true),
             Step::Sample(named) => {
                 // Without a time it is the longest: a node that does not know the question will not learn it soon
                 let interval = answer.as_ref().map_or(u32::MAX, |r| r.interval);
                 q.sampled(by, interval, now, random() as u32);
-                named.far
+                (named.far, self.listen(by, interval, now))
             }
         };
-        self.heard(by);
-        if far == 0 {
+        self.heard(by, now);
+        // In a DHT of millions two seldom name the same, and whoever sees to it that they do would soon be most of those that
+        // are known. So also one that a known node named when it was asked for others, but only the first of its /16: there
+        // are networks in which every address answers
+        let apart = matches!(asked.tag, Step::Sample(n) if n.apart && n.far <= 1)
+            && self.known.iter().all(|k| net(k.at) >> 8 != net(by) >> 8);
+        if far == 0 || apart {
             self.keep(by, now);
         }
-        let new = answer.as_ref().map_or(0, |r| {
-            let named = |n: &&Node| self.named(by, n, far, q, now);
+        let new = answer.as_ref().filter(|_| listen).map_or(0, |r| {
+            let named = |n: &&Node| self.named(asked, n, far, q, now);
             r.nodes.iter().filter(named).count()
         });
         if matches!(asked.tag, Step::Look) {
@@ -348,16 +528,49 @@ impl<O: Order> Discover<O> {
 
     /// No answer came in time.
     pub fn silent(&mut self, asked: &Asked<Step>, now: Duration) {
-        if let Some(n) = self.known.iter().position(|k| k.at == asked.to) {
+        // Unless another network answered since it was asked, it may be the way out that is silent
+        let net16 = net(asked.to) >> 8;
+        let others =
+            |(by, at): &(Option<u32>, Duration)| by.is_some_and(|by| by != net16) && *at > asked.at;
+        let way = self.heard.iter().any(others);
+        let known = self.known.iter().position(|k| k.at == asked.to);
+        if let Some(n) = known.filter(|_| way) {
             self.known[n].silent += 1;
             if self.known[n].silent >= SILENT {
                 self.known.remove(n);
             }
         }
-        if matches!(asked.tag, Step::Look) {
+        if !matches!(asked.tag, Step::Look) {
+        } else if self.quiet(now) {
+            self.pause = (self.pause * 2).clamp(LOOK, PROBE);
+            self.look = now.saturating_add(self.pause);
+        } else {
             // It says nothing about the others: on to the next one
             self.helped(true, now);
         }
+    }
+
+    /// Whether what this node names counts.
+    fn listen(&mut self, by: Contact, interval: u32, now: Duration) -> bool {
+        if Duration::from_secs(interval.into()) >= LISTEN {
+            return true;
+        }
+        let free = self.listened.wait(&place(by), now).is_none();
+        if free {
+            let until = now.saturating_add(LISTEN);
+            self.listened.keep(place(by), until, ());
+        }
+        free
+    }
+
+    /// Whether this /16 may name one more in this minute.
+    fn may_name(&mut self, by: u16, now: Duration) -> bool {
+        let minute = now.as_secs() / MINUTE.as_secs();
+        if minute != self.minute {
+            self.minute = minute;
+            self.named_by.fill(0);
+        }
+        self.named_by[usize::from(by)] < NAMED_BY
     }
 
     fn helped(&mut self, yes: bool, now: Duration) {
@@ -367,20 +580,29 @@ impl<O: Order> Discover<O> {
     }
 
     /// `by` named this node. Says whether it is a new one to ask.
-    fn named(&mut self, by: Contact, n: &Node, far: u8, q: &Queries, now: Duration) -> bool {
+    fn named(
+        &mut self,
+        asked: &Asked<Step>,
+        n: &Node,
+        far: u8,
+        q: &Queries,
+        now: Duration,
+    ) -> bool {
         let to = n.contact;
-        let by = (net(by) >> 8) as u16;
+        let by = (net(asked.to) >> 8) as u16;
         let prefix = u16::from_be_bytes([n.id.0[0], n.id.0[1]]) >> 4;
         let believed = Named {
             to,
             prefix,
             by: None,
             far: 0,
+            apart: matches!(asked.tag, Step::Look),
         };
         match self.places.get(&to).copied() {
-            Some(Place::Waiting(ONCE, n)) => {
-                if self.waiting[ONCE][&n].by != Some(by) {
-                    self.take(ONCE, n);
+            Some(Place::Waiting(list, n)) => {
+                let first = self.waiting[list][&n].by;
+                if first.is_some_and(|first| first != by) {
+                    self.take(list, n);
                     self.add(believed);
                 }
                 false
@@ -393,14 +615,18 @@ impl<O: Order> Discover<O> {
                 }
                 false
             }
-            Some(Place::Waiting(..)) => false,
-            None if q.rests(to, now) => false,
-            None if q.met(to) => self.add(believed),
-            None => self.add(Named {
-                by: Some(by),
-                far: far.saturating_add(1),
-                ..believed
-            }),
+            None if q.rests(to, now) || !self.may_name(by, now) => false,
+            None => {
+                // One that answered before is there, which is why it goes first. But that is no reason to follow it
+                // any further than others
+                let new = self.add(Named {
+                    by: (!q.met(to)).then_some(by),
+                    far: far.saturating_add(1),
+                    ..believed
+                });
+                self.named_by[usize::from(by)] += u16::from(new);
+                new
+            }
         }
     }
 
@@ -414,12 +640,16 @@ impl<O: Order> Discover<O> {
             return false;
         }
         if self.places.len() >= NAMED {
-            // One that is believed takes the place of the latest that is not
-            let last = self.waiting[ONCE].last_key_value().map(|(n, _)| *n);
-            match last {
-                Some(last) if n.list() == BELIEVED => self.take(ONCE, last),
-                _ => return false,
+            // One that is believed takes the place of the latest that is not, and one apart has a place in any case
+            let from = match n.list() {
+                ONCE => return false,
+                LOOKED if self.waiting[ONCE].is_empty() => BELIEVED,
+                _ => ONCE,
             };
+            let Some(last) = self.waiting[from].last_key_value().map(|(n, _)| *n) else {
+                return false;
+            };
+            self.take(from, last);
         }
         self.wait(n);
         true
@@ -460,13 +690,19 @@ impl<O: Order> Discover<O> {
         }
     }
 
-    fn choose(&mut self, random: &mut dyn FnMut() -> u64) -> Option<(usize, u64)> {
-        let list = self.waiting.iter().position(|w| !w.is_empty())?;
-        Some((list, self.order.choose(&self.waiting[list], random)))
-    }
-
-    /// A known node answered, whoever named it this time.
-    fn heard(&mut self, at: Contact) {
+    /// Somebody answered. If it is a known node, it is one whoever named it this time.
+    fn heard(&mut self, at: Contact, now: Duration) {
+        self.unanswered = 0;
+        let net16 = net(at) >> 8;
+        if self.heard[0].0 != Some(net16) {
+            self.heard[1] = self.heard[0];
+        }
+        self.heard[0] = (Some(net16), now);
+        if self.back.len() < BACK {
+            self.back.insert(net16);
+        } else {
+            self.lost_pause = LOST;
+        }
         let another = |k: &Known| k.answered && k.at != at && net(k.at) == net(at);
         // The bootstrap list can have two of one /24
         let first = !self.known.iter().any(another);

@@ -72,24 +72,58 @@ struct Sampled {
     heard: Heard,
 }
 
-/// The day on which the node first answered, counted from 1970 and 0 when it never did, in 15 bits (until 2059). The
-/// highest bit says that the place is held by a silence only, of a port that never answered in this run.
+impl Sampled {
+    /// Whether nothing but another port's silence holds the place, which a node that is known to answer need not mind.
+    fn frees(&self, to: Contact, known: bool) -> bool {
+        let own = self.port == to.addr().port();
+        known
+            && match self.heard.hold() {
+                Hold::Own => false,
+                Hold::Silence => !own,
+                Hold::Other => own,
+            }
+    }
+}
+
+/// The day on which the node first answered, and what holds its place. Two bits for the second leave 14 for the day,
+/// which is counted from 2020 and so lasts until 2064; 0 when it never answered.
 #[derive(Clone, Copy)]
 struct Heard(u16);
 
-impl Heard {
-    const GUESS: u16 = 1 << 15;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// What the node itself asked for, or its silence after it had answered in this run.
+    Own = 0,
+    /// A silence of this port, which never answered in this run.
+    Silence = 1,
+    /// A silence of another port, which never answered. This one did.
+    Other = 2,
+}
 
-    fn new(day: u16, guess: bool) -> Self {
-        Self(day | if guess { Self::GUESS } else { 0 })
+impl Heard {
+    const DAYS: u16 = (1 << 14) - 1;
+    /// 2019-12-31, as `nodes.bin` counts.
+    const BEFORE: u16 = 18_261;
+
+    /// `day` is counted from 1970.
+    fn new(day: u16, hold: Hold) -> Self {
+        let day = day.saturating_sub(Self::BEFORE).min(Self::DAYS);
+        Self(day | (hold as u16) << 14)
     }
 
     fn day(self) -> u16 {
-        self.0 & !Self::GUESS
+        match self.0 & Self::DAYS {
+            0 => 0,
+            day => day + Self::BEFORE,
+        }
     }
 
-    fn guess(self) -> bool {
-        self.0 & Self::GUESS != 0
+    fn hold(self) -> Hold {
+        match self.0 >> 14 {
+            0 => Hold::Own,
+            1 => Hold::Silence,
+            _ => Hold::Other,
+        }
     }
 }
 
@@ -113,7 +147,7 @@ impl Nodes {
             let left = Duration::from_secs(i.until.into()).saturating_sub(wall);
             let sampled = Sampled {
                 port: 0,
-                heard: Heard::new(i.heard & !Heard::GUESS, false),
+                heard: Heard::new(i.heard, Hold::Own),
             };
             let until = left.min(MAX_INTERVAL + MAX_INTERVAL / 16);
             self.sampled.keep(i.place, until, sampled);
@@ -148,7 +182,7 @@ impl Nodes {
     /// Whether this address has answered a request for samples from this port in this run, as far as it is still known.
     pub fn knows(&self, c: Contact) -> bool {
         let held = self.sampled.get(&self.entry(c));
-        held.is_some_and(|s| !s.heard.guess() && s.port == c.addr().port())
+        held.is_some_and(|s| s.heard.hold() != Hold::Silence && s.port == c.addr().port())
     }
 
     /// Whether it ever has, also before a restart, where another port of the same place may be meant.
@@ -157,9 +191,14 @@ impl Nodes {
         held.is_some_and(|s| s.heard.day() > 0 && [0, c.addr().port()].contains(&s.port))
     }
 
-    /// Whether this node's interval is running, or that of whoever has its place.
+    /// Whether this node may not be asked for samples yet, for its own sake or for whoever has its place.
     pub fn rests(&self, c: Contact, now: Duration) -> bool {
-        self.sampled.holds(&self.entry(c), now)
+        let key = self.entry(c);
+        let free = self
+            .sampled
+            .get(&key)
+            .is_some_and(|s| s.frees(c, self.knows(c)));
+        !free && self.sampled.holds(&key, now)
     }
 
     /// When this node may be asked, if it may not be asked now. `sample` is for `sample_infohashes`. `known` says that this
@@ -187,7 +226,7 @@ impl Nodes {
     fn interval(&mut self, to: Contact, known: bool, now: Duration) -> Option<Duration> {
         let key = self.entry(to);
         let held = self.sampled.get(&key);
-        if known && held.is_some_and(|s| s.heard.guess() && s.port != to.addr().port()) {
+        if held.is_some_and(|s| s.frees(to, known)) {
             return None;
         }
         self.sampled.wait(&key, now)
@@ -202,8 +241,11 @@ impl Nodes {
         self.asked.keep(ip(to), gap(NODE_GAP), ());
         self.nets.keep(net(to), gap(NET_GAP), ());
         if sample {
-            let wait = if known { MAX_INTERVAL } else { SILENCE };
-            self.keep(to, !known, wait, now, random);
+            let (hold, wait) = match known {
+                true => (Hold::Own, MAX_INTERVAL),
+                false => (Hold::Silence, SILENCE),
+            };
+            self.keep(to, hold, wait, now, random);
         }
     }
 
@@ -211,26 +253,42 @@ impl Nodes {
     /// none, a negative one and one that is no number as the longest.
     pub fn sampled(&mut self, from: Contact, interval: u32, now: Duration, random: u32) {
         let wait = Duration::from_secs(interval.into()).clamp(MIN_INTERVAL, MAX_INTERVAL);
-        self.keep(from, false, wait, now, random);
+        self.keep(from, Hold::Own, wait, now, random);
     }
 
-    fn keep(&mut self, c: Contact, guess: bool, wait: Duration, now: Duration, random: u32) {
+    fn keep(&mut self, c: Contact, hold: Hold, wait: Duration, now: Duration, random: u32) {
         let until = now.saturating_add(wait + share(wait / 16, random));
         let (key, port) = (self.entry(c), c.addr().port());
-        // An entry from before the restart may be another port's. The day is for a count of ages only
-        let before = self.sampled.get(&key);
-        let before = before.filter(|s| [0, port].contains(&s.port));
-        let day = match before.map_or(0, |s| s.heard.day()) {
-            0 if !guess => self.today(now),
-            day => day,
+        let held = self.sampled.get(&key).copied();
+        let sampled = match held {
+            // A port that was made up takes nothing from the one that answers: only the time is the made-up one's
+            Some(s)
+                if hold == Hold::Silence && s.port != port && s.heard.hold() != Hold::Silence =>
+            {
+                // Of an entry from before the restart nobody knows the port, so nobody is free of it
+                let hold = if s.port == 0 { Hold::Own } else { Hold::Other };
+                let heard = Heard::new(s.heard.day(), hold);
+                Sampled { heard, ..s }
+            }
+            _ => {
+                // An entry from before the restart may be another port's. The day is for a count of ages only
+                let before = held.filter(|s| [0, port].contains(&s.port));
+                let day = match before.map_or(0, |s| s.heard.day()) {
+                    0 if hold == Hold::Own => self.today(now),
+                    day => day,
+                };
+                let heard = Heard::new(day, hold);
+                Sampled { port, heard }
+            }
         };
-        let heard = Heard::new(day, guess);
-        self.sampled.keep(key, until, Sampled { port, heard });
+        self.sampled.keep(key, until, sampled);
     }
 
     fn today(&self, now: Duration) -> u16 {
         let days = self.ahead.saturating_add(now).as_secs() / (24 * 3600);
-        days.clamp(1, (Heard::GUESS - 1).into()) as u16
+        let days = days.clamp(0, u16::MAX.into()) as u16;
+        // Never the 0 of one that did not answer, whatever the clock says
+        days.max(Heard::BEFORE + 1)
     }
 
     /// 64 bits, so two of the table's nodes are taken for one about once in ten million tables.

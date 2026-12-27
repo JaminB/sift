@@ -15,6 +15,8 @@ use sift_net::{
 use std::collections::{BTreeSet, HashSet};
 use tokio::time::timeout;
 
+mod crowd;
+
 const SEC: Duration = Duration::from_secs(1);
 /// Some day in 2027.
 const WALL: Duration = Duration::from_secs(1_800_000_000);
@@ -168,6 +170,8 @@ fn a_sweep_finds_the_share_that_the_model_gives() {
             log.looks,
             log.most,
         );
+        // A walk that turned in circles would find as much in the end
+        assert!(log.questions() < 7500 && log.looks < 700);
         assert!((found - model).abs() < 0.03, "{found} for {model}");
         assert!(good as f64 > 0.99 * truth.sampling as f64);
         // From the questions that curious nodes ask
@@ -292,6 +296,8 @@ fn hostile_nodes_do_not_take_the_walk_away() {
         w.log.most
     );
     assert!(real > 0.95, "{real}");
+    // One of those networks is a whole /8 where everybody answers. It may not take all the time that is left
+    assert!(w.log.questions() < 60_000);
     assert!(w.log.most <= NAMED && w.d.known.len() <= KNOWN);
     for (_, to) in &w.log.samples {
         assert!(
@@ -331,6 +337,11 @@ fn the_limits_are_those_of_the_spec() {
     assert_eq!((FAR, GROWN, EARLY), (2, 500, 5000));
     assert_eq!((KNOWN, TURN), (2000, 5 * SEC));
     assert_eq!((LOOK, SILENT), (SEC, 2));
+    assert_eq!((LISTEN, LISTENED), (21_600 * SEC, 65_536));
+    assert_eq!((NAMED_BY, APART), (256, 16));
+    assert_eq!((QUIET, UNANSWERED, PROBE), (10 * SEC, 10, 30 * SEC));
+    assert_eq!((GONE, LOST, LOST_MOST), (60 * SEC, 60 * SEC, 3600 * SEC));
+    assert_eq!((BACK, FIRST), (8, 64));
     assert_eq!(nodes::LONGEST, 25_702_154);
 }
 
@@ -391,14 +402,34 @@ impl Bench {
         assert!(found.is_none());
     }
 
-    /// `by`, which is believed, names these.
+    /// `by`, which is believed and gave samples, names these.
     fn named(&mut self, by: &str, names: &[Contact]) {
         self.named_at(by, names, SEC);
     }
 
     fn named_at(&mut self, by: &str, names: &[Contact], now: Duration) {
         let asked = Asked {
+            at: now,
             to: at(by),
+            what: Query::SampleInfohashes {
+                target: NodeId([0; 20]),
+            },
+            tag: Step::Sample(Named {
+                to: at(by),
+                prefix: 0,
+                by: None,
+                far: 0,
+                apart: false,
+            }),
+        };
+        self.answer(&asked, names, now);
+    }
+
+    /// A known node names these when it is asked for others.
+    fn looked_at(&mut self, by: Contact, names: &[Contact], now: Duration) {
+        let asked = Asked {
+            at: now,
+            to: by,
             what: Query::FindNode {
                 target: NodeId([0; 20]),
             },
@@ -407,9 +438,30 @@ impl Bench {
         self.answer(&asked, names, now);
     }
 
+    /// Asks the bootstrap node first and then for samples, and it names nobody.
+    fn begun(&mut self, now: &mut Duration) {
+        for _ in 0..2 {
+            let asked = self.ask(now);
+            self.answer(&asked, &[], *now);
+        }
+    }
+
+    /// Names more than one network may name in a minute.
+    fn crowd(&mut self, names: &[Contact], from: u32, now: Duration) {
+        for (n, names) in (from..).zip(names.chunks(NAMED_BY.into())) {
+            let by = format!("{}.{}.1.1:1", 104 + (n >> 8), n & 255);
+            self.named_at(&by, names, now);
+        }
+    }
+
+    /// Somebody of another network answers.
+    fn elsewhere(&mut self, now: Duration) {
+        self.d.heard(at("99.1.1.1:1"), now);
+    }
+
     /// Drops everybody who waits to be asked.
     fn forget(&mut self) {
-        for list in [BELIEVED, ONCE] {
+        for list in [BELIEVED, ONCE, LOOKED] {
             while let Some((n, _)) = self.d.waiting[list].first_key_value() {
                 self.d.take(list, *n);
             }
@@ -473,7 +525,7 @@ fn a_network_gets_four_places() {
 fn the_list_is_bounded_and_the_believed_have_a_place_in_it() {
     let mut b = Bench::new();
     let names: Vec<_> = (0..NAMED as u32 + 10).map(other).collect();
-    b.named("80.1.1.1:1", &names);
+    b.crowd(&names[..NAMED], 0, SEC);
     assert_eq!(b.d.places.len(), NAMED);
     let latest = names[NAMED - 1];
     assert_eq!(b.waits(ONCE).last(), Some(&latest));
@@ -487,13 +539,18 @@ fn the_list_is_bounded_and_the_believed_have_a_place_in_it() {
     // Nobody is dropped for more of the others, nor when all are believed
     b.named("80.1.1.1:1", &[names[NAMED + 6]]);
     assert_eq!(b.d.places.len(), NAMED);
-    b.named("80.2.1.1:1", &names);
+    b.crowd(&names, 512, 100 * SEC);
     assert_eq!(b.waits(ONCE), []);
     assert_eq!(b.d.places.len(), NAMED);
     let more = names[NAMED + 7];
     b.q.sampled(more, 60, Duration::ZERO, 0);
     b.named_at("80.1.1.1:1", &[more], 100 * SEC);
     assert!(!b.d.places.contains_key(&more));
+    // But for one that a known node named when it was asked for others there is a place
+    let last = *b.waits(BELIEVED).last().unwrap();
+    b.looked_at(at("80.1.1.1:1"), &[names[NAMED + 8]], 100 * SEC);
+    assert_eq!(b.waits(LOOKED), [names[NAMED + 8]]);
+    assert!(!b.d.places.contains_key(&last));
     let nets: usize = b.d.nets.values().map(|n| usize::from(*n)).sum();
     assert_eq!(nets, NAMED);
 }
@@ -536,8 +593,7 @@ fn others_are_looked_for_while_a_crowded_network_rests() {
     let mut b = Bench::new();
     b.d.bootstrap([at("80.9.9.9:1")]);
     let mut now = SEC;
-    let first = b.ask(&mut now);
-    b.answer(&first, &[], now);
+    b.begun(&mut now);
     let names: Vec<_> = (1..=4).map(|n| at(&format!("60.1.1.{n}:1"))).collect();
     b.named("80.1.1.1:1", &names);
     let kinds: Vec<_> = (0..5).map(|_| b.ask(&mut now)).collect();
@@ -552,8 +608,7 @@ fn whoever_rests_is_asked_as_soon_as_it_may_be() {
     let mut b = Bench::new();
     b.d.bootstrap([at("80.9.9.9:1")]);
     let mut now = SEC;
-    let first = b.ask(&mut now);
-    b.answer(&first, &[], now);
+    b.begun(&mut now);
     now += 5 * SEC;
     let look = b.ask(&mut now);
     assert!(matches!(look.tag, Step::Look));
@@ -583,6 +638,88 @@ fn the_silence_of_a_node_that_answered_counts_in_full() {
     assert!(b.q.rests(node, now + 21_599 * SEC));
 }
 
+/// SPEC 8.4: a node may want up to six hours, and gets them.
+#[test]
+fn a_node_that_wants_six_hours_gets_them() {
+    let mut b = Bench::new();
+    b.d.start([other(1)]);
+    let mut now = SEC;
+    let asked = b.ask(&mut now);
+    b.answer(&asked, &[], now);
+    assert!(b.q.rests(other(1), now + 21_599 * SEC));
+
+    let interval = 21_600 * SEC;
+    let world = || {
+        Dht::new(Config {
+            nodes: 100,
+            node_mix: vec![(NodeKind::Honest, 1)],
+            torrents: 100,
+            peers: 5,
+            both: 0,
+            interval,
+            ..Config::default()
+        })
+    };
+    let dht = world();
+    let samples = run(async {
+        let sim = Sim::new(1, Link::default(), dht.clone());
+        let mut w = Walk::new(Arrival, 25, 1).bootstrap(&dht);
+        assert!(w.go(&sim, 25_000 * SEC).await);
+        println!("{} find_node", w.log.looks);
+        w.log.samples
+    });
+    let late = samples.iter().filter(|s| s.0 > interval).count();
+    assert!(late > 50, "{late}");
+    assert!(keeps_intervals(&dht, &samples, interval) > 50);
+    assert!(dht.angered().is_empty());
+}
+
+/// The answers of nodes that have answered before tell the pace whether the way is free, whatever they are asked.
+#[test]
+fn the_pace_hears_whether_a_node_is_known() {
+    let mut b = Bench::new();
+    b.d.start([other(1)]);
+    let mut now = SEC;
+    let kinds = [false, true].map(|known| {
+        loop {
+            match b.next(now) {
+                Next::Ask(asked, ticket) => {
+                    assert_eq!(ticket.is_known(), known);
+                    b.answer(&asked, &[], now);
+                    break matches!(asked.tag, Step::Look);
+                }
+                Next::Wait(until) => now = until,
+                Next::Lost => panic!("nobody is left"),
+            }
+        }
+    });
+    assert_eq!(kinds, [false, true]);
+}
+
+/// Two ports of one address: the second may be asked two seconds after the first, and is not dropped for that.
+#[test]
+fn who_has_to_wait_a_few_seconds_keeps_its_place() {
+    let mut b = Bench::new();
+    b.named("80.1.1.1:1", &[at("60.1.1.1:1"), at("60.1.1.1:2")]);
+    b.d.look = Duration::MAX;
+    let mut now = SEC;
+    let first = b.ask(&mut now);
+    let then = now;
+    assert_eq!(first.to, at("60.1.1.1:1"));
+    assert_eq!(b.ask(&mut now).to, at("60.1.1.1:2"));
+    assert!(now >= then + 2 * SEC);
+}
+
+/// It is no secret, but it is about who was asked.
+#[test]
+fn nothing_is_shown_of_a_node() {
+    let mut b = Bench::new();
+    b.named("80.1.1.1:1", &[other(1)]);
+    let named = b.d.waiting[ONCE].first_key_value().unwrap().1;
+    assert_eq!(format!("{named:?}"), "Named");
+    assert_eq!(format!("{:?}", Step::Sample(*named)), "Sample(Named)");
+}
+
 /// Nothing stays behind of those that were asked, or the memory would grow with every network ever named.
 #[test]
 fn nothing_is_left_of_nodes_that_were_asked() {
@@ -590,9 +727,9 @@ fn nothing_is_left_of_nodes_that_were_asked() {
     let names: Vec<_> = (0..50).map(other).collect();
     b.named("80.1.1.1:1", &names);
     let mut now = SEC;
-    for _ in &names {
-        assert!(matches!(b.ask(&mut now).tag, Step::Sample(_)));
-    }
+    let kinds: Vec<_> = (0..53).map(|_| b.ask(&mut now).tag).collect();
+    let samples = kinds.iter().filter(|k| matches!(k, Step::Sample(_)));
+    assert_eq!(samples.count(), names.len());
     assert!(b.d.places.is_empty() && b.d.nets.is_empty() && b.d.resting.is_empty());
 }
 
@@ -605,14 +742,36 @@ fn dns_may_be_asked_only_when_nobody_is_known() {
     assert_eq!(b.d.known.len(), 1);
     let mut now = SEC;
     let first = b.ask(&mut now);
-    assert!(matches!(first.what, Query::SampleInfohashes { .. }) && first.to == node);
+    assert!(matches!(first.what, Query::FindNode { .. }) && first.to == node);
     // One packet can get lost
-    b.d.silent(&first, now);
+    b.elsewhere(now + SEC);
+    b.d.silent(&first, now + 2 * SEC);
+    now += 2 * SEC;
     let second = b.ask(&mut now);
-    assert!(matches!(second.what, Query::FindNode { .. }) && second.to == node);
-    assert!(!matches!(b.next(now), Next::Lost));
-    b.d.silent(&second, now);
-    assert!(matches!(b.next(now), Next::Lost));
+    assert!(second.to == node);
+    b.elsewhere(now + SEC);
+    b.d.silent(&second, now + SEC);
+    assert!(b.d.known.is_empty());
+    // And not at once again
+    let again = SEC + LOST;
+    assert!(matches!(b.next(now + 2 * SEC), Next::Wait(until) if until == again));
+    assert!(matches!(b.next(again), Next::Lost));
+}
+
+/// The bootstrap list is all that helps then, so it goes before what is known.
+#[test]
+fn the_bootstrap_list_is_asked_first() {
+    let mut b = Bench::new();
+    b.d.start((0..100).map(|n| other(1000 + n)));
+    let list = [1, 2, 3].map(other);
+    b.d.bootstrap(list);
+    let mut now = SEC;
+    let first = [(); 3].map(|()| b.ask(&mut now));
+    assert_eq!(first.each_ref().map(|a| a.to), list);
+    assert!(first.iter().all(|a| matches!(a.tag, Step::Look)));
+    assert!(matches!(b.ask(&mut now).tag, Step::Sample(_)));
+    b.d.bootstrap((0..1000).map(other));
+    assert_eq!(b.d.first.len(), FIRST);
 }
 
 #[test]
@@ -622,11 +781,222 @@ fn a_known_node_is_forgotten_only_when_it_is_silent_twice_in_a_row() {
     let mut now = SEC;
     for _ in 0..5 {
         let asked = b.ask(&mut now);
-        b.d.silent(&asked, now);
+        b.elsewhere(now + SEC);
+        b.d.silent(&asked, now + 2 * SEC);
+        now += 10 * SEC;
         let asked = b.ask(&mut now);
         b.answer(&asked, &[], now);
     }
     assert_eq!(b.d.known.len(), 1);
+    let asked = b.ask(&mut now);
+    b.elsewhere(now + SEC);
+    b.d.silent(&asked, now + 2 * SEC);
+    assert_eq!(b.d.known.len(), 1);
+    b.d.silent(&asked, now + 2 * SEC);
+    assert_eq!(b.d.known.len(), 0);
+}
+
+/// When nothing gets through, it says nothing about the nodes.
+#[test]
+fn a_silence_counts_only_when_another_network_answered_since() {
+    let known = |heard: &[(&str, Duration)]| {
+        let mut b = Bench::new();
+        b.d.start([at("80.1.1.1:1")]);
+        let asked = b.ask(&mut (10 * SEC));
+        for (from, at_) in heard {
+            b.d.heard(at(from), *at_);
+        }
+        for _ in 0..SILENT {
+            b.d.silent(&asked, 12 * SEC);
+        }
+        b.d.known.len()
+    };
+    let (before, after) = (9 * SEC, 11 * SEC);
+    assert_eq!(known(&[]), 1);
+    assert_eq!(known(&[("90.1.1.1:1", before)]), 1);
+    assert_eq!(known(&[("90.1.1.1:1", 10 * SEC)]), 1);
+    assert_eq!(known(&[("80.1.2.1:1", after)]), 1, "its own network");
+    assert_eq!(known(&[("90.1.1.1:1", after)]), 0);
+    // Whoever answered last does not hide the others
+    assert_eq!(known(&[("90.1.1.1:1", after), ("80.1.2.1:1", after)]), 0);
+    assert_eq!(known(&[("90.1.1.1:1", before), ("80.1.2.1:1", after)]), 1);
+}
+
+/// SPEC 6.5: a minute, then twice as long each time, up to an hour.
+#[test]
+fn the_pause_between_two_bootstraps_grows_and_no_single_network_shortens_it() {
+    let mut b = Bench::new();
+    let mut now = SEC;
+    let mut pauses = vec![];
+    let mut lost = |b: &mut Bench| {
+        assert!(matches!(b.next(now), Next::Lost));
+        let Next::Wait(until) = b.next(now) else {
+            panic!("twice at once");
+        };
+        assert!(matches!(b.next(until - SEC / 1000), Next::Wait(u) if u == until));
+        let pause = (until - now).as_secs();
+        now = until;
+        pause
+    };
+    for _ in 0..8 {
+        pauses.push(lost(&mut b));
+    }
+    assert_eq!(pauses, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+    for n in 1..200 {
+        b.d.heard(at(&format!("80.1.{n}.1:1")), SEC);
+    }
+    for n in 1..BACK {
+        b.d.heard(at(&format!("90.{n}.1.1:1")), SEC);
+    }
+    b.d.unanswered = 0;
+    assert_eq!(b.d.back.len(), BACK);
+    let mut fewer = Bench::new();
+    fewer.d.lost_pause = LOST_MOST;
+    for n in 1..BACK {
+        for _ in 0..50 {
+            fewer.d.heard(at(&format!("90.{n}.1.1:1")), SEC);
+        }
+    }
+    assert_eq!(fewer.d.lost_pause, LOST_MOST, "too few networks");
+    b.d.heard(at("91.1.1.1:1"), SEC);
+    assert_eq!(lost(&mut b), 60);
+}
+
+/// The questions of before say nothing about a way out that is new.
+#[test]
+fn a_way_out_that_is_back_is_used_at_once() {
+    let mut b = Bench::new();
+    b.d.start((0..100).map(other));
+    let mut now = SEC;
+    for _ in 0..UNANSWERED {
+        b.ask(&mut now);
+    }
+    now += QUIET;
+    assert!(b.d.quiet(now));
+    b.d.way_back();
+    assert!(!b.d.quiet(now));
+    assert!(matches!(b.next(now), Next::Ask(a, _) if matches!(a.tag, Step::Sample(_))));
+}
+
+/// Neither a few questions without an answer nor a few seconds are an outage.
+#[test]
+fn nothing_is_sampled_while_nobody_answers() {
+    let mut b = Bench::new();
+    b.d.start((0..100).map(other));
+    let mut now = SEC;
+    for _ in 1..UNANSWERED {
+        b.ask(&mut now);
+    }
+    assert!(!b.d.quiet(SEC + 100 * QUIET));
+    let last = b.ask(&mut now);
+    let first = b.d.since;
+    assert!(!b.d.quiet(first + QUIET - SEC / 1000) && b.d.quiet(first + QUIET));
+    let waiting = b.d.places.len();
+    now = first + QUIET;
+    let mut looks = vec![];
+    while now < first + GONE - SEC {
+        match b.next(now) {
+            Next::Ask(asked, _) => {
+                assert!(matches!(asked.tag, Step::Look));
+                b.d.silent(&asked, now);
+                looks.push(now);
+            }
+            Next::Wait(until) => now = until,
+            Next::Lost => panic!("too early"),
+        }
+    }
+    assert!((3..10).contains(&looks.len()), "{looks:?}");
+    assert!(b.d.pause == PROBE && b.d.places.len() == waiting);
+    // One answer ends it
+    b.answer(&last, &[], now);
+    assert!(matches!(b.next(now), Next::Ask(a, _) if matches!(a.tag, Step::Sample(_))));
+}
+
+/// One that wants to be asked every minute would have more to say than all others.
+#[test]
+fn a_node_is_listened_to_once_in_six_hours() {
+    let mut b = Bench::new();
+    let answer = |b: &mut Bench, by: &str, interval, name: u32, now| {
+        let node = Node {
+            id: NodeId([1; 20]),
+            contact: other(name),
+        };
+        let r = Response {
+            id: NodeId([1; 20]),
+            nodes: vec![node],
+            samples: Some(Samples {
+                hashes: vec![InfoHash([2; 20])],
+                total: None,
+            }),
+            peers: vec![],
+            seeds: None,
+            downloaders: None,
+            interval,
+            client: None,
+        };
+        let asked = Asked {
+            at: now,
+            to: at(by),
+            what: Query::SampleInfohashes {
+                target: NodeId([0; 20]),
+            },
+            tag: Step::Sample(Named {
+                to: at(by),
+                prefix: 0,
+                by: None,
+                far: 0,
+                apart: false,
+            }),
+        };
+        let found = b.d.answered(&asked, Some(r), &mut b.q, now, &mut || 0);
+        assert_eq!(found.unwrap().samples.hashes.len(), 1, "they are welcome");
+        b.d.places.contains_key(&other(name))
+    };
+    assert!(answer(&mut b, "80.1.1.1:1", 0, 1, SEC));
+    assert!(!answer(&mut b, "80.1.1.1:1", 0, 2, 100 * SEC));
+    assert!(!answer(&mut b, "80.1.1.1:1", 21_599, 3, 21_600 * SEC));
+    assert!(answer(&mut b, "80.1.1.1:1", 0, 4, 21_601 * SEC));
+    // Who waits that long is listened to each time
+    assert!(answer(&mut b, "80.2.1.1:1", 21_600, 5, SEC));
+    assert!(answer(&mut b, "80.2.1.1:1", 21_600, 6, SEC));
+}
+
+#[test]
+fn a_network_names_so_many_a_minute() {
+    let mut b = Bench::new();
+    let names: Vec<_> = (0..1000).map(other).collect();
+    let all = usize::from(NAMED_BY);
+    b.named_at("80.1.1.1:1", &names[..100], 60 * SEC);
+    // The same ones again cost nothing
+    b.named_at("80.1.2.1:1", &names[..100], 61 * SEC);
+    b.named_at("80.1.3.1:1", &names, 119 * SEC);
+    assert_eq!(b.waits(ONCE), names[..all]);
+    b.named_at("80.2.1.1:1", &names[900..], 119 * SEC);
+    assert_eq!(b.waits(ONCE).len(), all + 100, "another has its own");
+    b.named_at("80.1.3.1:1", &names[..all + 50], 120 * SEC);
+    assert_eq!(b.waits(ONCE).len(), all + 150);
+}
+
+/// Whoever fills the lists decides about all questions but these.
+#[test]
+fn one_question_in_sixteen_goes_past_the_lists() {
+    let mut b = Bench::new();
+    b.d.start([other(9000)]);
+    b.forget();
+    let names: Vec<_> = (0..200).map(other).collect();
+    b.crowd(&names, 0, SEC);
+    b.crowd(&names, 256, SEC);
+    assert_eq!(b.waits(BELIEVED).len(), 200);
+    let mut now = SEC;
+    let kinds: Vec<_> = (0..100).map(|_| b.ask(&mut now)).collect();
+    let look = kinds.iter().position(|a| matches!(a.tag, Step::Look));
+    assert_eq!(look, Some(APART as usize - 1));
+    // Those that it names come next in the same way, one after the other
+    let apart: Vec<_> = (300..310).map(other).collect();
+    b.looked_at(other(9000), &apart, now);
+    let next: Vec<_> = (0..64).map(|_| b.ask(&mut now).to).collect();
+    let found: Vec<_> = next.iter().filter(|to| apart.contains(to)).collect();
+    assert_eq!(found, [&apart[0], &apart[1], &apart[2], &apart[3]]);
 }
 
 /// The next `find_node` comes sooner when the last one helped.
@@ -654,6 +1024,24 @@ fn the_pause_between_two_looks_follows_what_they_bring() {
     b.answer(&before, &[], now);
     b.ask(&mut now);
     assert!(now >= then + LOOK);
+}
+
+/// The pause of before does not hold up the next look when this one helped, and a silence is no reason to slow down.
+#[test]
+fn a_look_that_helps_brings_the_next_one_forward() {
+    let mut b = Bench::new();
+    b.d.start((0..100).map(|n| other(1000 + n)));
+    b.forget();
+    let mut now = SEC;
+    let asked = b.ask(&mut now);
+    assert_eq!(b.d.look, now + LOOK);
+    let names: Vec<_> = (0..HELPED as u32).map(other).collect();
+    b.answer(&asked, &names, now);
+    b.forget();
+    assert_eq!((b.d.pause, b.d.look), (LOOK / 2, now + LOOK / 2));
+    let asked = b.ask(&mut now);
+    b.d.silent(&asked, now);
+    assert_eq!((b.d.pause, b.d.look), (LOOK / 4, now + LOOK / 4));
 }
 
 #[test]
@@ -685,8 +1073,28 @@ fn who_is_only_named_once_is_not_kept_for_the_next_start() {
     let asked = b.ask(&mut now);
     assert_eq!(asked.to, other(1));
     b.answer(&asked, &[], now);
-    let known: Vec<_> = b.d.known.iter().map(|k| k.at).collect();
-    assert_eq!(known, [at("80.1.1.1:1")]);
+    let known = |b: &Bench| b.d.known.iter().map(|k| k.at).collect::<Vec<_>>();
+    assert_eq!(known(&b), [at("80.1.1.1:1")]);
+    // In a DHT of millions hardly anybody is named twice. So also one that a known node named when it was asked for others
+    b.looked_at(at("80.1.1.1:1"), &[other(2)], now);
+    let asked = b.ask(&mut now);
+    assert_eq!(asked.to, other(2));
+    b.answer(&asked, &[other(3)], now);
+    let asked = b.ask(&mut now);
+    assert_eq!(asked.to, other(3));
+    b.answer(&asked, &[], now);
+    assert_eq!(
+        known(&b),
+        [at("80.1.1.1:1"), other(2)],
+        "but nobody further"
+    );
+    // The first of a /16 only
+    b.looked_at(at("80.1.1.1:1"), &[other(255), other(256)], now);
+    for _ in 0..2 {
+        let asked = b.ask(&mut now);
+        b.answer(&asked, &[], now);
+    }
+    assert_eq!(known(&b), [at("80.1.1.1:1"), other(2), other(256)]);
 }
 
 /// A bootstrap list says that they answer, and nothing more.
@@ -721,15 +1129,19 @@ fn any_answer_ends_the_silence_of_a_known_node() {
     let node = other(1);
     b.d.bootstrap([node]);
     let mut now = SEC;
+    b.begun(&mut now);
     let first = b.ask(&mut now);
-    b.d.silent(&first, now);
-    now += 4000 * SEC;
+    b.elsewhere(now + SEC);
+    b.d.silent(&first, now + SEC);
+    assert_eq!(b.d.known[0].silent, 1);
+    now += 25_000 * SEC;
     b.d.look = Duration::MAX;
     b.named_at("80.1.1.1:1", &[node], now);
     let asked = b.ask(&mut now);
     assert!(matches!(asked.tag, Step::Sample(n) if n.far == 1));
     b.answer(&asked, &[], now);
-    b.d.silent(&asked, now);
+    b.elsewhere(now + SEC);
+    b.d.silent(&asked, now + SEC);
     assert!(b.d.known.iter().any(|k| k.at == node));
 }
 
@@ -750,7 +1162,7 @@ fn samples_that_nobody_asked_for_are_left_alone() {
         client: None,
     };
     let mut b = Bench::new();
-    b.d.bootstrap([other(1)]);
+    b.d.start([other(1)]);
     let mut now = SEC;
     let sample = b.ask(&mut now);
     let found = b.d.answered(&sample, Some(r()), &mut b.q, now, &mut || 0);

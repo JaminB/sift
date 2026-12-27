@@ -246,7 +246,7 @@ fn a_full_table_of_intervals_is_quick() {
     assert_eq!(room, INTERVALS);
     let one = || Sampled {
         port: 1,
-        heard: Heard::new(1, false),
+        heard: Heard::new(20_000, Hold::Own),
     };
     for k in 0..INTERVALS as u64 {
         n.sampled.keep(k, 21_600 * SEC, one());
@@ -369,6 +369,41 @@ fn the_day_a_node_first_answered_stays() {
     // Of two ports in one place each speaks for itself
     let port = at("80.1.1.1:5");
     assert!(n.knows(a) && !n.knows(port) && !n.met(port));
+}
+
+/// Whoever names a node with a port that it does not have must not keep it from being asked.
+#[test]
+fn the_silence_of_a_port_that_was_made_up_takes_nothing_from_the_one_that_answers() {
+    let [good, made] = ["80.1.1.1:6881", "80.1.1.1:6885"].map(at);
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.sampled(good, 60, SEC, 0);
+    assert!(
+        n.wait(made, true, false, 60 * SEC).is_some(),
+        "the place is taken"
+    );
+    n.asked(made, true, false, 70 * SEC, 0);
+    assert!(n.knows(good) && n.met(good) && !n.knows(made) && !n.met(made));
+    assert!(!n.rests(good, 73 * SEC));
+    assert_eq!(n.wait(good, true, n.knows(good), 73 * SEC), None);
+    // The other port has its hour
+    assert!(n.rests(made, 3669 * SEC) && !n.rests(made, 3670 * SEC));
+    let heard: Vec<_> = n.intervals(73 * SEC, WALL).map(|i| i.heard).collect();
+    assert_eq!(heard, [20_833]);
+    // Its own silence counts, in full
+    n.asked(good, true, true, 80 * SEC, 0);
+    assert!(n.rests(good, 21_679 * SEC) && !n.rests(good, 21_680 * SEC));
+    // The other way round: the silence came first
+    let mut n = nodes();
+    n.asked(made, true, false, SEC, 0);
+    assert!(n.rests(good, 100 * SEC) && !n.knows(good));
+    // Nobody knows which port an entry from before the restart is about
+    let mut n = nodes();
+    n.sampled(good, 60, SEC, 0);
+    let mut n = restart(&n, 2 * SEC, WALL, WALL);
+    n.asked(made, true, false, 70 * SEC, 0);
+    assert!(n.met(good) && !n.knows(good));
+    assert!(n.rests(good, 100 * SEC));
 }
 
 #[test]

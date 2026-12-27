@@ -699,7 +699,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known: the node cache is empty, or nobody in it answers any more (6.5); or for 8 and 9 | egress address; the name |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, and walking past nodes without BEP 51 | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
@@ -851,9 +851,17 @@ Facts and unknowns:
   a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
   passes the address filter like any other.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
-  DNS at all. Only when the cache is empty, or every node in it was silent twice in a row, is the bootstrap list used, or a
-  machine that was off for a year could never start again. The nodes in the cache answered themselves, are one per /24, and
-  were not merely named by one other node (8.2); once there are 2,000, one is exchanged every 5 s at most.
+  DNS at all. The bootstrap list is used only when no node is known, or when for 60 s nobody answered anything, or a
+  machine that was off for a year could never start again. **It is asked for seldom:** after the first time there is a pause of 1
+  minute before the next, then of 2, 4 and so on up to 1 hour, so 9 times in an outage of 4 hours. The pause is short again only
+  when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it.
+* The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
+  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, one is exchanged
+  every 5 s at most.
+* **An outage costs no node.** A node is forgotten when it was silent twice in a row, and a silence counts only if a node of another
+  /16 has answered since the question was sent: otherwise it can be the way out that is silent, as when a tunnel is up and carries
+  nothing. So the file is not replaced by an emptier one because of an outage. When nobody has answered for 10 s, and 10
+  questions at least, nobody is asked for samples; one known node is asked with `find_node`, with a pause that grows to 30 s, until one answers.
 * The same file holds the interval table: a keyed 64-bit hash of each sampled node's address, its
   next-allowed time and the day it was first heard, up to 1,835,008 entries. The time is reckoned from the day's clock when the
   file is written, since the clock of a run can stand still while a machine sleeps. The file is sealed with `install.key`: one
@@ -1024,14 +1032,42 @@ the store, then the index, then writes the node cache; exit. On loss of egress, 
 F and G drain. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 
-**The walk of stage A.** A node waits to be asked in one of two lists. In the first are those that two others named, from
+**The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
 different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
-node named. The first list goes first. A chain in which each node was named only by the one before it ends after two steps,
+node named. In the third are those apart: a known node named them when it was asked for others. The first list goes first, then the second. A chain
+in which each node was named only by the one before it ends after two steps,
 once 500 nodes are known to answer or 5,000 were asked, whichever is first: naming costs nothing, so a host can invent nodes, or have many that name
-each other. The two lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first takes the place of the latest of the second,
-and others are left out. When both are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
+each other. The lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first or third takes the place of the latest of the second,
+and others are left out. When all are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
 second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still
 running. Within a list, whoever came first goes first (H10).
+
+**Who may say how much.** In a DHT of millions far more nodes can be asked than there is time for, so whoever names most decides who is asked. Three
+rules see to it that this goes by how many addresses somebody has, and not by how often he wants to be asked:
+
+* A node that wants to be asked again before 6 hours are over is asked, and its hashes are taken, but the nodes it names count once in 6 hours.
+  65,536 such nodes are remembered; while the table is full, what others of that kind name does not count.
+* All nodes of one /16 together may name 256 new nodes a minute. An honest node that shares its /16 with a host that uses this up is
+  still asked, but what it names is lost for that minute.
+* One question in 16 goes to the third list, or to a known node that is asked for others when that list is empty. Whoever fills the
+  first two has no part in it.
+
+Measured with 2,000,000 honest nodes, 40% of which never answer, at 200 queries a second, from minute 10 to 30. The hostile
+hosts answer at four ports each, want to be asked again at once, and name their own nodes and invented ones:
+
+| Hostile hosts | Share of queries to honest nodes without the rules | With them |
+| --- | --- | --- |
+| none | 100% | 100% |
+| 240 in one /16 | 5.0% | 99.8% |
+| 960 in one /16 | 0.0% | 99.3% |
+| 240, each in a /16 of its own | 0.3% | 99.9% |
+| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.3% |
+| 3,600 in 240 /16, the same | 53.8%, and in number a tenth | 96.9% |
+| 240 whole /16, where every address answers | 0.0% | 96.0% |
+
+What is left: with 200,000 honest nodes there is time to spare, and hostile hosts get some of it. The same gangs then have up to half of all
+queries, while the honest nodes are asked as often as without them. An address that was invented can be somebody's machine; each is asked once
+in the measured half hour.
 
 Measured in the simulator (4,000 nodes of every kind, 63% of which give samples; 200 queries a second, 10 minutes) against the formula of
 8.1:
@@ -1039,8 +1075,8 @@ Measured in the simulator (4,000 nodes of every kind, 63% of which give samples;
 | Hashes | Formula | Found |
 | --- | --- | --- |
 | 23,013 | 88.6% | 88.3% |
-| 46,030 | 65.7% | 64.9% |
-| 92,010 | 42.6% | 41.9% |
+| 46,030 | 65.7% | 64.8% |
+| 92,010 | 42.6% | 42.0% |
 
 ### 8.3 Scheduling hypotheses
 
@@ -1114,7 +1150,8 @@ gets that much for each.
 **No answer to a sample request.** From an address and port that answered before in this run it counts as the longest
 interval, 6 hours: the node may have answered, and the answer been lost. From any other it counts as 1 hour. Most of those are no nodes, and four
 packets to made-up ports would otherwise shut out the good node of that address for 6 hours. A node known to answer may
-also be asked while its place is held by nothing but such a silence of another port. What this gives up: a node whose
+also be asked while its place is held by nothing but such a silence of another port, whichever of the two came first: the silence
+of a port that somebody made up takes neither the place nor the day of first contact from the port that answers. What this gives up: a node whose
 very first answer is lost may be asked again after an hour, though it wanted six. An interval that is missing, negative or enormous is
 read as 6 hours, and one under 60 s as 60 s. Up to a sixteenth is added at random.
 
@@ -1527,8 +1564,11 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Limit | Value | Over it |
 | --- | --- | --- |
 | UDP packet accepted | 2,048 bytes | dropped |
-| DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed; anyone else is left out |
+| DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |
+| Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
+| Nodes listened to although they want to be asked again within 6 hours | once in 6 hours each, 65,536 of them | what they name is left out; their hashes are taken |
 | DHT nodes kept to start from | 2,000, one of each /24 | one is exchanged every 5 s at most |
+| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour (6.5) | waits |
 | `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |

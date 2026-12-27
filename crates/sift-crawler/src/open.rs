@@ -31,6 +31,8 @@ struct Waiting<T> {
 /// A question that was sent.
 #[derive(Debug)]
 pub struct Asked<T> {
+    /// When.
+    pub at: Duration,
     pub to: Contact,
     pub what: Query,
     pub tag: T,

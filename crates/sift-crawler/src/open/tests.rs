@@ -33,7 +33,17 @@ impl Bench {
             *count += 1;
             *count
         };
-        self.open.ask(Asked { to, what, tag }, ticket, now, random)
+        self.open.ask(
+            Asked {
+                at: now,
+                to,
+                what,
+                tag,
+            },
+            ticket,
+            now,
+            random,
+        )
     }
 
     fn hear(&mut self, from: &str, packet: &[u8]) -> Heard<u8> {

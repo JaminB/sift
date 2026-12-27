@@ -246,7 +246,7 @@ fn a_full_table_of_intervals_is_quick() {
     assert_eq!(room, INTERVALS);
     let one = || Sampled {
         port: 1,
-        guess: false,
+        heard: Heard::new(20_000, Hold::Own),
     };
     for k in 0..INTERVALS as u64 {
         n.sampled.keep(k, 21_600 * SEC, one());
@@ -264,6 +264,159 @@ fn a_full_table_of_intervals_is_quick() {
     assert_eq!(n.wait(c, false, false, 100 * SEC), None);
     assert_eq!(n.wait(c, true, false, 21_600 * SEC), None);
     assert_eq!(n.sampled.len(), 0);
+}
+
+/// Some day in 2027, number 20,833 since 1970.
+const WALL: Duration = Duration::from_secs(1_800_000_000);
+
+/// A run that ends `now`, and the start of the next one at `wall`.
+fn restart(n: &Nodes, now: Duration, wall_then: Duration, wall: Duration) -> Nodes {
+    let before: Vec<_> = n.intervals(now, wall_then).collect();
+    let mut next = nodes();
+    next.resume(before.into_iter(), wall);
+    next
+}
+
+#[test]
+fn an_interval_goes_on_after_a_restart() {
+    let (a, b) = (at("80.1.1.1:1"), at("80.1.2.1:1"));
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.asked(a, true, false, 10 * SEC, 0);
+    n.sampled(a, 1000, 10 * SEC, 0);
+    n.asked(b, true, false, 10 * SEC, 0);
+    let mut n = restart(&n, 100 * SEC, WALL + 100 * SEC, WALL + 300 * SEC);
+    // 290 s of the 1,000 are over, and of the hour for a silence
+    assert_eq!(n.wait(a, true, false, 710 * SEC - MS), Some(710 * SEC));
+    assert_eq!(n.wait(a, true, true, 710 * SEC), None);
+    assert_eq!(n.wait(b, true, true, Duration::ZERO), Some(3310 * SEC));
+    assert!(n.rests(a, 709 * SEC) && !n.rests(a, 710 * SEC));
+    // Another key makes other places of them
+    let before: Vec<_> = n.intervals(SEC, WALL).collect();
+    let mut other = Nodes::new(&InstallKey::new([8; 32]));
+    other.resume(before.into_iter(), WALL);
+    assert_eq!(other.wait(a, true, false, SEC), None);
+}
+
+/// The file has whole seconds, and a part of one is not to be taken from anybody.
+#[test]
+fn a_restart_rounds_up() {
+    let a = at("80.1.1.1:1");
+    let mut n = nodes();
+    n.sampled(a, 1000, SEC / 2, 0);
+    let mut n = restart(&n, SEC, WALL, WALL);
+    assert_eq!(n.wait(a, true, false, SEC), Some(1000 * SEC));
+}
+
+/// The clock of a run can stand still while the machine sleeps. That of the day does not.
+#[test]
+fn a_machine_that_slept_does_not_shorten_the_wait() {
+    let a = at("80.1.1.1:1");
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    let slept = 5 * 3600 * SEC;
+    n.sampled(a, 21_600, 10 * SEC, 0);
+    let end = WALL + slept + 10 * SEC;
+    let mut n = restart(&n, 10 * SEC, end, end);
+    assert_eq!(n.wait(a, true, false, SEC), Some(21_600 * SEC));
+}
+
+/// A clock that was in the wrong year once must not shut anybody out for years.
+#[test]
+fn no_wait_after_a_restart_is_longer_than_the_longest() {
+    let a = at("80.1.1.1:1");
+    let mut n = nodes();
+    n.sampled(a, 1000, SEC, 0);
+    let mut n = restart(&n, SEC, 2 * WALL, WALL);
+    let longest = MAX_INTERVAL + MAX_INTERVAL / 16;
+    assert_eq!(n.wait(a, true, false, SEC), Some(longest));
+}
+
+#[test]
+fn a_night_of_sleep_counts_for_the_day_a_node_is_first_heard() {
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.clock(SEC, WALL + 24 * 3600 * SEC);
+    n.sampled(at("80.1.1.1:1"), 60, 2 * SEC, 0);
+    let heard: Vec<_> = n.intervals(SEC, WALL).map(|i| i.heard).collect();
+    assert_eq!(heard, [20_834]);
+}
+
+#[test]
+fn the_day_a_node_first_answered_stays() {
+    let (a, b) = (at("80.1.1.1:1"), at("80.1.2.1:1"));
+    let day = 24 * 3600 * SEC;
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.asked(a, true, false, SEC, 0);
+    assert!(!n.met(a) && !n.knows(a), "it did not answer");
+    n.sampled(a, 60, SEC, 0);
+    n.asked(b, true, false, SEC, 0);
+    assert!(n.met(a) && n.knows(a) && !n.met(b));
+    // Not known any more in the next run, but met. Its silence changes nothing about the day, nor does an answer
+    let mut n = restart(&n, 2 * SEC, WALL + 2 * SEC, WALL + 3 * day);
+    assert!(n.met(a) && !n.knows(a) && !n.met(b));
+    n.asked(a, true, false, SEC, 0);
+    assert!(n.met(a) && !n.knows(a));
+    n.sampled(a, 60, SEC, 0);
+    n.sampled(b, 60, SEC, 0);
+    let days = |n: &Nodes| {
+        let mut days: Vec<_> = n.intervals(SEC, WALL).map(|i| i.heard).collect();
+        days.sort_unstable();
+        days
+    };
+    assert_eq!(days(&n), [20_833, 20_836]);
+    // Of two ports in one place each speaks for itself
+    let port = at("80.1.1.1:5");
+    assert!(n.knows(a) && !n.knows(port) && !n.met(port));
+}
+
+/// Whoever names a node with a port that it does not have must not keep it from being asked.
+#[test]
+fn the_silence_of_a_port_that_was_made_up_takes_nothing_from_the_one_that_answers() {
+    let [good, made] = ["80.1.1.1:6881", "80.1.1.1:6885"].map(at);
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.sampled(good, 60, SEC, 0);
+    assert!(
+        n.wait(made, true, false, 60 * SEC).is_some(),
+        "the place is taken"
+    );
+    n.asked(made, true, false, 70 * SEC, 0);
+    assert!(n.knows(good) && n.met(good) && !n.knows(made) && !n.met(made));
+    assert!(!n.rests(good, 73 * SEC));
+    assert_eq!(n.wait(good, true, n.knows(good), 73 * SEC), None);
+    // The other port has its hour, whatever is said of it, and so has everybody else in that place
+    for c in [made, at("80.1.1.1:6889")] {
+        assert!(n.wait(c, true, true, 73 * SEC).is_some());
+    }
+    assert!(n.rests(made, 3669 * SEC) && !n.rests(made, 3670 * SEC));
+    let heard: Vec<_> = n.intervals(73 * SEC, WALL).map(|i| i.heard).collect();
+    assert_eq!(heard, [20_833]);
+    // Its own silence counts, in full
+    n.asked(good, true, true, 80 * SEC, 0);
+    assert!(n.rests(good, 21_679 * SEC) && !n.rests(good, 21_680 * SEC));
+    // The other way round: the silence came first
+    let mut n = nodes();
+    n.asked(made, true, false, SEC, 0);
+    assert!(n.rests(good, 100 * SEC) && !n.knows(good));
+    // Nobody knows which port an entry from before the restart is about
+    let mut n = nodes();
+    n.sampled(good, 60, SEC, 0);
+    let mut n = restart(&n, 2 * SEC, WALL, WALL);
+    n.asked(made, true, false, 70 * SEC, 0);
+    assert!(n.met(good) && !n.knows(good));
+    assert!(n.rests(good, 100 * SEC));
+}
+
+#[test]
+fn a_table_that_is_full_says_so_for_new_nodes_only() {
+    let mut n = nodes();
+    let (a, b) = (at("80.1.1.1:1"), at("80.1.2.1:1"));
+    n.sampled.most = 1;
+    assert!(!n.full(a));
+    n.sampled(a, 60, SEC, 0);
+    assert!(!n.full(a) && n.full(b));
 }
 
 /// Everything that was asked, looked through from the start each time.

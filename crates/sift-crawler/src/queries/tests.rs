@@ -155,7 +155,7 @@ async fn crawl(
                         todo.push_back((until, to, what));
                         continue;
                     }
-                    Err(Wait::Pace(until)) => {
+                    Err(Wait::Pace(until) | Wait::Full(until)) => {
                         todo.push_front((from, to, what));
                         next = next.min(until);
                         break;

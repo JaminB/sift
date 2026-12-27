@@ -41,7 +41,7 @@ const PROBE: std::ops::RangeInclusive<u32> = 5..=11;
 /// With fewer, a round says nothing.
 const FEW: u32 = 50;
 /// How long an answer may take (SPEC 13).
-const TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fewer than this share of what was expected is a loss, once chance is allowed for.
 const LOSS: f64 = 0.92;

@@ -7,6 +7,8 @@
 pub mod budget;
 pub mod courtesy;
 pub mod dial;
+pub mod discover;
+pub mod open;
 pub mod pace;
 pub mod pipe;
 pub mod queries;

@@ -729,9 +729,8 @@ const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> R
 
 /// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
 /// it leaves is one that nobody thought of.
-const PANICS: [(&str, &str); 7] = [
+const PANICS: [(&str, &str); 6] = [
     ("sift-core/src/caught.rs", "catch_unwind"),
-    ("sift-core/src/caught.rs", "caught("),
     ("sift-crawler/src/pipe.rs", "set_hook"),
     ("sift-filter/src/sieve.rs", "caught("),
     ("sift-keeper/src/run.rs", "set_hook"),

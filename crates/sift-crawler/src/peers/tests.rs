@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     discover::{self, Arrival, Discover, Step},
     open::{Heard, Open},
-    turn::{Turn, Turns},
+    turn::{Need, Turn, Turns},
 };
 use sift_core::{
     mark::{InstallKey, Mark},
@@ -83,6 +83,8 @@ struct Crawl {
     rng: Rng,
     /// Of 256 hashes, how many are looked at. The same ones in every run.
     panel: u16,
+    /// All nodes of the simulator are of a few /16, so the rule for the first minutes would never end in it.
+    small: bool,
     /// Takes torrents as fast as they come, so none is dropped.
     found: Vec<(InfoHash, Vec<Contact>, u16)>,
     walked: u64,
@@ -106,6 +108,7 @@ impl Crawl {
             p,
             rng,
             panel: 256,
+            small: false,
             found: vec![],
             walked: 0,
             stored: 0,
@@ -115,7 +118,7 @@ impl Crawl {
     /// The next question, or when there may be one.
     fn next(&mut self, now: Duration) -> Result<(Asked<Tag>, Ticket), Duration> {
         let mut wait = Duration::MAX;
-        for turn in self.turns.order() {
+        for turn in self.turns.order(self.need(now)) {
             // Without H1 lookups are all there is, and have the turns of both
             let ask = match turn {
                 Turn::Sampler if !self.p.sampler_first => Turn::Lookup,
@@ -147,6 +150,13 @@ impl Crawl {
             }
         }
         Err(wait)
+    }
+
+    fn need(&self, now: Duration) -> Need {
+        match self.small {
+            true => Need::Plain,
+            false => self.p.need(now),
+        }
     }
 
     async fn go(&mut self, sim: &Sim, end: Duration) {
@@ -254,6 +264,7 @@ fn measure(c: Config, lookups: u32, h1: bool, lost: u32, panel: u16, end: Durati
         }
         let mut w = Crawl::new(p, seed);
         w.panel = panel;
+        w.small = true;
         let nodes = dht.bootstrap(3).into_iter();
         w.d.bootstrap(nodes.map(|a| filter().allow(a).unwrap()));
         w.go(&sim, end).await;
@@ -281,25 +292,21 @@ fn h1_measured() {
     for (nodes, torrents, panel) in [(4000, 8000, 256), (60_000, 120_000, 32)] {
         for lost in [0, 50] {
             for (h1, lookups) in [(true, 0), (true, 8), (false, 8)] {
-                std::thread::scope(|s| {
-                    for seed in [1, 2, 3] {
-                        s.spawn(move || {
-                            let c = Config {
-                                seed,
-                                nodes,
-                                torrents,
-                                peers: 20_000,
-                                both: 500,
-                                ..Config::default()
-                            };
-                            let y = measure(c, lookups, h1, lost, panel, 600 * SEC);
-                            println!(
-                                "{nodes} nodes, {lost} lost, H1 {h1}, {lookups} others, seed {seed}: {:.2} a torrent; {y:?}",
-                                y.cost()
-                            );
-                        });
-                    }
-                });
+                for seed in [1, 2, 3] {
+                    let c = Config {
+                        seed,
+                        nodes,
+                        torrents,
+                        peers: 20_000,
+                        both: 500,
+                        ..Config::default()
+                    };
+                    let y = measure(c, lookups, h1, lost, panel, 600 * SEC);
+                    println!(
+                        "{nodes} nodes, {lost} lost, H1 {h1}, {lookups} others, seed {seed}: {:.2} a torrent; {y:?}",
+                        y.cost()
+                    );
+                }
             }
         }
     }
@@ -344,12 +351,15 @@ fn a_run_repeats_from_its_seed() {
 /// If one of these has to change, SPEC 8.2 and 13 change with it.
 #[test]
 fn the_limits_are_those_of_the_spec() {
-    assert_eq!((CANDIDATES, CANDIDATES_NET), (200_000, 128));
-    assert_eq!((RANKED, PEERS, MANY), (50_000, 32, 8));
-    assert_eq!((FIRST, LOOKING), (20, 4096));
+    assert_eq!((CANDIDATES, CANDIDATES_NET), (50_000, 128));
+    assert_eq!((RANKED, FILLED, CREDIT, CREDITS), (10_000, 5000, 2, 64));
+    assert_eq!((PEERS, PEERS_NET, MANY), (32, 4, 3));
+    assert_eq!((YOUNG, YOUNG_FOR), (2048, 3600 * SEC));
+    assert_eq!((FIRST, SAMPLERS, WHO, LOOKING), (20, 4, 16, 4096));
     assert_eq!((NET_MINUTE, MINUTE), (256, 60 * SEC));
     assert_eq!((SILENCE, SILENT), (3600 * SEC, 131_072));
-    assert_eq!((HEARD, HEARD_DAY, DAY), (256, 4096, 86_400 * SEC));
+    assert_eq!((HEARD, STRANGERS, LOOKED), (256, 4, 4096));
+    assert_eq!((DAY, MOVES), (86_400 * SEC, 64));
 }
 
 /// Without a network, to put answers in by hand.
@@ -640,11 +650,12 @@ fn a_hash_goes_to_the_sampler_who_had_less() {
     assert_eq!((about(&a), a.to), (hash(9), node(16)));
     assert_eq!(b.p.nets[&net(node(0))], 9);
     let r = &b.p.rounds[&hash(9)];
-    assert_eq!((r.sampler, r.sampled), (Some(node(0)), 2));
-    // One that samples it while it is asked about is asked as well
-    b.p.rounds.get_mut(&hash(9)).unwrap().sampler = None;
+    assert_eq!((r.samplers[0].0, r.who.len()), (node(0), 2));
+    // One that samples it while it is asked about is asked as well, and before the other, who has more waiting
     b.found(node(32), [9]);
-    assert_eq!(b.p.rounds[&hash(9)].sampler, Some(node(32)));
+    let r = &b.p.rounds[&hash(9)];
+    let left: Vec<_> = r.samplers.iter().map(|s| s.0).collect();
+    assert_eq!(left, [node(32), node(0)]);
 }
 
 #[test]
@@ -657,8 +668,8 @@ fn a_network_has_128_places_among_the_hashes_that_wait() {
     b.found(node(1), [200]);
     assert_eq!(b.p.lengths()[0], 129);
     b.all(&[], &[]);
-    assert!(b.p.nets.is_empty() && b.p.waiting.is_empty());
-    assert_eq!(b.p.line.len(), 0);
+    assert!(b.p.nets.is_empty() && b.p.rounds.is_empty());
+    assert_eq!(b.p.waiting.len(), 0);
 }
 
 /// By the way of a hash that waits in the name of another node.
@@ -679,114 +690,189 @@ fn a_network_gets_no_more_places_by_naming_what_others_named() {
     assert!(b.p.nets.is_empty());
 }
 
-/// Nothing waits: whoever is last goes, and it goes on.
+/// A hash that waits for a question of a lookup.
+fn look(b: &mut Bench, n: u32, late: bool, net: u16) {
+    let r =
+        b.p.round(&hash(n), Rank::new(late, 0, n.into()), net, b.now);
+    b.p.rounds.insert(hash(n), r);
+    b.p.go_on(hash(n), b.now);
+}
+
+/// Nothing waits: whoever has the most goes, and it goes on.
 #[test]
-fn when_there_is_no_room_for_a_hash_the_last_one_goes() {
+fn when_there_is_no_room_the_network_with_the_most_loses_its_worst() {
     let mut b = Bench::new(0);
-    for n in 0..10_000 {
-        b.found(node(n), 20 * n..20 * n + 20);
+    // One /16 has 5,000 of them, 45 others have 1,000 each
+    for n in 0..250 {
+        b.found(at(&format!("60.1.{n}.1:1")), 20 * n..20 * n + 20);
+    }
+    for n in 0..45 * 50 {
+        let from = node(16 * (n / 50) + n % 16);
+        b.found(from, 10_000 + 20 * n..10_020 + 20 * n);
     }
     assert_eq!(b.p.lengths()[0], CANDIDATES);
     assert_eq!(b.p.tally().dropped, [0; 3]);
-    // Late ones are no better than what is there
-    b.sampled(node(10_000), false, [900_000]);
-    assert!(!b.p.waiting.contains_key(&hash(900_000)));
-    assert_eq!(b.p.tally().dropped, [1, 0, 0]);
-    // The first one of a node is, and pushes out the last one that is there: the 20th of the first node
-    b.found(node(10_001), [900_200]);
-    assert!(!b.p.waiting.contains_key(&hash(19)));
-    assert!(b.p.waiting.contains_key(&hash(900_200)));
+    // Nobody else loses anything, whoever comes and whoever rests
+    for n in 0..30 {
+        let a = b.ask().unwrap();
+        b.p.answered(&a, None, b.now);
+        b.found(node(16 * (100 + n)), 900_000 + 20 * n..900_020 + 20 * n);
+    }
     assert_eq!(b.p.lengths()[0], CANDIDATES);
-    assert_eq!(b.p.line.len(), CANDIDATES);
-    assert_eq!(about(&b.ask().unwrap()), hash(900_200));
+    let here = |of: std::ops::Range<u32>| of.filter(|n| b.p.rounds.contains_key(&hash(*n))).count();
+    assert!(here(900_000..900_600) >= 600 - 30);
+    let gang = here(0..5000);
+    assert!(
+        here(10_000..55_000) >= 45_000 - 30 && gang <= 5000 - 570,
+        "{gang}"
+    );
+    // The worst is the 20th of an answer, not the first
+    assert!((0..250).filter(|n| here(20 * n..20 * n + 1) == 1).count() >= 249);
+    let dropped = b.p.tally().dropped;
+    b.sampled(at("60.1.255.1:1"), false, [800_000]);
+    assert!(!b.p.rounds.contains_key(&hash(800_000)));
+    assert_eq!(b.p.tally().dropped, [dropped[0] + 1, 0, 0]);
+    // It was no round of theirs
+    assert_eq!(b.p.past.look(&hash(800_000), b.now), Look::New);
 }
 
 #[test]
 fn when_there_is_no_room_for_a_lookup_the_last_one_goes() {
     let mut b = Bench::new(8);
-    let at = b.now;
     for n in 0..=LOOKING as u32 {
-        let round = Rank::new(n == 7, 0, n.into());
-        b.p.enter(hash(n), round, false, at);
+        look(&mut b, n, false, 1);
         // Nobody is known to begin with
         assert!(b.p.rounds.is_empty());
     }
     assert_eq!(b.p.tally().nobody, LOOKING as u64 + 1);
     b.p.near.note(NodeId([0; 20]), node(0));
     for n in 0..=LOOKING as u32 {
-        let n = 100_000 + n;
-        b.p.enter(hash(n), Rank::new(n == 100_007, 0, n.into()), false, at);
+        // One network has more than the other
+        look(&mut b, 100_000 + n, n == 6, (n % 3).min(1) as u16);
     }
     assert_eq!((b.p.lengths()[1], b.p.rounds.len()), (LOOKING, LOOKING));
     assert_eq!(b.p.tally().dropped, [0, 1, 0]);
-    assert!(!b.p.rounds.contains_key(&hash(100_007)));
-    // Nobody was asked, so it was no round
-    assert_eq!(b.p.past.look(&hash(100_007), at), Look::New);
+    assert!(b.p.rounds.contains_key(&hash(100_006)));
+    // The oldest of that one. Nobody was asked, so it was no round
+    assert!(!b.p.rounds.contains_key(&hash(100_001)));
+    assert_eq!(b.p.past.look(&hash(100_001), b.now), Look::New);
 }
 
-/// A torrent with these peers.
-fn give(b: &mut Bench, n: u32, late: bool, peers: u32) {
-    let from = node(n % 4096);
+/// A torrent with peers that this node named.
+fn give(b: &mut Bench, n: u32, late: bool, peers: u32, by: Contact) {
     let peers: Vec<_> = (0..peers).map(|p| node(3000 + p)).collect();
-    let round = Round {
-        rank: Rank::new(late, 0, 0),
-        until: 0,
-        open: true,
-        sampler: Some(from),
-        sampled: 1,
-        left: Lookup::none(),
-        names: Names::default(),
-        others: n == 0,
-        heard: false,
-    };
-    let now = b.now;
-    b.p.rank(hash(n), round, &peers, now);
+    let mut r = b.p.round(&hash(n), Rank::new(late, 0, 0), 0, b.now);
+    r.others = n == 0;
+    b.p.rounds.insert(hash(n), r);
+    b.p.rank(hash(n), by, &peers, b.now);
+}
+
+fn order(b: &mut Bench) -> Vec<InfoHash> {
+    let mut order = vec![];
+    while let Some(t) = b.p.best(b.now) {
+        order.push(t.hash);
+        t.claim.end(End::Kept);
+    }
+    order
 }
 
 #[test]
-fn more_peers_go_first_but_no_more_than_eight_count() {
+fn more_peers_go_first_but_no_more_than_three_count() {
     let mut b = Bench::new(0);
-    for (n, peers) in [(1, 3), (2, 50), (3, 1), (4, 9), (5, 7), (6, 8)] {
-        give(&mut b, n, false, peers);
+    for (n, peers) in [(1, 2), (2, 50), (3, 1), (4, 4), (5, 2), (6, 3)] {
+        give(&mut b, n, false, peers, node(0));
     }
-    give(&mut b, 7, true, 50);
-    let order: Vec<_> = std::iter::from_fn(|| b.p.best(b.now))
-        .map(|t| t.hash)
-        .collect();
+    give(&mut b, 7, true, 50, node(0));
     // Of those with enough the newest
-    assert_eq!(order, [6, 4, 2, 5, 1, 3, 7].map(hash));
+    assert_eq!(order(&mut b), [6, 4, 2, 5, 1, 3, 7].map(hash));
+}
+
+/// Else invented peers, which cost nothing, go before every torrent that has only one or two.
+#[test]
+fn the_networks_of_those_who_named_peers_take_turns() {
+    let mut b = Bench::new(0);
+    for n in 0..100 {
+        give(&mut b, 100 + n, false, 50, node(n % 16));
+    }
+    for n in 1..4 {
+        give(&mut b, n, false, 1, node(16 * n));
+    }
+    let order = order(&mut b);
+    assert_eq!(order.len(), 103);
+    assert!((1..4).all(|n| order[..4].contains(&hash(n))));
 }
 
 #[test]
 fn when_there_is_no_room_for_a_torrent_the_last_one_goes() {
     let mut b = Bench::new(0);
     for n in 0..RANKED as u32 {
-        give(&mut b, n, false, 1 + u32::from(n > 0));
+        give(&mut b, n, false, 1 + u32::from(n > 0), node(0));
     }
     assert_eq!(b.p.tally().dropped, [0; 3]);
-    give(&mut b, 900_000, false, 2);
-    assert_eq!((b.p.lengths()[2], b.p.known.len()), (RANKED, RANKED));
+    give(&mut b, 900_000, false, 2, node(16));
+    assert_eq!((b.p.lengths()[2], b.p.rounds.len()), (RANKED, RANKED));
     assert_eq!(b.p.tally().dropped, [0, 0, 1]);
-    assert!(!b.p.known.contains_key(&hash(0)));
-    // Strangers were asked about it, so that round counts
-    give(&mut b, 0, false, 1);
+    assert!(!b.p.rounds.contains_key(&hash(0)));
+}
+
+/// SPEC 8.4: it was no failed round, but no more strangers hear of it today.
+#[test]
+fn a_torrent_that_was_dropped_may_be_asked_about_again_but_not_by_a_lookup() {
+    let mut b = Bench::new(8);
+    for n in 0..3 {
+        b.found(node(16 * n), [1]);
+        let a = b.ask().unwrap();
+        assert_eq!((a.to, a.tag), (node(16 * n), Who::Sampler));
+        b.p.answered(&a, Some(answer(&names()[..1], &[])), b.now);
+        // Only the last time were strangers asked
+        b.p.rounds.get_mut(&hash(1)).unwrap().others = n == 2;
+        b.p.over(&hash(1), End::GivenUp, b.now);
+        assert_eq!(b.p.past.look(&hash(1), b.now), Look::New);
+    }
+    b.found(node(100), [1]);
+    assert_eq!(b.all(&[], &names()), [(node(100), Who::Sampler)]);
+    b.now += DAY;
+    b.found(node(100), [1]);
+    assert!(b.all(&[], &names()).len() > 1);
+    // With no room to remember it, it counts as a round
+    let mut b = Bench::new(8);
+    for n in 0..LOOKED as u32 {
+        b.p.looked.keep(hash(5000 + n), DAY, ());
+    }
+    for _ in 0..2 {
+        give(&mut b, 0, false, 1, node(0));
+        b.p.over(&hash(0), End::GivenUp, b.now);
+    }
     assert_eq!(b.p.past.look(&hash(0), b.now), Look::Never);
 }
 
 #[test]
-fn of_an_address_at_most_four_ports_are_kept_and_of_a_torrent_32_peers() {
+fn of_an_address_four_ports_are_kept_of_a_network_four_addresses_and_of_a_torrent_32_peers() {
     let mut b = Bench::new(0);
     b.found(node(0), [1]);
     let a = b.ask().unwrap();
     let same = (0..200).map(|port| at(&format!("80.1.1.1:{}", 1000 + port)));
+    let near = (2..60).map(|n| at(&format!("80.1.1.{n}:1000")));
     let others = (0..40).map(|n| node(900 + n));
-    let peers: Vec<_> = same.chain(others).collect();
+    let peers: Vec<_> = same.chain(near).chain(others).collect();
     b.p.answered(&a, Some(answer(&peers, &[])), b.now);
     let t = b.p.best(b.now).unwrap();
-    assert_eq!((t.peers.len(), t.seen, t.sampled), (32, 41, 1));
+    assert_eq!((t.peers.len(), t.seen, t.sampled), (32, 99, 1));
     let one = |c: &&Contact| ip(**c) == ip(peers[0]);
     assert_eq!(t.peers.iter().filter(one).count(), 4);
-    assert_eq!(t.peers[4], node(900));
+    let near = |c: &&Contact| net(**c) == net(peers[0]);
+    assert_eq!(t.peers.iter().filter(near).count(), 7);
+    assert_eq!(t.peers[7], node(900));
+}
+
+/// Fifty addresses of one network say no more than four.
+#[test]
+fn peers_of_one_network_do_not_make_a_torrent_large() {
+    let named: Vec<_> = (1..60).map(|n| at(&format!("80.1.1.{n}:1"))).collect();
+    let (peers, count) = choose(&named);
+    assert_eq!((peers, count), (named[..4].to_vec(), 4));
+    let same: Vec<_> = (1..60).map(|n| at(&format!("80.1.1.1:{n}"))).collect();
+    assert_eq!(choose(&same).1, 1);
 }
 
 #[test]
@@ -807,6 +893,83 @@ fn a_network_is_asked_256_times_a_minute() {
     assert!(b.now < 60 * SEC);
     b.ask().unwrap();
     assert!(b.now >= 60 * SEC);
+}
+
+/// SPEC 8.2: one call does a bounded amount of work, whatever waits.
+#[test]
+fn one_call_puts_64_to_rest_at_most() {
+    let mut b = Bench::new(0);
+    for n in 0..200 {
+        b.found(node(16 * n), [n]);
+    }
+    b.p.asked.fill(NET_MINUTE);
+    let soon = b.now + Duration::from_millis(1);
+    for _ in 0..3 {
+        assert!(matches!(b.next(Turn::Sampler), Next::Wait(until) if until == soon));
+    }
+    assert!(matches!(b.next(Turn::Sampler), Next::Wait(until) if until == 60 * SEC));
+    b.now = 60 * SEC;
+    assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
+}
+
+/// Its questions would reach people for torrents that are dropped again.
+#[test]
+fn while_enough_wait_to_be_fetched_two_questions_are_asked_for_each_that_is() {
+    let mut b = Bench::new(0);
+    for n in 0..2000 {
+        b.found(node(16 * n), [n]);
+    }
+    b.p.credit = 0;
+    for n in 0..FILLED as u32 {
+        assert!(!b.p.filled());
+        give(&mut b, 10_000 + n, false, 1, node(n % 4096));
+    }
+    // How many questions there are in two seconds, when each is answered
+    let asked = |b: &mut Bench| {
+        let (mut n, end) = (0, b.now + 2 * SEC);
+        while b.now < end {
+            match b.next(Turn::Sampler) {
+                Next::Ask(a, _) => {
+                    n += 1;
+                    b.p.answered(&a, None, b.now);
+                }
+                Next::Wait(until) => b.now = until.min(end),
+                Next::Nothing => break,
+            }
+        }
+        n
+    };
+    b.now = b.now.max(100 * SEC);
+    assert_eq!(asked(&mut b), 2);
+    // Neither may ask then
+    assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
+    assert!(matches!(b.next(Turn::Lookup), Next::Wait(until) if until == b.now + SEC));
+    for n in 0..5 {
+        b.p.best(b.now).unwrap().claim.end(End::Kept);
+        give(&mut b, 20_000 + n, false, 1, node(0));
+    }
+    assert_eq!(asked(&mut b), 10 + 1);
+    // Nothing is saved up for later
+    for n in 0..200 {
+        b.p.best(b.now).unwrap().claim.end(End::Kept);
+        give(&mut b, 30_000 + n, false, 1, node(0));
+    }
+    assert_eq!(b.p.credit, CREDITS);
+}
+
+#[test]
+fn the_walk_has_more_until_enough_networks_are_known_and_less_when_enough_waits() {
+    let mut b = Bench::new(0);
+    for n in 0..YOUNG as u32 {
+        assert_eq!(b.p.need(YOUNG_FOR - SEC), Need::More);
+        assert_eq!(b.p.need(YOUNG_FOR), Need::Plain);
+        b.found(node(16 * n), [n]);
+    }
+    assert_eq!(b.p.need(SEC), Need::Plain);
+    for n in 0..FILLED as u32 {
+        give(&mut b, 10_000 + n, false, 1, node(0));
+    }
+    assert_eq!(b.p.need(SEC), Need::Less);
 }
 
 /// It may be somebody who is no node at all.
@@ -867,7 +1030,7 @@ fn what_was_asked_when_the_way_out_was_lost_is_let_go() {
     let a = b.ask().unwrap();
     let c = b.ask().unwrap();
     b.p.lost(b.now);
-    assert!(b.p.rounds.is_empty());
+    assert_eq!(b.p.rounds.len(), 1);
     assert_eq!(b.p.lengths(), [1, 0, 0]);
     // An answer from before finds nothing
     b.p.answered(&a, Some(answer(&names(), &[])), b.now);
@@ -933,30 +1096,16 @@ fn what_is_refused_while_it_waits_is_neither_asked_about_nor_fetched() {
     b.p.past.learn(&Mark::of(&key(), &hash(4)));
     assert!(b.ask().is_none());
     assert_eq!(b.p.lengths(), [0; 3]);
-    assert!(b.p.rounds.is_empty() && b.p.known.is_empty() && b.p.nets.is_empty());
+    assert!(b.p.rounds.is_empty() && b.p.nets.is_empty());
 }
 
 /// SPEC 6.8. Anybody can send one, under any address.
 #[test]
-fn what_strangers_ask_for_is_looked_up_last_and_once_a_day() {
+fn what_strangers_ask_for_is_looked_up_once_a_day() {
     let mut b = Bench::new(8);
     b.p.near.note(NodeId([0; 20]), node(0));
-    b.found(node(16), [2]);
-    b.found(node(32), [2]);
-    // Of equals the newest goes first, and this one is newer
     b.p.harvested(hash(1), b.now);
-    let a = b.ask().unwrap();
-    assert_eq!((about(&a), a.tag), (hash(2), Who::Sampler));
-    b.p.answered(&a, Some(answer(&[], &names())), b.now);
-    // It has a lookup of its own, which comes before
-    let mut order = vec![];
-    while let Some(a) = b.ask() {
-        order.push(about(&a));
-        b.p.answered(&a, Some(answer(&[], &[])), b.now);
-    }
-    let first = order.iter().filter(|h| **h == hash(2)).count();
-    assert!(first > 1 && order.len() > first);
-    assert!(order[first..].iter().all(|h| *h == hash(1)));
+    assert!(b.all(&[], &names()).len() > 1);
     assert_eq!(b.p.heard, 0);
     // With two packets a stranger could keep Sift from any torrent for a day
     assert_eq!(b.p.past.look(&hash(1), b.now), Look::New);
@@ -968,6 +1117,69 @@ fn what_strangers_ask_for_is_looked_up_last_and_once_a_day() {
     b.now += DAY + SEC;
     b.p.harvested(hash(1), b.now);
     assert_eq!(b.p.rounds.len(), 1);
+}
+
+/// Peers of nobody named by whoever was asked are no failed round either.
+#[test]
+fn what_strangers_ask_for_never_counts_as_failed() {
+    let mut b = Bench::new(8);
+    b.p.near.note(NodeId([0; 20]), node(0));
+    for _ in 0..3 {
+        b.p.harvested(hash(1), b.now);
+        let a = b.ask().unwrap();
+        b.p.answered(&a, Some(answer(&names(), &[])), b.now);
+        drop(b.p.best(b.now).unwrap());
+        b.p.settle(b.now);
+        assert_eq!((b.p.heard, b.p.past.look(&hash(1), b.now)), (0, Look::New));
+        b.now += DAY;
+    }
+}
+
+/// Then nobody heard of it, and it may be asked for again.
+#[test]
+fn a_strangers_question_that_nobody_could_be_asked_about_uses_up_no_day() {
+    let mut b = Bench::new(8);
+    b.p.harvested(hash(1), b.now);
+    assert!(b.p.rounds.is_empty());
+    b.p.near.note(NodeId([0; 20]), node(0));
+    b.p.harvested(hash(1), b.now);
+    assert_eq!(b.p.heard, 1);
+}
+
+/// In a busy run there are always other lookups.
+#[test]
+fn one_lookup_question_in_four_is_a_strangers() {
+    let mut b = Bench::new(8);
+    for n in 0..=255 {
+        b.p.near.note(NodeId([n; 20]), node(16 * u32::from(n)));
+    }
+    for n in 0..1000 {
+        look(&mut b, 1000 + n, false, n as u16);
+    }
+    for n in 0..100 {
+        b.p.harvested(hash(n), b.now);
+    }
+    assert_eq!((b.p.heard, b.p.tally().dropped), (100, [0; 3]));
+    let mut theirs = 0;
+    for n in 0..40u32 {
+        let a = b.ask().unwrap();
+        theirs += u32::from((0..100).any(|n| hash(n) == about(&a)));
+        b.p.answered(&a, Some(answer(&[], &[node(16 * (100 + n))])), b.now);
+    }
+    assert_eq!(theirs, 10);
+}
+
+/// One forged packet must not take the lookup from a hash that nodes sample.
+#[test]
+fn a_strangers_question_takes_nothing_from_a_hash_that_is_sampled() {
+    let mut b = Bench::new(8);
+    b.p.near.note(NodeId([0; 20]), node(0));
+    b.p.harvested(hash(1), b.now);
+    b.found(node(16), [1]);
+    assert_eq!((b.p.heard, b.p.lengths()), (0, [1, 0, 0]));
+    let asked = b.all(&[], &names());
+    assert_eq!(asked[0], (node(16), Who::Sampler));
+    assert!(asked[1..].iter().all(|a| a.1 == Who::Other) && asked.len() > 1);
 }
 
 /// SPEC 8.4: two rounds of eight in a day, however a hash was heard of. The harvested one waited for 20 hours here.
@@ -1009,8 +1221,8 @@ fn strangers_have_few_places() {
         b.p.answered(&a, None, b.now);
     }
     assert_eq!(b.p.heard, 0);
-    for n in 1000..1000 + (HEARD_DAY - HEARD) as u32 {
-        b.p.heard_day.keep(hash(n), DAY, ());
+    for n in 1000..1000 + (LOOKED - HEARD) as u32 {
+        b.p.looked.keep(hash(n), DAY, ());
     }
     b.p.harvested(hash(9999), b.now);
     assert!(b.p.rounds.is_empty());
@@ -1020,17 +1232,168 @@ fn strangers_have_few_places() {
 }
 
 #[test]
-fn a_node_that_samples_a_hash_twice_counts_once() {
+fn whoever_samples_a_hash_twice_counts_once() {
     let mut b = Bench::new(8);
-    for n in [0, 0, 16, 16, 0] {
-        b.found(node(n), [1]);
+    for from in [
+        "20.0.0.1:1",
+        "20.0.0.1:2",
+        "20.1.0.1:1",
+        "20.1.0.1:1",
+        "20.0.0.1:1",
+    ] {
+        b.found(at(from), [1]);
     }
     let a = b.ask().unwrap();
-    assert_eq!(b.p.rounds[&hash(1)].sampled, 2);
+    assert_eq!(b.p.rounds[&hash(1)].who.len(), 2);
+    b.p.answered(&a, None, b.now);
+    let a = b.ask().unwrap();
     // Nor is another node of a network asked that was asked
-    b.p.rounds.get_mut(&hash(1)).unwrap().sampler = None;
     b.found(node(1), [1]);
-    assert_eq!((a.to, b.p.rounds[&hash(1)].sampler), (node(0), None));
+    assert!(b.p.rounds[&hash(1)].samplers.is_empty());
+    for n in 0..40 {
+        b.found(node(100 + n), [1]);
+    }
+    b.p.answered(&a, Some(answer(&names(), &[])), b.now);
+    assert_eq!(b.p.best(b.now).unwrap().sampled, WHO as u8);
+}
+
+/// An honest node had it first, and nodes with nothing else in line give it as well, to name peers that do not exist.
+#[test]
+fn who_lies_about_a_torrent_does_not_bar_it_while_somebody_else_has_it() {
+    let mut b = Bench::new(8);
+    let honest = node(0);
+    let gang: Vec<_> = (0..2).map(|n| at(&format!("60.{n}.1.1:1"))).collect();
+    let peers = |n: u32| -> Vec<_> { (0..50).map(|i| node(3000 + n + i)).collect() };
+    let mut lies = 0;
+    // Every day for a year
+    for day in 0..365 {
+        // It is the eighth of its answer
+        let others = 100_000 + 100 * day;
+        b.found(honest, (0..8).map(|n| if n == 7 { 1 } else { others + n }));
+        for g in &gang {
+            b.found(*g, [1]);
+        }
+        let mut failed = 0;
+        loop {
+            let a = b.ask().expect("the honest one was not asked");
+            let true_one = a.to == honest;
+            if about(&a) != hash(1) {
+                b.p.answered(&a, None, b.now);
+                continue;
+            }
+            let named = peers(if true_one { 0 } else { 100 });
+            b.p.answered(&a, Some(answer(&named, &[])), b.now);
+            let t = b.p.best(b.now).unwrap();
+            assert_eq!(t.hash, hash(1));
+            if true_one {
+                t.claim.end(End::GivenUp);
+                break;
+            }
+            failed += 1;
+            t.claim.end(End::Failed);
+        }
+        lies += failed;
+        b.all(&[], &[]);
+        assert_eq!(b.p.past.look(&hash(1), b.now), Look::New);
+        b.now += DAY;
+    }
+    // Two of them in most rounds, and two rounds without anybody else would have been enough
+    assert!(lies > 365, "{lies}");
+}
+
+/// Also when it is given while the peers of the first are being tried.
+#[test]
+fn a_round_fails_only_when_every_sampler_was_asked() {
+    let mut b = Bench::new(8);
+    let t = taken(&mut b, 0);
+    for n in 1..6 {
+        b.found(node(16 * n), [1]);
+    }
+    t.claim.end(End::Failed);
+    // Four are asked in a round, whoever gives it
+    for _ in 0..3 {
+        let a = b.ask().unwrap();
+        assert_eq!(a.tag, Who::Sampler);
+        b.found(node(16 * 50), [1]);
+        b.p.answered(&a, Some(answer(&names(), &[])), b.now);
+        assert_eq!(b.p.past.look(&hash(1), b.now), Look::New);
+        b.p.best(b.now).unwrap().claim.end(End::Failed);
+    }
+    assert!(b.ask().is_none() && b.p.rounds.is_empty());
+    // That was one round. The second brings the pause
+    assert_eq!(b.p.past.look(&hash(1), b.now), Look::New);
+    drop(taken(&mut b, 200));
+    b.p.settle(b.now);
+    assert_eq!(b.p.past.look(&hash(1), b.now), Look::Never);
+}
+
+/// Who gives many hashes of others does not push out one who gives few.
+#[test]
+fn of_too_many_samplers_the_one_whose_network_waits_with_the_most_is_left_out() {
+    let mut b = Bench::new(8);
+    for n in 0..5 {
+        b.found(node(16 * n), 100 * n + 10..100 * n + 20);
+    }
+    b.found(node(16 * 3), 900..910);
+    b.found(node(5 * 16), [1]);
+    for n in 0..5 {
+        b.found(node(16 * n), [1]);
+    }
+    let r = &b.p.rounds[&hash(1)];
+    let left: Vec<_> = r.samplers.iter().map(|s| s.0).collect();
+    assert_eq!(left, [5, 0, 1, 2].map(|n| node(16 * n)));
+    let r = b.p.rounds.get_mut(&hash(1)).unwrap();
+    r.samplers.truncate(1);
+    r.asked = 3;
+    r.names.asked(node(16 * 100));
+    // Four were asked: that is all, however many come while it waits for a lookup
+    while b.p.rounds[&hash(1)].asked < SAMPLERS as u8 {
+        let a = b.ask().unwrap();
+        b.p.answered(&a, Some(answer(&[], &names())), b.now);
+    }
+    b.found(node(16 * 9), [1]);
+    let r = &b.p.rounds[&hash(1)];
+    assert!(r.samplers.is_empty() && matches!(r.at, At::Looking));
+}
+
+/// A house with sixty nodes, among others of its /16.
+#[test]
+fn in_a_network_the_first_hash_of_each_24_goes_before_the_second_of_any() {
+    let mut b = Bench::new(0);
+    for n in 1..5 {
+        b.found(node(n), [100 * n, 100 * n + 1]);
+    }
+    for n in 0..60 {
+        b.found(at(&format!("20.0.0.{}:1", 1 + n)), [n]);
+    }
+    let mut theirs = 0;
+    for _ in 0..8 {
+        let a = b.ask().unwrap();
+        theirs += u32::from(net(a.to) == net(node(0)));
+        b.now += 2 * SEC;
+        b.p.answered(&a, None, b.now);
+    }
+    assert!((1..=2).contains(&theirs), "{theirs}");
+}
+
+/// Then the way out is there, and one that is silent is itself silent.
+#[test]
+fn an_answer_to_either_stage_shows_that_the_way_out_is_there() {
+    for walk in [false, true] {
+        let mut b = Bench::new(0);
+        b.found(node(0), [1]);
+        b.found(node(16), [2]);
+        let [a, c] = [b.ask().unwrap(), b.ask().unwrap()];
+        b.now += SEC;
+        match walk {
+            true => drop(b.found(node(32), [3])),
+            false => b.p.answered(&c, Some(answer(&names(), &[])), b.now),
+        }
+        b.now += SEC;
+        b.p.silent(&a, b.now);
+        // Its round failed, and was not given up
+        assert_eq!(b.p.tally().nobody, 1, "{walk}");
+    }
 }
 
 /// Whoever wants to know what Sift refuses, or wants it asked about, learns and gets nothing.
@@ -1071,6 +1434,22 @@ fn a_node_that_fell_silent_begins_no_lookup() {
         let known = b.p.near.to(&hash(9));
         assert_eq!(known.is_empty(), silent);
         b.all(&[], &[]);
+    }
+}
+
+/// The send rate goes by how many of those answer that answered before (SPEC 8.4).
+#[test]
+fn a_sampler_counts_as_known_when_it_answered_a_request_for_samples() {
+    let mut b = Bench::new(0);
+    b.q.sampled(node(16), 3600, b.now, 0);
+    b.found(node(0), [1]);
+    b.found(node(16), [2]);
+    for _ in 0..2 {
+        b.now += SEC;
+        let Next::Ask(a, ticket) = b.next(Turn::Sampler) else {
+            panic!("nobody was asked")
+        };
+        assert_eq!(ticket.is_known(), a.to == node(16));
     }
 }
 
@@ -1123,384 +1502,5 @@ fn nothing_is_shown_of_a_torrent_and_its_peers() {
     t.claim.end(End::GivenUp);
 }
 
-/// A DHT of millions, where far more hashes are heard of than there is time for, and whoever says most would decide what
-/// Sift asks and fetches. Every node, hash and peer is a number. There are no packets and so no emission check: what the
-/// two stages decide is tested, and the simulator of `sift-net` does the rest.
-mod crowd {
-    use super::*;
-    use std::{cmp::Reverse, collections::BinaryHeap, net::SocketAddrV4};
-
-    const HONEST: u64 = 2_000_000;
-    /// Ten for each honest node, and eight nodes hold each.
-    const HASHES: u64 = 10 * HONEST;
-    /// The first byte of the addresses of the gang, of those whom it aims at, and of peers it invents.
-    const GANG: u32 = 60;
-    const AIM: u32 = 130;
-    const NOBODY: u32 = 150;
-
-    fn contact(ip: u32, port: u16) -> Contact {
-        let at = SocketAddrV4::new(ip.into(), port);
-        filter().allow(at).unwrap()
-    }
-
-    /// Each in a /24 of its own.
-    fn honest(n: u64) -> Contact {
-        contact((20 << 24) + ((n as u32) << 8) + 1, 6881)
-    }
-
-    fn first(c: Contact) -> u32 {
-        ip(c) >> 24
-    }
-
-    /// Ids and hashes that lie as their numbers do. The last byte says who made them.
-    fn key(n: u64, of: u64, last: u8) -> [u8; 20] {
-        let mut key = [last; 20];
-        let front = (u128::from(n) << 64) / u128::from(of);
-        key[..8].copy_from_slice(&(front as u64).to_be_bytes());
-        key[8..16].copy_from_slice(&n.to_be_bytes());
-        key
-    }
-
-    fn number(h: &InfoHash) -> u64 {
-        u64::from_be_bytes(h.0[8..16].try_into().unwrap())
-    }
-
-    fn is_real(h: &InfoHash) -> bool {
-        h.0[19] == 1
-    }
-
-    /// What the gang says when it is asked for the peers of a hash that it invented.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Says {
-        /// No peers, but 16 nodes next to the hash: those of one /24 that it wants to be bothered.
-        Aims,
-        /// No peers, but its own nodes, which say the same.
-        Own,
-        /// 50 peers that do not exist.
-        Peers,
-    }
-
-    /// Hosts that answer at four ports, give 100 hashes, want to be asked again at once, and name 15 of their own.
-    #[derive(Debug, Clone, Copy)]
-    struct Gang {
-        ips: u32,
-        net16s: u32,
-        /// Of the hosts, how many honest nodes know, and name.
-        seen: u32,
-        says: Says,
-    }
-
-    impl Gang {
-        fn member(&self, n: u32) -> Contact {
-            let ip = n / 4 % self.ips;
-            let (net16, rest) = (ip % self.net16s, ip / self.net16s);
-            contact(
-                (GANG << 24) + (net16 << 16) + ((rest / 15) << 8) + 1 + rest % 15,
-                1000 + (n % 4) as u16,
-            )
-        }
-    }
-
-    /// When, to whom, and in stage C also as what, and whether about a hash that exists.
-    type Sent = (Duration, Contact, Option<(Who, bool)>);
-
-    struct Crowd {
-        w: Crawl,
-        gang: Option<Gang>,
-        now: Duration,
-        events: BinaryHeap<Reverse<(Duration, u64)>>,
-        asked: HashMap<u64, (Asked<Tag>, Option<Ticket>)>,
-        count: u64,
-        invented: u64,
-        sent: Vec<Sent>,
-        /// Torrents to fetch, and whether they exist.
-        fetched: Vec<(Duration, bool)>,
-    }
-
-    impl Crowd {
-        fn new(gang: Option<Gang>, seed: u64) -> Self {
-            let mut w = Crawl::new(Peers::new(&budgets(8), past()), seed);
-            w.d.bootstrap((0..5).map(|n| honest(9 + 10 * n)));
-            Self {
-                w,
-                gang,
-                now: Duration::ZERO,
-                events: BinaryHeap::new(),
-                asked: HashMap::new(),
-                count: 0,
-                invented: 0,
-                sent: vec![],
-                fetched: vec![],
-            }
-        }
-
-        fn answers(at: Contact) -> bool {
-            match first(at) {
-                GANG => true,
-                AIM.. => false,
-                _ => (ip(at) >> 8) % 10 >= 4,
-            }
-        }
-
-        /// Any node of all that are known to honest ones.
-        fn any(&mut self) -> Contact {
-            let members = self.gang.map_or(0, |g| u64::from(g.seen) * 4);
-            let n = self.w.rng.below(HONEST + members);
-            match (n.checked_sub(HONEST), self.gang) {
-                (Some(n), Some(g)) => g.member(n as u32),
-                _ => honest(n),
-            }
-        }
-
-        fn reply(&mut self, asked: &Asked<Tag>) -> Response {
-            let by = asked.to;
-            let gang = self.gang.filter(|_| first(by) == GANG);
-            let mut r = answer(&[], &[]);
-            let own = (u64::from(ip(by)) - (20 << 24)) >> 8;
-            r.id = NodeId(match gang {
-                None => key(own, HONEST, 0),
-                Some(_) => key(self.w.rng.below(HONEST), HONEST, 0),
-            });
-            if let Query::GetPeers { info_hash } = &asked.what {
-                self.peers(&mut r, own, info_hash, gang);
-                return r;
-            }
-            for i in 0..if gang.is_some() { 16 } else { 8 } {
-                let to = match gang {
-                    Some(g) if i < 15 => g.member(self.w.rng.number() as u32 >> 1),
-                    _ => self.any(),
-                };
-                let id = NodeId(self.w.rng.bytes());
-                r.nodes.push(Node { id, contact: to });
-            }
-            if matches!(asked.what, Query::SampleInfohashes { .. }) {
-                let hashes = match gang {
-                    Some(_) => {
-                        r.interval = 0;
-                        self.invented += 100;
-                        let new = self.invented - 100..self.invented;
-                        new.map(|n| InfoHash(key(n * 7919 % HASHES, HASHES, 2)))
-                            .collect()
-                    }
-                    None => {
-                        let rng = &mut self.w.rng;
-                        let near = (0..20).map(|_| (own * 10 + rng.below(80)) % HASHES);
-                        near.map(|n| InfoHash(key(n, HASHES, 1))).collect()
-                    }
-                };
-                r.samples = Some(Samples {
-                    hashes,
-                    total: None,
-                });
-            }
-            r
-        }
-
-        fn peers(&mut self, r: &mut Response, own: u64, hash: &InfoHash, gang: Option<Gang>) {
-            let rng = &mut self.w.rng;
-            let n = number(hash);
-            let mut near = |to, k: u64| {
-                let mut id = hash.0;
-                id[7 + k as usize / 8] ^= 1 + (k % 8) as u8;
-                r.nodes.push(Node {
-                    id: NodeId(id),
-                    contact: to,
-                });
-            };
-            match gang {
-                None => {
-                    // The nodes that hold it. One in eight knows no peers
-                    let holder = |k| (n / 10 + HONEST - k) % HONEST;
-                    if is_real(hash) && (0..8).any(|k| holder(k) == own) && !n.is_multiple_of(8) {
-                        let count = 1 + rng.below(50) as u32;
-                        r.peers = (0..count)
-                            .map(|p| contact((90 << 24) + n as u32 + p, 1))
-                            .collect();
-                    }
-                    (0..8).for_each(|k| near(honest(holder(k)), k));
-                }
-                Some(g) => match g.says {
-                    Says::Aims => (0..16).for_each(|k| {
-                        let last = rng.below(256) as u32;
-                        near(contact((AIM << 24) + last, 1 + rng.below(60_000) as u16), k);
-                    }),
-                    Says::Own => {
-                        (0..16).for_each(|k| near(g.member(rng.number() as u32 >> 1), k));
-                    }
-                    Says::Peers => {
-                        r.peers = (0..50)
-                            .map(|_| contact((NOBODY << 24) + rng.below(1 << 24) as u32, 1))
-                            .collect();
-                    }
-                },
-            }
-        }
-
-        fn hear(&mut self, asked: Asked<Tag>, ticket: Option<Ticket>) {
-            let now = self.now;
-            let Some(ticket) = ticket else {
-                return match asked.tag {
-                    Tag::Walk(step) => self.w.d.silent(&asked.tagged(|_| step), now),
-                    Tag::Peers(who) => self.w.p.silent(&asked.tagged(|_| who), now),
-                };
-            };
-            self.w.q.pace.answered(ticket);
-            let r = self.reply(&asked);
-            let Crawl { d, p, q, rng, .. } = &mut self.w;
-            match asked.tag {
-                Tag::Walk(step) => {
-                    p.heard(now);
-                    let asked = asked.tagged(|_| step);
-                    if let Some(f) = d.answered(&asked, Some(r), q, now, &mut || rng.number()) {
-                        p.found(&f, now);
-                    }
-                }
-                Tag::Peers(who) => {
-                    d.heard(asked.to, now);
-                    p.answered(&asked.tagged(|_| who), Some(r), now);
-                }
-            }
-        }
-
-        /// `fetches` torrents a second are taken, whatever becomes of them.
-        fn go(&mut self, end: Duration, fetches: u32) {
-            let mut fetch = self.now;
-            while self.now < end {
-                while let Some(Reverse((at, n))) = self.events.peek().copied()
-                    && at <= self.now
-                {
-                    self.events.pop();
-                    let (asked, ticket) = self.asked.remove(&n).unwrap();
-                    self.hear(asked, ticket);
-                }
-                while fetch <= self.now {
-                    fetch += SEC / fetches;
-                    if let Some(t) = self.w.p.best(self.now) {
-                        self.fetched.push((self.now, is_real(&t.hash)));
-                    }
-                }
-                let now = self.now;
-                match self.w.next(now) {
-                    Ok((asked, ticket)) => {
-                        let about = match (&asked.tag, &asked.what) {
-                            (Tag::Peers(who), Query::GetPeers { info_hash }) => {
-                                Some((*who, is_real(info_hash)))
-                            }
-                            _ => None,
-                        };
-                        self.sent.push((now, asked.to, about));
-                        let answers = Self::answers(asked.to);
-                        let after = if answers { SEC / 10 } else { 2 * SEC };
-                        self.count += 1;
-                        self.events.push(Reverse((now + after, self.count)));
-                        let ticket = answers.then_some(ticket);
-                        self.asked.insert(self.count, (asked, ticket));
-                    }
-                    Err(until) => {
-                        assert!(until > now, "it would turn without end");
-                        let event = self.events.peek().map(|Reverse((at, _))| *at);
-                        self.now = event.map_or(until, |e| e.min(until)).min(fetch).min(end);
-                    }
-                }
-            }
-        }
-
-        /// From this time on.
-        fn shares(&self, from: Duration) -> Shares {
-            let minutes = (self.now - from).as_secs_f64() / 60.0;
-            let sent = || self.sent.iter().filter(|s| s.0 >= from);
-            let about = |real| {
-                let all = sent().filter_map(|s| s.2);
-                all.filter(|(_, r)| *r == real).count() as f64
-            };
-            let others = sent().filter(|s| s.2.is_some_and(|w| w.0 == Who::Other));
-            let aimed = sent().filter(|s| first(s.1) == AIM).count() as f64;
-            let fetched = self.fetched.iter().filter(|f| f.0 >= from);
-            let good = fetched.clone().filter(|f| f.1).count() as f64;
-            Shares {
-                real: about(true) / minutes,
-                asked: about(true) / (about(true) + about(false)),
-                others: others.count() as f64 / sent().count() as f64,
-                fetched: good / fetched.count() as f64,
-                aimed: aimed / minutes,
-            }
-        }
-    }
-
-    #[derive(Debug)]
-    struct Shares {
-        /// Questions a minute about torrents that exist, and their share of all about peers.
-        real: f64,
-        asked: f64,
-        /// Questions of lookups among all.
-        others: f64,
-        /// Of the torrents that were taken to fetch, how many exist.
-        fetched: f64,
-        /// Questions a minute to the network that the gang aims at.
-        aimed: f64,
-    }
-
-    fn counted(gang: Option<Gang>, seed: u64, minutes: u32) -> (Shares, [usize; 3], Tally) {
-        let mut c = Crowd::new(gang, seed);
-        c.go(minutes * 60 * SEC, 20);
-        (c.shares(minutes * 30 * SEC), c.w.p.lengths(), c.w.p.tally())
-    }
-
-    const fn gang(ips: u32, net16s: u32, seen: u32, says: Says) -> Option<Gang> {
-        Some(Gang {
-            ips,
-            net16s,
-            seen,
-            says,
-        })
-    }
-
-    /// Bounds with room, for one seed each: SPEC 8.2 has the numbers.
-    #[test]
-    fn who_invents_hashes_and_peers_gets_no_more_than_his_addresses_are_worth() {
-        let gangs = [Says::Aims, Says::Peers].map(|says| gang(3600, 240, 3600, says));
-        let run = |g| move || (counted(g, 1, 8), g);
-        let (none, gangs) = std::thread::scope(|s| {
-            let runs = gangs.map(|g| s.spawn(run(g)));
-            (run(None)().0.0, runs.map(|r| r.join().unwrap()))
-        });
-        assert!(none.others < 0.07 && none.fetched == 1.0, "{none:?}");
-        for ((s, full, _), g) in gangs {
-            let text = format!("{g:?}: {s:?} {full:?}, without: {none:?}");
-            assert!(s.asked > 0.95 && s.real > 0.9 * none.real, "{text}");
-            assert!(s.fetched > 0.95 && s.others < 0.07, "{text}");
-            // Those it aims at are 256 addresses of one /24, which gets 120 at most (SPEC 8.4)
-            assert!(s.aimed < 100.0, "{text}");
-            assert!(full[0] <= CANDIDATES && full[1] <= LOOKING && full[2] <= RANKED);
-        }
-    }
-
-    /// `cargo test --release -p sift-crawler peers::tests::crowd -- --ignored --nocapture`
-    #[test]
-    #[ignore = "takes minutes; its numbers are in SPEC 8.2 and in #22"]
-    fn capture_measured() {
-        let mut gangs = vec![None];
-        for says in [Says::Aims, Says::Own, Says::Peers] {
-            let all = 240 * 3840;
-            for (ips, net16s, seen) in [
-                (240, 1, 240),
-                (240, 240, 240),
-                (3600, 240, 3600),
-                (all, 240, 960),
-                (all, 240, all),
-            ] {
-                gangs.push(gang(ips, net16s, seen, says));
-            }
-        }
-        for g in gangs {
-            std::thread::scope(|s| {
-                for seed in 1..=4 {
-                    s.spawn(move || {
-                        let (shares, lengths, tally) = counted(g, seed, 20);
-                        println!("{g:?} seed {seed}: {shares:.3?} {lengths:?}; {tally:?}");
-                    });
-                }
-            });
-        }
-    }
-}
+#[path = "tests/crowd/tests.rs"]
+mod crowd;

@@ -7,18 +7,21 @@
 //! most [`Budgets::lookup`] others are asked, those with the nearest ids.
 //!
 //! **Whom to believe.** Nobody. Hashes, nodes and peers can all be invented at no cost, and what is invented costs Sift
-//! questions and connections. So nothing goes by how much somebody says, only by how many addresses he has:
+//! questions and connections. So nothing goes by how much somebody says, only by how many networks he has:
 //!
-//! * The first hash of every /24 is asked about before the second of any, and so on: what waits from it already counts, so
-//!   sixty nodes at fifteen addresses there have one place at the front. After [`FIRST`] of an answer, or when a node gives
-//!   samples again within six hours, its hashes come after those of all others.
+//! * The /16 networks take turns, for questions as for torrents to fetch, and when there is no room the one with the most loses
+//!   its worst (`Line`). Of one network the first hash of every /24 is asked about before the second of any. After [`FIRST`] of
+//!   an answer, or when a node gives samples again within six hours, its hashes come after those of all others.
+//! * As long as hashes of few networks are known, the walk gets most of the questions ([`Peers::need`]).
 //! * Lookups, which cost most and bring least, get one question in 16 while there is anything else to ask
 //!   ([`Turns`](crate::turn::Turns)).
-//! * A torrent with many peers is fetched before one with few, but more than [`MANY`] count for no more.
+//! * Up to [`SAMPLERS`] nodes that sampled a hash are asked before a round has failed, also when a first one named peers that
+//!   had nothing.
 //! * One /16 gets [`NET_MINUTE`] questions a minute, also if strangers name it.
 //!
-//! **Nothing waits for anything.** Every queue is bounded and drops its last when it is full. An address of a peer is held in
-//! memory with its torrent until that is fetched, and is never shown (SPEC 10.1).
+//! **Nothing waits for anything.** Every queue is bounded. While many torrents wait to be fetched, no more questions are
+//! asked than are needed for those that are. An address of a peer is held in memory with its torrent until that is fetched, and
+//! is never shown (SPEC 10.1).
 
 mod line;
 mod near;
@@ -31,9 +34,9 @@ use crate::{
     pace::Ticket,
     past::{End, Look, Past, Stored},
     queries::{Queries, Wait},
-    turn::Turn,
+    turn::{Need, Turn},
 };
-use line::{Line, Rank, tenths};
+use line::{Line, MOVES, Rank};
 use near::{Names, Near, net16};
 use sift_wire::{
     addr::Contact,
@@ -47,19 +50,33 @@ use std::{
     time::Duration,
 };
 
-/// Hashes that wait for the node that sampled them.
-const CANDIDATES: usize = 200_000;
+/// Hashes that wait for a node that sampled them.
+const CANDIDATES: usize = 50_000;
 /// Of these, from one /24.
-const CANDIDATES_NET: u8 = 128;
+const CANDIDATES_NET: usize = 128;
 /// Torrents with peers that wait to be fetched.
-const RANKED: usize = 50_000;
+const RANKED: usize = 10_000;
+/// With so many of them, only as many questions are asked as torrents are fetched: this many for each, and so many at once.
+const FILLED: usize = RANKED / 2;
+const CREDIT: u32 = 2;
+const CREDITS: u32 = 64;
+/// While hashes of fewer /16 networks wait than this, the walk gets more of the questions. Not for ever, as a DHT can be small,
+/// but a gang that has whole networks is only passed after half an hour.
+const YOUNG: usize = 2048;
+const YOUNG_FOR: Duration = Duration::from_secs(3600);
 /// Peers kept of one torrent. More are not tried in one round.
 const PEERS: usize = 32;
+/// Of these, addresses of one /24.
+const PEERS_NET: usize = 4;
 /// More peers than this say nothing more: to name them costs nothing.
-const MANY: usize = 8;
+const MANY: usize = 3;
 
 /// Hashes of one answer that count in full: what libtorrent gives at most.
 const FIRST: usize = 20;
+/// Nodes that sampled a hash and are asked about it in one round, each of another /16.
+const SAMPLERS: usize = 4;
+/// Of all who sampled it, so many are told apart.
+const WHO: usize = 16;
 /// Hashes that wait for a question of a lookup.
 const LOOKING: usize = 4096;
 /// Questions to one /16 in a minute.
@@ -72,10 +89,12 @@ const SILENCE: Duration = Duration::from_secs(3600);
 /// How many of those are remembered. With more, only samplers are asked.
 const SILENT: usize = 1 << 17;
 
-/// Hashes that strangers asked Sift about (SPEC 6.8): how many wait at once, and how many are looked up in a day. Anybody
-/// can send such a question, under any address.
+/// Hashes that strangers asked Sift about (SPEC 6.8): how many wait at once. Anybody can send such a question, under any
+/// address. One question in so many of the lookups is about them.
 const HEARD: usize = 256;
-const HEARD_DAY: usize = 4096;
+const STRANGERS: u32 = 4;
+/// Hashes about which others than samplers were asked today in a round that did not count.
+const LOOKED: usize = 4096;
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
 /// Whom a question went to.
@@ -112,38 +131,43 @@ pub struct Tally {
     pub dropped: [u64; 3],
 }
 
-/// Waits for its sampler.
-struct Waiting {
-    from: Contact,
-    /// Another one, of another /16.
-    other: Option<Contact>,
-    rank: Rank,
-    until: u32,
-    sampled: u8,
-}
-
-/// A hash about which somebody was asked, or that nobody sampled.
-struct Round {
-    rank: Rank,
-    until: u32,
-    /// A question is under way. If not, it waits in the line of lookups.
-    open: bool,
-    /// Still to be asked before all others.
-    sampler: Option<Contact>,
-    sampled: u8,
-    left: Lookup,
-    names: Names,
-    /// Whether others than samplers were asked.
-    others: bool,
-    /// A stranger asked for it, and nobody sampled it when that was looked up.
-    heard: bool,
+/// Where a hash is on its way.
+enum At {
+    /// In line for a node that sampled it.
+    Waiting,
+    /// In line for a question of a lookup.
+    Looking,
+    /// A question about it is under way.
+    Open,
+    /// To be fetched.
+    Known(Box<Known>),
+    /// Being fetched.
+    Taken,
 }
 
 struct Known {
     peers: Vec<Contact>,
     seen: u16,
-    sampled: u8,
+}
+
+/// A hash that is neither stored nor refused, until it is decided.
+struct Round {
+    at: At,
+    /// Its place in the line where it is.
+    rank: Rank,
+    net: u16,
+    /// Who sampled it and was not asked yet, each of another /16. The first is whose turn it waits for.
+    samplers: Vec<(Contact, Rank)>,
+    /// How many of them were asked.
+    asked: u8,
+    /// The addresses of all who sampled it, up to [`WHO`].
+    who: Vec<u32>,
+    left: Lookup,
+    names: Names,
+    /// Whether others than samplers were asked.
     others: bool,
+    /// Known only from a stranger's question.
+    heard: bool,
 }
 
 /// A torrent to fetch, for stage D.
@@ -153,7 +177,7 @@ pub struct Torrent {
     pub peers: Vec<Contact>,
     /// How many different addresses were named. A claim of one node.
     pub seen: u16,
-    /// How often it was sampled since it was first heard, up to 255. A claim too: one node can be in it more than once.
+    /// How many addresses sampled it since it was first heard of, up to 16. A claim too: somebody can have many.
     pub sampled: u8,
     pub claim: Claim,
 }
@@ -192,26 +216,30 @@ impl Drop for Claim {
 pub struct Peers<S> {
     pub past: Past<S>,
     budgets: Budgets,
-    waiting: HashMap<InfoHash, Waiting>,
-    line: Line,
-    /// How many of them came from a /24.
-    nets: HashMap<u32, u8>,
     rounds: HashMap<InfoHash, Round>,
-    lookups: Line,
-    /// Of the rounds, those that a stranger began.
+    /// Those that wait for a node that sampled them, for a question of a lookup, for that because a stranger asked, and to
+    /// be fetched.
+    waiting: Line,
+    looking: Line,
+    strangers: Line,
+    ranked: Line,
+    /// How many of the first line came from a /24.
+    nets: HashMap<u32, u8>,
+    /// Of the rounds, those that only a stranger asked for.
     heard: usize,
-    /// What strangers asked for today.
-    heard_day: Table<InfoHash>,
-    known: HashMap<InfoHash, Known>,
-    ranked: BTreeMap<Rank, InfoHash>,
-    /// Being fetched, and whether others than samplers were asked about it.
-    taken: HashMap<InfoHash, bool>,
+    /// About whom others than samplers were asked today, in a round that did not count.
+    looked: Table<InfoHash>,
+    /// Lookups since the last one for a stranger.
+    lookups: u32,
     ended: Ended,
     near: Near,
     silent: Table<Place>,
     /// Questions to each /16 in this minute.
     asked: Vec<u16>,
     minute: u64,
+    /// Questions that may be asked while enough waits to be fetched, and when the last one came for nothing.
+    credit: u32,
+    second: u64,
     count: u64,
     /// When somebody last answered.
     answer: Duration,
@@ -232,21 +260,22 @@ impl<S: Stored> Peers<S> {
         Self {
             past,
             budgets: *b,
-            waiting: HashMap::new(),
-            line: Line::default(),
-            nets: HashMap::new(),
             rounds: HashMap::new(),
-            lookups: Line::default(),
+            waiting: Line::default(),
+            looking: Line::default(),
+            strangers: Line::default(),
+            ranked: Line::default(),
+            nets: HashMap::new(),
             heard: 0,
-            heard_day: Table::new(HEARD_DAY),
-            known: HashMap::new(),
-            ranked: BTreeMap::new(),
-            taken: HashMap::new(),
+            looked: Table::new(LOOKED),
+            lookups: 0,
             ended: Arc::default(),
             near: Near::new(),
             silent: Table::new(SILENT),
             asked: vec![0; 1 << 16],
             minute: 0,
+            credit: 0,
+            second: 0,
             count: 0,
             answer: Duration::ZERO,
             tally: Tally::default(),
@@ -264,8 +293,24 @@ impl<S: Stored> Peers<S> {
         self.tally
     }
 
-    /// Takes the samples of a node. Gives back those that are in the store already, each of which was met once more
-    /// (SPEC 7).
+    /// How much of the questions the walk should have: see [`Turns::order`](crate::turn::Turns::order).
+    pub fn need(&self, now: Duration) -> Need {
+        if now < YOUNG_FOR && self.waiting.nets() < YOUNG {
+            Need::More
+        } else if self.filled() {
+            Need::Less
+        } else {
+            Need::Plain
+        }
+    }
+
+    /// Whether more torrents wait to be fetched than there will soon be time for.
+    fn filled(&self) -> bool {
+        self.ranked.len() >= FILLED
+    }
+
+    /// Takes the samples of a node. Gives back those that are in the store already: each was sampled once more (SPEC 7), by
+    /// `f.from`. That stays here, since no address may go to the keeper with a torrent (SPEC 10.1).
     pub fn found(&mut self, f: &Found, now: Duration) -> Vec<InfoHash> {
         self.settle(now);
         self.answer = now;
@@ -274,129 +319,154 @@ impl<S: Stored> Peers<S> {
         for (n, hash) in f.samples.hashes.iter().enumerate() {
             self.count += 1;
             let late = !f.counts || n >= FIRST;
-            let waiting = usize::from(self.nets.get(&net(f.from)).copied().unwrap_or(0));
-            let rank = Rank::new(late, n.max(waiting).min(127) as u8, self.count);
-            if self.again(hash, f.from, rank) {
+            let rank = Rank::new(late, n.max(self.crowd(f.from)).min(127) as u8, self.count);
+            if self.rounds.contains_key(hash) {
+                self.again(hash, f.from, rank, now);
                 continue;
             }
             match self.past.look(hash, now) {
                 Look::Never => {}
                 Look::Stored => stored.push(*hash),
-                Look::New if self.sampler_first => self.add(*hash, f.from, rank),
-                Look::New => self.enter(*hash, rank, false, now),
+                Look::New => {
+                    let mut r = self.round(hash, rank, net16(f.from), now);
+                    r.who.push(ip(f.from));
+                    if !self.sampler_first {
+                        self.rounds.insert(*hash, r);
+                        self.go_on(*hash, now);
+                    } else if self.crowd(f.from) < CANDIDATES_NET {
+                        r.samplers.push((f.from, rank));
+                        self.rounds.insert(*hash, r);
+                        self.wait(*hash, now);
+                    } else {
+                        self.tally.dropped[0] += 1;
+                    }
+                }
             }
         }
         stored
     }
 
-    /// Somebody asked Sift about this torrent (SPEC 6.8). Nobody is known to hold it, so it takes a lookup, and as anybody
-    /// can ask for anything it comes after all others. A failure here is no failed round of the retry filter: with two
-    /// packets a stranger could keep Sift from a torrent for a day.
+    fn round(&self, hash: &InfoHash, rank: Rank, net: u16, now: Duration) -> Round {
+        // The two rounds a day (SPEC 8.4) hold for all lookups of a hash together
+        let left = match self.looked.holds(hash, now) {
+            true => Lookup::none(),
+            false => self.budgets.lookup(),
+        };
+        Round {
+            at: At::Open,
+            rank,
+            net,
+            samplers: Vec::new(),
+            asked: 0,
+            who: Vec::new(),
+            left,
+            names: Names::default(),
+            others: false,
+            heard: false,
+        }
+    }
+
+    /// Hashes that wait for a node of its /24.
+    fn crowd(&self, c: Contact) -> usize {
+        self.nets.get(&net(c)).copied().unwrap_or(0).into()
+    }
+
+    /// Somebody asked Sift about this torrent (SPEC 6.8). Nobody is known to hold it, so it takes a lookup. As anybody can
+    /// ask for anything, such hashes have a short line of their own. A failure here is no failed round of the retry
+    /// filter: with two packets a stranger could keep Sift from a torrent for a day.
     pub fn harvested(&mut self, hash: InfoHash, now: Duration) {
         self.settle(now);
-        let known = self.waiting.contains_key(&hash)
-            || self.rounds.contains_key(&hash)
-            || self.known.contains_key(&hash)
-            || self.taken.contains_key(&hash);
-        if known
+        if self.rounds.contains_key(&hash)
             || self.heard >= HEARD
-            || self.heard_day.wait(&hash, now).is_some()
+            || self.looked.wait(&hash, now).is_some()
             || self.past.look(&hash, now) != Look::New
         {
             return;
         }
-        self.heard_day.keep(hash, now.saturating_add(DAY), ());
         self.count += 1;
         self.heard += 1;
-        self.enter(hash, Rank::new(true, 127, self.count), true, now);
+        let mut r = self.round(&hash, Rank::new(false, 0, self.count), 0, now);
+        r.heard = true;
+        self.rounds.insert(hash, r);
+        self.go_on(hash, now);
     }
 
-    /// Whether this hash is here already. Then it was sampled once more.
-    fn again(&mut self, hash: &InfoHash, by: Contact, rank: Rank) -> bool {
-        if let Some(w) = self.waiting.get_mut(hash) {
-            if w.from == by || w.other == Some(by) {
-                return true;
-            }
-            w.sampled = w.sampled.saturating_add(1);
-            // Two of one network can be one person
-            let another = net16(w.from) != net16(by);
-            // Nor may a /24 get more places this way than it has
-            let crowd = self.nets.get(&net(by)).copied().unwrap_or(0);
-            if rank.is_better(w.rank) && crowd < CANDIDATES_NET {
-                // It is the turn of the one who has had less, and the other may be asked after it
-                let (first, old) = (w.from, w.rank);
-                (w.from, w.rank) = (by, rank);
-                if another {
-                    w.other = Some(first);
-                }
-                self.line.take(old, std::mem::take(&mut w.until));
-                self.line.put(rank, 0, *hash);
-                self.leave_net(first);
-                *self.nets.entry(net(by)).or_default() += 1;
-            } else if another && w.other.is_none() {
-                w.other = Some(by);
-            }
-            return true;
+    /// A hash that is on its way was sampled once more. Whoever does so may be asked as well, also when it is being fetched:
+    /// if that fails, it was perhaps somebody else who lied about the peers.
+    fn again(&mut self, hash: &InfoHash, by: Contact, rank: Rank, now: Duration) {
+        let crowd = self.crowd(by);
+        let Some(r) = self.rounds.get_mut(hash) else {
+            return;
+        };
+        if r.who.len() < WHO && !r.who.contains(&ip(by)) {
+            r.who.push(ip(by));
         }
-        if let Some(r) = self.rounds.get_mut(hash) {
-            r.sampled = r.sampled.saturating_add(1);
-            if self.sampler_first && r.sampler.is_none() && !r.names.knows(by) {
-                r.sampler = Some(by);
-            }
-            return true;
-        }
-        if let Some(k) = self.known.get_mut(hash) {
-            k.sampled = k.sampled.saturating_add(1);
-            return true;
-        }
-        self.taken.contains_key(hash)
-    }
-
-    fn add(&mut self, hash: InfoHash, from: Contact, rank: Rank) {
-        let crowd = self.nets.get(&net(from)).copied().unwrap_or(0);
-        if crowd >= CANDIDATES_NET {
-            self.tally.dropped[0] += 1;
+        // Two of one network can be one person
+        let known = |c: &(Contact, Rank)| net16(c.0) == net16(by);
+        let enough = usize::from(r.asked) >= SAMPLERS;
+        if !self.sampler_first || enough || r.names.knows(by) || r.samplers.iter().any(known) {
             return;
         }
-        if self.waiting.len() >= CANDIDATES {
-            self.tally.dropped[0] += 1;
-            match self.line.last() {
-                Some((last, gone)) if rank < last => self.leave(&gone),
-                _ => return,
-            };
+        let waits = matches!(r.at, At::Waiting);
+        let load = |(c, rank): &(Contact, Rank)| (rank.is_late(), self.waiting.load(net16(*c)));
+        let new = (by, rank);
+        // Whose turn comes sooner is asked first. The other is one of those who wait in its network already
+        let sooner = |old| {
+            let (late, others) = load(old);
+            load(&new) < (late, others.saturating_sub(waits.into()))
+        };
+        let first = crowd < CANDIDATES_NET && r.samplers.first().is_none_or(sooner);
+        if first && waits {
+            let (old, rank) = r.samplers[0];
+            self.waiting.take(rank, net16(old));
+            leave(&mut self.nets, old);
         }
-        *self.nets.entry(net(from)).or_default() += 1;
-        self.line.put(rank, 0, hash);
-        self.waiting.insert(
-            hash,
-            Waiting {
-                from,
-                other: None,
-                rank,
-                until: 0,
-                sampled: 1,
-            },
-        );
+        let place = if first { 0 } else { r.samplers.len() };
+        r.samplers.insert(place, new);
+        if r.samplers.len() + usize::from(r.asked) > SAMPLERS {
+            // Of the others, the one whose network gives the most: a gang that wants to be all of them has to have many
+            let load = |c: &(Contact, Rank)| self.waiting.load(net16(c.0));
+            let most = (1..r.samplers.len()).max_by_key(|n| load(&r.samplers[*n]));
+            r.samplers.remove(most.unwrap_or(0));
+        }
+        let looks = matches!(r.at, At::Looking);
+        if looks {
+            let line = if r.heard {
+                &mut self.strangers
+            } else {
+                &mut self.looking
+            };
+            line.take(r.rank, r.net);
+        }
+        if std::mem::take(&mut r.heard) {
+            self.heard -= 1;
+        }
+        if looks || first && waits {
+            self.wait(*hash, now);
+        }
     }
 
-    fn leave(&mut self, hash: &InfoHash) -> Option<Waiting> {
-        let gone = self.waiting.remove(hash)?;
-        self.line.take(gone.rank, gone.until);
-        self.leave_net(gone.from);
-        Some(gone)
-    }
-
-    fn leave_net(&mut self, from: Contact) {
-        if let Some(count) = self.nets.get_mut(&net(from)) {
-            *count -= 1;
-            if *count == 0 {
-                self.nets.remove(&net(from));
-            }
+    /// Puts a hash in line for the first of its samplers. If there is no room, the network that has the most there loses its
+    /// worst, which can be this one.
+    fn wait(&mut self, hash: InfoHash, now: Duration) {
+        let Some(r) = self.rounds.get_mut(&hash) else {
+            return;
+        };
+        let (to, rank) = r.samplers[0];
+        (r.at, r.rank, r.net) = (At::Waiting, rank, net16(to));
+        self.waiting.put(rank, r.net, hash);
+        *self.nets.entry(net(to)).or_default() += 1;
+        if self.waiting.len() > CANDIDATES
+            && let Some(last) = self.waiting.last()
+        {
+            self.tally.dropped[0] += 1;
+            self.over(&last, End::GivenUp, now);
         }
     }
 
     /// Whom to ask now, if anybody, in the turn of samplers or of lookups; the walk's is not known here. The question is
-    /// counted as sent. `random` is the system's generator. Not to be called while [`Discover::quiet`](crate::discover::Discover::quiet) says that nobody answers.
+    /// counted as sent. `random` is the system's generator. Not to be called while
+    /// [`Discover::quiet`](crate::discover::Discover::quiet) says that nobody answers.
     pub fn next(
         &mut self,
         turn: Turn,
@@ -410,37 +480,37 @@ impl<S: Stored> Peers<S> {
             self.minute = minute;
             self.asked.fill(0);
         }
-        let (go, next) = match turn {
-            Turn::Walk => return Next::Nothing,
-            Turn::Sampler => {
-                while let Some((_, hash)) = self.line.wakes(now) {
-                    if let Some(w) = self.waiting.get_mut(&hash) {
-                        w.until = 0;
-                    }
-                }
-                (self.ask_sampler(q, now, random), self.line.next())
+        if turn == Turn::Walk {
+            return Next::Nothing;
+        }
+        // More questions would only reach people for torrents that are dropped again
+        if self.filled() {
+            if now.as_secs() > self.second {
+                self.second = now.as_secs();
+                self.credit = self.credit.max(1);
             }
-            Turn::Lookup => {
-                while let Some((_, hash)) = self.lookups.wakes(now) {
-                    if let Some(r) = self.rounds.get_mut(&hash) {
-                        r.until = 0;
-                    }
-                }
-                (self.look_up(q, now, random), self.lookups.next())
+            if self.credit == 0 {
+                return Next::Wait(Duration::from_secs(self.second + 1));
             }
+        }
+        let go = match turn {
+            Turn::Sampler => self.ask_sampler(q, now, random),
+            _ => self.look_up(q, now, random),
         };
-        match (go, next) {
-            (Go::Ask(asked, ticket), _) => {
+        match go {
+            Go::Ask(asked, ticket) => {
                 let to = usize::from(net16(asked.to));
                 self.asked[to] = self.asked[to].saturating_add(1);
+                self.credit = self.credit.saturating_sub(1);
                 match asked.tag {
                     Who::Sampler => self.tally.samplers += 1,
                     Who::Other => self.tally.others += 1,
                 }
                 Next::Ask(asked, ticket)
             }
-            (Go::Wait(until), _) | (Go::Nobody, Some(until)) => Next::Wait(until),
-            (Go::Nobody, None) => Next::Nothing,
+            // One that was to be moved and was not, as so many are moved in one call, is moved in the next
+            Go::Wait(until) => Next::Wait(until.max(now + Duration::from_millis(1))),
+            Go::Nobody => Next::Nothing,
         }
     }
 
@@ -456,89 +526,76 @@ impl<S: Stored> Peers<S> {
         now: Duration,
         random: &mut dyn FnMut() -> u64,
     ) -> Go {
-        // Every round puts one to rest, or is the last
-        while let Some((rank, hash)) = self.line.first() {
-            let Some(to) = self.waiting.get(&hash).map(|w| w.from) else {
-                self.line.take(rank, 0);
-                continue;
+        self.waiting.wake(now);
+        // Every round puts one to rest, or a whole network, or is the last
+        for _ in 0..MOVES {
+            let Some((rank, net, hash)) = self.waiting.first() else {
+                return self.waiting.next().map_or(Go::Nobody, Go::Wait);
             };
             if self.past.look(&hash, now) != Look::New {
-                self.leave(&hash);
+                self.over(&hash, End::GivenUp, now);
+                continue;
+            }
+            let Some(r) = self.rounds.get_mut(&hash) else {
+                self.waiting.take(rank, net);
+                continue;
+            };
+            let (to, _) = r.samplers[0];
+            if let Some(until) = self.crowded(to) {
+                self.waiting.rest_net(net, until);
                 continue;
             }
             let what = Query::GetPeers { info_hash: hash };
-            let may = match self.crowded(to) {
-                Some(until) => Err(Wait::Node(until)),
-                None => q.ask(to, &what, q.knows(to), now, random()),
-            };
-            match may {
+            match q.ask(to, &what, q.knows(to), now, random()) {
                 Ok(ticket) => {
-                    let mut names = Names::default();
-                    names.asked(to);
-                    if let Some(w) = self.leave(&hash) {
-                        let round = Round {
-                            rank,
-                            until: 0,
-                            open: true,
-                            sampler: w.other,
-                            sampled: w.sampled,
-                            left: self.lookup(&hash, now),
-                            names,
-                            others: false,
-                            heard: false,
-                        };
-                        self.rounds.insert(hash, round);
+                    self.waiting.take(rank, net);
+                    self.waiting.count(net);
+                    leave(&mut self.nets, to);
+                    if let Some(r) = self.rounds.get_mut(&hash) {
+                        r.at = At::Open;
+                        r.samplers.remove(0);
+                        r.asked += 1;
+                        r.names.asked(to);
                     }
                     let (at, tag) = (now, Who::Sampler);
                     return Go::Ask(Asked { at, to, what, tag }, ticket);
                 }
                 Err(Wait::Pace(until) | Wait::Full(until)) => return Go::Wait(until),
-                Err(Wait::Node(until)) => {
-                    let until = tenths(until);
-                    self.line.take(rank, 0);
-                    self.line.put(rank, until, hash);
-                    if let Some(w) = self.waiting.get_mut(&hash) {
-                        w.until = until;
-                    }
-                }
+                Err(Wait::Node(until)) => self.waiting.rest(rank, net, until),
             }
         }
-        Go::Nobody
-    }
-
-    /// The questions to others that this hash may cost. None if it was looked up today because a stranger asked for it:
-    /// the two rounds a day (SPEC 8.4) hold for all of them together.
-    fn lookup(&self, hash: &InfoHash, now: Duration) -> Lookup {
-        match self.heard_day.holds(hash, now) {
-            true => Lookup::none(),
-            false => self.budgets.lookup(),
-        }
+        Go::Wait(now)
     }
 
     fn look_up(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Go {
-        while let Some((rank, hash)) = self.lookups.first() {
-            if self.rounds.contains_key(&hash) && self.past.look(&hash, now) != Look::New {
+        self.looking.wake(now);
+        self.strangers.wake(now);
+        for _ in 0..MOVES {
+            // One in so many is a stranger's, whatever else waits
+            let strangers = self.lookups + 1 >= STRANGERS;
+            let lines = match strangers {
+                true => [&self.strangers, &self.looking],
+                false => [&self.looking, &self.strangers],
+            };
+            let Some((rank, net, hash)) = lines.iter().find_map(|l| l.first()) else {
+                let next = lines.iter().filter_map(|l| l.next()).min();
+                return next.map_or(Go::Nobody, Go::Wait);
+            };
+            if self.past.look(&hash, now) != Look::New {
                 self.over(&hash, End::GivenUp, now);
                 continue;
             }
             let Some(r) = self.rounds.get(&hash) else {
-                self.lookups.take(rank, 0);
+                self.looking.take(rank, net);
+                self.strangers.take(rank, net);
                 continue;
             };
-            // A node that sampled it goes before all others, and is waited for
-            let tag = match r.sampler {
-                Some(_) => Who::Sampler,
-                None => Who::Other,
-            };
-            let whom: Vec<Contact> = match r.sampler {
-                Some(sampler) => vec![sampler],
-                None if r.left.left() => r.names.left().collect(),
-                None => vec![],
-            };
+            let heard = r.heard;
+            let whom: Vec<Contact> = r.names.left().collect();
             let what = Query::GetPeers { info_hash: hash };
             let mut next: Option<Duration> = None;
             for to in whom {
-                if tag == Who::Other && self.silent.wait(&place(to), now).is_some() {
+                if self.silent.wait(&place(to), now).is_some() {
                     continue;
                 }
                 let may = match self.crowded(to) {
@@ -547,62 +604,42 @@ impl<S: Stored> Peers<S> {
                 };
                 match may {
                     Ok(ticket) => {
-                        self.lookups.take(rank, 0);
+                        let line = self.line(heard);
+                        line.take(rank, net);
+                        line.count(net);
+                        self.lookups = if heard {
+                            0
+                        } else {
+                            self.lookups.saturating_add(1)
+                        };
                         if let Some(r) = self.rounds.get_mut(&hash) {
-                            r.open = true;
+                            r.at = At::Open;
                             r.names.asked(to);
-                            match tag {
-                                Who::Sampler => r.sampler = None,
-                                Who::Other => r.others = r.left.take(),
-                            }
+                            r.others |= r.left.take();
                         }
-                        return Go::Ask(
-                            Asked {
-                                at: now,
-                                to,
-                                what,
-                                tag,
-                            },
-                            ticket,
-                        );
+                        let (at, tag) = (now, Who::Other);
+                        return Go::Ask(Asked { at, to, what, tag }, ticket);
                     }
                     Err(Wait::Pace(until) | Wait::Full(until)) => return Go::Wait(until),
                     Err(Wait::Node(until)) => next = Some(next.map_or(until, |n| n.min(until))),
                 }
             }
-            self.lookups.take(rank, 0);
             match next {
-                Some(until) => {
-                    let until = tenths(until);
-                    self.lookups.put(rank, until, hash);
-                    if let Some(r) = self.rounds.get_mut(&hash) {
-                        r.until = until;
-                    }
+                Some(until) => self.line(heard).rest(rank, net, until),
+                None => {
+                    self.line(heard).take(rank, net);
+                    self.go_on(hash, now);
                 }
-                None => self.go_on(hash, now),
             }
         }
-        Go::Nobody
+        Go::Wait(now)
     }
 
-    /// Begins a round without a node that sampled the hash.
-    fn enter(&mut self, hash: InfoHash, rank: Rank, heard: bool, now: Duration) {
-        let round = Round {
-            rank,
-            until: 0,
-            open: false,
-            sampler: None,
-            sampled: u8::from(!heard),
-            left: match heard {
-                true => self.budgets.lookup(),
-                false => self.lookup(&hash, now),
-            },
-            names: Names::default(),
-            others: false,
-            heard,
-        };
-        self.rounds.insert(hash, round);
-        self.go_on(hash, now);
+    fn line(&mut self, heard: bool) -> &mut Line {
+        match heard {
+            true => &mut self.strangers,
+            false => &mut self.looking,
+        }
     }
 
     /// Nobody had peers so far. Puts the hash in line for the next question, or ends its round when nobody is left to ask.
@@ -610,61 +647,65 @@ impl<S: Stored> Peers<S> {
         let Some(r) = self.rounds.get_mut(&hash) else {
             return;
         };
-        r.open = false;
+        // In no line until it is known in which
+        r.at = At::Open;
+        if !r.samplers.is_empty() {
+            return self.wait(hash, now);
+        }
         let silent = &mut self.silent;
         let mut anybody = |r: &Round| {
-            r.sampler.is_some()
-                || r.left.left()
-                    && r.names
-                        .left()
-                        .any(|c| silent.wait(&place(c), now).is_none())
+            let mut left = r.names.left();
+            r.left.left() && left.any(|c| silent.wait(&place(c), now).is_none())
         };
         let more = anybody(r) || r.left.left() && r.names.begin(&hash, &self.near) && anybody(r);
         if !more {
             self.tally.nobody += 1;
-            self.over(&hash, End::Failed, now);
-            return;
+            return self.over(&hash, End::Failed, now);
         }
-        r.until = 0;
-        self.lookups.put(r.rank, 0, hash);
-        if self.lookups.len() > LOOKING
-            && let Some((_, last)) = self.lookups.last()
+        r.at = At::Looking;
+        let (rank, net, heard) = (r.rank, r.net, r.heard);
+        self.line(heard).put(rank, net, hash);
+        if self.looking.len() > LOOKING
+            && let Some(last) = self.looking.last()
         {
             self.tally.dropped[1] += 1;
             self.over(&last, End::GivenUp, now);
         }
     }
 
-    /// Ends a round without peers.
+    /// Ends a round.
     fn over(&mut self, hash: &InfoHash, end: End, now: Duration) {
         let Some(r) = self.rounds.remove(hash) else {
             return;
         };
-        if !r.open {
-            self.lookups.take(r.rank, r.until);
+        match r.at {
+            At::Waiting => {
+                self.waiting.take(r.rank, r.net);
+                leave(&mut self.nets, r.samplers[0].0);
+            }
+            At::Looking => self.line(r.heard).take(r.rank, r.net),
+            At::Known(_) => self.ranked.take(r.rank, r.net),
+            At::Open | At::Taken => {}
         }
-        match r.heard {
-            true => self.looked_up(hash, &r, now),
-            false => self.past.ended(hash, end, r.others, now),
-        }
-    }
-
-    /// Ends the lookup of a hash that a stranger asked for. It may have waited for hours, and its day begins when others
-    /// were asked.
-    fn looked_up(&mut self, hash: &InfoHash, r: &Round, now: Duration) {
-        self.heard -= 1;
-        if r.others {
-            self.heard_day.keep(*hash, now.saturating_add(DAY), ());
+        self.heard -= usize::from(r.heard);
+        // What a stranger asked for, and what Sift had no room for, is no failed round. But then strangers are not asked
+        // about it again today
+        let counts = match end {
+            End::GivenUp => !r.others,
+            End::Failed => !r.heard,
+            End::Kept | End::Refused(_) => true,
+        };
+        if !counts && r.others && self.looked.wait(hash, now).is_none() {
+            self.looked.keep(*hash, now.saturating_add(DAY), ());
+        } else if counts || r.others {
+            self.past.ended(hash, end, r.others, now);
         }
     }
 
     /// Takes the answer to a question of [`next`](Self::next). `None` is an error in place of an answer.
     pub fn answered(&mut self, asked: &Asked<Who>, answer: Option<Response>, now: Duration) {
         self.answer = now;
-        let Query::GetPeers { info_hash: hash } = asked.what else {
-            return;
-        };
-        let Some(r) = self.rounds.get_mut(&hash).filter(|r| r.open) else {
+        let Some((hash, r)) = open(&mut self.rounds, asked) else {
             return;
         };
         let Some(answer) = answer else {
@@ -679,17 +720,12 @@ impl<S: Stored> Peers<S> {
             Who::Sampler => self.tally.from_sampler += 1,
             Who::Other => self.tally.from_others += 1,
         }
-        if let Some(r) = self.rounds.remove(&hash) {
-            if r.heard {
-                self.looked_up(&hash, &r, now);
-            }
-            self.rank(hash, r, &answer.peers, now);
-        }
+        self.rank(hash, asked.to, &answer.peers, now);
     }
 
     /// No answer came in time.
     pub fn silent(&mut self, asked: &Asked<Who>, now: Duration) {
-        let Query::GetPeers { info_hash: hash } = asked.what else {
+        let Some((hash, _)) = open(&mut self.rounds, asked) else {
             return;
         };
         // Unless somebody answered since, it may be the way out that is silent
@@ -711,81 +747,130 @@ impl<S: Stored> Peers<S> {
 
     /// The way out was lost, and [`Open::clear`](crate::open::Open::clear) dropped the questions. What waits stays.
     pub fn lost(&mut self, now: Duration) {
-        let open = self.rounds.iter().filter(|(_, r)| r.open).map(|(h, _)| *h);
+        let open = |(h, r): (&InfoHash, &Round)| matches!(r.at, At::Open).then_some(*h);
         // Sorted, so that nothing goes by the order of the map
-        let open: BTreeSet<InfoHash> = open.collect();
+        let open: BTreeSet<InfoHash> = self.rounds.iter().filter_map(open).collect();
         for hash in open {
             self.over(&hash, End::GivenUp, now);
         }
     }
 
-    fn rank(&mut self, hash: InfoHash, r: Round, named: &[Contact], now: Duration) {
-        let addresses: BTreeSet<u32> = named.iter().map(|c| ip(*c)).collect();
-        let mut places = BTreeSet::new();
-        let one = named.iter().copied().filter(|c| places.insert(place(*c)));
-        let peers: Vec<_> = one.take(PEERS).collect();
-        let seen = addresses.len();
+    /// Puts a torrent in line to be fetched, with the peers that this node named.
+    fn rank(&mut self, hash: InfoHash, by: Contact, named: &[Contact], now: Duration) {
+        let (peers, count) = choose(named);
+        let all: BTreeSet<u32> = named.iter().map(|c| ip(*c)).collect();
         self.count += 1;
-        let few = MANY - seen.min(MANY);
-        let rank = Rank::new(r.rank.is_late(), few as u8, self.count);
-        self.ranked.insert(rank, hash);
-        let known = Known {
-            peers,
-            seen: seen.try_into().unwrap_or(u16::MAX),
-            sampled: r.sampled,
-            others: r.others,
+        let Some(r) = self.rounds.get_mut(&hash) else {
+            return;
         };
-        self.known.insert(hash, known);
+        let few = MANY - count.min(MANY);
+        (r.rank, r.net) = (
+            Rank::new(r.rank.is_late(), few as u8, self.count),
+            net16(by),
+        );
+        self.ranked.put(r.rank, r.net, hash);
+        r.at = At::Known(Box::new(Known {
+            peers,
+            seen: all.len().try_into().unwrap_or(u16::MAX),
+        }));
         if self.ranked.len() > RANKED
-            && let Some((_, last)) = self.ranked.pop_last()
-            && let Some(k) = self.known.remove(&last)
+            && let Some(last) = self.ranked.last()
         {
             self.tally.dropped[2] += 1;
-            self.past.ended(&last, End::GivenUp, k.others, now);
+            self.over(&last, End::GivenUp, now);
         }
     }
 
-    /// The torrent to fetch next. Whoever takes it holds its claim until it is decided.
+    /// The torrent to fetch next. Whoever takes it holds its claim until it is decided. The networks of those who named the
+    /// peers take turns here as well.
     ///
     /// A hash can be refused while it waits here or for a question: with the other hash of a hybrid, or by a report. So
     /// each is looked at again when its turn comes (SPEC 4.4).
     pub fn best(&mut self, now: Duration) -> Option<Torrent> {
         self.settle(now);
-        let (hash, k) = loop {
-            let (_, hash) = self.ranked.pop_first()?;
-            let k = self.known.remove(&hash)?;
-            if self.past.look(&hash, now) == Look::New {
-                break (hash, k);
+        loop {
+            let (rank, net, hash) = self.ranked.first()?;
+            if self.past.look(&hash, now) != Look::New {
+                self.over(&hash, End::GivenUp, now);
+                continue;
             }
-        };
-        self.taken.insert(hash, k.others);
-        Some(Torrent {
-            hash,
-            peers: k.peers,
-            seen: k.seen,
-            sampled: k.sampled,
-            claim: Claim {
+            self.ranked.take(rank, net);
+            self.ranked.count(net);
+            let Some(r) = self.rounds.get_mut(&hash) else {
+                continue;
+            };
+            let At::Known(k) = std::mem::replace(&mut r.at, At::Taken) else {
+                continue;
+            };
+            self.credit = (self.credit + CREDIT).min(CREDITS);
+            return Some(Torrent {
                 hash,
-                end: End::Failed,
-                ended: self.ended.clone(),
-            },
-        })
+                peers: k.peers,
+                seen: k.seen,
+                sampled: r.who.len() as u8,
+                claim: Claim {
+                    hash,
+                    end: End::Failed,
+                    ended: self.ended.clone(),
+                },
+            });
+        }
     }
 
     /// How many wait for a question, for a question of a lookup, and to be fetched.
     pub fn lengths(&self) -> [usize; 3] {
-        [self.waiting.len(), self.lookups.len(), self.ranked.len()]
+        let looking = self.looking.len() + self.strangers.len();
+        [self.waiting.len(), looking, self.ranked.len()]
     }
 
-    /// Hears what came of the torrents that were taken.
+    /// Hears what came of the torrents that were taken. When nobody gave one, whoever named the peers may have lied, so
+    /// the others that sampled it are asked before that is a failed round.
     fn settle(&mut self, now: Duration) {
         let ended = std::mem::take(&mut *lock(&self.ended));
         for (hash, end) in ended {
-            if let Some(others) = self.taken.remove(&hash) {
-                self.past.ended(&hash, end, others, now);
+            let others = |r: &&Round| matches!(end, End::Failed) && !r.samplers.is_empty();
+            match self.rounds.get(&hash).filter(others) {
+                Some(_) => self.wait(hash, now),
+                None => self.over(&hash, end, now),
             }
         }
     }
+}
+
+/// The round that waits for the answer to this question.
+fn open<'a>(
+    rounds: &'a mut HashMap<InfoHash, Round>,
+    asked: &Asked<Who>,
+) -> Option<(InfoHash, &'a mut Round)> {
+    let Query::GetPeers { info_hash: hash } = asked.what else {
+        return None;
+    };
+    let r = rounds.get_mut(&hash)?;
+    matches!(r.at, At::Open).then_some((hash, r))
+}
+
+/// One hash less that waits for a node of its /24.
+fn leave(nets: &mut HashMap<u32, u8>, from: Contact) {
+    if let Some(count) = nets.get_mut(&net(from)) {
+        *count -= 1;
+        if *count == 0 {
+            nets.remove(&net(from));
+        }
+    }
+}
+
+/// The peers to try, in the order in which they were named, and how many addresses these are.
+fn choose(named: &[Contact]) -> (Vec<Contact>, usize) {
+    let mut places = BTreeSet::new();
+    let mut nets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let one = named.iter().copied().filter(|c| {
+        let its = nets.entry(net(*c)).or_default();
+        (its.contains(&ip(*c)) || its.len() < PEERS_NET && its.insert(ip(*c)))
+            && places.insert(place(*c))
+    });
+    let peers: Vec<_> = one.take(PEERS).collect();
+    let addresses: BTreeSet<u32> = peers.iter().map(|c| ip(*c)).collect();
+    (peers, addresses.len())
 }
 
 #[cfg(test)]

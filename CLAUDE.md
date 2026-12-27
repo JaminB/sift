@@ -158,5 +158,6 @@ What was run, where, and what never was. Do not paper over them.
   `socks` has what a proxy answers, not the code that asks. Nothing notices when a changed format makes a seed useless: after a
   change to one, look whether its seeds in `scripts/fuzz_seeds.py` still get through.
 * What a gang can take of the questions about peers and of the torrents to fetch (8.2) was measured in a model without packets, where every
-  node, hash and peer is a number. The memory of the queues is worked out from the sizes of their entries, not measured.
+  node, hash and peer is a number. There a gang whose hosts are in thousands
+  of /16 networks gets most of both, and a first start among a gang is worse than later. The memory of the queues was measured once, on Windows.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

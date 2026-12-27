@@ -38,8 +38,8 @@ const NAMED: usize = 1 << 16;
 /// Of one /24. Those who hold a whole one get no more of the walk than others.
 const NAMED_NET: u8 = 4;
 /// Steps from a node that is believed to one that nobody else named. A step brings 8 nodes, so two make 72 for one
-/// `find_node`, and as many are wasted on a host that invents them. With three it would be 584, and nothing gained: in a
-/// simulated DHT of 200,000 nodes as many hashes were found.
+/// `find_node`. A host that invents nodes, all of which answer, can name 16 and so waste 272 queries. With three steps
+/// it would be 4,368, and little gained: 1% more hashes in a simulated DHT of 200,000 nodes.
 const FAR: u8 = 2;
 /// With fewer known nodes than this no chain is ended: in the first seconds everybody was named once.
 const GROWN: usize = 500;

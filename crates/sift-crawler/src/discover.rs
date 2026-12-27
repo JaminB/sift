@@ -86,6 +86,11 @@ const GONE: Duration = Duration::from_secs(60);
 /// From one time to the next: the pause doubles each time, up to the longest.
 const LOST: Duration = Duration::from_secs(60);
 const LOST_MOST: Duration = Duration::from_secs(3600);
+/// Known nodes of fewer /16 networks than this can all be of one gang. A walk among honest ones knows more by then.
+const FEW: usize = 256;
+const NARROW: Duration = Duration::from_secs(600);
+/// It is not short again before so long: a way out that comes and goes would have it asked every other minute.
+const AGAIN: Duration = Duration::from_secs(2 * 3600);
 /// It is short again once so many /16 networks answered.
 const BACK: usize = 8;
 
@@ -176,6 +181,8 @@ pub struct Discover<O = Arrival> {
     /// How many of them a /24 has.
     nets: HashMap<u32, u8>,
     known: VecDeque<Known>,
+    /// How many of them each /16 has.
+    voices: BTreeMap<u32, usize>,
     count: u64,
     /// Requests for samples so far.
     asked: u64,
@@ -198,6 +205,8 @@ pub struct Discover<O = Arrival> {
     since: Duration,
     /// The bootstrap list, to be asked before all others.
     first: VecDeque<Contact>,
+    /// When the first question of the run was looked for.
+    began: Option<Duration>,
     /// When it may be said again that nobody is there, and the pause after that.
     lost: Duration,
     lost_pause: Duration,
@@ -242,6 +251,8 @@ impl<O: Order> Discover<O> {
             places: HashMap::new(),
             nets: HashMap::new(),
             known: VecDeque::new(),
+            voices: BTreeMap::new(),
+            began: None,
             count: 0,
             asked: 0,
             others: 1,
@@ -285,13 +296,9 @@ impl<O: Order> Discover<O> {
     }
 
     fn begin(&mut self, at: Contact, answered: bool) {
-        if self.known.len() < KNOWN {
-            let silent = 0;
-            self.known.push_back(Known {
-                at,
-                answered,
-                silent,
-            });
+        if self.known.len() < KNOWN || self.rarer(at) {
+            self.make_room(at);
+            self.note(at, answered);
         }
         self.add(Named {
             to: at,
@@ -339,6 +346,7 @@ impl<O: Order> Discover<O> {
 
     fn pick(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Next {
         self.wake(now);
+        self.began.get_or_insert(now);
         if self.quiet(now) {
             let gone = self.since.saturating_add(GONE);
             return match self.lose(now, gone) {
@@ -349,6 +357,9 @@ impl<O: Order> Discover<O> {
                     None => Next::Wait(until),
                 },
             };
+        }
+        if self.narrow(now) && self.lose(now, Duration::ZERO).is_ok() {
+            return Next::Lost;
         }
         if !self.first.is_empty()
             && let Some(ask @ Next::Ask(..)) = self.look(q, now, random)
@@ -463,7 +474,7 @@ impl<O: Order> Discover<O> {
             Some(to) => to,
             None if self.known.is_empty() => return None,
             None if now < self.look => return Some(Next::Wait(self.look)),
-            None => self.known[(random() % self.known.len() as u64) as usize].at,
+            None => self.draw(random)?,
         };
         let what = Query::FindNode {
             target: target(random),
@@ -506,7 +517,7 @@ impl<O: Order> Discover<O> {
         // are known. So also one that a known node named when it was asked for others, but only the first of its /16: there
         // are networks in which every address answers
         let apart = matches!(asked.tag, Step::Sample(n) if n.apart && n.far <= 1)
-            && self.known.iter().all(|k| net(k.at) >> 8 != net(by) >> 8);
+            && !self.voices.contains_key(&net16(by));
         if far == 0 || apart {
             self.keep(by, now);
         }
@@ -534,7 +545,7 @@ impl<O: Order> Discover<O> {
     /// No answer came in time.
     pub fn silent(&mut self, asked: &Asked<Step>, now: Duration) {
         // Unless another network answered since it was asked, it may be the way out that is silent
-        let net16 = net(asked.to) >> 8;
+        let net16 = net16(asked.to);
         let others =
             |(by, at): &(Option<u32>, Duration)| by.is_some_and(|by| by != net16) && *at > asked.at;
         let way = self.heard.iter().any(others);
@@ -542,7 +553,7 @@ impl<O: Order> Discover<O> {
         if let Some(n) = known.filter(|_| way) {
             self.known[n].silent += 1;
             if self.known[n].silent >= SILENT {
-                self.known.remove(n);
+                self.forget(n);
             }
         }
         if !matches!(asked.tag, Step::Look) {
@@ -698,14 +709,14 @@ impl<O: Order> Discover<O> {
     /// Somebody answered. If it is a known node, it is one whoever named it this time.
     fn heard(&mut self, at: Contact, now: Duration) {
         self.unanswered = 0;
-        let net16 = net(at) >> 8;
+        let net16 = net16(at);
         if self.heard[0].0 != Some(net16) {
             self.heard[1] = self.heard[0];
         }
         self.heard[0] = (Some(net16), now);
         if self.back.len() < BACK {
             self.back.insert(net16);
-        } else {
+        } else if now >= self.lost.saturating_add(AGAIN) {
             self.lost_pause = LOST;
         }
         let another = |k: &Known| k.answered && k.at != at && net(k.at) == net(at);
@@ -723,18 +734,87 @@ impl<O: Order> Discover<O> {
             return;
         }
         if self.known.len() >= KNOWN {
-            if now < self.turn {
-                return;
+            // One of a rarer /16 need not wait for its turn: the crowded ones would take them all
+            if !self.rarer(at) {
+                if now < self.turn {
+                    return;
+                }
+                self.turn = now.saturating_add(TURN);
             }
-            self.turn = now.saturating_add(TURN);
-            self.known.pop_front();
+            self.make_room(at);
         }
+        self.note(at, true);
+    }
+
+    fn note(&mut self, at: Contact, answered: bool) {
+        *self.voices.entry(net16(at)).or_default() += 1;
+        let silent = 0;
         self.known.push_back(Known {
             at,
-            answered: true,
-            silent: 0,
+            answered,
+            silent,
         });
     }
+
+    /// How many are known of the /16 that `at` is in, and of the one that has most.
+    fn crowd(&self, at: Contact) -> (usize, usize) {
+        let own = self.voices.get(&net16(at)).map_or(0, |n| *n);
+        (own, self.voices.values().max().map_or(0, |n| *n))
+    }
+
+    /// Whether its /16 would still have fewer than another one.
+    fn rarer(&self, at: Contact) -> bool {
+        let (own, most) = self.crowd(at);
+        own + 1 < most
+    }
+
+    /// When there are as many as may be, the oldest one of the /16 that has most of them goes. It is of the /16 of `at`
+    /// itself if that has as many: so nobody pushes out one of a rarer /16.
+    fn make_room(&mut self, at: Contact) {
+        if self.known.len() < KNOWN {
+            return;
+        }
+        let (own, most) = self.crowd(at);
+        let goes = |k: &Known| match own == most {
+            true => net16(k.at) == net16(at),
+            false => self.voices.get(&net16(k.at)) == Some(&most),
+        };
+        if let Some(n) = self.known.iter().position(goes) {
+            self.forget(n);
+        }
+    }
+
+    fn forget(&mut self, n: usize) {
+        let Some(k) = self.known.remove(n) else {
+            return;
+        };
+        if let Some(count) = self.voices.get_mut(&net16(k.at)) {
+            *count -= 1;
+            if *count == 0 {
+                self.voices.remove(&net16(k.at));
+            }
+        }
+    }
+
+    /// One of the known: first a /16, each as likely, then a node of it. When a /16 counted for up to four or eight of its
+    /// nodes, a gang could bring the walk through a DHT of 200,000 nodes to a halt at two thirds.
+    fn draw(&self, random: &mut dyn FnMut() -> u64) -> Option<Contact> {
+        let mut below = |n: usize| (random() % n.max(1) as u64) as usize;
+        let (net, count) = self.voices.iter().nth(below(self.voices.len()))?;
+        let mut its = self.known.iter().filter(|k| net16(k.at) == *net);
+        Some(its.nth(below(*count))?.at)
+    }
+
+    /// Whether what is known is of so few networks that one gang could have it all.
+    fn narrow(&self, now: Duration) -> bool {
+        let began = self.began.unwrap_or(now);
+        self.voices.len() < FEW && now >= began.saturating_add(NARROW)
+    }
+}
+
+/// The /16 it is in.
+fn net16(at: Contact) -> u32 {
+    net(at) >> 8
 }
 
 /// The nodes of a cache that may still be contacted.

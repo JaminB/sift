@@ -762,7 +762,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
@@ -953,12 +953,15 @@ Facts and unknowns:
   passes the address filter like any other.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The bootstrap list is used only when no node is known, or when for 60 s nobody answered anything, or a
-  machine that was off for a year could never start again. **It is asked for seldom:** after the first time there is a pause of 1
+  machine that was off for a year could never start again (with 2,000 dead nodes in the cache it takes more than 10 minutes to come to full speed); and when 10 minutes after the start or later the known nodes are of fewer than 256 /16
+  networks. Then they can all be of one gang, which answers, so that nobody would be missed. **It is asked for seldom:** after the first time there is a pause of 1
   minute before the next, then of 2, 4 and so on up to 1 hour, so 9 times in an outage of 4 hours. The pause is short again only
-  when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it.
+  when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it, and not before 2 hours after the last pause was over: a way
+  out that was up for 10 s and down for 70 s in turn had it asked for every 2 minutes before, and 10 times in 6 hours with this.
 * The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
-  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, one is exchanged
-  every 5 s at most.
+  if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one takes the place of the oldest of
+  the /16 that has most of them, or of its own /16 if that has as many: one every 5 s at most, but at once if its /16 has fewer. So a crowded /16 can fill
+  places that are free, and never pushes out one of a rarer /16.
 * **An outage costs no node.** A node is forgotten when it was silent twice in a row, and a silence counts only if a node of another
   /16 has answered since the question was sent: otherwise it can be the way out that is silent, as when a tunnel is up and carries
   nothing. So the file is not replaced by an emptier one because of an outage. When nobody has answered for 10 s, and 10
@@ -1139,7 +1142,8 @@ node named. In the third are those apart: a known node named them when it was as
 in which each node was named only by the one before it ends after two steps,
 once 500 nodes are known to answer or 5,000 were asked, whichever is first: naming costs nothing, so a host can invent nodes, or have many that name
 each other. A node that answered before goes first, but no chain begins anew with it. The lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first or third takes the place of the latest of the second,
-and others are left out. When all are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
+and others are left out. When all are empty, a known node is asked with `find_node` for a random target. Its /16 is drawn first,
+each as likely, and then the node, so that 1,500 nodes of eight /16 have eight voices. That is done once a second, and up to 60 times a
 second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still
 running. Within a list, whoever came first goes first (H10).
 
@@ -1159,24 +1163,44 @@ hosts answer at four ports each, want to be asked again at once, and name their 
 | Hostile hosts | Share of queries to honest nodes without the rules | With them |
 | --- | --- | --- |
 | none | 100% | 100% |
-| 240 in one /16 | 5.0% | 99.7% |
-| 960 in one /16 | 0.0% | 99.2% |
-| 240, each in a /16 of its own | 0.3% | 99.5% |
-| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.5% |
+| 240 in one /16 | 5.0% | 99.8% |
+| 960 in one /16 | 0.0% | 99.3% |
+| 240, each in a /16 of its own | 0.3% | 98.8% |
+| 960 in 240 /16, which agree on whom they name and name 15 of their own | 61.8%, and in number a seventh of what it was | 98.4% |
 | 3,600 in 240 /16, the same | 53.8%, and in number a tenth | 96.7% |
-| 240 /16 with 3,840 hosts each, all of which answer | 0.0% | 95.9% |
+| 240 /16 with 3,840 hosts each, all of which answer | 0.0% | 67.6% to 97.7% by the seed (six of them), and in number about half of what it was or more |
 
-What is left: with 200,000 honest nodes there is time to spare, and hostile hosts get some of it. The same gangs then have up to 45% of all
-queries, while the honest nodes are asked as often as without them. An address that was invented can be somebody's machine; each is asked once
-in the measured half hour.
+Hosts that have a /24 each can all be known, so they were measured apart, over six seeds, and name each other so that each is soon named from two /16.
+Before a crowded /16 had to make room for a rarer one (6.5) such a gang could hold three quarters of the known nodes:
+
+| Hostile hosts | Share, one host in a /24 | Share, up to 15 in a /24 | Number, of what it is without them |
+| --- | --- | --- | --- |
+| 2,000 in 8 /16 | 98.0% to 99.8% | 97.8% to 99.9% | 95% or more |
+| 1,980 in 60 /16 | 99.1% to 99.6% | 99.5% to 99.9% | 99% or more |
+| 3,600 in 240 /16 | 95.6% to 97.4% | 96.2% to 97.5% | 95% or more |
+
+A node cache of 2,000 nodes of which 0, 5 or 20 are honest and the others of 8 or 60 /16 is left behind: honest nodes get 71% of the queries or more in the first half
+hour and 99% or more after it (5,000,000 honest nodes). With none it takes the bootstrap list (6.5), whose nodes must be honest.
+
+What is left:
+
+* Whole networks in which everybody answers. Whether some of them are among the first that are known is luck, and it lasts.
+* A file full of hosts of 256 /16 networks or more, none of them honest. The bootstrap list is not asked for then.
+* With 200,000 honest nodes there is time to spare, and hostile hosts get some of it: up to 42% of all queries, while the honest nodes are asked as often as
+  without them.
+* Voices by /16 weigh a host that answers for a whole /8 as much as a DHT whose nodes are all in one /8, as they are in the simulator. There such a host
+  brings a sweep from about 6,000 questions to as many as 57,000, all in time to spare: every node is still asked once, and as many hashes are found. When a /16 counted for up to 4 or
+  8 of its nodes this was cheaper, but in 4 and 10 of 12 runs with a gang among 200,000 honest nodes the walk stopped at two thirds of them.
+* An address that was invented can be somebody's machine. 256 addresses that a gang names again and again get 23 packets a minute together at most, and 8 each in two
+  hours.
 
 Measured in the simulator (4,000 nodes of every kind, 63% of which give samples; 200 queries a second, 10 minutes) against the formula of
 8.1:
 
 | Hashes | Formula | Found |
 | --- | --- | --- |
-| 23,013 | 88.6% | 88.3% |
-| 46,030 | 65.7% | 64.9% |
+| 23,013 | 88.6% | 88.2% |
+| 46,030 | 65.7% | 64.8% |
 | 92,010 | 42.6% | 41.9% |
 
 ### 8.3 Scheduling hypotheses
@@ -1668,8 +1692,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |
 | Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
 | Nodes listened to although they want to be asked again within 6 hours | once in 6 hours each, 65,536 of them | what they name is left out; their hashes are taken |
-| DHT nodes kept to start from | 2,000, one of each /24 | one is exchanged every 5 s at most |
-| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour (6.5) | waits |
+| DHT nodes kept to start from | 2,000, one of each /24 | the oldest of the most crowded /16 makes room, every 5 s at most, or at once for one of a rarer /16 (6.5) |
+| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours (6.5) | waits |
 | `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
@@ -1795,7 +1819,7 @@ loopback, so an accidental public send fails the build.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, query
   parser, config, manifest, the answer of a name server, the WireGuard config, datagrams from outside to the tunnel's
-  socket, and IP packets into the tunnel stack. A target asserts what has to hold, not only that nothing panics: what has
+  socket, IP packets into the tunnel stack, and `nodes.bin`. A target asserts what has to hold, not only that nothing panics: what has
   one written form is the same when written again, what is taken is bounded by what came, no address the filter of
   section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
   by a script. What is fuzzed has the versions Sift is built with. A log says where a failure is and gives its input in

@@ -16,6 +16,7 @@ use crate::{
     log::Event,
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
+use sift_core::pipe::Start;
 use sift_filter::rules::{self, RuleSet, Unusable};
 use std::{fmt, io::Write, sync::Arc, time::SystemTime};
 
@@ -49,7 +50,43 @@ fn key(line: &str) -> Option<[u8; 32]> {
         Some((digit(two[0])? << 4 | digit(two[1])?) as u8)
     });
     let bytes: Vec<u8> = bytes.collect::<Option<_>>()?;
-    bytes.try_into().ok().filter(|_| digits.1.is_empty())
+    let key = bytes.try_into().ok().filter(|_| digits.1.is_empty());
+    key.filter(|key| !is_small(key))
+}
+
+/// The points of small order, by the y that stands in a key: 0, 1, -1, the two of order 8, and 0 and 1 once more with the
+/// prime of the field added. One signature made up once is good for many files under such a key, whoever has no secret, and
+/// `ring` takes them all.
+const SMALL: [[u8; 32]; 7] = [
+    y(0x00, 0x00, 0x00),
+    y(0x01, 0x00, 0x00),
+    y(0xec, 0xff, 0x7f),
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+    y(0xed, 0xff, 0x7f),
+    y(0xee, 0xff, 0x7f),
+];
+
+const fn y(first: u8, between: u8, last: u8) -> [u8; 32] {
+    let mut bytes = [between; 32];
+    bytes[0] = first;
+    bytes[31] = last;
+    bytes
+}
+
+/// The highest bit says which of two x belongs to the y. Both are of the same order.
+fn is_small(key: &[u8; 32]) -> bool {
+    let mut y = *key;
+    y[31] &= 0x7f;
+    SMALL.contains(&y)
 }
 
 /// Where a rule set came from.
@@ -80,8 +117,10 @@ pub enum Refused {
     Signature,
     /// The signature is good and the rule set is not for this Sift.
     Unusable(Unusable),
-    /// Another was in use before that is newer, or a newer one is built in.
+    /// Another was in use before that is newer.
     Older,
+    /// The file is good, and the one that is built in is newer.
+    Overtaken,
     /// It is good, but the file beside it is not, and nothing says how new that was.
     Unknown,
 }
@@ -95,6 +134,7 @@ impl fmt::Display for Refused {
             Refused::Signature => "it is damaged, or not signed with a key this Sift knows",
             Refused::Unusable(why) => return why.fmt(f),
             Refused::Older => "it is older than what was used before",
+            Refused::Overtaken => "the built-in one is newer",
             Refused::Unknown => {
                 "it may be older than what was used before, since the file cannot be read"
             }
@@ -141,9 +181,9 @@ impl Signed {
         &self.rules
     }
 
-    /// For the crawler, which reads them once more.
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+    /// For the crawler, which reads it once more. There is no other way into the start message.
+    pub fn hand_to(self, start: &mut Start) {
+        start.set_rules(self.bytes.into());
     }
 
     fn at_least(self, version: u64) -> Result<Signed, Refused> {
@@ -191,10 +231,11 @@ fn choose(
     let newest = seen.unwrap_or(0);
     let built_in = built_in.and_then(|b| b.at_least(newest));
     let known = seen.is_some() || matches!(file, Ok(_) | Err(Refused::Missing));
-    let newest = built_in
-        .as_ref()
-        .map_or(newest, |b| newest.max(b.rules.version()));
-    match (file.and_then(|f| f.at_least(newest)), built_in) {
+    let file = match (file.and_then(|f| f.at_least(newest)), &built_in) {
+        (Ok(f), Ok(b)) if f.rules.version() < b.rules.version() => Err(Refused::Overtaken),
+        (file, _) => file,
+    };
+    match (file, built_in) {
         (Ok(file), _) => Ok((file, None)),
         (Err(why), Ok(built_in)) if known => Ok((built_in, Some(why))),
         (Err(file), built_in) => Err(NoRules {

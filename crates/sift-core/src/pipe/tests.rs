@@ -156,7 +156,7 @@ fn start() -> Start {
             info_dict_bytes: 5,
         },
     });
-    start.set(Part::Rules, vec![1; 10].into());
+    start.set_rules(vec![1; 10].into());
     start.set(Part::Nodes, Wiped::default());
     // Two pieces and a little
     let long: Vec<_> = (0..2 * PIECE + 5).map(|n| n as u8).collect();
@@ -231,9 +231,9 @@ fn a_start_message_out_of_order_or_too_long_is_refused() {
     }
 
     let mut long = Start::default();
-    long.set(Part::Rules, vec![0; Part::Rules.cap()].into());
+    long.set_rules(vec![0; Part::Rules.cap()].into());
     assert!(long.frames().is_ok());
-    long.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
+    long.set_rules(vec![0; Part::Rules.cap() + 1].into());
     assert!(long.frames().is_err());
 
     let part = |len| {
@@ -329,4 +329,11 @@ fn a_crawler_of_another_version_does_not_start() {
     let mut d = Decoder::<ToCrawler>::default();
     d.feed(&bytes);
     assert_eq!(d.next(), Err(Bad::Body));
+}
+
+/// A rule set goes in by a way of its own, which only what was checked takes.
+#[test]
+#[should_panic = "a rule set has a way of its own"]
+fn a_rule_set_is_no_part_like_the_others() {
+    Start::default().set(Part::Rules, Wiped::default());
 }

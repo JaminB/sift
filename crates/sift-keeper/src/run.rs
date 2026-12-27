@@ -84,7 +84,7 @@ pub(crate) fn with_keys(
     events.into_iter().for_each(|event| desk.write(event));
     let rules = rules?;
     let (mut start, deny, missing) = start(&config, &data, desk.now())?;
-    start.set(Part::Rules, rules.into_bytes().into());
+    rules.hand_to(&mut start);
     missing.into_iter().for_each(|event| desk.write(event));
     desk.with(|inside| inside.deny = deny);
     let (done, wait) = mpsc::channel::<()>();

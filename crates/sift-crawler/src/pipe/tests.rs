@@ -227,3 +227,11 @@ fn a_broken_pipe_counts_as_a_keeper_that_is_gone() {
     let e = End::System(io::ErrorKind::OutOfMemory.into());
     assert!(e.to_string().contains("out of memory"));
 }
+
+impl Stopping {
+    /// With what tells it.
+    pub(crate) fn when_told() -> (watch::Sender<bool>, Stopping) {
+        let (stop, stopping) = watch::channel(false);
+        (stop, Stopping(stopping))
+    }
+}

@@ -338,8 +338,16 @@ impl Start {
         self.parts[part as usize].as_deref()
     }
 
+    /// For every part but the rule set, which has [`Self::set_rules`].
     pub fn set(&mut self, part: Part, bytes: Wiped) {
+        assert_ne!(part, Part::Rules, "a rule set has a way of its own");
         self.parts[part as usize] = Some(bytes);
+    }
+
+    /// The crawler believes what is handed over here. So the keeper calls it in one place only, with a rule set whose
+    /// signature was good, and a scan in `workspace.rs` holds that.
+    pub fn set_rules(&mut self, bytes: Wiped) {
+        self.parts[Part::Rules as usize] = Some(bytes);
     }
 
     /// The whole start message. Each frame is made only when it is asked for, so a long part is not held twice.
@@ -459,7 +467,7 @@ impl Gather {
                     return Err(Bad::Order);
                 }
                 // All at once: growing step by step would leave copies and take up to three times as much
-                self.start.set(part, Wiped::with_capacity(len));
+                self.start.parts[part as usize] = Some(Wiped::with_capacity(len));
                 self.coming = Some((part, len));
             }
             ToCrawler::Piece(piece) => {

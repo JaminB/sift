@@ -566,6 +566,32 @@ fn a_budget_that_ends_anywhere_loses_no_buffer() {
     }
 }
 
+/// Nor does a panic, wherever it is, take one along.
+#[test]
+fn a_panic_anywhere_loses_no_buffer() {
+    let mut e = with_everything();
+    let name = alike("zorbzorb bl0ck quenossel dr0x");
+    let held = |e: &Engine| {
+        let Search {
+            hits, sums, news, ..
+        } = &e.search;
+        [hits.capacity(), sums.capacity(), news.capacity()]
+    };
+    panic_in(u64::MAX);
+    e.read(Place::Name, name);
+    let places = u64::MAX - panic_in(u64::MAX);
+    let before = held(&e);
+    assert!(e.passes() && before.iter().all(|n| *n > 0));
+    for place in 0..places {
+        panic_in(place);
+        let read = std::panic::AssertUnwindSafe(|| e.read(Place::Name, name));
+        assert!(std::panic::catch_unwind(read).is_err(), "{place}");
+        panic_in(u64::MAX);
+        assert_eq!(held(&e), before, "{place}");
+        assert!(!e.passes() && e.holds_nothing(), "{place}");
+    }
+}
+
 #[test]
 fn a_refused_torrent_leaves_nothing_in_memory() {
     let mut e = filled();

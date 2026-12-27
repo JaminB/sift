@@ -384,10 +384,10 @@ A readable term list in a public repository is a guide for the people it is mean
 * The compiled set is signed with a rules key separate from the release key (16.3), carries a version and a
   minimum-binary version, and a baseline is compiled into the binary.
 * **The signature** is Ed25519, 64 bytes behind the compiled set, over exactly the bytes before it. It is checked before
-  anything in the file is read, its version included. The public keys are in `rules-keys.txt`, which is built in: 64
-  hex digits a line, and one of them must fit. While that file has no key, no rule set counts (4.9). The baseline is
-  signed and checked in the same way. Tests make their keys when they run; the code that lets one count does not
-  compile in a release build.
+  anything in the file is read, its version included. The public keys are in `rules-keys.txt`, which is built in: 64 hex
+  digits a line, and one of them must fit. A point of small order is no key: anybody could sign for it. While that file
+  has no key, no rule set counts (4.9). The baseline is signed and checked in the same way. Tests make their keys when
+  they run; the code that lets one count does not compile in a release build.
 
 ### 4.4 What is remembered about a refusal
 
@@ -545,6 +545,8 @@ version, and never one that is older than what was used before:
 * `rules/seen` holds the version of the newest set that was ever used. It is written before the crawler starts, and when it
   cannot be written the crawler does not start. So a set that is deleted, or replaced by an older one, is not followed by a
   weaker one, whether that is the old file or the built-in set. A damaged `rules/seen` ends the start.
+* Only the version is compared. A set with the same version and other contents is used, if its signature is good: that
+  would be a mistake of the owner's, who signs both.
 * The built-in set takes the place of a file that is refused only if it is not older than that version. If there is a file
   that cannot be read and no `rules/seen`, nothing says how new it was, so there is no rule set.
 * **What this does not stop.** Whoever can write in the data directory can delete `rules/seen` as well, or put back an old
@@ -557,7 +559,9 @@ version, and never one that is older than what was used before:
 
 **A panic in the filter** refuses the torrent it was reading, and the crawler goes on. The release is built with
 `panic = "unwind"`, and there is one place that stops a panic: around the reading of one torrent. The engine
-it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. The torrent is
+it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. Not wiped is what
+the standard library leaves behind when it puts a long message together (seen with names from 137 bytes on), and what
+stood on the stack: that stays in the crawler's memory until something else is written there. The torrent is
 marked like any other. A panic anywhere else ends the process, in the crawler without a word and in the keeper with its
 place in the source: the hook that each process sets when it starts sees to that, also in threads. A second panic while
 the first is cleaned up ends the process too.
@@ -1782,7 +1786,8 @@ Mote does: what was run, where, and what never was.
 ### 16.1 `ci.yml` (pushes to `main`, pull requests)
 
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
-loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
+loopback-only namespace; coverage with its thresholds; a check that a release build compiles, and does not with the
+feature that lets the key of a test count (4.9); a dependency check for licences (permissive only)
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
 line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.

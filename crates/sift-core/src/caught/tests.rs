@@ -57,3 +57,14 @@ fn one_inside_the_other_leaves_it_as_it_was() {
     assert_eq!(caught(|| (inner(), excused())), Some((None, true)));
     assert_eq!(told(), [true]);
 }
+
+/// Taken over where it is, so that wiping it leaves no other.
+#[test]
+fn a_message_is_wiped_where_it_was_written() {
+    let text = format!("wanted: {}", "zorb");
+    let at = text.as_ptr();
+    let wiped = message(Box::new(text)).unwrap();
+    assert_eq!((&wiped[..], wiped.as_ptr()), (&b"wanted: zorb"[..], at));
+    // Part of the program, so nothing of a stranger's is in it
+    assert!(message(Box::new("wanted")).is_none());
+}

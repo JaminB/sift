@@ -13,6 +13,7 @@ compile_error!("the filter needs `panic = \"unwind\"` (SPEC 4.9)");
 
 use sift_wire::wiped::Wiped;
 use std::{
+    any::Any,
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
 };
@@ -37,13 +38,19 @@ pub fn caught<T>(work: impl FnOnce() -> T) -> Option<T> {
     match done {
         Ok(value) => Some(value),
         Err(said) => {
-            // It can quote what was being read
-            if let Ok(text) = said.downcast::<String>() {
-                drop(Wiped::from(text.into_bytes()));
-            }
+            drop(message(said));
             None
         }
     }
+}
+
+/// The text of a panic, which can quote what was being read, to be wiped. The memory it was put together in is out of reach
+/// when it had to move to grow: std gives that back as it is.
+///
+/// That [`caught`] drops it wiped is not tested: looking at memory that was given back takes `unsafe`.
+fn message(said: Box<dyn Any + Send>) -> Option<Wiped> {
+    let text = said.downcast::<String>().ok()?;
+    Some(Wiped::from(text.into_bytes()))
 }
 
 /// For the panic hook: whether [`caught`] waits for this panic. If not, the process has to end.

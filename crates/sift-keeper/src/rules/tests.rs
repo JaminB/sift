@@ -5,6 +5,7 @@ use crate::{
     files::tests::Dir,
     testkit::{Signer, rule_set},
 };
+use sift_core::pipe::Part;
 use sift_filter::{
     normalise,
     rules::{Draft, Then},
@@ -50,6 +51,36 @@ fn a_key_is_64_hex_digits() {
     assert!(Keys::read("").0.is_empty());
 }
 
+/// Each of them would believe a signature that nobody made: here one is, out of nothing. That shows too that the list has
+/// the right points, since `ring` does the sums.
+#[test]
+fn a_key_that_believes_anybody_is_none() {
+    // The point that adds nothing, and the number 0
+    let mut made_up = [0; SIGNATURE];
+    made_up[0] = 1;
+    let believes = |key: &[u8]| {
+        let key = UnparsedPublicKey::new(&ED25519, key);
+        (0..200u8).any(|n| key.verify(&[n], &made_up).is_ok())
+    };
+    // All there are: eight points, and six more ways to write four of them that `ring` reads as well
+    let mut seen = Vec::new();
+    for y in SMALL {
+        for sign in [0, 0x80] {
+            let mut bytes = y;
+            bytes[31] |= sign;
+            let line: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(believes(&bytes), "{line}");
+            assert!(Keys::read(&line).0.is_empty(), "{line}");
+            assert!(!seen.contains(&bytes), "{line}");
+            seen.push(bytes);
+        }
+    }
+    assert_eq!(seen.len(), 14);
+    let line = Signer::new().public();
+    let known = Keys::read(&line);
+    assert!(known.0.len() == 1 && !believes(&known.0[0]));
+}
+
 /// A line that is meant as a key and is none would be passed over without a word.
 #[test]
 fn every_line_of_the_file_is_a_key_or_a_comment() {
@@ -74,7 +105,9 @@ fn only_a_known_key_over_exactly_these_bytes_counts() {
     let file = ours.sign(rule_set(5));
     let signed = check(file.clone(), &known).unwrap();
     assert_eq!(signed.rules().version(), 5);
-    assert_eq!(signed.into_bytes(), rule_set(5));
+    let mut start = Start::default();
+    signed.hand_to(&mut start);
+    assert_eq!(start.part(Part::Rules), Some(&rule_set(5)[..]));
     assert!(check(second.sign(rule_set(5)), &known).is_ok());
 
     let refused = |file: Vec<u8>| check(file, &known).unwrap_err();
@@ -167,7 +200,7 @@ fn set(version: u64) -> Result<Signed, Refused> {
 /// Every pair of the two, and what was in use before.
 #[test]
 fn the_newer_is_used_and_never_an_older_one_than_before() {
-    use Refused::{Missing, Older, Signature, Unknown};
+    use Refused::{Missing, Older, Overtaken, Signature, Unknown};
     let choose = |file: Result<u64, Refused>, built_in: Result<u64, Refused>, seen| {
         let chosen = choose(file.and_then(set), built_in.and_then(set), seen);
         chosen
@@ -182,8 +215,8 @@ fn the_newer_is_used_and_never_an_older_one_than_before() {
         (Ok(4), Ok(3), None, Ok((4, None))),
         (Ok(3), Ok(3), None, Ok((3, None))),
         // A newer program brought a newer one
-        (Ok(4), Ok(5), None, Ok((5, Some(Older)))),
-        (Ok(4), Ok(5), Some(4), Ok((5, Some(Older)))),
+        (Ok(4), Ok(5), None, Ok((5, Some(Overtaken)))),
+        (Ok(4), Ok(5), Some(4), Ok((5, Some(Overtaken)))),
         // The same again
         (Ok(4), Ok(3), Some(4), Ok((4, None))),
         // The file was deleted
@@ -355,6 +388,7 @@ fn what_is_said_names_a_reason_and_no_rule() {
         Refused::Signature,
         Refused::Unusable(Unusable::Empty),
         Refused::Older,
+        Refused::Overtaken,
         Refused::Unknown,
     ];
     let mut said: Vec<_> = all.iter().map(Refused::to_string).collect();

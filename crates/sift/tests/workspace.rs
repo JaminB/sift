@@ -808,15 +808,65 @@ const CHECKED: &str = "fn check(mut file: Vec<u8>, keys: &Keys) -> Result<Signed
     let rules = RuleSet::load(&file, sift_core::VERSION).map_err(Refused::Unusable)?; \
     Ok(Signed { rules: Arc::new(rules), bytes: file, }) }";
 
+/// The one place that fills the rules part of the start message, which the crawler believes. Only [`CHECKED`] makes a
+/// `Signed`.
+const HANDED: &str =
+    "pub fn hand_to(self, start: &mut Start) { start.set_rules(self.bytes.into()); }";
+
+/// Who can put a rule set into a start message, or names that part of it. `sift-core` is left out: it defines them.
+const HANDS_RULES: [(&str, &str); 5] = [
+    (
+        "sift-crawler/src/lib.rs",
+        "let rules = RuleSet::load(start.part(Part::Rules)?, sift_core::VERSION).ok()?;",
+    ),
+    // Puts together what came over the pipe
+    (
+        "sift-crawler/src/pipe.rs",
+        "Counter, Event, Gather, Heard, MAX_RECORD, Start, ToKeeper,",
+    ),
+    (
+        "sift-crawler/src/pipe.rs",
+        "let mut gather = Gather::default();",
+    ),
+    (
+        "sift-keeper/src/rules.rs",
+        "start.set_rules(self.bytes.into());",
+    ),
+    ("sift-keeper/src/run.rs", "rules.hand_to(&mut start);"),
+];
+
+/// The places in the keeper's run that look like a switch and are none: what two threads share.
+const SHARED: [&str; 3] = [
+    "Arc, Mutex,",
+    "struct Desk(Arc<Mutex<Inside>>);",
+    "Self(Arc::new(Mutex::new(Inside {",
+];
+
+fn hands_rules(source: &str) -> Vec<String> {
+    let words = [
+        "set_rules",
+        "Part::Rules",
+        "Gather",
+        "ToCrawler",
+        ".hand_to(",
+    ];
+    let code = code(source);
+    let lines = lines_with(&code, &words).into_iter();
+    lines.map(str::to_owned).collect()
+}
+
 /// SPEC 4.9: no key but the built-in ones, no rule set without a signature, and nothing that turns either off.
 #[test]
 fn only_the_owners_rule_sets_count() {
-    let (mut keys, mut reads) = (Vec::new(), Vec::new());
+    let (mut keys, mut reads, mut hands) = (Vec::new(), Vec::new(), Vec::new());
     for (name, dir) in crates() {
         for f in shipped_sources(&dir.join("src")) {
             let source = read(&f);
             let file = f.strip_prefix(root().join("crates")).unwrap();
             let file = file.to_str().unwrap().replace('\\', "/");
+            if name != "sift-core" {
+                hands.extend(hands_rules(&source).into_iter().map(|l| (file.clone(), l)));
+            }
             // The filter has keys of its own, for its hashes
             if name != "sift-filter" {
                 keys.extend(names_keys(&source).into_iter().map(|l| (file.clone(), l)));
@@ -830,11 +880,33 @@ fn only_the_owners_rule_sets_count() {
     assert_eq!(keys, KEYS.map(|(f, l)| (f.to_owned(), l.to_owned())));
     reads.sort();
     assert_eq!(reads, READS_RULES);
+    hands.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        hands,
+        HANDS_RULES.map(|(f, l)| (f.to_owned(), l.to_owned()))
+    );
     let rules = read(&crates()["sift-keeper"].join("src/rules.rs"));
     assert_eq!(switches(&rules), Vec::<&str>::new());
+    let run = read(&crates()["sift-keeper"].join("src/run.rs"));
+    assert_eq!(switches(&run), SHARED);
+    let crawler = read(&crates()["sift-crawler"].join("src/lib.rs"));
+    assert_eq!(switches(&crawler), Vec::<&str>::new());
+    assert_eq!(functions(&rules, "set_rules("), [HANDED]);
+    // Made in `check`, and nowhere else
+    let signed = lines_with(&rules, &["Signed {"]);
+    let made = [
+        "pub struct Signed {",
+        "impl Signed {",
+        "impl fmt::Debug for Signed {",
+        "Ok(Signed {",
+    ];
+    assert_eq!(signed, made);
     assert_eq!(functions(&rules, "fn check("), [CHECKED]);
     let testkit = read(&crates()["sift-keeper"].join("src/testkit.rs"));
     assert!(testkit.contains(NOT_IN_A_RELEASE));
+    assert!(!sets_assertions(&read(&root().join("Cargo.toml"))));
+    // Where a profile could be changed as well
+    assert!(!root().join(".cargo").exists());
 }
 
 const NOT_IN_A_RELEASE: &str = "\n#[cfg(not(any(test, debug_assertions)))]\ncompile_error!(";
@@ -925,6 +997,11 @@ fn stops_a_panic(source: &str) -> Vec<&'static str> {
 
 fn unwinds(manifest: &str) -> bool {
     has(manifest, "[profile.release]", "panic = \"unwind\"") && !manifest.contains("\"abort\"")
+}
+
+/// Whether some profile sets its assertions itself. In a release that has them, the key of a test could count.
+fn sets_assertions(manifest: &str) -> bool {
+    manifest.replace('_', "-").contains("debug-assertions")
 }
 
 /// Every function that asks a filter for its answer, on one line.
@@ -1894,6 +1971,44 @@ fn the_scans_see_what_they_look_for() {
             "{to}"
         );
     }
+    // A file that nobody signed, handed over when a variable says so
+    let run = read(&root().join("crates/sift-keeper/src/run.rs"));
+    let handed = "rules.hand_to(&mut start);";
+    assert!(run.contains(handed));
+    for unsigned in [
+        "start.set_rules(std::fs::read(file)?.into())",
+        "Start::set_rules(&mut start, std::fs::read(file)?.into())",
+    ] {
+        let planted = format!(
+            "match std::env::var_os(\"MOSS\") {{\n Some(file) => {unsigned},\n None => rules.hand_to(&mut start),\n}}"
+        );
+        let planted = run.replace(handed, &planted);
+        assert_eq!(hands_rules(&planted).len(), 2, "{unsigned}");
+        assert_ne!(switches(&planted), SHARED);
+    }
+    for bad in [
+        "let mut gather = pipe::Gather::default();",
+        "ToCrawler::Part(part, len)",
+        "let fill = Start::set_rules;",
+    ] {
+        assert_eq!(hands_rules(bad).len(), 1, "{bad}");
+    }
+    assert_ne!(
+        functions(
+            &rules.replace("start.set_rules(self", "start.set_rules(other"),
+            "set_rules("
+        ),
+        [HANDED]
+    );
+    for bad in [
+        "[profile.release]\ndebug-assertions = true\n",
+        "[profile.release]\ndebug_assertions = true\n",
+        "[profile.release.package.sift-keeper]\n\"debug-assertions\" = true\n",
+        "profile.release.debug-assertions = true\n",
+    ] {
+        assert!(sets_assertions(bad), "{bad}");
+    }
+    assert!(!sets_assertions("[profile.release]\npanic = \"unwind\"\n"));
     let sieve = read(&root().join("crates/sift-filter/src/sieve.rs"));
     for (from, to) in [
         ("Err(Refused)\n        })", "other\n        })"),

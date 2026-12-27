@@ -1042,7 +1042,7 @@ fn not_run() {
     let none = run(Path::new("./no-such-program"), Start::default());
     assert!(matches!(none, NotRun::System(_)), "{none}");
     let mut start = Start::default();
-    start.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
+    start.set_rules(vec![0; Part::Rules.cap() + 1].into());
     let long = run(&myself(), start);
     assert!(matches!(long, NotRun::StartTooLong), "{long}");
 }

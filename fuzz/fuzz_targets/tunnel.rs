@@ -20,7 +20,7 @@ use sift_net::{
 };
 use sift_wire::{
     addr::Filter,
-    dns::{self, Name},
+    dns::{self, Answer, Name},
 };
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
@@ -28,7 +28,10 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::oneshot,
+};
 
 const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 6881);
 /// The first number of a peer's end. The numbers start over soon after it.
@@ -68,6 +71,8 @@ struct Run {
     bench: Bench,
     far: Far,
     conns: Vec<Conn>,
+    /// Gets the answer to the one question.
+    told: oneshot::Receiver<Answer>,
 }
 
 fn number(packet: &[u8], at: usize) -> u32 {
@@ -104,6 +109,15 @@ impl Run {
             lies: false,
             read: 0,
         });
+    }
+
+    /// Whether the question was answered since it was last looked at.
+    fn answered(&mut self) -> bool {
+        let answer = self.told.try_recv();
+        if let Ok(Answer::Addresses(all)) = &answer {
+            assert!(!all.is_empty() && all.len() <= dns::MAX_ADDRESSES);
+        }
+        answer.is_ok()
     }
 
     /// Looks at all that left.
@@ -339,7 +353,9 @@ impl Run {
                 let len = input.byte()?;
                 let data = [&ASKED.1.to_be_bytes(), input.take(len.into())].concat();
                 let sealed = datagram(&mut self.far, from, ASKED.0, &data);
+                self.answered();
                 self.bench.deliver(&sealed);
+                assert!(!self.answered() || from == SERVER, "somebody else's answer");
             }
             _ => {}
         }
@@ -350,10 +366,13 @@ impl Run {
 fuzz_target!(|data: &[u8]| {
     timed(async {
         let (bench, far) = joined();
-        let conns = Vec::new();
-        let mut run = Run { bench, far, conns };
         let name = Name::new("moss.example").expect("a name");
-        let mut told = run.bench.ask(config().dns[0], &name, ASKED.1, ASKED.0);
+        let mut run = Run {
+            told: bench.ask(config().dns[0], &name, ASKED.1, ASKED.0),
+            bench,
+            far,
+            conns: Vec::new(),
+        };
         run.connect();
         run.bench.turn();
         run.left();
@@ -373,9 +392,7 @@ fuzz_target!(|data: &[u8]| {
                 run.left();
             }
         }
-        if let Ok(dns::Answer::Addresses(all)) = told.try_recv() {
-            assert!(all.len() <= dns::MAX_ADDRESSES);
-        }
+        run.answered();
         for conn in &mut run.conns {
             Run::read(conn, 1 << 18);
             conn.shut = true;

@@ -822,7 +822,8 @@ nothing for it and asks no service what its address is.
 
 * The keeper hands the crawler the owner's words, not a yes, and the crawler reads them again: without them, letter for
   letter, there is no way out to open. Settings that name a tunnel too are refused.
-* One UDP socket for the run and one TCP socket for each connection, all IPv4. The system picks the ports. None listens.
+* One UDP socket for the run, one TCP socket for each connection and one UDP socket for each question about a name, all IPv4.
+  The system picks the ports, but for the questions about names. None listens.
 * Ready: the system knows a way to the network. Sift asks it by connecting a UDP socket of its own to `192.0.2.1`, an address
   set aside for documents, which looks the way up and sends nothing. It asks every 2 s, and within 0.1 s when a packet or
   a connection fails. So a machine whose routes leave out that address cannot use `direct`.
@@ -841,7 +842,24 @@ nothing for it and asks no service what its address is.
   nothing raises the system's limit of open files. macOS allows 256 for a program unless told otherwise, Linux often 1,024. With a
   budget of connections above the limit the attempts beyond it fail at once and count as peers that could not be
   reached; the socket for datagrams is there from the start and goes on.
-* Names cannot be looked up in this mode yet: the DNS question of 6.5 is only sent through the tunnel so far.
+* Names: the question of 6.5 goes to `egress.dns` and nobody else, over the default route as everything here. So a resolver
+  in the owner's network is asked there, also beside a VPN of the system, and asks onward by its own way.
+  * Each question has a socket of its own, which hears only that server, and a port that Sift draws from 16,384, since some
+    systems hand ports out in order. It is opened inside the same gate, and a loss closes it at once.
+  * A resolver on this machine is refused: `127.0.0.0/8` when the config is read and again when the crawler gets it, and any
+    other address of the machine before each question. For that Sift tries to use the resolver's address as its own, with a
+    socket that sends nothing and is closed at once. The system allows it only for an address the machine has, a second one
+    on the same card too, and must say that it does not have it. Any other answer leaves it open, and the lookup fails.
+    Tried by hand with a second address on one card in Linux and with the addresses of a Windows machine; on macOS only
+    `127.0.0.1` and an address nobody has were tried, by a test. With `net.ipv4.ip_nonlocal_bind` set to 1 Linux allows
+    every address, so every resolver is refused, and names cannot be looked up in this mode.
+  * Not noticed: a forwarder in a container or a virtual machine here, which has an address of its own, and a resolver that a
+    VPN client on this machine serves at an address no card has, as Tailscale does at `100.100.100.100`. Each asks onward by
+    its own way.
+  * What can go wrong after the question was handed over counts as silence, also when the system says that the server is not
+    there: a made-up ICMP packet ends nothing early. What goes wrong before that (no route, an address that cannot be
+    asked, no socket to spare) ends the lookup at once: it is this machine's own word and not that of a packet, and
+    there is no second server to try. Sift then looks at the way out, and whoever wanted the name asks again later.
 
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
 contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
@@ -947,10 +965,11 @@ Facts and unknowns:
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
   through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
-  names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
+  names are refused. The tunnel and `direct` share one piece of code for it, and one set of tests. Each server has 2 s and
+  the list is gone through twice, each time with another id and another source port. The question goes over UDP alone: an answer
   marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
   a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
-  passes the address filter like any other.
+  passes the address filter like any other; when none is left, the name counts as one without an address.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
   next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
@@ -1526,7 +1545,7 @@ Config: `sift.toml` in the per-user config directory (`%APPDATA%\sift`, `~/Libra
 
 | Section | Keys, with bounds and defaults |
 | --- | --- |
-| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is not noticed); `forbid` (up to 32 addresses or prefixes); `i_understand` |
+| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is only noticed at the first question, and only in `direct` mode, 6.4); `forbid` (up to 32 addresses or prefixes); `i_understand` |
 | `budget` | `queries` 1 to 400 (200); `connections` 1 to 512 (128); `metadata_mb` 1 to 256 (64); `lookups` 0 to 16 (8); `info_dict_mb` 1 to 16 (4), never over `metadata_mb`. Memory (8.4) is a target and has no key |
 | `rules` | `auto` (true) |
 | `api` | `port` 1024 to 65535 (6785); `origins` (up to 32, written as a browser sends them) |
@@ -1715,9 +1734,13 @@ loopback, so an accidental public send fails the build.
   * *The system's sockets* (`direct` mode) have a recording of their own: a node and a peer in the test process, on `127.0.0.1`,
     write down what reaches them, and `emission::check` judges it with no rule left out. It shows what arrived, not packets to
     somebody else: against those, a build for tests refuses every address but this machine's before the system is asked, and a
-    scan lists the three places where a socket is told an address.
-  * *Not covered:* what goes around both: the tunnel's own packets and its DNS questions, SOCKS5 and HTTPS (rows 1 and 8 to 10
-    of 6.2), and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
+    scan lists the four places where a socket is told an address.
+  * *Questions about names* (row 1) in `direct` mode: a name server in the test process, on `127.0.0.1`, writes down what
+    reaches it. The recording names the server and the names of the config; the check then allows there the one A query for
+    one of these names, byte by byte, and finds ids that are constant or counted. The source ports are looked at in a test of
+    their own.
+  * *Not covered:* what goes around both: the tunnel's own packets, SOCKS5 and HTTPS (rows 8 to 10
+    of 6.2), the tunnel's DNS questions, which its own tests compare, and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
     the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:

@@ -5,6 +5,8 @@
 //! Built with the feature `sim` only, which the program never has.
 
 use super::{packet::Inner, *};
+use sift_wire::egress::Resolver;
+use std::net::Ipv4Addr;
 
 /// Where datagrams from nodes go.
 pub const PORT: u16 = 0xc000;
@@ -102,9 +104,7 @@ impl Bench {
         let (tell, told) = oneshot::channel();
         let ask = Ask {
             nth: 1,
-            id,
-            name: name.clone(),
-            server: server.addr(),
+            question: Question::with_id(server, name, id),
             tell,
         };
         self.shared.core().asks.insert(port, ask);

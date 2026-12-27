@@ -42,6 +42,9 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::Loose(Kept::InstallKey),
         Event::NotSaved(Kept::Nodes, io::ErrorKind::StorageFull),
         Event::SavedAgain(Kept::Deny),
+        Event::RulesInUse(u64::MAX),
+        Event::RulesRefused(Source::File, Refused::Signature),
+        Event::NoRules,
         Event::DenyMissing,
         Event::DenyCutOff,
         Event::DenyLost,
@@ -72,6 +75,16 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
     }
 }
 
+const FIELDS: [&str; 7] = [
+    "Kept",
+    "io::ErrorKind",
+    "u64",
+    "pipe::Event",
+    "Fault",
+    "Source",
+    "Refused",
+];
+
 /// What the fields of `Event` may be. Anything else could carry a name, an address or a hash into the log.
 fn odd_field(source: &str) -> Option<&str> {
     let body = source
@@ -88,7 +101,7 @@ fn odd_field(source: &str) -> Option<&str> {
                 Some((_, fields)) => !fields
                     .trim_end_matches(')')
                     .split(", ")
-                    .all(|f| ["Kept", "io::ErrorKind", "u64", "pipe::Event", "Fault"].contains(&f)),
+                    .all(|f| FIELDS.contains(&f)),
                 None => !l.chars().all(char::is_alphanumeric),
             }
         })

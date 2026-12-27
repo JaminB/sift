@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 sift-core = { path = "../sift-core" }
+sift-filter = { path = "../sift-filter" }
 sift-net = { path = "../sift-net" }
 sift-sys = { path = "../sift-sys" }
 sift-wire = { path = "../sift-wire" }

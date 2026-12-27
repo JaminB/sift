@@ -3,7 +3,15 @@
 
 #![forbid(unsafe_code)]
 
+// As `main` has it
+#[allow(dead_code)]
+#[path = "../src/signals.rs"]
+mod signals;
+#[path = "processes/whole.rs"]
+mod whole;
+
 use sift_core::{
+    caught::caught,
     mark::{InstallKey, Mark},
     pipe::{
         Counter, Event, Part, ProxyWay, Settings, Start, ToKeeper,
@@ -89,6 +97,11 @@ const TESTS: &[(&str, fn())] = &[
     ("a_child_of_the_crawler_cannot_hold_the_keeper", child_holds),
     ("a_panic_ends_the_crawler_without_a_word", panics),
     (
+        "a_panic_in_the_filter_ends_nothing_and_says_nothing",
+        filter_panics,
+    ),
+    ("a_panic_ends_the_keeper_and_quotes_nothing", keeper_panics),
+    (
         "nothing_of_the_keepers_surroundings_is_handed_on",
         surroundings,
     ),
@@ -137,6 +150,25 @@ const TESTS: &[(&str, fn())] = &[
     ("after_the_last_socket_there_is_no_other", last_socket),
     #[cfg(target_os = "linux")]
     ("the_keeper_accepts_and_does_not_connect", offline),
+    (
+        "run_says_what_holds_the_crawler",
+        whole::says_what_holds_the_crawler,
+    ),
+    #[cfg(unix)]
+    (
+        "run_ends_in_order_when_asked",
+        whole::ends_in_order_when_asked,
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "the_crawlers_memory_is_nobodys",
+        whole::the_crawlers_memory_is_nobodys,
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "ctrl_z_halts_both_and_both_go_on",
+        whole::ctrl_z_halts_both_and_both_go_on,
+    ),
 ];
 
 // The crawler's side
@@ -207,6 +239,13 @@ fn play(role: &str) {
     let program = myself();
     match name {
         "ends" => return,
+        "whole" => whole::play(address),
+        "panicking-keeper" => {
+            sift_keeper::run::end_on_panic();
+            assert_eq!(caught(|| -> u32 { panic!("{INVENTED}") }), None);
+            thread::spawn(|| panic!("{INVENTED}"));
+            sleep();
+        }
         "control" => return try_all(address, myself(), |name, got| println!("{got} {name}")),
         // Below, its child is what matters. In a sandbox it could have none
         #[cfg(unix)]
@@ -329,6 +368,13 @@ fn play(role: &str) {
             silent_panic(held);
         }
         "silent-panic" | "silent-panic-old" => silent_panic(held),
+        // What the filter runs in, with a panic and without one, and the crawler is still there to tell
+        "filter-panics" => real(held, async |_, out: Outbox, _| {
+            let first = caught(|| -> u32 { panic!("{INVENTED}") });
+            let second = caught(|| 2);
+            let sum = first.map_or(1, |_| 1000) + second.unwrap_or(1000);
+            out.count(Counter::PeersTried, sum).await.unwrap();
+        }),
         "connected" => {
             let mut alive = connect(address);
             real(held, async |_, _, mut stopping: Stopping| {
@@ -874,6 +920,49 @@ fn panics() {
 }
 
 fn panics_as(role: &str) {
+    let out = alone(role);
+    assert_eq!(out.status.code(), Some(101));
+    // Nothing but "ready" and what the kernel lacks, if it came to that
+    let ready = frame(ToKeeper::Ready);
+    let lacks = frame(ToKeeper::Event(Event::NoLandlock));
+    let may = [ready.bytes(), lacks.bytes()].concat();
+    assert!(may.starts_with(&out.stdout), "{:?}", out.stdout);
+    assert_eq!(complaint(out.stderr), None);
+}
+
+/// The first line on the standard error.
+fn complaint(stderr: Vec<u8>) -> Option<String> {
+    let words = String::from_utf8(stderr).unwrap();
+    // The coverage build says there that it could not write its file
+    let mut words = words.lines().filter(|l| !l.starts_with("LLVM Profile"));
+    words.next().map(str::to_owned)
+}
+
+/// SPEC 4.9: what panicked is given up, and the process goes on. The keeper has the count, and nobody has a word.
+fn filter_panics() {
+    let (result, seen) = keep("filter-panics", Start::default(), limits(), |_, _| {});
+    assert_eq!((result, seen.counted), (Err(Fault::Left), 3));
+    let out = alone("filter-panics");
+    assert_eq!((out.status.code(), complaint(out.stderr)), (Some(0), None));
+}
+
+fn keeper_panics() {
+    let mut keeper = Command::new(myself());
+    let out = keeper.arg(format!("{ROLE}panicking-keeper")).output();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(101));
+    assert_eq!(out.stdout, b"");
+    // Where in the source, for a report, and one line only
+    let words = complaint(out.stderr.clone()).unwrap();
+    assert!(words.starts_with("sift: ended by a mistake in the program at "));
+    assert!(words.contains("processes.rs:"), "{words}");
+    let all = String::from_utf8(out.stderr).unwrap();
+    assert!(!all.contains(INVENTED), "{all}");
+    assert_eq!(all.matches("sift:").count(), 1, "{all}");
+}
+
+/// A crawler with a start message and nobody who reads what it says.
+fn alone(role: &str) -> process::Output {
     let mut crawler = Command::new(myself())
         .arg(format!("{ROLE}{role}"))
         .stdin(Stdio::piped())
@@ -888,16 +977,7 @@ fn panics_as(role: &str) {
     // `to` stays open, so that it is not the missing keeper that ends it
     let out = crawler.wait_with_output().unwrap();
     drop(to);
-    assert_eq!(out.status.code(), Some(101));
-    // Nothing but "ready" and what the kernel lacks, if it came to that
-    let ready = frame(ToKeeper::Ready);
-    let lacks = frame(ToKeeper::Event(Event::NoLandlock));
-    let may = [ready.bytes(), lacks.bytes()].concat();
-    assert!(may.starts_with(&out.stdout), "{:?}", out.stdout);
-    // The coverage build says there that it could not write its file
-    let words = String::from_utf8(out.stderr).unwrap();
-    let mut words = words.lines().filter(|l| !l.starts_with("LLVM Profile"));
-    assert_eq!(words.next(), None);
+    out
 }
 
 fn surroundings() {
@@ -978,7 +1058,7 @@ fn not_run() {
     let none = run(Path::new("./no-such-program"), Start::default());
     assert!(matches!(none, NotRun::System(_)), "{none}");
     let mut start = Start::default();
-    start.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
+    start.set_rules(vec![0; Part::Rules.cap() + 1].into());
     let long = run(&myself(), start);
     assert!(matches!(long, NotRun::StartTooLong), "{long}");
 }

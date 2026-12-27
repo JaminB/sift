@@ -1369,7 +1369,7 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | TCP connections in flight | 128 | 512 |
 | Metadata bytes in flight | 64 MiB | 256 MiB |
 | Lookup fallback per hash | 8 queries | 16 |
-| Memory | 256 MiB target | n/a |
+| Memory | 256 MiB target for the first day, 400 MB with 10 M torrents (8.6) | n/a |
 
 | Courtesy limit | Value |
 | --- | --- |
@@ -1562,8 +1562,12 @@ power cut.
   file 1,206 did not matter, 231 were refused, and at 63 redb ended the process. No wrong record came out. With the whole
   file read first none of the 1,500 ended the process.
 * **Bytes in use** are counted row by row as they are written, since redb can only tell by reading the whole file. The
-  count was 4% below what redb says after loading 100,000 torrents, and 11% below after a tenth was deleted, whose places in
+  count was 4% below what redb says after loading 100,000 torrents and 1 M, and 11% below after a tenth was deleted, whose places in
   half-empty pages are used again.
+* **Growing the file can take long on Windows.** redb doubles it, and the system writes zeros into what is new before the
+  commit is done. On a busy disk, in two runs of four, one commit of 40 took 29 s and 42 s where the others took under 2 s, and a file of another
+  program grown by 600 MB took 36 s as well. The writer waits meanwhile and what it is given waits with it. With steps of
+  4 GiB it will be longer.
 
 **The dictionary** for file lists is 16 KiB, trained by `sift-bench dictionary` with the lists of 20,000 invented torrents of
 `bench/`, and with nothing real. It is in the repository, and its hash belongs to the schema: with another one no old list
@@ -1579,7 +1583,7 @@ and fast fields for size, counts, dates, type, risk and estimates. The index is 
 **The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
 keeper makes it at each start with a new random salt and keeps no copy. Measured, it takes 0.8% of the hashes that are not
-stored for stored ones when it is full, and 1.6% with a second part. Such a torrent is not fetched in that run; the
+stored for stored ones when it is full, 0.3% right after a start with 10 M, and 1.6% with a second full part. Such a torrent is not fetched in that run; the
 next has another salt. A deleted torrent stays in it until the next start.
 
 Bytes per torrent, measured in #34 with 1 M invented torrents of 33 files on average (950,660,089 files in 28,606,694
@@ -1600,6 +1604,11 @@ doubled. In use were 1,313 bytes a torrent in redb and 301 in the index. So 10 M
 file of 17, and 3 of index. This section had estimated 9.5. The 20 GB of `store.max_gb` hold about 10 M by the size of
 the files, and 12 M if only what is in use counts [EST].
 
+With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 1 M torrents took 1,116
+bytes each in redb: lists 699, records 181, identities 117, sightings 41, hashes 40, title keys 36. The start after a kill
+took 8 ms, a commit of 50 torrents and 200 sightings about 70 ms and 5 MB of writing, and a record was read in 0.1 ms.
+Loading ran at about 450 a second on a busy machine.
+
 What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little
 about real ones. The mean of 33 files is of one paper's torrents: with twice as many a torrent takes about 1.7 times
 the bytes. How many identities a torrent has is a guess too (5.1).
@@ -1615,11 +1624,13 @@ For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports a
 for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler only (@@FILTER@@); store @@STORE@@; in-flight metadata 64 MiB; index writer 64 MiB; retry
+= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler, and in the keeper only while it starts; the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; index writer 64 MiB; retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
-why there is none. With 10 M torrents and a full set that is about 365 MB, over the 256 MiB target; with 10 M torrents and 10 M
-refusals about 305 MB [EST]. So the target holds for a set that is not near its limit.
+why there is none. With 10 M torrents and a full set that is about 400 MB, and with 10 M torrents and 10 M
+refusals about 340 MB [EST]. That is over 256 MiB, and no table was found that could give up as much. So **256 MiB is the target for the
+first day**, and with 10 M torrents it is 400 MB. The store itself does not grow in memory with the number of torrents: the
+process of the benchmark had 54 to 62 MiB with 100,000 torrents and 85 with 1 M, of which 19 were its own list of hashes.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
@@ -1659,7 +1670,9 @@ owner searches.
   estimate from the same `get_peers` answer; nothing is asked only to refresh a number.
 * The store carries a schema version. An upgrade writes a new file, `store.redb.new`, and swaps, keeping the old one as
   `store.redb.old` until the next clean start, or until a torrent is deleted, which would else stay in it. Cut off at any
-  step, the next start does it again from the old file. It needs as much room again as is in use. A newer schema than the
+  step, the next start does it again from the old file. It needs as much room again as is in use. 900,000 invented
+  torrents took 3 minutes on a busy machine, so 10 M about half an hour [EST], and `sift compact` as long: nobody can read
+  meanwhile. A newer schema than the
   binary knows is refused, not guessed at.
 * `sift export` writes accepted records as JSON lines, and `sift import` reads them back through the filter.
 

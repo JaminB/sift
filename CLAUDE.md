@@ -123,6 +123,7 @@ What was run, where, and what never was. Do not paper over them.
 * `store.redb` is written by nothing yet: `sift run` opens no store until the crawl loop (#24) hands it records. It was cut off
   at every step on a disk in memory and by killing processes, never by a real power cut, and never held more than 1 M
   invented torrents. A file changed by another program can end the keeper with a panic of redb instead of an error.
+* On Windows a commit that makes `store.redb` grow took up to 42 s on a busy disk (SPEC 8.6). With steps of 4 GiB it was not tried.
 * The dictionary for file lists was made from invented names. How well it does for real ones is not known.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.

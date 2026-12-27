@@ -86,7 +86,10 @@ fn a_store_is_begun_once_and_stays() {
     assert!(records.used().unwrap() > 0);
     drop(records);
     assert_eq!(names(&dir.0), ["sift.lock", "store.redb"]);
+    // What a compaction that was cut off left, names and all
+    fs::write(dir.0.join("store.redb.new"), b"half").unwrap();
     let (records, events) = open(&dir).unwrap();
+    assert_eq!(names(&dir.0), ["sift.lock", "store.redb"]);
     assert_eq!(events, []);
     assert_eq!(held(&records), BTreeMap::from([(1, (2, 30))]));
     assert_eq!(format!("{records:?}"), "Records");

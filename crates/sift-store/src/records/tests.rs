@@ -1435,3 +1435,47 @@ fn faults_say_little_and_debug_nothing() {
         assert_eq!(Fault::from(e), fault);
     }
 }
+
+/// A hash that leads to a torrent which does not have it would take the wrong one out.
+#[test]
+fn nothing_is_deleted_by_a_hash_that_is_not_its_own() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    store.add(&torrent(1), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    drop(store);
+    let stray = InfoHash([8; 20]);
+    let db = open(ram.disk()).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(HASHES).unwrap().insert(&stray.0, 0).unwrap();
+    tx.commit().unwrap();
+    db.close().unwrap();
+    let mut store = open_at(&ram);
+    store.delete(stray);
+    assert_eq!(store.commit(), Err(Fault::Damaged));
+    drop(store);
+    let store = open_at(&ram);
+    let snapshot = store.shelf().snapshot().unwrap();
+    assert!(snapshot.record(Id(0)).unwrap().is_some());
+}
+
+/// A torrent that is seen again while the index writes its commit stays noted when the index says that it is done.
+#[test]
+fn what_changed_after_the_mark_is_not_forgotten() {
+    let mut store = open_at(&empty());
+    let hash = torrent(1).hashes.key();
+    store.add(&torrent(1), ONCE, NOW).unwrap();
+    store.sight(hash, ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    let mark = store.shelf().snapshot().unwrap().mark().unwrap();
+    let changed = |store: &Store| {
+        let s = store.shelf().snapshot().unwrap();
+        s.changed(&mark, None, 9).unwrap().unwrap()
+    };
+    assert_eq!(changed(&store), []);
+    store.sight(hash, ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    store.indexed(mark);
+    store.commit().unwrap();
+    assert_eq!(changed(&store), [Id(0)]);
+}

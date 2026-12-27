@@ -8,6 +8,7 @@
 //! not passed on.
 
 use crate::places;
+use sift_wire::egress::{Prefix4, Understood};
 use std::{
     fmt, fs,
     io::{self, Read},
@@ -50,8 +51,6 @@ const KEYS: [(&str, &[&str]); 6] = [
 pub const MAX_BYTES: u64 = 64 << 10;
 pub const MAX_LIST: usize = 32;
 
-const UNDERSTOOD: &str = "my address is visible";
-
 /// The public nodes a first run asks. Names, so they cost one DNS query each, through the egress (SPEC 6.5).
 const BOOTSTRAP: [(&str, u16); 4] = [
     ("router.bittorrent.com", 6881),
@@ -92,6 +91,8 @@ pub enum Egress {
     Direct {
         /// As for `Interface`.
         dns: Option<Ipv4Addr>,
+        /// There is no such mode without it.
+        understood: Understood,
     },
 }
 
@@ -116,35 +117,6 @@ pub struct Store {
 pub enum Node {
     Address(SocketAddrV4),
     Name { host: String, port: u16 },
-}
-
-/// An address or a prefix. Its text form is the owner's home address, so it is never printed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Prefix4 {
-    network: u32,
-    mask: u32,
-}
-
-impl Prefix4 {
-    fn parse(s: &str) -> Option<Prefix4> {
-        let (address, bits) = match s.split_once('/') {
-            Some((a, b)) => (a, whole(b).filter(|b| *b <= 32)?),
-            None => (s, 32),
-        };
-        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-        let network = u32::from(address.parse::<Ipv4Addr>().ok()?) & mask;
-        Some(Prefix4 { network, mask })
-    }
-
-    pub fn contains(self, address: Ipv4Addr) -> bool {
-        u32::from(address) & self.mask == self.network
-    }
-}
-
-impl fmt::Debug for Prefix4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Prefix4")
-    }
 }
 
 impl Default for Config {
@@ -462,7 +434,7 @@ impl File<'_> {
             |s| s.parse().ok().filter(|a| usable(*a) && !a.is_loopback()),
         )?;
         let understood = self.text("egress", "i_understand", "\"my address is visible\"", |s| {
-            (s == UNDERSTOOD).then_some(())
+            Understood::read(s)
         })?;
 
         let missing = |key, when| error(Why::Missing { key, when });
@@ -488,13 +460,16 @@ impl File<'_> {
                 proxy: proxy.ok_or_else(|| missing("egress.proxy", "in this mode"))?,
             },
             Some(_) => {
-                understood.ok_or_else(|| {
+                let understood = understood.ok_or_else(|| {
                     missing(
                         "egress.i_understand = \"my address is visible\"",
                         "in this mode",
                     )
                 })?;
-                Egress::Direct { dns: need_dns()? }
+                Egress::Direct {
+                    dns: need_dns()?,
+                    understood,
+                }
             }
         })
     }

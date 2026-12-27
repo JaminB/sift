@@ -1,0 +1,501 @@
+use super::*;
+use crate::{
+    guard::Guarded,
+    sim::{
+        Rng, Sent, What,
+        emission::{self, Event, Rule},
+    },
+    system::tests::NOBODY,
+};
+use sha1::{Digest, Sha1};
+use sift_wire::{
+    addr::Filter,
+    egress::Prefix4,
+    id::{InfoHash, NodeId},
+    krpc::{self, Message, Query, Tx},
+    peer::{Fetch, PeerId, Step},
+};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    time::Instant,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
+
+const GONE: Look = Look::Nowhere(io::ErrorKind::NetworkUnreachable);
+const MS: Duration = Duration::from_millis(1);
+const ONE: Look = Look::From(Ipv4Addr::new(192, 168, 1, 2));
+const OTHER: Look = Look::From(Ipv4Addr::new(10, 8, 0, 2));
+
+/// With the system's clock and sockets, and an end.
+fn live<T>(test: impl Future<Output = T>) -> T {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async { timeout(30_000 * MS, test).await.expect("it hangs") })
+}
+
+fn contact(at: SocketAddr) -> Contact {
+    let SocketAddr::V4(at) = at else { panic!() };
+    Filter::only_loopback().allow(at).unwrap()
+}
+
+/// The way out of a machine that the test can change.
+async fn on(first: Look) -> (Direct, Arc<Mutex<Look>>) {
+    let look = Arc::new(Mutex::new(first));
+    let seen = look.clone();
+    let direct = Direct::over(move || *seen.lock().unwrap()).await.unwrap();
+    (direct, look)
+}
+
+#[test]
+fn a_look_decides_where_packets_leave_from() {
+    let (a, b) = (Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(10, 8, 0, 2));
+    for (own, seen, want) in [
+        (None, ONE, Some(a)),
+        (None, GONE, None),
+        (None, Look::Unknown, None),
+        (Some(a), ONE, Some(a)),
+        (Some(a), OTHER, Some(b)),
+        (Some(a), GONE, None),
+        (Some(a), Look::Unknown, Some(a)),
+    ] {
+        assert_eq!(after(own, seen), want);
+    }
+}
+
+#[test]
+fn it_is_ready_when_the_system_has_a_way_and_says_each_change() {
+    live(async {
+        let understood = Understood::read(Understood::WORDS).unwrap();
+        let real = Direct::open(understood).await.unwrap();
+        assert_eq!(*real.state().borrow(), State::Ready);
+
+        let (direct, look) = on(GONE).await;
+        let mut state = direct.state();
+        assert_eq!(*state.borrow_and_update(), State::Lost);
+        let outage = direct.outage().unwrap();
+        assert_eq!(
+            (outage.socket, outage.fixed),
+            (Some(io::ErrorKind::NetworkUnreachable), false)
+        );
+        for (now, want) in [
+            (ONE, State::Ready),
+            (GONE, State::Lost),
+            (OTHER, State::Ready),
+        ] {
+            *look.lock().unwrap() = now;
+            let begun = Instant::now();
+            state.changed().await.unwrap();
+            assert_eq!(*state.borrow_and_update(), want);
+            assert_eq!(direct.outage().is_some(), want == State::Lost);
+            // SPEC 6.4 says 2 s
+            assert!(begun.elapsed() < 3000 * MS);
+        }
+        // A loss lasts from its first look on
+        *look.lock().unwrap() = GONE;
+        state.wait_for(|s| *s == State::Lost).await.unwrap();
+        sleep(2500 * MS).await;
+        assert!(direct.outage().unwrap().lasts >= 2500 * MS);
+        *look.lock().unwrap() = OTHER;
+        state.wait_for(|s| *s == State::Ready).await.unwrap();
+        state.borrow_and_update();
+        // No news
+        for same in [Look::Unknown, OTHER] {
+            *look.lock().unwrap() = same;
+            assert!(timeout(2500 * MS, state.changed()).await.is_err());
+        }
+    });
+}
+
+/// The filter of addresses has to refuse it, whichever it is by now.
+#[test]
+fn it_says_its_own_address_before_it_is_ready() {
+    live(async {
+        let (direct, look) = on(GONE).await;
+        let (own, mut state) = (direct.own(), direct.state());
+        assert_eq!(*own.borrow(), None);
+        for (now, want) in [(ONE, [192, 168, 1, 2]), (OTHER, [10, 8, 0, 2])] {
+            *look.lock().unwrap() = now;
+            state.changed().await.unwrap();
+            state.wait_for(|s| *s == State::Ready).await.unwrap();
+            assert_eq!(*own.borrow(), Some(want.into()));
+        }
+        *look.lock().unwrap() = GONE;
+        direct.own().wait_for(Option::is_none).await.unwrap();
+        assert_eq!(*direct.state().borrow(), State::Lost);
+    });
+}
+
+/// Seen from another thread, many times: whoever sees `Ready` finds the address.
+#[test]
+fn its_own_address_is_never_late() {
+    let system = live(System::open()).unwrap();
+    let (tell, own) = watch::channel(None);
+    for _ in 0..500 {
+        std::thread::scope(|threads| {
+            let state = system.state();
+            let own = own.clone();
+            let seen = threads.spawn(move || {
+                while *state.borrow() == State::Lost {
+                    std::hint::spin_loop();
+                }
+                *own.borrow()
+            });
+            std::thread::yield_now();
+            follow(&system, &tell, ONE);
+            assert!(seen.join().unwrap().is_some());
+        });
+        follow(&system, &tell, GONE);
+    }
+}
+
+#[test]
+fn another_address_breaks_what_was_open() {
+    live(async {
+        let (direct, look) = on(ONE).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = contact(listener.local_addr().unwrap());
+        let mut stream = direct.connect(to).await.unwrap();
+        *look.lock().unwrap() = OTHER;
+        let e = stream.read(&mut [0]).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NetworkDown);
+        // It goes on from the new one
+        let mut state = direct.state();
+        state.wait_for(|s| *s == State::Ready).await.unwrap();
+        assert!(direct.connect(to).await.is_ok());
+    });
+}
+
+#[test]
+fn trouble_is_looked_at_sooner_and_not_without_end() {
+    live(async {
+        let looks = Arc::new(AtomicU32::new(0));
+        let count = looks.clone();
+        let direct = Direct::over(move || {
+            count.fetch_add(1, SeqCst);
+            ONE
+        });
+        let direct = direct.await.unwrap();
+        assert_eq!(looks.load(SeqCst), 1);
+        let nobody = contact(NOBODY.into());
+        assert!(direct.connect(nobody).await.is_err());
+        let (begun, before) = (Instant::now(), looks.load(SeqCst));
+        while looks.load(SeqCst) == before {
+            sleep(MS).await;
+        }
+        assert!(begun.elapsed() < 1000 * MS);
+        // All at once, as when the network is gone
+        let (begun, before) = (Instant::now(), looks.load(SeqCst));
+        while begun.elapsed() < 500 * MS {
+            let _ = timeout(5 * MS, direct.connect(nobody)).await;
+            sleep(MS).await;
+        }
+        let most = begun.elapsed().as_millis() as u32 / 100 + 2;
+        assert!(looks.load(SeqCst) - before <= most);
+    });
+}
+
+#[test]
+fn dropping_it_ends_everything() {
+    live(async {
+        let (direct, look) = on(ONE).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = contact(listener.local_addr().unwrap());
+        let mut stream = direct.connect(to).await.unwrap();
+        assert_eq!(Arc::strong_count(&look), 2);
+        drop(direct);
+        assert!(stream.write(b"x").await.is_err());
+        // Nobody looks any more
+        while Arc::strong_count(&look) > 1 {
+            sleep(MS).await;
+        }
+    });
+}
+
+/// What the far end of the sockets sees, in the order it happened, for the emission check. The senders here are the
+/// system's own sockets: nothing of this passes a simulator.
+#[derive(Clone)]
+struct Recording(Arc<Mutex<Vec<Event>>>, Instant);
+
+impl Recording {
+    fn sent(&self, to: SocketAddr, what: What) {
+        let (to, at) = (named(to), self.1.elapsed());
+        self.add(Event::Sent(Sent { at, to, what }));
+    }
+
+    fn add(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn check(&self) -> Result<(), emission::Broken> {
+        emission::check(&self.0.lock().unwrap(), &[])
+    }
+}
+
+/// The check wants public addresses, and a test has this machine only. So the recording has another name for it, wherever
+/// the address stands, and no rule has to be left out.
+const NAMED: Ipv4Addr = Ipv4Addr::new(185, 0, 0, 1);
+
+fn named(at: SocketAddr) -> SocketAddrV4 {
+    SocketAddrV4::new(NAMED, contact(at).addr().port())
+}
+
+const DICT: &[u8] =
+    b"d6:lengthi1e4:name13:glass-harbour12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae";
+
+fn hash() -> [u8; 20] {
+    Sha1::digest(DICT).into()
+}
+
+/// A node that samples one hash and names one peer for it. Its answers say that they went to `seen`.
+async fn node(socket: UdpSocket, peer: SocketAddr, seen: [u8; 4], recording: Recording) {
+    let own = socket.local_addr().unwrap();
+    let mut buffer = [0; 2048];
+    loop {
+        let Ok((n, from)) = socket.recv_from(&mut buffer).await else {
+            continue;
+        };
+        let asked = buffer[..n].to_vec();
+        recording.sent(own, What::Datagram(asked.clone()));
+        let at = asked.windows(5).position(|w| w == b"1:t4:").unwrap() + 5;
+        let answer = |peer: Ipv4Addr, port: u16| {
+            [
+                &b"d2:ip6:"[..],
+                &seen,
+                b"\x1a\xe11:rd2:id20:bbbbbbbbbbbbbbbbbbbb5:nodes0:7:samples20:",
+                &hash(),
+                b"6:valuesl6:",
+                &peer.octets(),
+                &port.to_be_bytes(),
+                b"ee1:t4:",
+                &asked[at..at + 4],
+                b"1:y1:re",
+            ]
+            .concat()
+        };
+        let heard = answer(NAMED, peer.port());
+        recording.add(Event::Heard(named(own), heard));
+        let answer = answer(Ipv4Addr::LOCALHOST, peer.port());
+        socket.send_to(&answer, from).await.unwrap();
+    }
+}
+
+/// A peer that has the info dict and gives it out.
+async fn peer(listener: TcpListener, recording: Recording) {
+    let own = listener.local_addr().unwrap();
+    let mut id = 0;
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        id += 1;
+        recording.sent(own, What::Connect(id));
+        let mut heard = Vec::new();
+        let mut buffer = [0; 2048];
+        let mut said = 0;
+        while let Ok(n @ 1..) = stream.read(&mut buffer).await {
+            recording.sent(own, What::Bytes(id, buffer[..n].to_vec()));
+            heard.extend_from_slice(&buffer[..n]);
+            let message = |id: u8, body: &[u8]| {
+                let length = (body.len() as u32 + 2).to_be_bytes();
+                [&length[..], &[20, id], body].concat()
+            };
+            if said == 0 && heard.len() > 68 {
+                said = 1;
+                let hello = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", DICT.len());
+                let start = b"\x13BitTorrent protocol\0\0\0\0\0\x10\0\0";
+                let own = b"cccccccccccccccccccc";
+                let all = [&start[..], &hash(), own, &message(0, hello.as_bytes())];
+                stream.write_all(&all.concat()).await.unwrap();
+            }
+            if said == 1 && heard.windows(8).any(|w| w == b"msg_type") {
+                said = 2;
+                let piece = [&b"d8:msg_typei1e5:piecei0ee"[..], DICT].concat();
+                // Under the number that Sift gave it
+                let piece = message(heard_number(&heard), &piece);
+                stream.write_all(&piece).await.unwrap();
+            }
+        }
+    }
+}
+
+fn heard_number(hello: &[u8]) -> u8 {
+    let name = b"11:ut_metadatai";
+    let at = hello.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+    hello[at] - b'0'
+}
+
+struct Far {
+    node: Contact,
+    recording: Recording,
+}
+
+async fn far(seen: [u8; 4]) -> Far {
+    let recording = Recording(Arc::default(), Instant::now());
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, there) = (udp.local_addr().unwrap(), tcp.local_addr().unwrap());
+    tokio::spawn(node(udp, there, seen, recording.clone()));
+    tokio::spawn(peer(tcp, recording.clone()));
+    Far {
+        node: contact(at),
+        recording,
+    }
+}
+
+fn random<const N: usize>(rng: &mut Rng) -> [u8; N] {
+    std::array::from_fn(|_| rng.below(256) as u8)
+}
+
+/// Asks the node everything Sift ever asks, and gets the info dict from the peer it names.
+async fn crawl(way: &impl Transport, node: Contact) {
+    let mut rng = Rng::new(7);
+    let own = NodeId(random(&mut rng));
+    let filter = Filter::only_loopback();
+    let mut peers = Vec::new();
+    let mut found = None;
+    for step in 0..20 {
+        let query = match (step, found) {
+            (0, _) => Query::FindNode {
+                target: NodeId(random(&mut rng)),
+            },
+            (19, Some(info_hash)) => Query::GetPeers { info_hash },
+            _ => Query::SampleInfohashes {
+                target: NodeId(random(&mut rng)),
+            },
+        };
+        let tx = Tx(random(&mut rng));
+        way.send(node, &query.encode(&own, tx)).unwrap();
+        let (from, data) = way.recv().await;
+        assert_eq!(from, node.addr());
+        let Ok(Message::Response(answered, r)) = krpc::parse(&data, &filter).message else {
+            panic!("no answer");
+        };
+        assert_eq!(answered, tx);
+        found = r.samples.map(|s| s.hashes[0]);
+        peers = r.peers;
+    }
+    let want = InfoHash(hash());
+    let mut stream = way.connect(peers[0]).await.unwrap();
+    let (mut fetch, hello) = Fetch::new(want, &PeerId(random(&mut rng)), 1 << 20);
+    stream.write_all(&hello).await.unwrap();
+    let mut buffer = [0; 1000];
+    loop {
+        let n = stream.read(&mut buffer).await.unwrap();
+        assert!(n > 0);
+        match fetch.receive(&buffer[..n]).unwrap() {
+            Step::Ask(requests) => stream.write_all(&requests).await.unwrap(),
+            Step::Done(dict) => return assert_eq!(dict.bytes(), DICT),
+            _ => {}
+        }
+    }
+}
+
+/// SPEC 15: the same check as in the simulator, over what really left the system's sockets.
+#[test]
+fn what_leaves_the_systems_sockets_is_in_the_table() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let (direct, _look) = on(ONE).await;
+        crawl(&direct, far.node).await;
+        drop(direct);
+        sleep(200 * MS).await;
+        far.recording.check().unwrap();
+        let events = far.recording.0.lock().unwrap().clone();
+        let count = |f: fn(&What) -> bool| {
+            let sent = events.iter();
+            sent.filter(|e| matches!(e, Event::Sent(s) if f(&s.what)))
+                .count()
+        };
+        assert_eq!(count(|w| matches!(w, What::Datagram(_))), 20);
+        assert_eq!(count(|w| matches!(w, What::Connect(_))), 1);
+        assert!(count(|w| matches!(w, What::Bytes(..))) >= 2);
+    });
+}
+
+/// Else a recording that misses things would pass.
+#[test]
+fn what_is_not_in_the_table_is_found_in_the_recording() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let (direct, _look) = on(ONE).await;
+        let ping = b"d1:ad2:id20:aaaaaaaaaaaaaaaaaaaae1:q4:ping1:t4:aaaa1:y1:qe";
+        direct.send(far.node, ping).unwrap();
+        direct.recv().await;
+        let broken = far.recording.check().unwrap_err();
+        assert_eq!(broken.faults[0].rule, Rule::Ping);
+    });
+}
+
+/// The answer that says so waits unread when the address changes.
+#[test]
+fn an_unread_answer_counts_when_the_address_changes() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let (direct, look) = on(ONE).await;
+        let way = Guarded::new(direct, vec![Prefix4::parse("192.0.2.7").unwrap()]);
+        let mut rng = Rng::new(9);
+        let target = NodeId(random(&mut rng));
+        let query = Query::FindNode { target };
+        let query = query.encode(&NodeId(random(&mut rng)), Tx(random(&mut rng)));
+        way.send(far.node, &query).unwrap();
+        *look.lock().unwrap() = OTHER;
+        let mut hit = way.hit();
+        hit.wait_for(|hit| *hit).await.unwrap();
+        assert_eq!(*way.state().borrow(), State::Lost);
+    });
+}
+
+/// The guard of `egress.forbid`, with real sockets.
+#[test]
+fn an_address_that_must_not_be_seen_ends_all_sending() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let forbid = |s| vec![Prefix4::parse(s).unwrap()];
+        let (direct, _look) = on(ONE).await;
+        let fine = Guarded::new(direct, forbid("198.51.100.0/24"));
+        crawl(&fine, far.node).await;
+        assert!(!*fine.hit().borrow());
+
+        let (direct, look) = on(ONE).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = contact(listener.local_addr().unwrap());
+        let mut open = direct.connect(there).await.unwrap();
+        let (mut other_end, _) = listener.accept().await.unwrap();
+        let way = Guarded::new(direct, forbid("192.0.2.0/24"));
+        let mut rng = Rng::new(8);
+        let query = Query::FindNode {
+            target: NodeId(random(&mut rng)),
+        };
+        let query = query.encode(&NodeId(random(&mut rng)), Tx(random(&mut rng)));
+        way.send(far.node, &query).unwrap();
+        assert!(timeout(500 * MS, way.recv()).await.is_err(), "handed on");
+        assert!(*way.hit().borrow());
+        // At once: nobody touched `open`
+        let mut end = Vec::new();
+        let _ = timeout(1000 * MS, other_end.read_to_end(&mut end))
+            .await
+            .unwrap();
+        assert!(end.is_empty());
+        assert!(open.write(b"x").await.is_err());
+
+        // Another network does not bring it back
+        let before = far.recording.len();
+        *look.lock().unwrap() = OTHER;
+        sleep(2500 * MS).await;
+        assert_eq!(way.send(far.node, &query), Err(Lost));
+        assert!(way.connect(there).await.is_err());
+        sleep(200 * MS).await;
+        assert_eq!(far.recording.len(), before);
+    });
+}

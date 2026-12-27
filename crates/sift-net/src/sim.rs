@@ -17,7 +17,7 @@ pub use rng::Rng;
 
 use crate::{
     gate::{Gate, Lost, State},
-    transport::{MAX_DATAGRAM, MAX_SENT, Transport},
+    transport::{Inspect, MAX_DATAGRAM, MAX_SENT, Transport},
 };
 use emission::{Checker, Rule};
 use pipe::{Pipe, Wrote};
@@ -32,7 +32,7 @@ use std::{
     ops::RangeInclusive,
     pin::Pin,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     time::Duration,
@@ -120,6 +120,7 @@ struct Shared {
     arrived: Notify,
     /// A simulated peer panicked: its test must fail, though the runtime keeps a task's panic to itself.
     failed: AtomicBool,
+    inspect: OnceLock<Inspect>,
     inner: Mutex<Inner>,
 }
 
@@ -142,6 +143,8 @@ struct Inner {
     rng: Rng,
     sent: Vec<Sent>,
     emission: Checker,
+    /// Lost for good.
+    stopped: bool,
     /// The run is over and what it sent was judged.
     over: bool,
     moving: BinaryHeap<Reverse<Moving>>,
@@ -228,12 +231,14 @@ impl Sim {
             gate,
             arrived: Notify::new(),
             failed: AtomicBool::new(false),
+            inspect: OnceLock::new(),
             inner: Mutex::new(Inner {
                 world: Box::new(world),
                 link,
                 rng: Rng::new(seed),
                 sent: Vec::new(),
                 emission: Checker::new(),
+                stopped: false,
                 over: false,
                 moving: BinaryHeap::new(),
                 streams: Vec::new(),
@@ -265,9 +270,16 @@ impl Sim {
         self.inner().emission.never(name);
     }
 
-    /// Takes the way out away or gives it back. Taking it away breaks every open stream.
+    /// Takes the way out away or gives it back. Taking it away breaks every open stream. One that Sift stopped does not
+    /// come back.
     pub fn set(&self, state: State) {
-        let mut inner = self.inner();
+        self.change(self.inner(), state);
+    }
+
+    fn change(&self, mut inner: MutexGuard<'_, Inner>, state: State) {
+        if inner.stopped && state == State::Ready {
+            return;
+        }
         // With the lock held: whoever sees the loss finds nothing sent after it
         self.0.gate.set(state);
         if state == State::Lost {
@@ -339,16 +351,14 @@ impl Inner {
         (self.losses == losses).then_some(()).ok_or(Lost)
     }
 
-    /// Moves every datagram that is due by now, in the order of arrival, until one is for Sift.
+    /// Moves every datagram that is due by now, in the order of arrival, until one is for Sift. That
+    /// can be one from before a loss.
     fn settle(&mut self, start: Instant) -> Option<Moving> {
         let now = Instant::now();
         while self.moving.peek().is_some_and(|Reverse(m)| m.at <= now) {
             let Reverse(m) = self.moving.pop()?;
             if m.to_sift {
-                if m.losses == self.losses {
-                    return Some(m);
-                }
-                continue;
+                return Some(m);
             }
             for reply in self.world.datagram(m.other, &m.data, m.at - start) {
                 let back = self.latency();
@@ -404,6 +414,15 @@ impl Transport for Sim {
             let due = {
                 let mut inner = self.inner();
                 if let Some(m) = inner.settle(self.0.start) {
+                    let inspect = self.0.inspect.get();
+                    if inspect.is_some_and(|look| look(m.other, &m.data)) {
+                        inner.stopped = true;
+                        self.change(inner, State::Lost);
+                        continue;
+                    }
+                    if inner.still(m.losses).is_err() {
+                        continue;
+                    }
                     inner.emission.heard(m.other, &m.data);
                     return (m.other, m.data);
                 }
@@ -490,6 +509,16 @@ impl Transport for Sim {
 
     fn state(&self) -> watch::Receiver<State> {
         self.0.gate.watch()
+    }
+
+    fn stop(&self) {
+        let mut inner = self.inner();
+        inner.stopped = true;
+        self.change(inner, State::Lost);
+    }
+
+    fn inspect(&self, by: Inspect) {
+        assert!(self.0.inspect.set(by).is_ok(), "there is one already");
     }
 }
 

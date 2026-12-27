@@ -106,6 +106,9 @@ impl fmt::Display for Event {
             Event::Crawler(pipe::Event::WayOutLost) => {
                 f.write_str("the way out is lost: nothing is sent")
             }
+            Event::Crawler(pipe::Event::AddressForbidden) => f.write_str(
+                "a node saw Sift at an address that egress.forbid names: nothing is sent until Sift is started again",
+            ),
             Event::Crawler(pipe::Event::NoLandlock) => {
                 f.write_str("this kernel has no Landlock: one of two locks on files is missing")
             }

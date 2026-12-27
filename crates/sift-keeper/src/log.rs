@@ -6,6 +6,7 @@
 use crate::{
     crawler::Fault,
     files::{self, Data, Error, Kept},
+    rules::{Refused, Source},
 };
 use sift_core::pipe;
 use sift_sys::{owner_only, sandbox};
@@ -41,6 +42,11 @@ pub enum Event {
     NotSaved(Kept, io::ErrorKind),
     /// After that.
     SavedAgain(Kept),
+    /// The version of the rule set the crawler gets.
+    RulesInUse(u64),
+    RulesRefused(Source, Refused),
+    /// None is left, so there is no crawler.
+    NoRules,
     /// There was a key and no `deny.bin`.
     DenyMissing,
     /// The last write to `deny.bin` was cut off.
@@ -81,6 +87,9 @@ impl fmt::Display for Event {
             Event::Loose(k) => write!(f, "{} can be opened by other accounts", k.name()),
             Event::NotSaved(k, kind) => write!(f, "{} could not be saved: {kind}", k.name()),
             Event::SavedAgain(k) => write!(f, "{} is saved again", k.name()),
+            Event::RulesInUse(version) => write!(f, "rule set {version} is in use"),
+            Event::RulesRefused(from, why) => write!(f, "{from}: {why}"),
+            Event::NoRules => f.write_str("no rule set can be used: the crawler does not start"),
             Event::DenyMissing => f.write_str(
                 "there was no deny.bin beside install.key: what was declined before may be fetched again",
             ),

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod caught;
 pub mod code;
 pub mod guess;
 pub mod identity;
@@ -19,3 +20,17 @@ pub mod risk;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 mod text;
+
+/// The version of this Sift, in the three parts that a rule set names the oldest one with that may use it (SPEC 4.3).
+pub const VERSION: [u16; 3] = [
+    number(env!("CARGO_PKG_VERSION_MAJOR")),
+    number(env!("CARGO_PKG_VERSION_MINOR")),
+    number(env!("CARGO_PKG_VERSION_PATCH")),
+];
+
+const fn number(digits: &str) -> u16 {
+    match u16::from_str_radix(digits, 10) {
+        Ok(n) => n,
+        Err(_) => panic!("a part of the version is over 65535"),
+    }
+}

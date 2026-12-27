@@ -616,6 +616,7 @@ name = "sift-crawler"
 version = "0.0.1"
 dependencies = [
  "sift-core",
+ "sift-filter",
  "sift-net",
  "sift-sys",
  "sift-wire",
@@ -635,7 +636,9 @@ dependencies = [
 name = "sift-keeper"
 version = "0.0.1"
 dependencies = [
+ "ring",
  "sift-core",
+ "sift-filter",
  "sift-store",
  "sift-sys",
  "sift-wire",

@@ -15,9 +15,24 @@ pub mod way_out;
 mod window;
 
 use pipe::{Outbox, Stopping};
-use sift_core::pipe::Start;
+use sift_core::pipe::{Part, Start};
+use sift_filter::{rules::RuleSet, sieve::Sieve};
+use std::sync::Arc;
 
-/// The crawl, which is not built yet: waits until it is asked to stop.
-pub async fn work(_start: Start, _out: Outbox, mut stopping: Stopping) {
+/// The crawl, which is not built yet: waits until it is asked to stop. Without a rule set there is none (SPEC 4.9): the
+/// keeper starts no crawler then, and one that was started all the same ends at once.
+pub async fn work(start: Start, _out: Outbox, mut stopping: Stopping) {
+    let Some(_sieve) = sieve(&start) else {
+        return;
+    };
     stopping.wait().await;
 }
+
+/// The filter, out of the rule set the keeper handed over. The keeper checked who made it.
+pub fn sieve(start: &Start) -> Option<Sieve> {
+    let rules = RuleSet::load(start.part(Part::Rules)?, sift_core::VERSION).ok()?;
+    Some(Sieve::new(Arc::new(rules)))
+}
+
+#[cfg(test)]
+mod tests;

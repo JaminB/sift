@@ -6,5 +6,8 @@
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 pub mod owner_only;
+pub mod sandbox;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 #[cfg(target_os = "linux")]
 pub mod udp;

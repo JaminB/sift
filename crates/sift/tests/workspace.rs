@@ -316,7 +316,7 @@ fn bytes_to_mark(source: &str) -> Vec<String> {
 }
 
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
-const SOCKETS: [&str; 13] = [
+const SOCKETS: [&str; 15] = [
     "UdpSocket",
     "TcpStream",
     "TcpListener",
@@ -329,12 +329,12 @@ const SOCKETS: [&str; 13] = [
     "lookup_host",
     "socket2",
     "Command",
+    "CreateProcessW",
+    "CreateProcessAsUserW",
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 9] = [
-    // Starts the crawler, which is `sift` itself
-    "sift-keeper/src/crawler.rs",
+const MAY_OPEN_SOCKETS: [&str; 11] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The one socket of the tunnel, connected to the endpoint of the owner's config
@@ -342,6 +342,11 @@ const MAY_OPEN_SOCKETS: [&str; 9] = [
     // Its tests, on 127.0.0.1
     "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
+    // Starts the crawler, which is `sift` itself
+    "sift-sys/src/sandbox/child.rs",
+    "sift-sys/src/sandbox/windows.rs",
+    // Tries what the sandbox has to refuse. For tests only
+    "sift-sys/src/testkit.rs",
     // On 127.0.0.1
     "sift-sys/src/udp/tests.rs",
     // Starts `sift` itself
@@ -766,12 +771,14 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 7] = [
+const ONLY_READ: [(&str, &str); 8] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
     // An IPv6 packet from inside the tunnel is thrown away
     ("sift-net/src/wireguard/noise.rs", "v6"),
+    // The test that the sandbox does not let the crawler do it
+    ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send
     ("sift-wire/src/krpc.rs", "announce_peer"),
     ("sift-wire/src/krpc.rs", "values"),

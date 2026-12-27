@@ -3,6 +3,7 @@
 /bench/data
 /fuzz/target
 /fuzz/corpus
+/fuzz/seeds
 /fuzz/artifacts
 *.pem
 *.key

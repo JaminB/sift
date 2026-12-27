@@ -9,8 +9,10 @@ pub(crate) const GROWTH: usize = 3;
 /// What was found while cleaning and is worth a word later (SPEC 5.2). The characters themselves are gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Oddities {
-    /// A character that turns the direction of the text after it, which can hide what a file really ends in.
+    /// A character that turns the direction of the text after it. Names in Hebrew and Arabic have them honestly.
     pub direction: bool,
+    /// One of them was U+202E, which writes even Latin letters backwards. It can hide what a file really ends in.
+    pub backwards: bool,
     /// A control character other than a tab or a line end.
     pub control: bool,
 }
@@ -18,6 +20,7 @@ pub struct Oddities {
 impl Oddities {
     pub(crate) fn add(&mut self, other: Oddities) {
         self.direction |= other.direction;
+        self.backwards |= other.backwards;
         self.control |= other.control;
     }
 }
@@ -36,7 +39,10 @@ pub(crate) fn clean(raw: &[u8], mut out: impl FnMut(char)) -> Oddities {
             match c {
                 '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => out(' '),
                 '/' => out(char::REPLACEMENT_CHARACTER),
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => odd.direction = true,
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                    odd.direction = true;
+                    odd.backwards |= c == '\u{202e}';
+                }
                 c if unseen(c) => {}
                 c if c.is_control() => {
                     odd.control = true;
@@ -50,6 +56,14 @@ pub(crate) fn clean(raw: &[u8], mut out: impl FnMut(char)) -> Oddities {
         }
     }
     odd
+}
+
+impl Oddities {
+    /// Whether [`clean`] could have found these and left this text. Of the marks for direction it leaves nothing.
+    pub(crate) fn fit(self, text: &str) -> bool {
+        (self.direction || !self.backwards)
+            && (!self.control || text.contains(char::REPLACEMENT_CHARACTER))
+    }
 }
 
 /// Whether [`clean`] could have made this of at most `max` bytes.

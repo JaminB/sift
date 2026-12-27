@@ -6,6 +6,7 @@ fn file(path: &str, length: u64) -> File {
         path: path.into(),
         length,
         attributes: Attributes::default(),
+        oddities: Oddities::default(),
     }
 }
 
@@ -100,6 +101,7 @@ fn full() -> Record {
         dict_size: 700,
         oddities: Oddities {
             direction: true,
+            backwards: false,
             control: false,
         },
         derived: describe(&name, &files),
@@ -210,10 +212,14 @@ fn the_bytes_of_a_record_are_these() {
     r.other_keys = vec!["k".to_owned()];
     (r.similar, r.collections) = (8, 9);
     r.files[0].attributes.hidden = true;
+    r.oddities.direction = true;
+    r.oddities.backwards = true;
+    r.files[0].oddities.direction = true;
     let want = [
         &[1][..],
         &[1; 20],
-        &[0b10_0010],
+        &[0b1010],
+        &[0b011],
         &[0; 4],
         &[0, 0, 0, 0, 1, 0, 0, 0],
         &[1, 0, 0, 0, 0, 0, 0, 0],
@@ -222,7 +228,7 @@ fn the_bytes_of_a_record_are_these() {
         &[1, 0, 0, 0, b'p'],
         &[1, 1, 0, 0, 0, b'k'],
         &[1, 0, 0, 0],
-        &[7, 0, 0, 0, 0, 0, 0, 0, 0b10, 2, 0, 0, 0, b'a', b'b'],
+        &[7, 0, 0, 0, 0, 0, 0, 0, 0b1_0010, 2, 0, 0, 0, b'a', b'b'],
         &[0],
     ];
     assert_eq!(bytes_of(&r), want.concat());
@@ -344,6 +350,20 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         ),
         (with(&|r| r.other_keys[1] = long(MAX_EXTRA + 1)), false),
         (with(&|r| r.other_keys[1] = "\u{feff}".to_owned()), false),
+        // What was taken out of them. A control character leaves a mark, and what writes backwards turns the direction
+        (with(&|r| r.oddities.backwards = true), true),
+        (with(&|r| r.files[0].oddities.control = true), true),
+        (with(&|r| r.files[1].oddities.control = true), false),
+        (with(&|r| r.files[1].oddities.backwards = true), false),
+        (with(&|r| r.oddities.control = true), false),
+        (one(|r| r.oddities.direction = true), false),
+        (
+            one(|r| {
+                r.oddities.direction = true;
+                r.files[0].oddities.direction = true;
+            }),
+            true,
+        ),
         // Paths
         (path(long(MAX_COMPONENT)), true),
         (path(long(MAX_COMPONENT + 1)), false),

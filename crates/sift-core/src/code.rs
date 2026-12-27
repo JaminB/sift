@@ -1,22 +1,42 @@
-//! Which files can run code, by the endings of their names (SPEC 5.4).
+//! Which files can run code, and which are shortcuts, by the endings of their names (SPEC 5.4).
 //!
-//! The one list of this, for the label "can run code", the signals of SPEC 5 and the choice of files that keep an
+//! The one list of this, for the labels "can run code" and "has a shortcut", the signals of SPEC 5 and the choice of files that keep an
 //! identity. That a file is on it says nothing against it, and that one is not says nothing for it: an archive or a disc
 //! image can hold anything.
 
 use crate::record::File;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// In the order in which a torrent's labels are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Code {
     Program,
     Installer,
-    /// A part that a program loads. Opening it alone starts nothing.
-    Library,
-    /// Also what only says which program to start, or where to find it, as shortcuts do.
+    /// Holds no code, but can start any program with any arguments, and often does not show its ending.
+    Shortcut,
     Script,
     /// A document or database of a format that has macros. The older formats of Word, Excel and PowerPoint can have them
     /// too, but most files do not and the ending does not tell.
     Macros,
+    /// A part that a program loads. Opening it alone starts nothing.
+    Library,
+    /// A shortcut that names an address. So many torrents carry one to a web site that it says next to nothing.
+    Link,
+}
+
+/// What a label says of a torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Label {
+    RunsCode,
+    HasShortcut,
+}
+
+/// The files of one kind in a torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kind {
+    pub code: Code,
+    pub files: u32,
+    /// The place of the first of them in [`Record::files`](crate::record::Record::files).
+    pub first: u32,
 }
 
 impl Code {
@@ -24,11 +44,60 @@ impl Code {
     pub fn is_started(self) -> bool {
         matches!(self, Code::Program | Code::Installer)
     }
+
+    /// A shortcut can start a program, but it is told apart: otherwise "can run code" would stand on most torrents and
+    /// say nothing any more.
+    pub fn label(self) -> Label {
+        match self {
+            Code::Shortcut | Code::Link => Label::HasShortcut,
+            _ => Label::RunsCode,
+        }
+    }
+
+    /// With its article, as it stands in a sentence.
+    pub fn words(self) -> &'static str {
+        match self {
+            Code::Program => "a program",
+            Code::Installer => "an installer",
+            Code::Shortcut => "a shortcut that can start a program",
+            Code::Script => "a script",
+            Code::Macros => "a document that can hold macros",
+            Code::Library => "a program library",
+            Code::Link => "a link to an address",
+        }
+    }
+}
+
+impl Label {
+    pub fn words(self) -> &'static str {
+        match self {
+            Label::RunsCode => "can run code",
+            Label::HasShortcut => "has a shortcut",
+        }
+    }
+}
+
+/// What the labels of a torrent are made of: every kind that is there, in the order of [`Code`]. Counts every file.
+pub fn kinds(files: &[File]) -> Vec<Kind> {
+    let mut kinds: Vec<Kind> = Vec::new();
+    for (n, file) in (0..).zip(files) {
+        let Some(code) = code(file) else { continue };
+        match kinds.iter_mut().find(|k| k.code == code) {
+            Some(kind) => kind.files += 1,
+            None => kinds.push(Kind {
+                code,
+                files: 1,
+                first: n,
+            }),
+        }
+    }
+    kinds.sort_unstable_by_key(|k| k.code);
+    kinds
 }
 
 /// In small letters.
 #[rustfmt::skip]
-const ENDINGS: [(Code, &[&str]); 5] = [
+const ENDINGS: [(Code, &[&str]); 7] = [
     (
         Code::Program,
         &[
@@ -64,11 +133,11 @@ const ENDINGS: [(Code, &[&str]); 5] = [
             "sh", "bash", "zsh", "csh", "ksh", "fish", "command", "terminal", "workflow",
             "applescript", "scpt",
             "py", "pyw", "pyc", "pyz", "pyzw", "pl", "rb", "php", "lua", "tcl",
-            // Shortcuts, which can name a program or a place on another machine
-            "lnk", "url", "scf", "desktop", "inetloc", "webloc", "appref-ms", "library-ms", "searchconnector-ms",
-            "settingcontent-ms",
         ],
     ),
+    (Code::Shortcut, &["lnk", "scf", "desktop", "appref-ms", "settingcontent-ms"]),
+    // A place on the web or on another machine
+    (Code::Link, &["url", "webloc", "inetloc", "library-ms", "searchconnector-ms"]),
     (
         Code::Macros,
         &[

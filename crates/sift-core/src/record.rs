@@ -42,6 +42,7 @@ pub struct Record {
     pub similar: u32,
     pub collections: u32,
     pub dict_size: u32,
+    /// Of `name`. Each file has its own, so that a signal can say which.
     pub oddities: Oddities,
     pub derived: Derived,
     /// What some of the files are known by elsewhere, by file and kind (SPEC 5.1). Claims of the torrent like the rest.
@@ -90,7 +91,7 @@ impl Record {
             similar,
             collections,
             dict_size,
-            oddities: Oddities { direction, control },
+            oddities,
             derived: _,
             identities,
             halves_differ,
@@ -117,16 +118,8 @@ impl Record {
         }
         let others = [source, publisher, publisher_url];
         let [a, b, c] = others.map(Option::is_some);
-        w.u8(bits([
-            *single,
-            *private,
-            *direction,
-            *control,
-            a,
-            b,
-            c,
-            *halves_differ,
-        ]));
+        w.u8(bits([*single, *private, a, b, c, *halves_differ]));
+        w.u8(bits(marks(*oddities)));
         w.u32(*padding);
         w.u64(*piece_length);
         w.u64(*piece_count);
@@ -146,6 +139,7 @@ impl Record {
             path,
             length,
             attributes,
+            oddities,
         } in files
         {
             let Attributes {
@@ -155,7 +149,10 @@ impl Record {
                 padding,
             } = *attributes;
             w.u64(*length);
-            w.u8(bits([executable, hidden, symlink, padding]));
+            let [direction, backwards, control] = marks(*oddities);
+            w.u8(bits([
+                executable, hidden, symlink, padding, direction, backwards, control,
+            ]));
             w.bytes(path.as_bytes(), MAX_PATH)?;
         }
         identity::write(identities, w)
@@ -171,7 +168,13 @@ impl Record {
             3 => Hashes::Hybrid(InfoHash(r.array()?), V2Hash(r.array()?)),
             _ => return None,
         };
-        let [single, private, direction, control, a, b, c, halves_differ] = flags(r.u8()?)?;
+        let [single, private, a, b, c, halves_differ] = flags(r.u8()?)?;
+        let [direction, backwards, control] = flags(r.u8()?)?;
+        let oddities = Oddities {
+            direction,
+            backwards,
+            control,
+        };
         let padding = r.u32()?;
         let piece_length = r.u64()?;
         let piece_count = r.u64()?;
@@ -203,10 +206,11 @@ impl Record {
         };
         let related = similar.max(collections) <= dict_size;
         // The one file of such a torrent has its name
-        let alone = files.len() == 1 && files[0].path == name;
+        let alone = files.len() == 1 && files[0].path == name && files[0].oddities == oddities;
         // It takes two halves and two files
         let differ = !halves_differ || matches!(hashes, Hashes::Hybrid(..)) && files.len() > 1;
-        if !numbers.fit(&files) || !related || !differ || single && !alone {
+        let odd = oddities.fit(&name);
+        if !numbers.fit(&files) || !related || !differ || !odd || single && !alone {
             return None;
         }
         // After the sums, which it relies on
@@ -228,7 +232,7 @@ impl Record {
             similar,
             collections,
             dict_size,
-            oddities: Oddities { direction, control },
+            oddities,
             derived,
             identities,
             halves_differ,
@@ -297,9 +301,23 @@ impl Record {
 impl File {
     fn read(r: &mut Reader) -> Option<Self> {
         let length = r.u64()?;
-        let [executable, hidden, symlink, padding] = flags(r.u8()?)?;
+        let [
+            executable,
+            hidden,
+            symlink,
+            padding,
+            direction,
+            backwards,
+            control,
+        ] = flags(r.u8()?)?;
+        let oddities = Oddities {
+            direction,
+            backwards,
+            control,
+        };
         let path = r.text(MAX_PATH)?;
-        let good = path.split('/').count() <= MAX_DEPTH
+        let good = oddities.fit(path)
+            && path.split('/').count() <= MAX_DEPTH
             && path.split('/').all(|part| is_clean(part, MAX_COMPONENT));
         good.then(|| Self {
             path: path.to_owned(),
@@ -310,6 +328,7 @@ impl File {
                 symlink,
                 padding,
             },
+            oddities,
         })
     }
 }
@@ -371,6 +390,15 @@ fn cleaned(r: &mut Reader, max: usize) -> Option<String> {
     is_clean(text, max).then(|| text.to_owned())
 }
 
+fn marks(of: Oddities) -> [bool; 3] {
+    let Oddities {
+        direction,
+        backwards,
+        control,
+    } = of;
+    [direction, backwards, control]
+}
+
 /// The first is the lowest bit.
 fn bits<const N: usize>(of: [bool; N]) -> u8 {
     const { assert!(N <= 8) };
@@ -429,6 +457,9 @@ pub struct File {
     pub path: String,
     pub length: u64,
     pub attributes: Attributes,
+    /// What was taken out of its path. Only the crawler ever sees it, so it is kept here, while the signals made of it
+    /// can be worked out at any time.
+    pub oddities: Oddities,
 }
 
 /// What BEP 47 lets a torrent say about a file. A claim.

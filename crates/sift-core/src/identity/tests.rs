@@ -547,6 +547,7 @@ fn plain(path: &str, length: u64) -> File {
         path: path.to_owned(),
         length,
         attributes: Attributes::default(),
+        oddities: crate::text::Oddities::default(),
     }
 }
 

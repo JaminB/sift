@@ -13,6 +13,7 @@ pub fn record(name: &str, size: u32) -> Record {
         path: name.to_owned(),
         length: size.into(),
         attributes: Attributes::default(),
+        oddities: Oddities::default(),
     }];
     Record {
         hashes: Hashes::V1(InfoHash([1; 20])),

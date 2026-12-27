@@ -1,5 +1,5 @@
 use super::*;
-use crate::{guess, record::Attributes};
+use crate::{guess, record::Attributes, text::Oddities};
 
 fn file(path: &str, executable: bool) -> File {
     File {
@@ -9,6 +9,7 @@ fn file(path: &str, executable: bool) -> File {
             executable,
             ..Attributes::default()
         },
+        oddities: Oddities::default(),
     }
 }
 
@@ -20,7 +21,7 @@ fn by_the_ending() {
         ("Glass Road.mkv.exe", Some(Code::Program)),
         ("Quill.exe. .", Some(Code::Program)),
         ("Quill.msixbundle", Some(Code::Installer)),
-        ("a.SettingContent-ms", Some(Code::Script)),
+        ("a.SettingContent-ms", Some(Code::Shortcut)),
         (".bat", Some(Code::Script)),
         ("Prices.xlsm", Some(Code::Macros)),
         ("Quill.exe/read me", None),
@@ -36,7 +37,7 @@ fn by_the_ending() {
         // A part of a split file, or an old copy
         ("Quill.exe.001", None),
         ("quill-2.1", None),
-        ("site.url", Some(Code::Script)),
+        ("site.url", Some(Code::Link)),
         ("a.msixbundles", None),
         ("", None),
         ("a.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaexe", None),
@@ -94,9 +95,16 @@ fn the_list_is_this_one() {
         ),
         (
             Code::Script,
-            "a3x ahk applescript appref-ms au3 bash bat chm cmd command csh desktop fish hta inetloc js jse ksh \
-             library-ms lnk lua mjs msc php pl ps1 ps1xml psc1 psd1 psm1 py pyc pyw pyz pyzw rb reg scf scpt sct \
-             searchconnector-ms settingcontent-ms sh tcl terminal url vbe vbs webloc workflow wsb wsc wsf wsh zsh",
+            "a3x ahk applescript au3 bash bat chm cmd command csh fish hta js jse ksh lua mjs msc php pl ps1 ps1xml psc1 psd1 psm1 py pyc pyw pyz pyzw rb reg scpt sct sh tcl \
+             terminal vbe vbs workflow wsb wsc wsf wsh zsh",
+        ),
+        (
+            Code::Shortcut,
+            "appref-ms desktop lnk scf settingcontent-ms",
+        ),
+        (
+            Code::Link,
+            "inetloc library-ms searchconnector-ms url webloc",
         ),
         (
             Code::Macros,
@@ -115,4 +123,42 @@ fn the_list_is_this_one() {
         let started = [Code::Program, Code::Installer].contains(&kind);
         assert_eq!(kind.is_started(), started);
     }
+}
+
+#[test]
+fn what_the_labels_of_a_torrent_are_made_of() {
+    let files = [
+        "site.url",
+        "Glass Road.mkv",
+        "a/quill.dll",
+        "Quill.exe",
+        "b/quill.dll",
+        "Quill.lnk",
+    ];
+    let files = files.map(|path| file(path, false));
+    let found: Vec<_> = kinds(&files)
+        .iter()
+        .map(|k| (k.code, k.files, k.first))
+        .collect();
+    let want = [
+        (Code::Program, 1, 3),
+        (Code::Shortcut, 1, 5),
+        (Code::Library, 2, 2),
+        (Code::Link, 1, 0),
+    ];
+    assert_eq!(found, want);
+    assert!(kinds(&files[1..2]).is_empty());
+}
+
+/// A torrent with nothing but a link to a web site does not "run code".
+#[test]
+fn a_shortcut_has_a_label_of_its_own() {
+    for (code, _) in ENDINGS {
+        let shortcut = [Code::Shortcut, Code::Link].contains(&code);
+        assert_eq!(code.label() == Label::HasShortcut, shortcut, "{code:?}");
+    }
+    assert_eq!(Label::RunsCode.words(), "can run code");
+    assert_eq!(Label::HasShortcut.words(), "has a shortcut");
+    // The two kinds of shortcut are told apart
+    assert_ne!(Code::Shortcut.words(), Code::Link.words());
 }

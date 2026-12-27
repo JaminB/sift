@@ -391,16 +391,16 @@ impl<'a> Cleared<'a> {
     /// What is kept of the torrent, with everything that can be told from it.
     pub fn record(&self) -> Record {
         let p = &self.parts;
-        let mut oddities = Oddities::default();
-        let mut keep = |raw: &[u8]| {
+        let keep_odd = |raw: &[u8]| {
             let mut out = String::with_capacity(raw.len());
-            oddities.add(clean(raw, |c| out.push(c)));
-            out
+            let oddities = clean(raw, |c| out.push(c));
+            (out, oddities)
         };
-        let name = keep(p.name);
-        let source = p.source.map(&mut keep);
-        let publisher = p.publisher.map(&mut keep);
-        let publisher_url = p.publisher_url.map(&mut keep);
+        let keep = |raw: &[u8]| keep_odd(raw).0;
+        let (name, oddities) = keep_odd(p.name);
+        let source = p.source.map(keep);
+        let publisher = p.publisher.map(keep);
+        let publisher_url = p.publisher_url.map(keep);
         let other_keys = p.other_keys.iter().map(|k| keep(k)).collect();
         let mut parts = Vec::with_capacity(MAX_DEPTH);
         let mut files = Vec::with_capacity(p.files.len());
@@ -409,6 +409,7 @@ impl<'a> Cleared<'a> {
             parts.extend(p.paths.up(f.leaf));
             let bytes = parts.iter().map(|part| part.len() + 1).sum();
             let mut path = String::with_capacity(bytes);
+            let mut oddities = Oddities::default();
             for (n, part) in parts.iter().rev().enumerate() {
                 if n > 0 {
                     path.push('/');
@@ -419,6 +420,7 @@ impl<'a> Cleared<'a> {
                 path,
                 length: f.length,
                 attributes: f.attributes,
+                oddities,
             });
         }
         let derived = describe(&name, &files);

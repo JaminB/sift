@@ -531,7 +531,9 @@ fn the_filter_reads_every_spelling() {
     assert_eq!(r.publisher.as_deref(), Some("mara"));
     assert_eq!(r.publisher_url.as_deref(), Some("harbor"));
     assert_eq!(r.other_keys, ["x-key"]);
-    assert!(r.oddities.direction && r.oddities.control);
+    // Of the file; the name of the torrent had none, and the other texts are not looked at
+    assert!(r.files[0].oddities.control);
+    assert_eq!(r.oddities, Oddities::default());
 }
 
 #[test]
@@ -1039,7 +1041,7 @@ fn a_hostile_path_stays_a_piece_of_text() {
         r.files[0].path,
         "../../C:\\harbor/a\u{fffd}b\u{fffd}/<i>/\u{fffd}[2J/"
     );
-    assert!(r.oddities.control);
+    assert!(r.files[0].oddities.control && !r.oddities.control);
     // An empty first part leaves its separator
     let file = with(v1_file("", 1), "path", list(["", "a"].map(text)));
     assert_eq!(record(v1_of(vec![file])).files[0].path, "/a");

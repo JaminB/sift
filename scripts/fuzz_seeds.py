@@ -102,6 +102,18 @@ def info():
     return {n: be(d) for n, d in {"v1": v1, "many": many, "v2": v2, "hybrid": hybrid, "odd": odd}.items()}
 
 
+def nodes():
+    interval = struct.pack("<QIH", 7, 1_800_000_000, 20_000)
+    return {
+        "whole": b"\2\0" + NODE + PRIVATE + interval * 2,
+        "none": b"\0\0",
+        "only-nodes": b"\3\0" + NODE * 3,
+        "only-intervals": b"\0\0" + interval,
+        "cut": b"\1\0" + NODE + interval[:13],
+        "too-few": b"\5\0" + NODE,
+    }
+
+
 def normaliser():
     words = {
         "plain": "Zorb.Blick_quen-2049 [marble]",
@@ -148,15 +160,18 @@ def start():
         return bytes([kind]) + struct.pack(">H", len(body)) + body
 
     budget = struct.pack("<IIQIQ", 200, 128, 64 << 20, 8, 4 << 20)
-    # No words of the owner's, no name server, no forbidden address
-    nothing = text(b"") + b"\0" + b"\0"
+    # No words of the owner's, no proxy, no name server, no forbidden address
+    nothing = text(b"") + b"\0" * 3
     bare = message(0x81, b"\0\0" + nothing + budget)
     keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + nothing + budget)
     forbid = b"\2" + bytes([192, 0, 2, 0, 24, 198, 51, 100, 7, 32])
 
     def direct(server):
-        return message(0x81, b"\0\0" + text(b"my address is visible") + b"\1" + bytes(server) + forbid + budget)
+        return message(0x81, b"\0\0" + text(b"my address is visible") + b"\0\1" + bytes(server) + forbid + budget)
 
+    login = text(b"\1\4plum\5pe ar")
+    at = b"\1" + bytes([192, 0, 2, 7, 4, 56])
+    proxy = message(0x81, b"\0\0" + text(b"") + at + login + b"\0" + forbid + budget)
     rules = message(0x82, struct.pack("<BI", 0, 10)) + message(0x85, b"zorb ") + message(0x85, b"blick")
     empty = message(0x82, struct.pack("<BI", 3, 0))
     go = message(0x83)
@@ -164,9 +179,28 @@ def start():
         "bare": b"\0" + bare + go,
         "direct": b"\0" + direct([192, 168, 1, 1]) + go,
         "server-here": b"\0" + direct([127, 0, 0, 53]) + go,
+        "proxy": b"\0" + proxy + go,
         "whole": b"\6" + keyed + rules + empty + go + message(0x84),
         "twice": b"\6" + bare + empty + empty + rules + rules + go,
         "order": b"\6" + rules + bare + go,
+    }
+
+
+def socks():
+    at = bytes([9, 9, 9, 9, 0x1A, 0xE1])
+    return {
+        "datagram": b"\0\0\0\0\1" + at + b"marble",
+        "piece": b"\0\0\0\1\1" + at + b"marble",
+        "of-a-name": b"\0\0\0\0\3\4moss\x1a\xe1marble",
+        "relay": b"\1\5\0\0\1" + bytes([192, 0, 2, 7, 4, 57]),
+        "relay-zeros": b"\1\5\0\0\1" + bytes([0, 0, 0, 0, 4, 57]),
+        "relay-elsewhere": b"\1\5\0\0\1" + at,
+        "refused": b"\1\5\5\0\1" + bytes(6),
+        "login": b"\2plum\npe ar\n",
+        "login-marked": b"\2\xef\xbb\xbfplum\r\npe ar\r\n",
+        "message": b"\3\1\4plum\5pe ar",
+        "greeted": b"\4\5\2",
+        "sent": b"\5" + at + b"marble",
     }
 
 
@@ -244,6 +278,7 @@ nodes = ["9.9.9.9:6881", "zorb.example:6881"]
         "direct": direct,
         "escaped": direct.replace(b"i_understand", b'"i_\\u0075nderstand"'),
         "interface": b'[egress]\nmode = "interface"\ninterface = "zorb"\ndns = "192.0.2.1"\n',
+        "login": b'[egress]\nmode = "socks5"\nproxy = "192.0.2.7:1080"\nproxy_login = "/zorb/blick"\n',
         "proxy": b'[egress]\nmode = "socks5"\nproxy = "127.0.0.1:1080"\n[rules]\nauto = false\n[bootstrap]\nnodes = []\n',
     }
 
@@ -319,7 +354,8 @@ def peer():
     }
 
 
-ALL = [bencode, compiler, config, dns, info, krpc, normaliser, outside, packet, peer, pipe, planted, start, tunnel, wireguard]
+ALL = [bencode, compiler, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
+ALL += [socks, start, tunnel, wireguard]
 
 
 def main():

@@ -369,6 +369,77 @@ fn a_refused_connection_says_so_without_the_address_and_calls_for_a_look() {
 }
 
 /// The way out stays lost here, so that nothing leaves even when the fence is broken.
+/// The connection to a proxy, without which there would be no way out ever.
+#[test]
+fn a_control_connection_outlives_a_loss_and_not_the_end() {
+    live(async {
+        let system = Arc::new(System::open().await.unwrap());
+        let (listener, at) = listener().await;
+        assert!(system.connect(at).await.is_err());
+        let mut near = system.control(at).await.unwrap();
+        let mut far = listener.accept().await.unwrap().0;
+        system.ready();
+        let mut other = system.connect(at).await.unwrap();
+        system.lose(None);
+        assert!(other.write(b"x").await.is_err());
+        near.write_all(b"x").await.unwrap();
+        assert_eq!(far.read_u8().await.unwrap(), b'x');
+        assert!(!system.stopped());
+
+        system.stop();
+        assert!(system.stopped());
+        // Closed already, though nobody touched it
+        assert!(is_over(&mut far).await);
+        assert!(near.write(b"x").await.is_err());
+        let e = system.control(at).await.err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::NetworkDown);
+        system.ready();
+        assert_eq!(*system.state().borrow(), State::Lost);
+    });
+}
+
+/// The answer that ends all sending comes in during a loss and waits unread.
+#[test]
+fn what_is_forgotten_is_inspected() {
+    live(async {
+        let system = System::open().await.unwrap();
+        system.inspect(Box::new(|_, packet| packet == b"end"));
+        let (node, at) = node().await;
+        let from = system.udp.local_addr().unwrap();
+        for (said, stopped) in [(b"yes", false), (b"end", true)] {
+            node.send_to(said, from).await.unwrap();
+            sleep(100 * MS).await;
+            system.forget();
+            assert_eq!(system.stopped(), stopped);
+            system.ready();
+            assert_eq!(system.send(at, b"question").is_err(), stopped);
+            system.lose(None);
+        }
+    });
+}
+
+/// Else `forget` could come between the reading and the look, and find nothing.
+#[test]
+fn nothing_else_is_read_until_a_datagram_was_inspected() {
+    live(async {
+        let system = Arc::new(System::open().await.unwrap());
+        let (own, seen) = (Arc::downgrade(&system), Arc::new(Mutex::new(Vec::new())));
+        let tell = seen.clone();
+        system.inspect(Box::new(move |_, _| {
+            let system = own.upgrade().unwrap();
+            let held = system.reading.try_lock().is_err();
+            tell.lock().unwrap().push(held);
+            false
+        }));
+        system.ready();
+        let (node, _) = node().await;
+        let from = system.udp.local_addr().unwrap();
+        node.send_to(b"yes", from).await.unwrap();
+        assert_eq!(system.recv().await.1, b"yes");
+        assert_eq!(*seen.lock().unwrap(), [true]);
+    });
+}
+
 #[test]
 fn a_build_for_tests_reaches_this_machine_only() {
     let outside = SocketAddrV4::new([192, 0, 2, 1].into(), 9);
@@ -452,7 +523,7 @@ fn no_question_leaves_while_the_way_out_is_lost() {
         assert_eq!(arrives(&server).await, None);
         // Lost before it could leave: nobody has polled since it was opened
         system.ready();
-        let held = system.hold(|| asking(unbound(), at, false).map(Slot::Asking));
+        let held = system.hold(false, || asking(unbound(), at, false).map(Slot::Asking));
         let held = held.unwrap();
         system.lose(None);
         system.ready();
@@ -482,7 +553,7 @@ fn a_question_waits_for_its_answer() {
         let server = answer.await.unwrap();
 
         let mut held = system
-            .hold(|| asking(unbound(), at, false).map(Slot::Asking))
+            .hold(false, || asking(unbound(), at, false).map(Slot::Asking))
             .unwrap();
         assert!(held.write(b"x").await.is_err());
         assert!(poll_fn(|cx| held.poll_open(cx)).await.is_err());

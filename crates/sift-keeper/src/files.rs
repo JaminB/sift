@@ -2,9 +2,13 @@
 //! read.
 
 use crate::rules;
+use sift_core::nodes;
 use sift_store::deny;
 use sift_sys::owner_only;
-use sift_wire::wiped::Wiped;
+use sift_wire::{
+    socks::{self, Login, NoLogin},
+    wiped::Wiped,
+};
 use std::{
     fmt, fs,
     fs::{File, OpenOptions, TryLockError},
@@ -71,12 +75,12 @@ impl Kept {
         1 << self as u8
     }
 
-    /// The most that is read into memory: SPEC 4.4 and 13, and room over the sizes in 6.5.
+    /// The most that is read into memory: SPEC 4.4, 6.5 and 13.
     fn max(self) -> u64 {
         match self {
             Kept::InstallKey | Kept::Endpoint | Kept::RulesSeen => 4 << 10,
             Kept::Rules => rules::MAX_FILE as u64,
-            Kept::Nodes => 64 << 20,
+            Kept::Nodes => nodes::LONGEST as u64,
             Kept::Deny | Kept::Files => deny::MAX_BYTES as u64,
         }
     }
@@ -110,6 +114,8 @@ pub enum Error {
     OtherKey(&'static str),
     /// Marks would be lost: the file was not read in this run, or could not be.
     NotRead(&'static str),
+    /// The file of `egress.proxy_login` holds something else.
+    NoLogin(NoLogin),
     Io(&'static str, io::ErrorKind),
 }
 
@@ -141,6 +147,7 @@ impl fmt::Display for Error {
                 "{name} was made with another install.key. Put that key back; both were left as they are"
             ),
             Error::NotRead(name) => write!(f, "{name} was not read, so it is not replaced"),
+            Error::NoLogin(why) => write!(f, "{LOGIN} cannot be used: {why}"),
             Error::Io(name, kind) => write!(f, "{name}: {kind}"),
         }
     }
@@ -298,6 +305,17 @@ pub fn load_tunnel(path: &Path) -> Result<Wiped, Error> {
         Found::Bytes(bytes) => Ok(bytes),
         Found::Missing => Err(Error::Io(TUNNEL, io::ErrorKind::NotFound)),
         Found::Damaged => Err(Error::Unreadable(TUNNEL)),
+    }
+}
+
+const LOGIN: &str = "the file of egress.proxy_login";
+
+/// Reads the user name and password for the proxy, wherever `egress.proxy_login` says they are.
+pub fn load_login(path: &Path) -> Result<Login, Error> {
+    match read(path, LOGIN, socks::MAX_LOGIN_FILE as u64, true)? {
+        Found::Bytes(bytes) => Login::read(&bytes).map_err(Error::NoLogin),
+        Found::Missing => Err(Error::Io(LOGIN, io::ErrorKind::NotFound)),
+        Found::Damaged => Err(Error::NoLogin(NoLogin::NotTwoLines)),
     }
 }
 

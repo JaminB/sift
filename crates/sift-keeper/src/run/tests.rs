@@ -5,7 +5,10 @@ use crate::{
 };
 use sift_store::deny::{MAX_BYTES, View};
 use sift_sys::owner_only;
-use sift_wire::id::InfoHash;
+use sift_wire::{
+    id::InfoHash,
+    socks::{NoLogin, Proxy},
+};
 use std::{fs, io::Write, path::PathBuf};
 
 fn secret(dir: &Dir, name: &str, bytes: &[u8]) -> PathBuf {
@@ -278,6 +281,7 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
         install_key: Some(InstallKey::new([7; 32])),
         tunnel: Some(b"invented".to_vec().into()),
         direct: None,
+        proxy: None,
         dns: None,
         forbid: vec![],
         budget: config.budget,
@@ -312,6 +316,42 @@ fn the_crawler_hears_of_direct_only_with_the_owners_words() {
     assert!(chosen.direct.is_some() && chosen.tunnel.is_none());
     assert_eq!(chosen.forbid.len(), 1);
     assert_eq!(chosen.dns.unwrap().addr().to_string(), "10.0.0.1:53");
+}
+
+#[test]
+fn the_crawler_is_handed_the_proxy_with_its_login_or_nothing() {
+    let dir = Dir::new("proxy");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let at = Proxy::new("192.0.2.1:1080".parse().unwrap()).unwrap();
+    let settings = |login: Option<PathBuf>| {
+        let egress = Egress::Socks5 { proxy: at, login };
+        let config = Config {
+            egress,
+            ..Config::default()
+        };
+        start(&config, &data, now()).map(|(start, ..)| start.settings)
+    };
+    let without = settings(None).unwrap();
+    assert_eq!(without.proxy, Some(ProxyWay { at, login: None }));
+    assert!(without.direct.is_none() && without.tunnel.is_none());
+    let file = secret(&dir, "proxy.login", b"plum\npear\n");
+    let with = settings(Some(file.clone())).unwrap().proxy.unwrap();
+    assert_eq!(with.login.unwrap().message(), b"\x01\x04plum\x04pear");
+    // Never without the login that the owner named
+    let missing = settings(Some(dir.0.join("none"))).unwrap_err();
+    assert!(matches!(
+        missing,
+        files::Error::Io(_, io::ErrorKind::NotFound)
+    ));
+    loosen(&file);
+    let loose = settings(Some(file)).unwrap_err();
+    assert!(matches!(loose, files::Error::Loose(_)));
+    let odd = secret(&dir, "odd.login", b"plum");
+    let odd = settings(Some(odd)).unwrap_err();
+    assert_eq!(odd, files::Error::NoLogin(NoLogin::NotTwoLines));
+    assert!(!odd.to_string().contains("plum"));
+    let long = secret(&dir, "long.login", &[b'a'; 1000]);
+    assert!(settings(Some(long)).is_err());
 }
 
 /// SPEC 4.9: then there is no crawler.
@@ -382,7 +422,7 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
             "no way out is chosen: nothing is sent",
             "rule set 7 is in use",
             "the crawler sent something that is no message and was ended",
-            "the way out is lost: nothing is sent",
+            "the way out is lost: nothing is sent but to bring it back",
             "4 events of the crawler were left out",
         ]
     );

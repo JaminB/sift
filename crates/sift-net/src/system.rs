@@ -2,9 +2,10 @@
 //! file of `sift-net` that opens any.
 //!
 //! IPv4 only, and nothing here can wait for a connection from outside. Whoever holds a [`System`] says which addresses it
-//! may be told ([`Direct`](crate::direct::Direct): contacts, and the name server of the config), and whether the way out is there. A loss closes every
-//! connection at once and in here, not when its owner next looks: a socket that stays open goes on sending by itself what
-//! the system still holds, and asks again for what it misses.
+//! may be told ([`Direct`](crate::direct::Direct): contacts, and the name server of the config;
+//! [`Socks`](crate::socks::Socks): the proxy), and whether the way out is there. A loss closes every connection at once and in
+//! here, not when its owner next looks: a socket that stays open goes on sending by itself what the system still holds, and
+//! asks again for what it misses.
 
 use crate::{
     gate::{Gate, Lost, Outage, State},
@@ -129,10 +130,13 @@ fn not_here(bound: io::Result<()>, own: IpAddr, server: IpAddr) -> io::Result<()
 
 pub(crate) struct System {
     udp: UdpSocket,
-    /// Held while a datagram is read, last of all locks: at a loss the sender and the bytes are read one after the other.
+    /// Held while a datagram is read and inspected, after all other locks of this file: at a loss the sender and the bytes are read one after the other.
     reading: Mutex<()>,
     inspect: OnceLock<Inspect>,
     gate: Gate,
+    /// Open until all sending ends for good: for the connection by which a way out is made ready, see
+    /// [`System::control`].
+    until_stop: Gate,
     /// Always locked before a connection, and a connection before the gate.
     core: Mutex<Core>,
     /// Something could not be sent: the time to look whether the way out is still there.
@@ -145,6 +149,8 @@ struct Core {
     /// Lost for good.
     stopped: bool,
     connections: Vec<Weak<Connection>>,
+    /// Those that a loss leaves open.
+    controls: Vec<Weak<Connection>>,
 }
 
 impl System {
@@ -155,15 +161,19 @@ impl System {
         let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);
         // tokio knows only from here on that there is room, and drops what is sent before
         udp.writable().await?;
+        let until_stop = Gate::default();
+        until_stop.set(State::Ready);
         Ok(Self {
             udp,
             reading: Mutex::default(),
             inspect: OnceLock::new(),
             gate: Gate::default(),
+            until_stop,
             core: Mutex::new(Core {
                 lost: Some((Instant::now(), None)),
                 stopped: false,
                 connections: Vec::new(),
+                controls: Vec::new(),
             }),
             trouble: Notify::new(),
         })
@@ -205,13 +215,30 @@ impl System {
         self.close(&mut core, None);
     }
 
+    pub fn stopped(&self) -> bool {
+        self.core().stopped
+    }
+
+    /// Throws away what came in during a loss and nobody read, though not before it was inspected.
+    pub fn forget(&self) {
+        let mut core = self.core();
+        if self.forget_unread() {
+            core.stopped = true;
+            self.close(&mut core, None);
+        }
+    }
+
     fn close(&self, core: &mut Core, why: Option<io::ErrorKind>) {
         self.gate.set(State::Lost);
         let since = core.lost.map_or_else(Instant::now, |(since, _)| since);
         if core.lost.replace((since, why)).is_none() {
             core.stopped |= self.forget_unread();
         }
-        let all = std::mem::take(&mut core.connections);
+        let mut all = std::mem::take(&mut core.connections);
+        if core.stopped {
+            self.until_stop.set(State::Lost);
+            all.append(&mut core.controls);
+        }
         all.iter()
             .filter_map(Weak::upgrade)
             .for_each(|c| c.break_off());
@@ -257,8 +284,14 @@ impl System {
     }
 
     pub fn send(&self, to: SocketAddrV4, packet: &[u8]) -> Result<(), Lost> {
+        self.send_behind(to, &[], packet)
+    }
+
+    /// The same, with what a proxy wants in front of it.
+    pub fn send_behind(&self, to: SocketAddrV4, front: &[u8], packet: &[u8]) -> Result<(), Lost> {
         assert!(packet.len() <= MAX_SENT, "Sift sends nothing this long");
         fence(to);
+        let packet = &[front, packet].concat();
         let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;
         if sent.is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
             self.trouble.notify_one();
@@ -272,14 +305,20 @@ impl System {
         let mut errors = 0u32;
         loop {
             let mut into = ReadBuf::new(&mut buffer);
+            let mut ends = false;
             let from = poll_fn(|cx| {
+                // Until it was inspected too: whoever throws away what is unread must not miss the one in between
                 let _alone = self.reading();
-                self.udp.poll_recv_from(cx, &mut into)
+                let from = self.udp.poll_recv_from(cx, &mut into);
+                if let Poll::Ready(Ok(SocketAddr::V4(from))) = from {
+                    ends = self.ends(from, into.filled());
+                }
+                from
             });
             match (from.await, into.filled().len()) {
                 (Ok(SocketAddr::V4(from)), n) => {
                     errors = 0;
-                    if self.ends(from, &buffer[..n]) {
+                    if ends {
                         self.stop();
                     }
                     // What comes in during a loss belongs to questions from before it
@@ -300,6 +339,16 @@ impl System {
     }
 
     pub async fn connect(self: &Arc<Self>, to: SocketAddrV4) -> io::Result<Stream> {
+        self.open_stream(to, false).await
+    }
+
+    /// A connection to the other end of the way out itself, without which there is no way out. It can be made and used
+    /// while that is lost, and only the end of all sending closes it.
+    pub async fn control(self: &Arc<Self>, to: SocketAddrV4) -> io::Result<Stream> {
+        self.open_stream(to, true).await
+    }
+
+    async fn open_stream(self: &Arc<Self>, to: SocketAddrV4, control: bool) -> io::Result<Stream> {
         fence(to);
         // Nothing of it happens before the first poll, inside the gate
         let opening = async move {
@@ -310,7 +359,7 @@ impl System {
             socket.set_nodelay(true)?;
             socket.connect(to.into()).await
         };
-        let stream = self.hold(|| Ok(Slot::Opening(Box::pin(opening))))?;
+        let stream = self.hold(control, || Ok(Slot::Opening(Box::pin(opening))))?;
         let opened = poll_fn(|cx| stream.poll_open(cx)).await;
         if opened.is_err() {
             self.trouble.notify_one();
@@ -319,21 +368,30 @@ impl System {
     }
 
     /// Found by a loss from here on, or there was one.
-    fn hold(self: &Arc<Self>, slot: impl FnOnce() -> io::Result<Slot>) -> io::Result<Stream> {
+    fn hold(
+        self: &Arc<Self>,
+        control: bool,
+        slot: impl FnOnce() -> io::Result<Slot>,
+    ) -> io::Result<Stream> {
         let mut core = self.core();
-        let connection = self.gate.pass(|| {
+        let (gate, all) = match control {
+            true => (&self.until_stop, &mut core.controls),
+            false => (&self.gate, &mut core.connections),
+        };
+        let connection = gate.pass(|| {
             let waiting = [None, None];
             let inside = Inside {
                 slot: slot()?,
                 waiting,
             };
             let connection = Arc::new(Connection(Mutex::new(inside)));
-            core.connections.retain(|c| c.strong_count() > 0);
-            core.connections.push(Arc::downgrade(&connection));
+            all.retain(|c| c.strong_count() > 0);
+            all.push(Arc::downgrade(&connection));
             io::Result::Ok(connection)
         })??;
         Ok(Stream {
             system: self.clone(),
+            control,
             connection,
         })
     }
@@ -353,7 +411,7 @@ impl System {
             let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;
             asking(udp, to, !FENCED)
         };
-        let held = self.hold(|| {
+        let held = self.hold(false, || {
             open()
                 .map(Slot::Asking)
                 .inspect_err(|_| self.trouble.notify_one())
@@ -420,10 +478,19 @@ impl Connection {
 /// A connection. Dropping it ends it at once: the system sends nothing more of it but that it is over.
 pub struct Stream {
     system: Arc<System>,
+    /// See [`System::control`].
+    control: bool,
     connection: Arc<Connection>,
 }
 
 impl Stream {
+    fn gate(&self) -> &Gate {
+        match self.control {
+            true => &self.system.until_stop,
+            false => &self.system.gate,
+        }
+    }
+
     fn poll_open(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.with(READER, cx, |slot, cx| match slot {
             Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {
@@ -467,7 +534,7 @@ impl Stream {
         f: impl FnOnce(&mut Slot, &mut Context<'_>) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         let mut inside = self.connection.inside();
-        let done = self.system.gate.pass(|| f(&mut inside.slot, cx))?;
+        let done = self.gate().pass(|| f(&mut inside.slot, cx))?;
         if done.is_pending() {
             inside.waiting[who] = Some(cx.waker().clone());
         }

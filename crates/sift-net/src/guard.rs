@@ -17,7 +17,7 @@ use sift_wire::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -27,11 +27,15 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 /// How long an answer is believed. Sift itself waits 2 s (SPEC 13), and one that is late has seen the address too.
-const KEPT: Duration = Duration::from_secs(3);
+pub(crate) const KEPT: Duration = Duration::from_secs(3);
 /// Questions kept, answered ones included. The largest budget asks 1,200 in [`KEPT`].
 const MAX_OPEN: usize = 4096;
 
 type Key = (SocketAddrV4, Tx);
+
+/// Stands for a node that was asked by its name, whose address only its answer says. So whoever has the id that was sent
+/// is believed.
+const UNKNOWN: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
 
 /// The questions whose answer is still believed.
 #[derive(Default)]
@@ -84,8 +88,11 @@ impl Guard {
         let Some((tx, seen)) = krpc::answered(packet) else {
             return false;
         };
-        let hit = self.questions().take((from, tx), Instant::now())
-            && seen.is_some_and(|seen| self.forbid.iter().any(|p| p.contains(seen.0)));
+        let now = Instant::now();
+        let mut questions = self.questions();
+        let asked = questions.take((from, tx), now) || questions.take((UNKNOWN, tx), now);
+        drop(questions);
+        let hit = asked && seen.is_some_and(|seen| self.forbid.iter().any(|p| p.contains(seen.0)));
         if hit {
             self.hit.send_replace(true);
         }
@@ -132,29 +139,39 @@ impl<T: Transport> Guarded<T> {
     pub fn unsent(&self) -> u64 {
         self.unsent.load(SeqCst)
     }
-}
 
-impl<T: Transport> Transport for Guarded<T> {
-    type Stream = T::Stream;
-
-    fn send(&self, to: Contact, packet: &[u8]) -> Result<(), Lost> {
+    /// Notes the question in `packet` and hands it over with `send`. `to` is none for a node asked by its name.
+    pub(crate) fn ask(
+        &self,
+        to: Option<Contact>,
+        packet: &[u8],
+        send: impl FnOnce(&T) -> Result<(), Lost>,
+    ) -> Result<(), Lost> {
         let guard = &self.guard;
         if guard.forbid.is_empty() {
-            return self.way.send(to, packet);
+            return send(&self.way);
         }
         let tx = krpc::asked(packet).expect("Sift sends only questions");
-        let key = (to.addr(), tx);
+        let key = (to.map_or(UNKNOWN, Contact::addr), tx);
         // Before it leaves, since the answer can be quick
         if !guard.questions().add(key, Instant::now()) {
             self.unsent.fetch_add(1, SeqCst);
             let ready = *self.way.state().borrow() == State::Ready;
             return ready.then_some(()).ok_or(Lost);
         }
-        let sent = self.way.send(to, packet);
+        let sent = send(&self.way);
         if sent.is_err() {
             guard.questions().take(key, Instant::now());
         }
         sent
+    }
+}
+
+impl<T: Transport> Transport for Guarded<T> {
+    type Stream = T::Stream;
+
+    fn send(&self, to: Contact, packet: &[u8]) -> Result<(), Lost> {
+        self.ask(Some(to), packet, |way| way.send(to, packet))
     }
 
     async fn recv(&self) -> (SocketAddrV4, Vec<u8>) {

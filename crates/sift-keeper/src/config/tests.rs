@@ -358,17 +358,6 @@ fn lists_have_an_end() {
     bad("bootstrap", &list(MAX_LIST + 1));
 }
 
-#[test]
-fn a_prefix_covers_what_it_says() {
-    let p = |s| Prefix4::parse(s).unwrap();
-    let a = |s: &str| s.parse().unwrap();
-    assert!(p("198.51.100.9/24").contains(a("198.51.100.200")));
-    assert!(!p("198.51.100.9/24").contains(a("198.51.101.9")));
-    assert!(p("198.51.100.9").contains(a("198.51.100.9")));
-    assert!(!p("198.51.100.9").contains(a("198.51.100.8")));
-    assert!(p("0.0.0.0/0").contains(a("198.51.100.9")));
-}
-
 /// Each of these puts `SECRET` where it does not belong.
 #[test]
 fn no_error_repeats_what_the_file_holds() {

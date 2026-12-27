@@ -364,3 +364,30 @@ fn debug_shows_no_address_and_no_hash() {
         assert!(!text.contains(leak), "{text}");
     }
 }
+
+#[test]
+fn an_answer_is_told_from_a_question_by_its_kind_and_id() {
+    let t = Some(Tx(*b"aaaa"));
+    assert_eq!(asked(b"d1:t4:aaaa1:y1:qe"), t);
+    let seen = Some(Seen([192, 0, 2, 7].into()));
+    for kind in [b"r", b"e"] {
+        let packet = [b"d2:ip4:\xc0\x00\x02\x071:t4:aaaa1:y1:", &kind[..], b"e"].concat();
+        assert_eq!(answered(&packet), t.map(|t| (t, seen)));
+        assert_eq!(asked(&packet), None);
+        let packet = [b"d1:t4:aaaa1:y1:", &kind[..], b"e"].concat();
+        assert_eq!(answered(&packet), t.map(|t| (t, None)));
+    }
+    for neither in [
+        &b"d1:t4:aaaa1:y1:qe"[..],
+        b"d1:t3:aaa1:y1:re",
+        b"d1:y1:re",
+        b"d1:t4:aaaae",
+        b"d1:t4:aaaa1:y1:r",
+        b"",
+    ] {
+        assert_eq!(answered(neither), None);
+    }
+    for neither in [&b"d1:t3:aaa1:y1:qe"[..], b"d1:y1:qe", b"x"] {
+        assert_eq!(asked(neither), None);
+    }
+}

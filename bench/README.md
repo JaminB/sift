@@ -43,9 +43,13 @@ Each part is a process of its own.
    question is counted and compared between the engines, and so is the order of the pages sorted by date.
 3. **Steady:** 10,000 new torrents, 25 to a durable commit, as a crawler makes them at 5 a second in 5 seconds; without
    waiting between them. Tantivy commits its index at every sixth. Then 10,000 torrents met again, 1,000 deleted.
-4. **Kills:** a process that adds, updates and deletes is killed at a random moment. The next one must open the files, have
-   every commit the dead one reported, find no damage, and have the same torrents in store and index.
+4. **Kills:** a process that adds torrents, sees some again and deletes some, a commit for each, is killed at a random moment.
+   Its steps follow from where it began, so the next process works out what must be there and compares every new torrent, with
+   when it was last seen and its swarm. It also compares the tables and the index with each other, for all torrents.
 5. **Shrink:** the index written anew, as after a purge, then the smallest form each engine can make.
+
+`variants` instead of `all` loads both and measures FTS5 otherwise: its index merged, other tables, a cheaper order
+(`src/variants.rs` says what each gives up). Give it a `--data` folder of its own.
 
 The torrents are invented, and `src/generate.rs` says what is assumed about them. What each engine was set to, and why, is
 at the top of `src/sqlite.rs` and `src/tantive.rs`.

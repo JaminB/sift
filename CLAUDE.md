@@ -140,7 +140,14 @@ What was run, where, and what never was. Do not paper over them.
   address of the machine was run by hand on Linux alone, in and out of the sandbox, in a network namespace with two made-up
   cards and nothing behind them. On Windows and macOS only invented answers of the system were tried, never a real card, VPN or
   sleep. No capture on a real interface was taken.
-* `direct` watches the way to one address, `192.0.2.1`. A VPN whose routes leave it out can drop unnoticed (SPEC 6.4).
+* The look for a VPN of the system (SPEC 6.4) met one real VPN: on Windows 11, WireGuard's own driver with two half routes, which was
+  seen. It was never switched off or on for a try. On Linux it was run under WSL in a network namespace with made-up cards:
+  a WireGuard card with the rules of `wg-quick` or two half routes and nobody behind it was seen, and its loss too. macOS
+  read only the lists of the machine CI runs on. OpenVPN, Tailscale, Mullvad and every other program, IKEv2 and L2TP, Hyper-V and Docker are only
+  invented lists. That a loss stops real packets was tried on `127.0.0.1` with a keeper told to say no, never on a network.
+  To try one: `cargo test -p sift-keeper what_is_seen_here -- --ignored --nocapture`.
+* The VPNs built into Windows (PPP) are never seen as on, so losing one stops nothing. SPEC 6.4 lists what else the look cannot tell or
+  gets wrong: a VPN that leaves out single programs, IPsec without a card, some rules of Linux.
 * The `socks5` way out (`sift-net/src/socks.rs`) only ever met the proxies its tests make, on `127.0.0.1`: never a program
   others wrote, a paid proxy or a real network, and no capture was taken. How many real proxies name a relay at their own
   address, the only one taken, is not known. In this mode, as in `direct`, nothing but Sift's code keeps the crawler from

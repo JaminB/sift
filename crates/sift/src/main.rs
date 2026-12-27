@@ -8,7 +8,7 @@ mod signals;
 use sift_keeper::{
     crawler::Crawler,
     places::{self, System},
-    setup,
+    setup, sign,
 };
 use sift_sys::sandbox;
 use std::{
@@ -28,6 +28,16 @@ fn main() -> ExitCode {
             if let Err(e) = setup::run(&file, places, &mut input, &mut out) {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
+            }
+        }
+        cli::Action::GoOn => {
+            let places = places::find(System::HERE, |name| std::env::var_os(name));
+            match sign::go_on(places) {
+                Ok(said) => println!("{said}"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
         cli::Action::Usage(why) => {

@@ -12,7 +12,7 @@ use std::{
 
 /// The first address and prefix length of every range that is no ordinary address on the public internet: IANA's
 /// IPv4 special-purpose registry, multicast (224/4) and what is reserved (240/4, broadcast included).
-const REFUSED: [(Ipv4Addr, u32); 18] = [
+pub const REFUSED: [(Ipv4Addr, u32); 18] = [
     (Ipv4Addr::new(0, 0, 0, 0), 8),       // this network
     (Ipv4Addr::new(10, 0, 0, 0), 8),      // private
     (Ipv4Addr::new(100, 64, 0, 0), 10),   // carrier-grade NAT, Tailscale

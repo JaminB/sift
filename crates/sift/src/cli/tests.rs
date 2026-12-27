@@ -11,6 +11,7 @@ fn known_options() {
     assert_eq!(p(&["--help"]), Action::Help);
     assert_eq!(p(&["-h"]), Action::Help);
     assert_eq!(p(&["run"]), Action::Run);
+    assert_eq!(p(&["go-on"]), Action::GoOn);
 }
 
 #[test]
@@ -35,6 +36,8 @@ fn anything_else_is_refused() {
         &["--run"],
         &["Run"],
         &["run", "fast"],
+        &["go-on", "for-ever"],
+        &["--go-on"],
         &[CRAWLER, "x"],
         &["setup"],
         &["setup", "--help"],

@@ -17,6 +17,7 @@ use sift_core::{
     },
     record::Record,
 };
+use sift_sys::sandbox::Held;
 use std::{
     fmt,
     future::Future,
@@ -145,12 +146,28 @@ impl fmt::Display for End {
 impl std::error::Error for End {}
 
 /// The whole life of the crawler process, over its standard input and output.
+///
+/// `sandbox` is what [`sift_sys::sandbox::enter`] said. Without one nothing is read, and the keeper is told why.
 pub fn process<F: Future<Output = ()>>(
+    sandbox: io::Result<Held>,
     crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
 ) -> ExitCode {
     // A panic message can hold what a stranger sent, and an abort can leave a memory dump with all of it on the disk
     // (SPEC 4.1). So a panic, in any thread, only ends the process, and the keeper sees that it is gone.
     panic::set_hook(Box::new(|_| process::exit(101)));
+    let Ok(held) = sandbox else {
+        let none = ToKeeper::NoSandbox.frame().expect("an empty body fits");
+        // Where it cannot be written the keeper is gone
+        let _ = put(&mut io::stdout(), &none);
+        return ExitCode::FAILURE;
+    };
+    let crawl = async |start, out: Outbox, stopping| {
+        if held == Held::WithoutLandlock {
+            // A keeper that is gone is noticed elsewhere
+            let _ = out.event(Event::NoLandlock).await;
+        }
+        crawl(start, out, stopping).await;
+    };
     let leave = || process::exit(1);
     // The reason has nowhere to go: the keeper is gone, or knows
     match run(io::stdin(), io::stdout(), leave, crawl) {

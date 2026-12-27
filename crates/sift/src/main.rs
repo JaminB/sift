@@ -10,6 +10,7 @@ use sift_keeper::{
     places::{self, System},
     setup,
 };
+use sift_sys::sandbox;
 use signals::Ask;
 use std::{
     error::Error,
@@ -53,6 +54,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     signals::each(move |how| match how {
         Ask::Stop => stopper.stop(),
         Ask::Now => stopper.stop_now(),
+        #[cfg(target_os = "linux")]
+        Ask::Halt => stopper.halt(),
     })?;
     // A keeper whose output was closed goes on all the same
     let _ = writeln!(
@@ -69,10 +72,12 @@ fn crawler() -> ExitCode {
         eprintln!("sift starts its crawler by itself: use \"sift run\"");
         return ExitCode::from(2);
     }
+    // Before anything else, since later there are more threads and files
+    let held = sandbox::enter();
     // Ctrl+C, or a system that stops every process of Sift, also reaches the keeper, which then asks the crawler to stop
     // in order. Without this the crawler would die at once.
-    if signals::each(|_| {}).is_err() {
+    if held.is_ok() && signals::each(|_| {}).is_err() {
         return ExitCode::FAILURE;
     }
-    sift_crawler::pipe::process(sift_crawler::work)
+    sift_crawler::pipe::process(held, sift_crawler::work)
 }

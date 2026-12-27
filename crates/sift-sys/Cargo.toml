@@ -8,8 +8,22 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# What a hostile crawler tries. For tests of other crates only
+[features]
+testkit = [
+  "windows-sys/Win32_System_Console",
+  "windows-sys/Win32_System_LibraryLoader",
+  "windows-sys/Win32_System_Memory",
+  "windows-sys/Win32_System_Pipes",
+  "windows-sys/Win32_System_Registry",
+]
+
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2.192", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Turns a list of system calls into the filter the kernel takes. Needs only libc
+seccompiler = { version = "0.5.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -17,5 +31,8 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemServices",
   "Win32_System_Threading",
 ] }

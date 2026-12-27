@@ -22,7 +22,8 @@ build() {
     -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
     -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-simplifycfg-branch-fold-threshold=0 \
     -Ccodegen-units=1 --cfg fuzzing" \
-    cargo build --manifest-path fuzz/Cargo.toml --locked --release --target "$host" --bins
+    cargo build --manifest-path fuzz/Cargo.toml --locked --release --target "$host" \
+    --target-dir fuzz/target --bins
 }
 
 # One target. What a run adds stays in the corpus on this machine.

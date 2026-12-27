@@ -121,15 +121,16 @@ def text(b):
 def pipe():
     name = b"zorb blick.txt"
     numbers = struct.pack("<IQQIII", 0, 16384, 1, 0, 0, 100)
-    head = b"\1" + HASH + b"\1" + numbers + text(name) + b"\0"
-    file = struct.pack("<QB", 9, 0) + text(name)
+    head = b"\1" + HASH + b"\1\0" + numbers + text(name) + b"\0"
+    file = struct.pack("<QBB", 9, 0, 0) + text(name)
     alone = head + struct.pack("<I", 1) + file
-    two = b"\1" + HASH + b"\0" + numbers + text(b"zorb") + b"\1" + text(b"moss") + struct.pack("<I", 2) + file * 2
-    print_ = struct.pack("<BI", 3, 0) + HASH
+    two = b"\1" + HASH + b"\0\0" + numbers + text(b"zorb") + b"\1" + text(b"moss") + struct.pack("<I", 2) + file * 2
+    known, sha1 = struct.pack("<BI", 1, 0), struct.pack("<BI", 3, 0)
     return {
         "ready": b"\1",
         "record": b"\2" + alone + b"\0",
-        "record-known": b"\2" + alone + b"\2" + struct.pack("<BI", 1, 0) + b"\x44" * 32 + print_,
+        # Only of a program is it kept what it is
+        "record-known": b"\2" + alone.replace(b"blick.txt", b"blick.exe") + b"\2" + known + b"\x44" * 16 + sha1 + HASH,
         "record-two": b"\2" + two + b"\0",
         "refused": b"\3" + b"\x55" * 32,
         "count": b"\4\1\7\0\0\0",

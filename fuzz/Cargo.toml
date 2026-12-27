@@ -70,6 +70,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "nodes"
+path = "fuzz_targets/nodes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "normaliser"
 path = "fuzz_targets/normaliser.rs"
 test = false

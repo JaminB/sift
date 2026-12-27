@@ -24,6 +24,7 @@ pub mod frame;
 
 use crate::{
     mark::{InstallKey, Mark},
+    nodes,
     record::{self, Record},
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
@@ -368,12 +369,12 @@ closed! {
 }
 
 impl Part {
-    /// The longest this part may be. Rule set: SPEC 13. The stored-hash filter: over a hundred million
-    /// entries. The do-not-fetch set: what `sift-store` can make (SPEC 4.4).
+    /// The longest this part may be. Rule set: SPEC 13. The node cache: what [`nodes`] can make. The stored-hash filter:
+    /// over a hundred million entries. The do-not-fetch set: what `sift-store` can make (SPEC 4.4).
     pub fn cap(self) -> usize {
         match self {
             Self::Rules => 4 << 20,
-            Self::Nodes => 16 << 20,
+            Self::Nodes => nodes::LONGEST,
             Self::Stored => 1 << 30,
             Self::Denied => 64 << 20,
         }

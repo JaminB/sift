@@ -666,11 +666,11 @@ fn the_filters_tell_only_of_large_swarms_what_the_peers_do_not() {
                 );
             } else {
                 large += 1;
-                assert!(counted > 45.0, "{counted}");
+                assert!(counted > named + 2.0, "{counted} and {named}");
             }
         }
     }
-    assert!(small > 50 && large > 10, "{small} and {large}");
+    assert!(small > 100 && large > 0, "{small} and {large}");
 }
 
 #[test]

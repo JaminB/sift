@@ -201,6 +201,11 @@ the network. None of it needs administrator rights, and none of it changes anyth
   access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
   AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
   work without a packet leaving the machine.
+* **`bcrypt.dll`, Windows:** a program that needs it ends in this sandbox before its first line (`0xC0000142`), because of
+  the groups the token is held to. So nothing in Sift may link it, and random numbers come from `ProcessPrng` in
+  `bcryptprimitives.dll`, which starts there, as those of Rust's standard library do. For the tunnel this takes a copy of
+  a dependency (17). A test runs a crawler in the sandbox that begins two handshakes, and another looks for the name of the
+  library in that program and in Sift. If the system's generator fails, that is an error; there is no second source.
 * **A keeper that something halts** without its notice (`SIGSTOP`, a debugger) keeps its pipe open, and the crawler goes on.
 * There is no limit on the number of processes on Linux (`RLIMIT_NPROC`): it counts all that the account runs. The filter
   lets a thread be made and never a process.
@@ -1772,7 +1777,9 @@ Mote does: what was run, where, and what never was.
 loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
-line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
+line. Dependencies hold `unsafe` too, and one of them is here as a copy, `third-party/getrandom` (17): its one call was
+written for Sift and is reviewed in the same way, and a test holds the rest to what was published.
+New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
 Concurrency and permissions as in Mote's `ci.yml` (`contents: read`, superseded PR runs cancelled). No Pages
 deploy: Sift has no site.
 
@@ -1816,6 +1823,15 @@ or DHT crate. No code is taken from any project without a licence (rusty-magnet 
 The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
 `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
 of its own.
+
+**getrandom 0.2, a copy.** boringtun and ring need this version, the last of its line, which links `bcrypt.dll` on
+Windows and so keeps the crawler from starting (3). `third-party/getrandom` is 0.2.17 (MIT or Apache-2.0) with one file
+of its source changed, the one for Windows, which now calls `ProcessPrng` as getrandom 0.3 and later do; Linux and
+macOS get what was published. Looked at first and not possible: a newer boringtun (0.7.1 is the newest, and
+x25519-dalek 2 and ring 0.17 need getrandom 0.2 as well), and getrandom's own way to register a source, which it does
+not use on a system it knows. `cargo deny` looks for advisories only in what comes from crates.io. So the fuzz targets,
+which run on Linux only, are built with the published 0.2.17, and the look at their lock file finds an advisory for it;
+a test holds that. The copy goes when nothing needs getrandom 0.2 any more.
 
 ## 18. Milestones
 

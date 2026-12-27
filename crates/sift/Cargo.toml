@@ -19,6 +19,7 @@ sift-core = { path = "../sift-core", features = ["testkit"] }
 sift-net = { path = "../sift-net", features = ["sim"] }
 sift-sys = { path = "../sift-sys", features = ["testkit"] }
 sift-wire = { path = "../sift-wire", features = ["testkit"] }
+sha2 = { version = "0.10.8", default-features = false }
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "time"] }
 
 [lints]

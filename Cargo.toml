@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # cargo-fuzz needs a workspace of its own
-exclude = ["fuzz"]
+exclude = ["fuzz", "third-party"]
 
 [workspace.package]
 version = "0.0.1"
@@ -16,6 +16,10 @@ publish = false
 # Holds for every target: build scripts, tests and further programs too. sift-sys alone does not take it.
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The published one keeps the crawler from starting on Windows (SPEC 17)
+[patch.crates-io]
+getrandom = { path = "third-party/getrandom" }
 
 # Tests hash many megabytes, which takes far too long unoptimised
 [profile.dev.package.sha2]

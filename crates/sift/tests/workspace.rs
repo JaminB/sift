@@ -1,5 +1,6 @@
 //! Rules about the source itself, checked over the whole workspace.
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -226,6 +227,76 @@ fn only_sift_sys_may_hold_unsafe_code() {
             }
         }
     }
+}
+
+/// SHA-256 over every file of getrandom 0.2.17 that is here as published, made from what crates.io gives.
+const AS_PUBLISHED: &str = "d4a20fe373751d4bf209b3c8291aaec495fc506ed24c1dc40f046783201c9a49";
+
+/// The one copy of a dependency, for a change that only Windows sees (SPEC 17). A change to another of its files, to its
+/// `unsafe` or to the library it asks has to come by here.
+#[test]
+fn the_copy_of_getrandom_differs_in_one_file() {
+    let all = root().join("third-party");
+    let mut files = files(&all);
+    files.sort();
+    let ours = ["getrandom/Cargo.toml", "getrandom/src/windows.rs"];
+    for own in ours {
+        assert!(files.contains(&own.to_owned()), "{own}");
+    }
+    files.retain(|f| !ours.contains(&f.as_str()));
+    assert_eq!(digest(&all, &files), AS_PUBLISHED);
+
+    let changed = code(&read(&all.join(ours[1])));
+    assert_eq!(changed.matches("unsafe").count(), 1);
+    assert_eq!(changed.matches("name = \"").count(), 2);
+    assert_eq!(changed.matches("name = \"bcryptprimitives\"").count(), 2);
+    assert_eq!(changed.matches("    fn ").count(), 1);
+}
+
+/// All files under `dir`, by their paths from there.
+fn files(dir: &Path) -> Vec<String> {
+    let (mut found, mut next) = (Vec::new(), vec![dir.to_owned()]);
+    while let Some(folder) = next.pop() {
+        for p in fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+            if p.is_dir() {
+                next.push(p);
+            } else {
+                let name = p.strip_prefix(dir).unwrap().to_str().unwrap();
+                found.push(name.replace('\\', "/"));
+            }
+        }
+    }
+    found
+}
+
+/// Of the names, without the folder of the copy, and of what is in the files.
+fn digest(dir: &Path, files: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for name in files {
+        // Whatever line ends the checkout made
+        let text = read(&dir.join(name)).replace("\r\n", "\n");
+        let name = name.strip_prefix("getrandom/").unwrap_or(name);
+        hash.update(format!("{name}\0{}\0{text}", text.len()));
+    }
+    let hash = hash.finalize();
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `cargo deny` looks for advisories only among what comes from crates.io, so for Sift's own lock file it is blind to the
+/// copy. The fuzz targets run on Linux, where the copy is what was published, so they are built with that, and CI's look
+/// at their lock file finds what is said of it.
+#[test]
+fn an_advisory_for_getrandom_is_still_found() {
+    let from = |lock: &str| -> Vec<bool> {
+        let lock = read(&root().join(lock));
+        let packages = lock.split("[[package]]\n").skip(1);
+        packages
+            .filter(|p| p.starts_with("name = \"getrandom\"\nversion = \"0.2."))
+            .map(|p| p.contains("\nsource = \"registry+"))
+            .collect()
+    };
+    assert_eq!(from("Cargo.lock"), [false]);
+    assert_eq!(from("fuzz/Cargo.lock"), [true]);
 }
 
 #[test]

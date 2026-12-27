@@ -7,8 +7,10 @@ use crate::{
     files::{self, Data, Kept, Loaded},
     log::{Event, Log},
     places::Places,
+    rules::{self, Keys},
 };
 use sift_core::{
+    caught,
     mark::{InstallKey, Mark},
     pipe::{self, Counter, Part, Settings, Start},
     record::Record,
@@ -19,7 +21,9 @@ use sift_wire::wiped::Wiped;
 use std::{
     error::Error,
     io::{self, Write},
+    panic,
     path::Path,
+    process,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError},
@@ -35,12 +39,39 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// Between two tries of the last commit.
 const PAUSE: Duration = Duration::from_millis(250);
 
-/// Runs until the crawler has ended. `program` with `argument` is the crawler.
+/// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9). For the start of `main`.
+///
+/// The message is not shown, since it can quote a stored name or a key. The place in the source is.
+pub fn end_on_panic() {
+    panic::set_hook(Box::new(|info| {
+        if caught::excused() {
+            return;
+        }
+        let at = info
+            .location()
+            .map(|at| format!(" at {}:{}", at.file(), at.line()));
+        let at = at.unwrap_or_default();
+        let _ = writeln!(io::stderr(), "sift: ended by a mistake in the program{at}");
+        process::exit(101);
+    }));
+}
+
+/// Runs until the crawler has ended. `program` with `argument` is the crawler. Without a rule set there is none.
 pub fn run(
     places: &Places,
     crawler: Crawler,
     program: &Path,
     argument: &str,
+) -> Result<(), Box<dyn Error>> {
+    with_keys(places, crawler, program, argument, &Keys::built_in())
+}
+
+pub(crate) fn with_keys(
+    places: &Places,
+    crawler: Crawler,
+    program: &Path,
+    argument: &str,
+    keys: &Keys,
 ) -> Result<(), Box<dyn Error>> {
     let config = config::load(&places.config)?;
     let data = Arc::new(Data::open(&places.data)?);
@@ -49,7 +80,11 @@ pub fn run(
     if config.egress == Egress::Unset {
         desk.write(Event::NoWayOut);
     }
-    let (start, deny, missing) = start(&config, &data, desk.now())?;
+    let (rules, events) = rules::load(&data, keys, SystemTime::now())?;
+    events.into_iter().for_each(|event| desk.write(event));
+    let rules = rules?;
+    let (mut start, deny, missing) = start(&config, &data, desk.now())?;
+    rules.hand_to(&mut start);
     missing.into_iter().for_each(|event| desk.write(event));
     desk.with(|inside| inside.deny = deny);
     let (done, wait) = mpsc::channel::<()>();
@@ -76,9 +111,8 @@ pub fn run(
     Ok(())
 }
 
-/// What the crawler is handed, the do-not-fetch set to go on with, and what the log has to say about it. The rule set, the
-/// node cache and the stored-hash filter come with the issues that make them; until there is a rule set nothing may be
-/// fetched (SPEC 4.9).
+/// What the crawler is handed, the do-not-fetch set to go on with, and what the log has to say about it. The rule set
+/// comes from [`rules::load`]; the node cache and the stored-hash filter with the issues that make them.
 ///
 /// The key is made by the issue that starts the crawl. Without one there is no set either, and nothing may be fetched.
 fn start(

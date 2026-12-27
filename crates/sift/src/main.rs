@@ -11,7 +11,6 @@ use sift_keeper::{
     setup,
 };
 use sift_sys::sandbox;
-use signals::Ask;
 use std::{
     error::Error,
     io::{self, IsTerminal, Write},
@@ -19,6 +18,7 @@ use std::{
 };
 
 fn main() -> ExitCode {
+    sift_keeper::run::end_on_panic();
     match cli::parse(std::env::args_os().skip(1)) {
         cli::Action::Version => println!("sift {}", env!("CARGO_PKG_VERSION")),
         cli::Action::Help => print!("{}", cli::HELP),
@@ -50,13 +50,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let places = places::find(System::HERE, |name| std::env::var_os(name))
         .ok_or("the environment does not say where this user's files are")?;
     let crawler = Crawler::default();
-    let stopper = crawler.stopper();
-    signals::each(move |how| match how {
-        Ask::Stop => stopper.stop(),
-        Ask::Now => stopper.stop_now(),
-        #[cfg(target_os = "linux")]
-        Ask::Halt => stopper.halt(),
-    })?;
+    signals::stop(crawler.stopper())?;
     // A keeper whose output was closed goes on all the same
     let _ = writeln!(
         io::stdout(),

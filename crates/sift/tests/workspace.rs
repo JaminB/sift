@@ -334,7 +334,7 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 15] = [
+const MAY_OPEN_SOCKETS: [&str; 16] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The far end, on 127.0.0.1

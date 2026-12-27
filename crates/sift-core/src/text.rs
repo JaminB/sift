@@ -1,7 +1,7 @@
 //! Turning a stranger's bytes into text that can be kept.
 
 use sift_wire::wiped::Wiped;
-use unicode_bidi::{Level, ParagraphBidiInfo};
+use unicode_bidi::{BidiClass, Level, ParagraphBidiInfo, bidi_class};
 
 /// The most a byte can grow: one that is no text becomes U+FFFD, which takes three.
 pub(crate) const GROWTH: usize = 3;
@@ -9,8 +9,11 @@ pub(crate) const GROWTH: usize = 3;
 /// What was found while cleaning and is worth a word later (SPEC 5.2). The characters themselves are gone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Oddities {
-    /// A character that turns the direction of the text after it, which can hide what a file really ends in.
+    /// A character that turns the direction of the text after it. Names in Hebrew and Arabic have them honestly.
     pub direction: bool,
+    /// They can hide what a file really ends in: one of them was U+202E, which writes even Latin letters backwards, or the
+    /// others show another ending than the real one in a name without any letter that is written from right to left.
+    pub backwards: bool,
     /// A control character other than a tab or a line end.
     pub control: bool,
 }
@@ -18,7 +21,15 @@ pub struct Oddities {
 impl Oddities {
     pub(crate) fn add(&mut self, other: Oddities) {
         self.direction |= other.direction;
+        self.backwards |= other.backwards;
         self.control |= other.control;
+    }
+
+    /// Adds what was seen in another spelling, but for control characters: they are a matter of old encodings there, and
+    /// would have left a mark in the text that is kept.
+    pub(crate) fn turned_too(&mut self, other: Oddities) {
+        self.direction |= other.direction;
+        self.backwards |= other.backwards;
     }
 }
 
@@ -36,7 +47,10 @@ pub(crate) fn clean(raw: &[u8], mut out: impl FnMut(char)) -> Oddities {
             match c {
                 '\t'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => out(' '),
                 '/' => out(char::REPLACEMENT_CHARACTER),
-                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => odd.direction = true,
+                '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+                    odd.direction = true;
+                    odd.backwards |= c == '\u{202e}';
+                }
                 c if unseen(c) => {}
                 c if c.is_control() => {
                     odd.control = true;
@@ -50,6 +64,66 @@ pub(crate) fn clean(raw: &[u8], mut out: impl FnMut(char)) -> Oddities {
         }
     }
     odd
+}
+
+/// A path of these raw parts as it is kept, with `/` between them. Marks for direction work past the end of a part, so
+/// they are looked at in the whole of it.
+pub(crate) fn clean_path<'a>(parts: impl Iterator<Item = &'a [u8]> + Clone) -> (String, Oddities) {
+    let bytes = parts.clone().map(|part| part.len() + 1).sum();
+    let mut path = String::with_capacity(bytes);
+    let mut odd = Oddities::default();
+    for (n, part) in parts.clone().enumerate() {
+        if n > 0 {
+            path.push('/');
+        }
+        odd.add(clean(part, |c| path.push(c)));
+    }
+    if odd.direction && !odd.backwards {
+        // A program shows the name alone or behind its folders
+        let mut raw = Vec::with_capacity(bytes);
+        let mut last: &[u8] = &[];
+        for (n, part) in parts.enumerate() {
+            if n > 0 {
+                raw.push(b'/');
+            }
+            raw.extend(part);
+            last = part;
+        }
+        odd.backwards = other_ending(last) || other_ending(&raw);
+    }
+    (path, odd)
+}
+
+/// Whether marks for direction show a name with another ending than it has. Only looks at names without a letter of a
+/// script written from right to left: with one, words change places honestly. Without, what is left are marks that do
+/// nothing, as in a path copied out of a window of Windows, or that move a bracket.
+fn other_ending(raw: &[u8]) -> bool {
+    let seen = |c| !is_mark(c) && !unseen(c);
+    let whole = readable(raw, |_| true);
+    let text = str::from_utf8(&whole).expect("made of characters");
+    let right = |c| seen(c) && matches!(bidi_class(c), BidiClass::R | BidiClass::AL);
+    if text.chars().any(right) {
+        return false;
+    }
+    let shown = readable(&turned(&whole), seen);
+    let real = readable(&whole, seen);
+    let shown = last_word(&shown);
+    shown.is_some() && shown != last_word(&real)
+}
+
+/// What stands behind the last dot, if it can be read as an ending, in whatever letters.
+fn last_word(text: &[u8]) -> Option<&str> {
+    let (_, end) = str::from_utf8(text).ok()?.rsplit_once('.')?;
+    let end = end.trim();
+    (!end.is_empty() && end.chars().all(char::is_alphanumeric)).then_some(end)
+}
+
+impl Oddities {
+    /// Whether [`clean`] could have found these and left this text. Of the marks for direction it leaves nothing.
+    pub(crate) fn fit(self, text: &str) -> bool {
+        (self.direction || !self.backwards)
+            && (!self.control || text.contains(char::REPLACEMENT_CHARACTER))
+    }
 }
 
 /// Whether [`clean`] could have made this of at most `max` bytes.

@@ -822,6 +822,7 @@ fn only_tests_choose_whom_certificates_are_believed_from() {
     let dir = root().join("crates");
     let mut files = Vec::new();
     sources(&dir, &mut files);
+    files.sort();
     let words = ["trusting", "webpki_roots", "RootCertStore", "dangerous"];
     files.retain(|f| !tests_only(&dir, f) && names(&read(f), &words).is_some());
     let net = dir.join("sift-net").join("src");
@@ -849,6 +850,7 @@ fn a_fetched_file_is_checked_before_anything_else() {
     let dir = root().join("crates");
     let mut files = Vec::new();
     sources(&dir, &mut files);
+    files.sort();
     let mut found = Vec::new();
     for file in files.iter().filter(|f| !tests_only(&dir, f)) {
         let source = code(&read(file));

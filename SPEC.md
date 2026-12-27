@@ -908,11 +908,11 @@ Decided by the owner on 2026-12-27: v1 ships `wireguard`, `socks5` and `direct`.
 **A VPN of the system.** In `direct` mode Sift looks at the machine's own cards and routes for signs of a VPN. It sends
 nothing for it and asks no service what its address is.
 
-* **The keeper looks**, every second. The crawler cannot: on Linux its sandbox shows it neither. The keeper asks the system
-  for its list of cards and its IPv4 routes: on Windows and macOS by plain calls, on Linux through one netlink socket to
-  the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only for how long packets may leave goes over
-  the pipe, each second: 5 s at most, and zero is a no. No name of a card and no address goes there, into the log or onto the
-  terminal, since a card can be named after its owner or an employer.
+* **The keeper looks**, every second. The crawler cannot: on Linux its sandbox shows it neither. The keeper asks the
+  system for its list of cards and its IPv4 routes: on Windows and macOS by plain calls, on Linux through one netlink
+  socket to the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only for how
+  long packets may leave goes over the pipe, each second: 5 s at most, and zero is a no. No name of a card and no
+  address goes there, into the log or onto the terminal, since a card can be named after its owner or an employer.
 * **The sign.** The terminal and the log say which way out it is, and so will the interface (#59): Sift's own tunnel, the proxy, "a VPN
   seems to be on", "no VPN was seen", or "whether a VPN is on is not known". The last two say that nodes and peers see the owner's
   address, or may, and name `wireguard` and `socks5`; the last also says that a VPN Sift cannot tell can go without Sift stopping. Seeing one is a guess [HYP], and no word says what it is worth.
@@ -936,14 +936,18 @@ nothing for it and asks no service what its address is.
   program), or a firewall that marks or redirects packets; neither is in the routes. "On", and it leads nowhere: a card whose other end
   is gone, a network of one's own, or a program on this machine that sends on by the ordinary card, such as a filter for advertising. "No VPN was seen", and there is one: IPsec
   by policy, which has no card and no route. Nothing Sift reads shows these.
-* **When one was seen and is gone**, or it cannot be told any more, all sending stops and every connection is closed, until it is seen
-  again or the owner runs `sift go-on`. That one was seen is kept as an empty file, `vpn.seen`, so it also holds after a restart, or when the machine
-  starts before its VPN. `sift go-on` takes the file away, with Sift running or not; the next VPN that is seen brings it
-  back. So the word counts for one loss, and there is no setting that turns the stop off. It is written before the first packet may leave, so a slow disk delays the start; if that fails, Sift sends while the VPN is on and tries again after each look. If the file cannot be written, the stop
-  holds until it can be and `sift go-on` takes it away, or until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
-  That none was seen follows only from a data directory that is there and has no such file. If it is gone or cannot be looked into, the stop holds.
-* **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper that says nothing**
-  stops the crawler as a no does: a yes counts for 5 s from the beginning of the look it comes from, however long it was on its way, and until the first one nothing leaves.
+* **When one was seen and is gone**, or it cannot be told any more, all sending stops and every connection is closed,
+  until it is seen again or the owner runs `sift go-on`. That one was seen is kept as an empty file, `vpn.seen`, so it
+  also holds after a restart, or when the machine starts before its VPN. `sift go-on` takes the file away, with Sift
+  running or not; the next VPN that is seen brings it back. So the word counts for one loss, and there is no setting
+  that turns the stop off. It is written before the first packet may leave, so a slow disk delays the start; if that
+  fails, Sift sends while the VPN is on and tries again after each look. If the file cannot be written, the stop holds
+  until it can be and `sift go-on` takes it away, or until Sift ends. Where no VPN was ever seen nothing is held: the
+  owner said that the address is visible. That none was seen follows only from a data directory that is there and has no
+  such file. If it is gone or cannot be looked into, the stop holds.
+* **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper
+  that says nothing** stops the crawler as a no does: a yes counts for 5 s from the beginning of the look it comes from,
+  however long it was on its way, and until the first one nothing leaves.
 * **Packets can leave from the owner's own address** between the moment a VPN goes and the stop: up to about 1 s, and up to 5 s if the
   keeper hangs. The stop lowers the risk and does not remove it. `wireguard` and `socks5` have no such gap.
 

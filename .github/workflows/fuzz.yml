@@ -24,6 +24,10 @@ jobs:
   fuzz:
     name: Fuzz every target
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        targets: ["bencode config dns info", "krpc normaliser outside packet", "peer pipe start tunnel", "wireguard tunnel2 outside2"]
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +44,6 @@ jobs:
       # A run that finds nothing says something only if it would have found what is there
       - run: bash scripts/offline.sh bash scripts/fuzz.sh --self-test
       # A minute each, and at night half an hour. The log says where a failure is and gives its input in base64
-      - run: bash scripts/offline.sh bash scripts/fuzz.sh "$SECONDS_EACH"
+      - run: bash scripts/offline.sh bash scripts/fuzz.sh 3600 $(sed "s/2//g" <<<"$TARGETS")
         env:
-          SECONDS_EACH: ${{ contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && 1800 || 60 }}
+          TARGETS: ${{ matrix.targets }}

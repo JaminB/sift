@@ -70,6 +70,8 @@ closed! {
         WayOutReady = 1,
         /// Nothing leaves until the way out is back.
         WayOutLost = 2,
+        /// Linux: the kernel has no Landlock, so one of two locks on files is missing (SPEC 3).
+        NoLandlock = 3,
     }
 }
 
@@ -106,6 +108,8 @@ pub enum ToKeeper {
     Event(Event),
     /// Everything has been sent. Comes last.
     Done,
+    /// The system refused a part of the sandbox. Comes alone: there is no crawl.
+    NoSandbox,
 }
 
 impl ToKeeper {
@@ -117,10 +121,11 @@ impl ToKeeper {
             Self::Count(..) => 4,
             Self::Event(_) => 5,
             Self::Done => 6,
+            Self::NoSandbox => 7,
         };
         Frame::new::<Self>(kind, |w| {
             match self {
-                Self::Ready | Self::Done => {}
+                Self::Ready | Self::Done | Self::NoSandbox => {}
                 Self::Record(r) => r.write(w, MAX_RECORD)?,
                 Self::Refused(m) => w.raw(m.bytes()),
                 Self::Count(c, n) => {
@@ -137,7 +142,7 @@ impl ToKeeper {
 impl Message for ToKeeper {
     fn cap(kind: u8) -> Option<usize> {
         Some(match kind {
-            1 | 6 => 0,
+            1 | 6 | 7 => 0,
             2 => MAX_RECORD,
             3 => 32,
             4 => 5,
@@ -154,6 +159,7 @@ impl Message for ToKeeper {
             4 => Self::Count(Counter::read(r.u8()?)?, r.u32()?),
             5 => Self::Event(Event::read(r.u8()?)?),
             6 => Self::Done,
+            7 => Self::NoSandbox,
             _ => return None,
         })
     }

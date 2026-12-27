@@ -14,10 +14,11 @@ use sift_core::{
     record::Record,
 };
 use sift_store::deny::marks_an_hour;
+use sift_sys::sandbox;
 use sift_wire::wiped::Wiped;
 use std::{
     error::Error,
-    io,
+    io::{self, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -68,7 +69,11 @@ pub fn run(
     if let Some(failed) = desk.with(|inside| inside.failed.take()).flatten() {
         return Err(failed.into());
     }
-    Ok(ended??)
+    ended??;
+    if desk.with(|inside| inside.not_offline) == Some(true) {
+        return Err(Event::NotOffline.to_string().into());
+    }
+    Ok(())
 }
 
 /// What the crawler is handed, the do-not-fetch set to go on with, and what the log has to say about it. The rule set, the
@@ -124,6 +129,8 @@ struct Inside {
     failing: Option<Duration>,
     /// Why Sift ends: refusals could not be saved for too long.
     failed: Option<files::Error>,
+    /// The system would not take the right to open connections from this process, so Sift ends.
+    not_offline: bool,
 }
 
 impl Desk {
@@ -135,6 +142,7 @@ impl Desk {
             stopper,
             failing: None,
             failed: None,
+            not_offline: false,
         })))
     }
 
@@ -233,7 +241,25 @@ fn keep_trying(
     }
 }
 
+/// To whoever started Sift. A keeper whose output was closed goes on all the same.
+fn say(words: impl std::fmt::Display) {
+    let _ = writeln!(io::stdout(), "{words}");
+}
+
 impl Sink for Desk {
+    /// Not earlier: what the keeper gives up here, a crawler started afterwards would not have either.
+    fn ready(&mut self) {
+        self.write(Event::Sandboxed);
+        if sandbox::no_connections().is_err() {
+            self.write(Event::NotOffline);
+            self.with(|inside| {
+                inside.not_offline = true;
+                inside.stopper.stop();
+            });
+            return;
+        }
+        say(sandbox::WORDS);
+    }
     fn record(&mut self, _: Record) {}
     fn refused(&mut self, mark: Mark) {
         let now = self.now();
@@ -246,7 +272,11 @@ impl Sink for Desk {
     }
     fn count(&mut self, _: Counter, _: u32) {}
     fn event(&mut self, event: pipe::Event) {
-        self.write(Event::Crawler(event));
+        let line = Event::Crawler(event);
+        self.write(line);
+        if event == pipe::Event::NoLandlock {
+            say(line);
+        }
     }
     fn events_lost(&mut self, number: u64) {
         self.write(Event::CrawlerCutShort(number));

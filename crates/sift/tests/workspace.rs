@@ -316,7 +316,7 @@ fn bytes_to_mark(source: &str) -> Vec<String> {
 }
 
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
-const SOCKETS: [&str; 13] = [
+const SOCKETS: [&str; 15] = [
     "UdpSocket",
     "TcpStream",
     "TcpListener",
@@ -329,15 +329,20 @@ const SOCKETS: [&str; 13] = [
     "lookup_host",
     "socket2",
     "Command",
+    "CreateProcessW",
+    "CreateProcessAsUserW",
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 6] = [
-    // Starts the crawler, which is `sift` itself
-    "sift-keeper/src/crawler.rs",
+const MAY_OPEN_SOCKETS: [&str; 8] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
+    // Starts the crawler, which is `sift` itself
+    "sift-sys/src/sandbox/child.rs",
+    "sift-sys/src/sandbox/windows.rs",
+    // Tries what the sandbox has to refuse. For tests only
+    "sift-sys/src/testkit.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
     // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
@@ -682,10 +687,12 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 6] = [
+const ONLY_READ: [(&str, &str); 7] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
+    // The test that the sandbox does not let the crawler do it
+    ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send
     ("sift-wire/src/krpc.rs", "announce_peer"),
     ("sift-wire/src/krpc.rs", "values"),

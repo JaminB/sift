@@ -56,6 +56,28 @@ pub(crate) fn reply(question: &[u8], ips: &[[u8; 4]]) -> Vec<u8> {
     out
 }
 
+/// The crate that the keys of the tunnel come from too, on Windows a copy with a call of its own (SPEC 17). Each bit was
+/// one and was zero in some call, and no 16 bytes came twice: by chance either would fail once in more than 2^90 runs.
+#[test]
+fn every_byte_asked_for_is_random() {
+    for length in [1, 2, 31, 32, 33, 5000] {
+        let (mut ones, mut zeros) = (vec![0; length], vec![0; length]);
+        let mut seen = BTreeSet::new();
+        for _ in 0..128 {
+            let mut bytes = vec![0; length];
+            getrandom::getrandom(&mut bytes).unwrap();
+            for (at, byte) in bytes.iter().enumerate() {
+                ones[at] |= byte;
+                zeros[at] |= !byte;
+            }
+            for block in bytes.as_chunks::<16>().0 {
+                assert!(seen.insert(*block), "{length}");
+            }
+        }
+        assert!(ones.iter().chain(&zeros).all(|b| *b == 0xff), "{length}");
+    }
+}
+
 const GOOD: [u8; 4] = [185, 0, 0, 1];
 const BAD: [u8; 4] = [185, 0, 0, 66];
 

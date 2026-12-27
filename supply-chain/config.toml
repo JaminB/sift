@@ -19,6 +19,9 @@ url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 [imports.zcash]
 url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
 
+[policy."getrandom:0.2.17"]
+audit-as-crates-io = true
+
 [[exemptions.aead]]
 version = "0.5.2"
 criteria = "safe-to-deploy"
@@ -122,7 +125,7 @@ notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustC
 [[exemptions.getrandom]]
 version = "0.2.17"
 criteria = "safe-to-deploy"
-notes = "Not audited by us and not read; exempted because it asks the system for random numbers, for boringtun's keys and for Sift's ports."
+notes = "Not audited. Exempted because it asks the system for random numbers, for boringtun's keys and for Sift's ports. Sift is built with the copy in third-party/getrandom: its src/windows.rs was written for Sift, and every other file is as published and was not audited by us. The fuzz targets are built with the published one."
 
 [[exemptions.hash32]]
 version = "0.3.1"

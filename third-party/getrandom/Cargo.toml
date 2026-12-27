@@ -1,0 +1,37 @@
+# getrandom 0.2.17 from crates.io (MIT OR Apache-2.0, copyright of its authors) with another src/windows.rs: the reason
+# is there and in SPEC.md, 17. Every other file in src/ and the licences are as published, which a test in
+# crates/sift/tests/workspace.rs holds to. This manifest is the published one without what is only for its tests, its
+# documentation and for being a part of `std`. The published package has the SHA-256
+# ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0. To see what differs:
+#   diff -r third-party/getrandom ~/.cargo/registry/src/*/getrandom-0.2.17
+#
+# To go when nothing needs getrandom 0.2 any more.
+[package]
+name = "getrandom"
+version = "0.2.17"
+edition = "2018"
+authors = ["The Rand Project Developers"]
+license = "MIT OR Apache-2.0"
+description = "A small cross-platform library for retrieving random data from system source"
+repository = "https://github.com/rust-random/getrandom"
+publish = false
+
+[dependencies]
+cfg-if = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2.154", default-features = false }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+wasi = { version = "0.11", default-features = false }
+
+[target.'cfg(all(any(target_arch = "wasm32", target_arch = "wasm64"), target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "0.2.62", default-features = false, optional = true }
+js-sys = { version = "0.3", optional = true }
+
+[features]
+std = []
+linux_disable_fallback = []
+rdrand = []
+js = ["wasm-bindgen", "js-sys"]
+custom = []

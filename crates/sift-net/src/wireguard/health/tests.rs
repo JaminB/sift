@@ -161,3 +161,16 @@ fn the_socket_is_tied_anew_only_while_lost_and_with_a_handshake() {
     h.judge(later, None);
     assert!(h.socket_due(later));
 }
+
+#[test]
+fn a_handshake_that_left_late_is_given_its_time() {
+    let now = Instant::now();
+    let mut h = Health::new(now);
+    assert!(h.rested(now));
+    h.began_handshake(now);
+    assert!(!h.rested(now + just_before(RETRY)));
+    assert!(h.rested(now + RETRY));
+    h.handshake_left(now + seconds(4));
+    assert!(!h.handshake_due(now + seconds(4) + just_before(RETRY), None));
+    assert!(h.handshake_due(now + seconds(4) + RETRY, None));
+}

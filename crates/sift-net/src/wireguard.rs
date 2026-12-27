@@ -105,6 +105,8 @@ struct Core {
     inbox: VecDeque<(SocketAddrV4, Vec<u8>)>,
     /// Questions to name servers, by the port each was sent from.
     asks: BTreeMap<u16, Ask>,
+    /// How many there were, to tell apart two that had the same port one after the other.
+    asked: u64,
     /// The last packet opened, wiped after use.
     plain: Vec<u8>,
     unread: u64,
@@ -114,6 +116,8 @@ struct Core {
 }
 
 struct Ask {
+    /// Which one of the run.
+    nth: u64,
     id: u16,
     name: Name,
     server: SocketAddrV4,
@@ -145,6 +149,7 @@ impl Wireguard {
             own: SocketAddrV4::new(config.address, 0),
             inbox: VecDeque::new(),
             asks: BTreeMap::new(),
+            asked: 0,
             plain: vec![0; OUTSIDE],
             unread: 0,
             fragments: 0,
@@ -211,7 +216,10 @@ impl Wireguard {
                 return Err(io::ErrorKind::QuotaExceeded.into());
             }
             let port = core.free_port()?;
+            core.asked += 1;
+            let nth = core.asked;
             let ask = Ask {
+                nth,
                 id,
                 name: name.clone(),
                 server: server.addr(),
@@ -222,7 +230,11 @@ impl Wireguard {
                 core.datagram(port, server.addr(), &dns::question(id, name));
                 core.link.flush_data(&*self.shared.outer, Instant::now());
             })?;
-            Asked(&self.shared, port)
+            Asked {
+                shared: &self.shared,
+                port,
+                nth,
+            }
         };
         self.shared.kick.notify_one();
         let answer = told.await;
@@ -232,11 +244,19 @@ impl Wireguard {
     }
 }
 
-struct Asked<'a>(&'a Shared, u16);
+struct Asked<'a> {
+    shared: &'a Shared,
+    port: u16,
+    nth: u64,
+}
 
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
-        self.0.core().asks.remove(&self.1);
+        let mut core = self.shared.core();
+        // Once answered the port is free, and another question may have it by now
+        if core.asks.get(&self.port).is_some_and(|a| a.nth == self.nth) {
+            core.asks.remove(&self.port);
+        }
     }
 }
 
@@ -298,8 +318,8 @@ impl Shared {
             return (now + TICK, false);
         }
         core.link.tick(&*self.outer, now);
-        core.link.flush_control(&*self.outer, now);
         self.judge(core, now);
+        core.link.flush_control(&*self.outer, now);
         let sent = self.gate.pass(|| {
             core.tcp.send(&mut core.link, now);
             core.link.flush_data(&*self.outer, now);
@@ -329,8 +349,8 @@ impl Shared {
         };
         let mut plain = std::mem::take(&mut core.plain);
         let heard = core.link.open(datagram, &mut plain, now);
-        core.link.flush_control(&*self.outer, now);
         self.judge(core, now);
+        core.link.flush_control(&*self.outer, now);
         if let Heard::Packet(n) = heard {
             // What still comes for a session that was given up is not looked at
             let taken = self.gate.pass(|| core.inner(&plain[..n], now));

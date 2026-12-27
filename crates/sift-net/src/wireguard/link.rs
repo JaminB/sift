@@ -13,15 +13,17 @@ use tokio::time::Instant;
 pub(super) const QUEUE: usize = 256;
 /// TCP waits when this many do, so that it leaves room for datagrams: it can wait and they cannot.
 pub(super) const TCP_QUEUE: usize = 128;
-/// Messages about the tunnel itself that wait. The oldest makes way for one more.
-const CONTROL: usize = 8;
 
 pub(super) struct Link {
     noise: Noise,
     pub health: Health,
     mtu: usize,
     data: VecDeque<Vec<u8>>,
-    control: VecDeque<Control>,
+    /// The last handshake begun, while the socket has no room. The ones before it are not kept: they would leave all at
+    /// once when there is room, and the endpoint would answer the last.
+    begin: Option<Control>,
+    /// A sign of life that waits. One is enough.
+    alive: Option<Control>,
     /// Packets that found no room, or no session.
     pub dropped: u64,
 }
@@ -33,7 +35,8 @@ impl Link {
             health: Health::new(now),
             mtu,
             data: VecDeque::new(),
-            control: VecDeque::new(),
+            begin: None,
+            alive: None,
             dropped: 0,
         }
     }
@@ -49,7 +52,7 @@ impl Link {
 
     /// Whether something waits for the socket.
     pub fn waits(&self) -> bool {
-        !self.data.is_empty() || !self.control.is_empty()
+        !self.data.is_empty() || self.begin.is_some() || self.alive.is_some()
     }
 
     /// Seals an IP packet and puts it in line, or drops it. Only called inside `Gate::pass`.
@@ -70,7 +73,11 @@ impl Link {
     /// The tunnel's own upkeep. Goes on while it is lost: this is how it comes back.
     pub fn tick(&mut self, outer: &dyn Outer, now: Instant) {
         let own = self.noise.tick();
-        self.put_control(own, now);
+        // boringtun counts from when it made the last one, which may have left later. One it makes too early is not sent;
+        // it still takes the answer to the one before
+        if self.health.rested(now) || !own.as_ref().is_some_and(Control::begins_handshake) {
+            self.put_control(own, now);
+        }
         if self.health.handshake_due(now, self.noise.age()) {
             let begun = self.noise.begin();
             self.put_control(begun, now);
@@ -100,29 +107,35 @@ impl Link {
         let Some(message) = message else { return };
         if message.begins_handshake() {
             self.health.began_handshake(now);
+            self.begin = Some(message);
+        } else {
+            self.alive = Some(message);
         }
-        // Only the last handshake begun can still be answered
-        if self.control.len() == CONTROL {
-            self.control.pop_front();
-        }
-        self.control.push_back(message);
     }
 
     pub fn judge(&mut self, now: Instant) -> State {
         self.health.judge(now, self.noise.age())
     }
 
-    /// What was sealed before a loss does not leave after it.
+    /// What was sealed before a loss does not leave after it, signs of life included.
     pub fn forget(&mut self) {
         self.data.clear();
+        self.alive = None;
     }
 
+    /// Only called after [`Link::judge`], and after [`Link::forget`] where that says lost: then nothing but a handshake is
+    /// left here.
     pub fn flush_control(&mut self, outer: &dyn Outer, now: Instant) {
-        while let Some(Control(message)) = self.control.front() {
-            if !handed_over(outer, message, &mut self.health, now) {
-                return;
-            }
-            self.control.pop_front();
+        if let Some(Control(message)) = &self.begin
+            && handed_over(outer, message, &mut self.health, now)
+        {
+            self.begin = None;
+            self.health.handshake_left(now);
+        }
+        if let Some(Control(message)) = &self.alive
+            && handed_over(outer, message, &mut self.health, now)
+        {
+            self.alive = None;
         }
     }
 

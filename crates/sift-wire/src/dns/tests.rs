@@ -102,6 +102,65 @@ fn addresses_are_read_also_behind_aliases() {
     assert_eq!(read(&reply(&[short, a(&one, 8)])), addresses(&[8]));
 }
 
+/// Records have no order (RFC 1034, 3.6), and not every server puts an alias first.
+#[test]
+fn the_order_of_the_records_does_not_matter() {
+    let (one, two, other) = (wire("one.example"), wire("two.example"), wire("x.example"));
+    let records = [
+        record(&ASKED, TYPE_CNAME, &one),
+        record(&one, TYPE_CNAME, &two),
+        record(&two, TYPE_A, &[192, 0, 2, 7]),
+        record(&other, TYPE_A, &[192, 0, 2, 9]),
+    ];
+    for n in 0..256 {
+        let order = [n & 3, n >> 2 & 3, n >> 4 & 3, n >> 6];
+        if (0..4).all(|i| order.contains(&i)) {
+            let records = order.map(|i| records[i].clone());
+            assert_eq!(read(&reply(&records)), addresses(&[7]), "{order:?}");
+        }
+    }
+    // Aliases that lead back to the start, or to themselves
+    let round = [
+        record(&one, TYPE_CNAME, &name().0),
+        record(&ASKED, TYPE_CNAME, &one),
+        record(&two, TYPE_CNAME, &two),
+        record(&two, TYPE_A, &[192, 0, 2, 9]),
+    ];
+    assert_eq!(read(&reply(&round)), Some(Answer::Nothing));
+}
+
+/// What stands behind the answers is not used, but a packet that lacks what it promises was damaged on the way.
+#[test]
+fn records_that_are_promised_have_to_be_there() {
+    let found = [record(&ASKED, TYPE_A, &[192, 0, 2, 1])];
+    let extra = record(&wire("example"), 6, &[0; 30]);
+    for (code, answers, want) in [
+        (0x80, &found[..], addresses(&[1])),
+        (0x80, &[], Some(Answer::Nothing)),
+        (0x83, &[], Some(Answer::Nothing)),
+    ] {
+        for (authority, additional) in [(1, 0), (0, 1), (2, 1)] {
+            let mut packet = reply(answers);
+            (packet[3], packet[9], packet[11]) = (code, authority, additional);
+            for _ in 0..authority + additional {
+                assert_eq!(read(&packet), None);
+                assert_eq!(
+                    read(&[&packet[..], &extra[..extra.len() - 1]].concat()),
+                    None
+                );
+                packet.extend(&extra);
+            }
+            assert_eq!(read(&packet), want);
+        }
+    }
+    let mut packet = reply(&found);
+    packet[8] = 1;
+    assert_eq!(read(&packet), None);
+    let mut packet = reply(&found);
+    packet[10] = 1;
+    assert_eq!(read(&packet), None);
+}
+
 #[test]
 fn what_was_not_asked_for_is_passed_over() {
     let other = wire("other.example");
@@ -140,8 +199,9 @@ fn what_the_server_says_of_itself() {
     for code in [1, 2, 4, 5, 15] {
         assert_eq!(with(0x81, 0x80 | code), Some(Answer::Failed));
     }
-    // Cut short
+    // Cut short, also when it says that there is no such name
     assert_eq!(with(0x83, 0x80), Some(Answer::Failed));
+    assert_eq!(with(0x83, 0x83), Some(Answer::Failed));
 }
 
 #[test]

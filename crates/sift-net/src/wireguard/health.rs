@@ -16,7 +16,7 @@ pub(super) const BROKEN: Duration = Duration::from_secs(8);
 /// The age of a session at which a new handshake begins, and at which nothing more is sent with it (WireGuard's own).
 pub(super) const REKEY: Duration = Duration::from_secs(120);
 pub(super) const EXPIRED: Duration = Duration::from_secs(180);
-/// Between two handshakes begun (WireGuard's own).
+/// Between two handshakes, begun or leaving (WireGuard's own). A socket without room keeps the last one back.
 pub(super) const RETRY: Duration = Duration::from_secs(5);
 
 /// While the tunnel is lost, how often the socket is tied to this machine's address anew: the machine may have got another
@@ -47,6 +47,8 @@ pub(super) struct Health {
     failed: Option<(Instant, ErrorKind)>,
     /// When a handshake was last begun.
     began: Option<Instant>,
+    /// When one last left.
+    left: Option<Instant>,
     /// When the socket was last tied to an address.
     tied: Instant,
     /// It may not be again.
@@ -66,6 +68,7 @@ impl Health {
             broken: None,
             failed: None,
             began: None,
+            left: None,
             tied: now,
             fixed: false,
         }
@@ -79,6 +82,16 @@ impl Health {
     pub fn began_handshake(&mut self, now: Instant) {
         self.began = Some(now);
         self.unanswered.get_or_insert(now);
+    }
+
+    pub fn handshake_left(&mut self, now: Instant) {
+        self.left = Some(now);
+    }
+
+    /// Whether another handshake may begin.
+    pub fn rested(&self, now: Instant) -> bool {
+        let over = |then| since(then, now).is_none_or(|t| t >= RETRY);
+        over(self.began) && over(self.left)
     }
 
     pub fn socket_failed(&mut self, now: Instant, why: ErrorKind) {
@@ -144,7 +157,7 @@ impl Health {
             || self.broken.is_some()
             || silent
             || age.is_none_or(|t| t >= REKEY);
-        wanted && since(self.began, now).is_none_or(|t| t >= RETRY)
+        wanted && self.rested(now)
     }
 }
 

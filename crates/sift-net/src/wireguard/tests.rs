@@ -402,8 +402,82 @@ fn what_waited_at_a_loss_is_never_sent() {
         sleep(seconds(5)).await;
         let sent = pair.wire.lines().sent.split_off(before);
         let handshakes = sent.iter().filter(|(_, m)| m[0] == 1).count();
-        assert_eq!(handshakes, 8);
+        assert_eq!(handshakes, 1);
         assert!(sent.iter().all(|(_, m)| m.len() < 1000));
+    });
+}
+
+/// What left since, after which nothing did but attempts at a handshake, each 5 s after the one before.
+fn only_attempts(pair: &Pair, before: usize) -> usize {
+    let sent = pair.wire.lines().sent.split_off(before);
+    let kinds: Vec<_> = sent.iter().map(|(_, m)| message(m)).collect();
+    assert!(kinds.iter().all(|k| *k == Some(1)), "{kinds:?}");
+    for ((one, _), (next, _)) in sent.iter().zip(&sent[1..]) {
+        let between = next.duration_since(*one);
+        assert!(between >= health::RETRY, "{between:?}");
+    }
+    sent.len()
+}
+
+/// The endpoint may be told that Sift is there only while the tunnel is.
+#[test]
+fn signs_of_life_that_waited_at_a_loss_do_not_leave() {
+    run(async {
+        let mut config = plain("");
+        config.keepalive = Some(1);
+        let pair = Pair::with(config, Far::new(2, false, MTU));
+        pair.until(State::Ready).await;
+        pair.far().silent = true;
+        pair.wire.lines().full = true;
+        pair.sift.send(peer(1), b"marble").unwrap();
+        sleep(seconds(3)).await;
+        assert!(pair.sift.shared.core().link.waits());
+        pair.until(State::Lost).await;
+        let before = pair.wire.lines().sent.len();
+        pair.wire.has_room();
+        sleep(seconds(400)).await;
+        assert!(only_attempts(&pair, before) > 70);
+    });
+}
+
+/// Nor one that is due in the very moment in which the loss is noticed.
+#[test]
+fn a_loss_is_noticed_before_anything_leaves() {
+    run(async {
+        let mut config = plain("");
+        config.keepalive = Some(1);
+        let pair = Pair::with(config, Far::new(2, false, MTU));
+        pair.until(State::Ready).await;
+        sleep(seconds(6)).await;
+        pair.far().silent = true;
+        pair.wire.lines().fails = Some(ErrorKind::ConnectionRefused);
+        pair.sift.send(peer(1), b"marble").unwrap();
+        pair.wire.lines().fails = None;
+        let before = pair.wire.lines().sent.len();
+        // As when the machine slept: nothing ran in between
+        tokio::time::advance(seconds(9)).await;
+        pair.until(State::Lost).await;
+        sleep(seconds(1)).await;
+        assert_eq!(only_attempts(&pair, before), 1);
+    });
+}
+
+/// A socket that takes nothing for a while makes no burst of handshakes, and none comes too soon after a late one.
+#[test]
+fn handshakes_keep_their_distance_behind_a_full_socket() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.far().silent = true;
+        pair.sift.send(peer(1), b"marble").unwrap();
+        pair.until(State::Lost).await;
+        let before = pair.wire.lines().sent.len();
+        for n in 0..40 {
+            pair.wire.lines().full = true;
+            sleep(Duration::from_millis(12_000 + 330 * n)).await;
+            pair.wire.has_room();
+            sleep(seconds(17)).await;
+        }
+        assert!(only_attempts(&pair, before) > 100);
     });
 }
 
@@ -706,7 +780,8 @@ fn nothing_goes_out_beside_the_tunnel() {
         let lines = pair.wire.lines();
         assert!(lines.sent.len() > 100);
         for (_, m) in &lines.sent {
-            assert!(message(m).is_some(), "{:?}", &m[..4]);
+            // Sift answers no handshake and gives no cookie, so SPEC 6.2 lists neither
+            assert!(matches!(message(m), Some(1 | 4)), "{:?}", &m[..4]);
             for secret in [&mark[..], b"start", b"example"] {
                 assert!(!m.windows(secret.len()).any(|w| w == secret));
             }
@@ -720,8 +795,14 @@ fn nothing_goes_out_beside_the_tunnel() {
             assert_eq!(ip.src_addr(), OWN);
             let to = ip.dst_addr();
             match packet::read(p, to) {
-                Inner::Udp { from, port: 53, .. } => {
+                Inner::Udp {
+                    from,
+                    port: 53,
+                    data,
+                } => {
                     assert_ne!(from.port(), port);
+                    let name = Name::new("start.example").unwrap();
+                    assert_eq!(data[2..], dns::question(0, &name)[2..]);
                     assert!(["10.64.0.1", "10.64.0.2"].contains(&&*to.to_string()));
                     dns += 1;
                 }
@@ -1403,6 +1484,41 @@ fn names_are_looked_up_at_the_owners_servers() {
         assert!(pair.sift.shared.core().asks.is_empty());
         // None of it is a datagram for `recv`
         assert_eq!(pair.recv().await, None);
+    });
+}
+
+/// An answer sets its port free. Whoever asks next may get the same one before the first has read its answer.
+#[test]
+fn one_question_does_not_take_back_another() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.far().answers = Box::new(|to, data| vec![(to, dns_reply(data, [192, 0, 2, 1]))]);
+        let name = Name::new("start.example").unwrap();
+        let mut first = Box::pin(pair.sift.ask(pair.sift.dns[0], &name));
+        assert!(timeout(Duration::ZERO, &mut first).await.is_err());
+        let taken = {
+            let core = pair.sift.shared.core();
+            *core.asks.first_key_value().unwrap().0
+        };
+        sleep(seconds(1)).await;
+        assert!(pair.sift.shared.core().asks.is_empty());
+        let (tell, mut told) = oneshot::channel();
+        let second = Ask {
+            nth: 2,
+            id: 0,
+            name: name.clone(),
+            server: pair.sift.dns[0].addr(),
+            tell,
+        };
+        pair.sift.shared.core().asks.insert(taken, second);
+        let found = vec![Ipv4Addr::new(192, 0, 2, 1)];
+        assert_eq!(first.await.unwrap(), Answer::Addresses(found));
+        assert!(pair.sift.shared.core().asks.contains_key(&taken));
+        assert_eq!(told.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        // Each has a number of its own
+        assert_eq!(pair.sift.shared.core().asked, 1);
+        resolve(&pair).await.unwrap();
+        assert_eq!(pair.sift.shared.core().asked, 2);
     });
 }
 

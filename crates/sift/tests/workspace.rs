@@ -479,6 +479,12 @@ fn addressed(source: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Whether the code, comments left out, names this crate, however it is imported.
+fn uses(source: &str, name: &'static str) -> bool {
+    let code = source.lines().map(|l| l.split("//").next().unwrap_or(l));
+    names(&code.collect::<Vec<_>>().join("\n"), &[name]).is_some()
+}
+
 /// So that another implementation of WireGuard can take its place (SPEC 13).
 #[test]
 fn one_file_knows_boringtun() {
@@ -486,7 +492,7 @@ fn one_file_knows_boringtun() {
     for dir in crates().values() {
         sources(&dir.join("src"), &mut files);
     }
-    files.retain(|f| names(&read(f), &["boringtun::"]).is_some());
+    files.retain(|f| uses(&read(f), "boringtun"));
     let own = crates()["sift-net"].join("src/wireguard");
     files.sort();
     assert_eq!(
@@ -760,10 +766,12 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 6] = [
+const ONLY_READ: [(&str, &str); 7] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
+    // An IPv6 packet from inside the tunnel is thrown away
+    ("sift-net/src/wireguard/noise.rs", "v6"),
     // Read in what strangers send
     ("sift-wire/src/krpc.rs", "announce_peer"),
     ("sift-wire/src/krpc.rs", "values"),
@@ -1342,6 +1350,19 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("let c = one.map(Contact);"), 1);
     assert_eq!(wrappers("Note::LocalEndpoint(1)", "Endpoint").len(), 0);
     assert_eq!(addressed("s.send_to(b, a)\n// send_to").len(), 1);
+    for bad in [
+        "use boringtun::noise::Tunn;",
+        "use boringtun::{noise::Tunn, x25519};",
+        "use {std::io, boringtun as b};",
+        "let t = boringtun::noise::Tunn::new();",
+        "extern crate boringtun;",
+    ] {
+        assert!(uses(bad, "boringtun"), "{bad}");
+    }
+    assert!(!uses(
+        "a(); // as boringtun::noise does\nknows_boringtun();",
+        "boringtun"
+    ));
     let free = |s| loosened(s, 1, "connections()").is_some();
     assert!(!free("const REST: Duration = Duration::from_secs(600);"));
     assert!(!free(

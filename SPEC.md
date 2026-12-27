@@ -666,7 +666,8 @@ Facts and unknowns:
   too; or for 8 s after the socket reported an error (one error
   alone proves nothing, since an ICMP packet can be made up); or the session is 3 minutes old and was not renewed.
   Sift renews it every 2 minutes, also when it has nothing to send. While the tunnel is lost, only a new handshake
-  leaves, at most every 5 s and without end.
+  leaves, at most every 5 s and without end; no sign of life that the config asks for (`PersistentKeepalive`) does. The
+  5 s hold for what leaves: a socket that took nothing for a while gets the last handshake only.
 * **Only Sift begins a handshake.** One that the endpoint begins is dropped unread: whoever recorded it could send it
   later, and it would set back the age of Sift's own session, which would then end without having been renewed. The
   cost: an endpoint that was started again knows no session and cannot say so, and Sift finds out when nothing has
@@ -737,7 +738,8 @@ Facts and unknowns:
   through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
   names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
-  marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read. An address in an answer is a stranger's claim and
+  marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
+  a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
   passes the address filter like any other.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its

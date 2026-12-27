@@ -369,7 +369,7 @@ fn hash(n: u32) -> InfoHash {
 
 /// Each in a /24 of its own, 16 in a /16.
 fn node(n: u32) -> Contact {
-    let ip = (20 << 24) + (n / 16 << 16) + (n % 16 << 8) + 1;
+    let ip = (20 << 24) + ((n / 16) << 16) + ((n % 16) << 8) + 1;
     filter()
         .allow(std::net::SocketAddrV4::new(ip.into(), 6881))
         .unwrap()
@@ -1152,11 +1152,14 @@ mod crowd {
             let ip = n / 4 % self.ips;
             let (net16, rest) = (ip % self.net16s, ip / self.net16s);
             contact(
-                (GANG << 24) + (net16 << 16) + (rest / 15 << 8) + 1 + rest % 15,
+                (GANG << 24) + (net16 << 16) + ((rest / 15) << 8) + 1 + rest % 15,
                 1000 + (n % 4) as u16,
             )
         }
     }
+
+    /// When, to whom, and in stage C also as what, and whether about a hash that exists.
+    type Sent = (Duration, Contact, Option<(Who, bool)>);
 
     struct Crowd {
         w: Crawl,
@@ -1166,7 +1169,7 @@ mod crowd {
         asked: HashMap<u64, (Asked<Tag>, Option<Ticket>)>,
         count: u64,
         invented: u64,
-        sent: Vec<(Duration, Contact, Option<(Who, bool)>)>,
+        sent: Vec<Sent>,
         /// Torrents to fetch, and whether they exist.
         fetched: Vec<(Duration, bool)>,
     }
@@ -1265,7 +1268,7 @@ mod crowd {
                 None => {
                     // The nodes that hold it. One in eight knows no peers
                     let holder = |k| (n / 10 + HONEST - k) % HONEST;
-                    if is_real(hash) && (0..8).any(|k| holder(k) == own) && n % 8 > 0 {
+                    if is_real(hash) && (0..8).any(|k| holder(k) == own) && !n.is_multiple_of(8) {
                         let count = 1 + rng.below(50) as u32;
                         r.peers = (0..count)
                             .map(|p| contact((90 << 24) + n as u32 + p, 1))

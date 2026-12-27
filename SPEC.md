@@ -222,6 +222,9 @@ A deterministic rule engine, not a learned model. Stages:
      With the 11% of the words that do so marked, 43 are left. So the rule compiler (#31) splits each
      term in two in every place, marks it when both halves are in an ordinary word list, and says which it marked.
      A marked term that is written apart is then missed.
+     The mark is only for single words. The windows of an entry with a wildcard are never looked up in joined tokens, only
+     within one, so such a term is missed when it is written apart, unless it is a window over the run; and a word of a
+     sequence that is itself pulled apart is missed too. What the compiler does about both is in #31.
    * **Names that are not UTF-8** are read with their bad bytes as separators, and again as Windows-1252 and as
      Windows-1251. Any other encoding (GBK, Big5, Shift-JIS, EUC-KR) is not read, so its words are lost. What
      cannot be read must not pass as if it had been, so **a torrent with a name that is not UTF-8 is refused**, also
@@ -253,11 +256,12 @@ A deterministic rule engine, not a learned model. Stages:
      reads it behind the end of the part before it, and the first one behind the torrent's name, which is the directory
      it lies in: `quok/kel` is `quokkel`. It does so in each of the ways of 4.1.
    * **A work budget.** What a torrent costs is counted in steps, not in time, so every machine decides alike. One
-     that takes more than 1,000 million is refused whole. On a fast desktop of 2023, two thirds of it busy with
-     other things, the worst torrents found took 0.6 s in the median and 0.94 s at most (measured). The largest ordinary torrents, whose names fill an
-     info dict of 4 MiB, take 350 to 700 million with the most expensive rule set there can be (4.3); a test counts
-     them. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as releases have can go
-     over.
+     that takes more than 2,000 million is refused whole. On a fast desktop of 2023, busy with other builds, a step took
+     0.5 to 0.8 ns and the worst torrents found took about 1.5 s, in single runs up to 2.5 s (measured). The largest
+     ordinary torrents, whose names fill an info dict of 4 MiB, take 350 to 1,250 million with the most expensive rule set
+     there can be (4.3), and 1,880 million if every name has escapes, signs, numbers and letters with two looks all at
+     once; a test counts them. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as
+     releases have can go over.
 3. **Decide.** Any match refuses the torrent. There is no score and no threshold to tune. The answer is yes or no:
    which rule it was, where, and whether it was a rule at all or the budget is said nowhere. How long the answer
    takes does depend on the names, and need not be hidden: only this machine could measure it, and it has the names and
@@ -279,14 +283,25 @@ A readable term list in a public repository is a guide for the people it is mean
   text, truncated to 64 bits, with what follows from it. The engine hashes the candidate tokens, sequences and windows
   of each torrent and looks them up. The key is a salt: it makes tables that were made for one set useless for the
   next. A plain hash is enough for that, and SHA-256 is there anyway: in the whole engine BLAKE3 was no faster.
-* **This is obfuscation, not secrecy.** The key is in the file, so a dictionary attack recovers
-  any rule whose text the attacker can guess. It stops casual reading and search-engine indexing of the list;
-  it does not stop a determined person, who needs no list from Sift anyway.
+* **This is obfuscation, not secrecy.** The key is in the file, so whoever has it can try texts against it. What that
+  gives away:
+  * Every text of up to 8 letters and digits can be read out by trying all of them, without a word list: 2.8 million
+    million tries, some hours on one thread [EST from the times below]. Longer ones fall to a list of words, and phrases
+    to its combinations. So most single words of the rules can be recovered by anyone who sets out to.
+  * Without a single guess the file shows how many texts, windows, chains and pairs of classes there are; how long the
+    longest text is, how many words sequences have and which lengths windows have; for each rule its class and whether it
+    refuses alone; and for a chain how many windows it has, which chains share one and where they must lie.
+  * It does not show the length of a single text, which rules are always on and which are for adult content, or which
+    terms are marked as made of two ordinary words (4.2), until the text itself is guessed.
+
+  So the hashes stop casual reading and the indexing of the list by search engines. They do not stop a determined
+  person, who needs no list from Sift anyway.
 * **One bitmap for the whole set** says of most candidates that no rule can name them, so they need not be hashed with
   SHA-256. It is a quick keyed hash of all texts mixed into one row of bits, and nothing is there for a single text, not
-  even its length. It does help who guesses: a guess is first tried on the bitmap, so guessing is about 15 to 30 times
-  as fast as against the hashes alone [EST]. That is a constant factor on something that hides terms only from a casual
-  reader anyway.
+  even its length. It does help who guesses: a guess is first tried on the bitmap. With the code of Sift that took 9 ns
+  for a text of 8 letters and a SHA-256 hash 80 ns (measured), so guessing is about 10 times as fast as against the hashes
+  alone, and up to 100 times with code written for it [EST], since about one other text in 100 gets past the bitmap. That
+  is a constant factor on something that hides terms only from a casual reader anyway.
 * **The file** (`crates/sift-filter/src/rules.rs` has the layout) is checked whole before any of it is used: its format,
   its digest, the version of the normaliser it was made for, the oldest Sift that may use it, and then every number in
   it. Anything else refuses it, and so does a file without a rule. The digest finds damage only; who made the file is
@@ -304,7 +319,8 @@ A readable term list in a public repository is a guide for the people it is mean
   the character before it once or more; `#` is one digit; `*` is any number of word characters, also none, and never
   crosses a separator; a space is one separator; `\` takes the next character as it is. An entry matches whole words.
   There is no wildcard for exactly one character of any kind. A keyed hash can only match fixed text, so the rule
-  compiler translates each entry: groups, alternatives, optional parts and digits are expanded into every
+  compiler translates each entry. A sign that can stand for a letter (`$` for `s`) is refused in a rule's text, since the plain
+  reading would drop it and match something else. Groups, alternatives, optional parts and digits are expanded into every
   alternative; `*` at an edge becomes a window over the fixed text beside it, and one in the middle a chain of the
   windows on each side, both within one token. An entry that cannot be expressed exactly fails the build and is
   never skipped: `+`, fixed text shorter than 3 characters, more than 4,096 alternatives, more than four windows. The
@@ -1409,7 +1425,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
 | Rule set: texts and chains / bytes of a text / tokens of a sequence / bytes of a window / count of window lengths (4.3) | 120,000 / 128 / 8 / 64 / 48 | the rule compiler fails, and Sift refuses the file |
-| Work of the filter on one torrent (4.2) | 1,000 million steps | refused |
+| Work of the filter on one torrent (4.2) | 2,000 million steps | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else can run code, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |

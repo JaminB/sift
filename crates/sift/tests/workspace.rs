@@ -1078,7 +1078,11 @@ fn waivers(source: &str) -> Vec<String> {
         .filter(|l| !l.starts_with("//"))
         .filter(|l| {
             let ways = ["waive", "waived", "allow_lookups"];
-            names(l, &ways).is_some() || l.contains("emission::") || l.contains("Rule::")
+            // `BadRule` is the filter's. Another name for `Rule` itself takes a line with `emission::`
+            let rule = l
+                .match_indices("Rule::")
+                .any(|(at, _)| !l[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+            names(l, &ways).is_some() || l.contains("emission::") || rule
         })
         .map(str::to_owned)
         .collect()
@@ -1098,6 +1102,8 @@ fn a_planted_waiver_is_found() {
         assert_eq!(waivers(bad), [bad]);
     }
     assert!(waivers("/// Nobody may waive( this").is_empty());
+    assert!(waivers("return Err(BadRule::Empty);").is_empty());
+    assert_eq!(waivers("(BadRule::Empty, Rule::Ping)").len(), 1);
 }
 
 /// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.

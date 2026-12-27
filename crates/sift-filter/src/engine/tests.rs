@@ -859,23 +859,23 @@ mod reference {
 
     /// Plain text, as a rule holds it.
     #[derive(Debug, Clone)]
-    enum Rule {
+    enum Sought {
         Whole { text: String, apart: bool },
         Chain { windows: Vec<String>, ends: Ends },
         Run(String),
     }
 
-    type Rules = Vec<(Rule, Then)>;
+    type AllSought = Vec<(Sought, Then)>;
 
-    impl Rule {
+    impl Sought {
         fn is_in(&self, form: &Form) -> bool {
             let tokens: Vec<&str> = form.tokens().collect();
             match self {
-                Rule::Run(window) => tokens.concat().contains(window),
-                Rule::Chain { windows, ends } => {
+                Sought::Run(window) => tokens.concat().contains(window),
+                Sought::Chain { windows, ends } => {
                     tokens.iter().any(|t| lie(windows, *ends, t, true))
                 }
-                Rule::Whole { text, apart } => (0..tokens.len()).any(|from| {
+                Sought::Whole { text, apart } => (0..tokens.len()).any(|from| {
                     (from + 1..=tokens.len()).any(|to| {
                         let piece = &tokens[from..to];
                         let single = piece.iter().all(|t| t.chars().count() == 1);
@@ -904,7 +904,7 @@ mod reference {
     }
 
     /// Whether a torrent whose strings are these passes. The classes 1 and 2 are a pair.
-    fn kept(rules: &Rules, texts: &[String]) -> bool {
+    fn kept(rules: &AllSought, texts: &[String]) -> bool {
         let mut n = Normaliser::new();
         let mut found = Vec::new();
         for text in texts {
@@ -942,7 +942,7 @@ mod reference {
                 .collect()
         }
 
-        fn rules(&mut self) -> (Rules, Engine) {
+        fn rules(&mut self) -> (AllSought, Engine) {
             let mut d = Draft::new([self.next(256) as u8; 32], 1, [0, 0, 1]);
             let mut n = Normaliser::new();
             let mut all = Vec::new();
@@ -964,18 +964,18 @@ mod reference {
                     0 | 1 => {
                         let raw = self.text(5);
                         let text = plain(&raw).0;
-                        (Rule::Whole { text, apart }, d.whole(&raw, then, apart))
+                        (Sought::Whole { text, apart }, d.whole(&raw, then, apart))
                     }
                     2 => {
                         let raw: Vec<String> =
                             (0..1 + self.next(3)).map(|_| self.text(4)).collect();
                         let windows = raw.iter().map(|w| plain(w).0).collect();
                         let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
-                        (Rule::Chain { windows, ends }, d.chain(&raw, ends, then))
+                        (Sought::Chain { windows, ends }, d.chain(&raw, ends, then))
                     }
                     _ => {
                         let raw = self.text(5);
-                        (Rule::Run(plain(&raw).1), d.run(&raw, then))
+                        (Sought::Run(plain(&raw).1), d.run(&raw, then))
                     }
                 };
                 if done.is_ok() {
@@ -986,7 +986,7 @@ mod reference {
             for (text, class) in [("quokkel", 1), ("zorbel", 2)] {
                 d.whole(text, Then::Class(class), false).unwrap();
                 let (text, apart) = (text.to_owned(), false);
-                all.push((Rule::Whole { text, apart }, Then::Class(class)));
+                all.push((Sought::Whole { text, apart }, Then::Class(class)));
             }
             d.pair(1, 2).unwrap();
             let set = RuleSet::load(&d.finish().unwrap(), [0, 0, 1]).unwrap();
@@ -1064,11 +1064,11 @@ mod reference {
     /// The reference itself, on cases one can check by eye.
     #[test]
     fn the_reference_is_right_where_it_is_easy_to_see() {
-        let whole = |text: &str, apart| Rule::Whole {
+        let whole = |text: &str, apart| Sought::Whole {
             text: text.to_owned(),
             apart,
         };
-        let chain = |windows: &[&str], ends| Rule::Chain {
+        let chain = |windows: &[&str], ends| Sought::Chain {
             windows: windows.iter().map(|w| (*w).to_owned()).collect(),
             ends,
         };
@@ -1085,7 +1085,7 @@ mod reference {
             (chain(&["aba", "aba"], BOTH), "abaxabax", false),
             (chain(&["aba"], END), "xabaaba", true),
             (chain(&["aba"], START), "xaba", false),
-            (Rule::Run("zorb".to_owned()), "xz.or.bx", true),
+            (Sought::Run("zorb".to_owned()), "xz.or.bx", true),
         ] {
             let rules = vec![(rule, Then::Refuse)];
             assert_eq!(!kept(&rules, &[raw.to_owned()]), found, "{rules:?} {raw}");

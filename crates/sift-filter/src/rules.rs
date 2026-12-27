@@ -224,7 +224,7 @@ impl Lengths {
 ///
 /// One bit for each text, at a place given by a keyed [`mark`], in room for at least 64 times as many: so at most one in
 /// 64 other texts gets past it. It holds nothing that belongs to one rule. Whoever tries words against the file can use
-/// it as well, and is then about 100 times as fast as with the hashes alone (SPEC 4.3).
+/// it as well, and is then 10 to 100 times as fast as with the hashes alone (SPEC 4.3).
 #[derive(Clone, PartialEq, Eq)]
 struct Bitmap(Vec<u64>);
 

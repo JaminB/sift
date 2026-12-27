@@ -244,7 +244,7 @@ impl Snapshot {
             return Ok(None);
         }
         let from = after.map_or(0, |id| id.0.saturating_add(1));
-        if from >= since.next {
+        if from >= since.next || most == 0 {
             return Ok(Some(Vec::new()));
         }
         let mut out = Vec::new();

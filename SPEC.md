@@ -1554,7 +1554,8 @@ power cut.
   first one stays.
 * **Families** are read from `prints` for one torrent at a time: those that claim the same main file as this one, without
   hybrids that contradict it. The claims of a claim are never followed (5.1).
-* **What is read back is not believed.** Each value ends in four bytes of SHA-256 over its table, its id and itself, and a
+* **What is read back is not believed.** Each value of `records`, `lists` and `seen` ends in four bytes of SHA-256 over its table,
+  its id and itself. The other tables hold only hashes, ids and numbers, without such a check. A
   record is held to all that one from the pipe is. A list says how long it is, and that is held to 16 MiB before memory is
   taken for it. The four bytes find accidents; who can write the file can make them.
 * **A damaged file** is refused, not repaired: there is nothing to repair it from. redb checks the checksums of its pages only when it
@@ -1604,8 +1605,8 @@ doubled. In use were 1,313 bytes a torrent in redb and 301 in the index. So 10 M
 file of 17, and 3 of index. This section had estimated 9.5. The 20 GB of `store.max_gb` hold about 10 M by the size of
 the files, and 12 M if only what is in use counts [EST].
 
-With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 1 M torrents took 1,116
-bytes each in redb: lists 699, records 181, identities 117, sightings 41, hashes 40, title keys 36. The start after a kill
+With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 1 M torrents took 1,121
+bytes each in redb: lists 702, records 182, identities 118, sightings 41, hashes 40, title keys 36. The start after a kill
 took 8 ms, a commit of 50 torrents and 200 sightings about 70 ms and 5 MB of writing, and a record was read in 0.1 ms.
 Loading ran at about 450 a second on a busy machine.
 

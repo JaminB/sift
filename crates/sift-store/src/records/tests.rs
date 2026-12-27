@@ -688,16 +688,28 @@ fn after_an_error_nothing_is_lost_and_nothing_done_twice() {
     let end = &work.last().unwrap().1;
     let mut failures = 0;
     let first = empty().with(|s| s.steps);
+    let whole = {
+        let mut store = open_at(&empty());
+        work[1..].iter().fold(Done::default(), |sum, (changes, _)| {
+            store.waiting.extend(changes.iter().cloned());
+            sum.and(store.commit().unwrap())
+        })
+    };
+    assert!(whole.added > 0 && whole.sighted > 0 && whole.deleted > 0);
     for lies in [false, true] {
         for at in first..first + 170 {
             let ram = empty();
             let mut store = open_at(&ram);
             ram.with(|s| (s.broken, s.lies) = (at..at + 1 + at % 5, lies));
+            let mut told = Done::default();
             for (changes, model) in &work[1..] {
                 // More comes while the last batch still waits
                 store.waiting.extend(changes.iter().cloned());
                 match store.commit() {
-                    Ok(_) => assert_eq!(all(&store.shelf()).unwrap(), *model),
+                    Ok(done) => {
+                        told = told.and(done);
+                        assert_eq!(all(&store.shelf()).unwrap(), *model);
+                    }
                     Err(fault) => {
                         failures += 1;
                         assert_eq!(fault, Fault::Io(io::ErrorKind::Other));
@@ -707,10 +719,14 @@ fn after_an_error_nothing_is_lost_and_nothing_done_twice() {
                     }
                 }
             }
-            while store.commit().is_err() {
-                failures += 1;
+            loop {
+                match store.commit() {
+                    Ok(done) => break told = told.and(done),
+                    Err(_) => failures += 1,
+                }
             }
             assert_eq!(all(&store.shelf()).unwrap(), *end, "step {at}, {lies}");
+            assert_eq!(told, whole, "each told once: step {at}, {lies}");
             drop(store);
             assert_eq!(all(&open_at(&ram).shelf()).unwrap(), *end);
         }
@@ -1478,4 +1494,7 @@ fn what_changed_after_the_mark_is_not_forgotten() {
     store.indexed(mark);
     store.commit().unwrap();
     assert_eq!(changed(&store), [Id(0)]);
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!(s.changed(&mark, None, 0), Ok(Some(vec![])));
+    assert_eq!(s.changed(&mark, None, 1), Ok(Some(vec![Id(0)])));
 }

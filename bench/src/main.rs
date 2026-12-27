@@ -432,7 +432,11 @@ fn main() -> R<()> {
             part(what, &options(rest)?)
         }
         "dictionary" => store::dictionary(Path::new(rest.first().ok_or(USAGE)?)),
-        "store" => store::measure(&options(rest)?),
+        "store" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            store::measure(&o)
+        }
         _ => Err(USAGE.into()),
     }
 }

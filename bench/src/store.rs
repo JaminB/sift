@@ -282,11 +282,17 @@ pub fn measure(o: &Options) -> R<()> {
                 .map(|t| t.join().expect("no panic"))
                 .collect()
         });
-        let start = Instant::now();
+        let (start, before) = (Instant::now(), storing);
+        let mut save = |store: &mut Store| -> R<()> {
+            let start = Instant::now();
+            store.commit()?;
+            storing += start.elapsed().as_secs_f64();
+            Ok(())
+        };
         for r in made.iter().flatten() {
             let mut taken = store.add(r, HEARD, NOW);
             if taken == Err(Not::Full) {
-                store.commit()?;
+                save(&mut store)?;
                 taken = store.add(r, HEARD, NOW);
             }
             match taken {
@@ -295,15 +301,15 @@ pub fn measure(o: &Options) -> R<()> {
                 Err(_) => unsound += 1,
             }
         }
-        adding += start.elapsed().as_secs_f64();
-        store.commit()?;
-        storing += start.elapsed().as_secs_f64();
+        save(&mut store)?;
+        adding += start.elapsed().as_secs_f64() - (storing - before);
     }
     println!("{unsound} could not be torrents and were left out");
+    let count = hashes.len() as u64;
     println!(
         "loaded {count} in {:.0} s, of which packing {adding:.0} s and storing {:.0} s; memory {:.0} MiB",
         start.elapsed().as_secs_f64(),
-        storing - adding,
+        storing,
         memory()
     );
     let used = |s: &Store| -> R<u64> { Ok(s.shelf().snapshot()?.used()?) };
@@ -356,8 +362,8 @@ pub fn measure(o: &Options) -> R<()> {
         (written() - before) as f64 / 40e3
     );
     let (before, start) = (written(), Instant::now());
-    for n in 0..20 {
-        store.sight(hashes[n], HEARD, NOW).expect("room");
+    for one in &hashes[..20] {
+        store.sight(*one, HEARD, NOW).expect("room");
         store.commit()?;
     }
     println!(

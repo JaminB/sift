@@ -254,6 +254,28 @@ fn a_file_that_cannot_be_opened_is_tried_again_and_nothing_is_lost() {
     assert_eq!(held(&records).len(), 2);
 }
 
+/// The torrent is out of the store, but not yet out of the copy that an upgrade left.
+#[test]
+fn a_deletion_is_told_once_the_old_file_is_gone() {
+    let dir = Dir::new("a_deletion_is_told_once_the_old-1");
+    let (mut records, _) = open(&dir).unwrap();
+    add(&mut records, 1);
+    records.commit(at(0)).unwrap();
+    // Something that cannot be removed as a file
+    let old = dir.0.join("store.redb.old");
+    fs::create_dir(&old).unwrap();
+    records.delete(hash(1));
+    assert!(records.commit(at(1)).is_err());
+    assert!(records.compact(at(2)).is_err());
+    fs::remove_dir(&old).unwrap();
+    let done = records.tick(at(7)).unwrap().unwrap();
+    assert_eq!((done.deleted, done.added), (1, 0));
+    assert_eq!(records.commit(at(8)), Ok(Done::default()));
+    records.delete(hash(1));
+    add(&mut records, 2);
+    assert_eq!(records.compact(at(9)).unwrap().added, 1);
+}
+
 const FOLDER: &str = "SIFT_TEST_STORE";
 
 /// The work of the child: what is committed as number `n`, and what is there then.

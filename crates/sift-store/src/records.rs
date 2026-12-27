@@ -374,6 +374,19 @@ pub struct Done {
     pub clashes: u32,
 }
 
+impl Done {
+    /// Both together.
+    pub fn and(self, more: Done) -> Done {
+        Done {
+            added: self.added + more.added,
+            sighted: self.sighted + more.sighted,
+            unknown: self.unknown + more.unknown,
+            deleted: self.deleted + more.deleted,
+            clashes: self.clashes + more.clashes,
+        }
+    }
+}
+
 /// Why something was not taken in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Not {
@@ -392,6 +405,10 @@ pub struct Store {
     bytes: usize,
     /// How many of `waiting` were in a try that went wrong at its very end.
     tried: usize,
+    /// What that try came to, if it reached the disk after all.
+    perhaps: Done,
+    /// What reached the disk and was not told yet.
+    untold: Done,
     /// The number of the next commit. It has the same one until it went well.
     batch: u64,
 }
@@ -434,6 +451,8 @@ impl Store {
             waiting: Vec::new(),
             bytes: 0,
             tried: 0,
+            perhaps: Done::default(),
+            untold: Done::default(),
             batch,
         })
     }
@@ -501,6 +520,7 @@ impl Store {
     /// Makes all that waits durable, or nothing of it.
     ///
     /// After an error it still waits here, and the next call opens the file and tries again. Until then nobody can read.
+    /// The numbers are of all that became durable since the last call that went well.
     pub fn commit(&mut self) -> Result<Done, Fault> {
         if self.waiting.is_empty() && self.shelf.is_open() {
             return Ok(Done::default());
@@ -511,6 +531,7 @@ impl Store {
                 self.waiting = Vec::new();
                 self.bytes = 0;
                 self.tried = 0;
+                self.untold = Done::default();
                 self.batch += 1;
             }
             Err(_) => self.shelf.close(),
@@ -524,6 +545,8 @@ impl Store {
             opener,
             waiting,
             tried,
+            perhaps,
+            untold,
             batch,
             bytes,
             ..
@@ -538,11 +561,12 @@ impl Store {
                     waiting.drain(..*tried);
                     *bytes = waiting.iter().map(Change::bytes).sum();
                     (*tried, *batch) = (0, last + 1);
+                    *untold = untold.and(std::mem::take(perhaps));
                 }
                 let done = Writing::new(&tx)?.all(waiting, *batch)?;
-                *tried = waiting.len();
+                (*tried, *perhaps) = (waiting.len(), done);
                 tx.commit()?;
-                Ok(done)
+                Ok(untold.and(done))
             },
         )
     }

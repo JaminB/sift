@@ -127,6 +127,8 @@ pub struct Records {
     /// Running time of the last commit, and whether it went wrong.
     tried: Duration,
     failed: bool,
+    /// What was committed and not told yet, since something after it went wrong.
+    untold: Done,
     /// A torrent was deleted that the old file may have too.
     forget_old: bool,
 }
@@ -185,6 +187,7 @@ impl Records {
             tried: now.running,
             failed: false,
             forget_old: false,
+            untold: Done::default(),
         };
         Ok((records, events))
     }
@@ -238,18 +241,19 @@ impl Records {
     pub fn commit(&mut self, now: Now) -> Result<Done, Error> {
         (self.tried, self.failed) = (now.running, true);
         let done = self.store.commit().map_err(error)?;
+        self.untold = self.untold.and(done);
         if self.forget_old {
             remove(&self.paths.old)?;
             self.forget_old = false;
         }
         self.failed = false;
-        Ok(done)
+        Ok(std::mem::take(&mut self.untold))
     }
 
     /// Writes the store anew, with nothing left of what was deleted, and gives the room back to the disk. Needs as much room
     /// again as is in use. Until it is done nobody can read, and what is added waits.
-    pub fn compact(&mut self, now: Now) -> Result<(), Error> {
-        self.commit(now)?;
+    pub fn compact(&mut self, now: Now) -> Result<Done, Error> {
+        self.untold = self.commit(now)?;
         let paths = &self.paths;
         let written = self.store.closed_for(|| {
             let old = paths.open()?;
@@ -261,7 +265,7 @@ impl Records {
         self.failed = true;
         self.store.commit().map_err(error)?;
         self.failed = false;
-        written
+        written.map(|()| std::mem::take(&mut self.untold))
     }
 
     /// Bytes in use, which `store.max_gb` limits. The file is longer.

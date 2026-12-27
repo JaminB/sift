@@ -197,6 +197,23 @@ fn both_parts_have_an_end() {
     assert!(back(&s).is_none());
 }
 
+/// Paths of 900 bytes take 904 here and 914 on the pipe. What comes back from the store has to fit there too.
+#[test]
+fn what_is_read_back_fits_the_pipe() {
+    let most = (MAX_RECORD - HEAD_BYTES) / (FILE_BYTES + 900);
+    for (count, fits) in [(most, true), (most + 1, false)] {
+        let files = (0..count).map(|n| File::checked(&format!("{n:0>900}"), 1, 0, 0).unwrap());
+        let mut r = testkit::torrent("a", files.collect());
+        r.piece_count = (count as u64).div_ceil(r.piece_length);
+        let s = r.to_store().unwrap();
+        assert!(s.list.len() <= MAX_LIST);
+        assert_eq!(back(&s).is_some_and(|b| b == r), fits, "{count}");
+        if fits {
+            assert!(crate::pipe::ToKeeper::Record(r).frame().is_ok());
+        }
+    }
+}
+
 #[test]
 fn debug_shows_nothing_of_it() {
     assert_eq!(format!("{:?}", full().to_store().unwrap()), "Stored");

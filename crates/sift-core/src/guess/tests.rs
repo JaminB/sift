@@ -262,6 +262,7 @@ fn the_key_of_a_title() {
         assert!(key(other) != key("Night Harbor"), "{other}");
     }
     assert!(key("ГОРОД") == key("город"));
+    assert!(key("\u{130}nventra") == key("i\u{307}nventra"));
     assert_eq!(key("..."), None);
     assert_eq!(Guesses::default().title_key(), None);
 }

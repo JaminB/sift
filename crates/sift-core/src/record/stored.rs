@@ -8,8 +8,8 @@
 //! changed by another program.
 
 use super::{
-    File, HEAD_BYTES, Hashes, Loose, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS, Record,
-    V2Hash, bits, flags, marks, oddities,
+    FILE_BYTES, File, HEAD_BYTES, Hashes, Loose, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
+    Record, V2Hash, bits, flags, marks, oddities,
 };
 use crate::{
     identity::{self, Identity},
@@ -151,6 +151,11 @@ impl Record {
             return None;
         }
         let files = read_list(list, single.then_some(&name))?;
+        // Short paths take more on the pipe than here. With the longest head, as `longest` counts it
+        let piped: usize = files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
+        if HEAD_BYTES + piped > MAX_RECORD {
+            return None;
+        }
         Loose {
             hashes,
             name,

@@ -102,10 +102,10 @@ impl Guesses {
         let title = self.title.as_ref()?;
         let mut of = Sha256::new_with_prefix(b"sift title key 1");
         let mut any = false;
-        for c in title.chars().filter(|c| c.is_alphanumeric()) {
-            for c in c.to_lowercase() {
-                of.update(c.encode_utf8(&mut [0; 4]));
-            }
+        // Looked at after it was made small: a capital can become a letter and a mark
+        let small = title.chars().flat_map(char::to_lowercase);
+        for c in small.filter(|c| c.is_alphanumeric()) {
+            of.update(c.encode_utf8(&mut [0; 4]));
             any = true;
         }
         let all: [u8; 32] = of.finalize().into();

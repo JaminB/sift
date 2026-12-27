@@ -18,11 +18,10 @@ mod outer;
 mod packet;
 mod tcp;
 
-pub use health::Outage;
 pub use tcp::MAX_CONNECTIONS;
 
 use crate::{
-    gate::{Gate, Lost, State},
+    gate::{Gate, Lost, Outage, State},
     transport::{MAX_DATAGRAM, MAX_SENT, Transport},
 };
 use link::Link;

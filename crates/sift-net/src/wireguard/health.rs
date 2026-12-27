@@ -1,6 +1,6 @@
 //! Whether the tunnel is there. Decisions only: what happened and the time are told.
 
-use crate::gate::State;
+use crate::gate::{Outage, State};
 use std::{io::ErrorKind, time::Duration};
 use tokio::time::Instant;
 
@@ -22,19 +22,6 @@ pub(super) const RETRY: Duration = Duration::from_secs(5);
 /// While the tunnel is lost, how often the socket is tied to this machine's address anew: the machine may have got another
 /// one. Not for every handshake: an endpoint that is busy first answers with a cookie, which counts for one source port.
 pub(super) const RENEW: Duration = Duration::from_secs(20);
-
-/// A loss of the tunnel that lasts, to tell the owner (SPEC 6.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outage {
-    /// Since the loss, or since the start when it was never ready.
-    pub lasts: Duration,
-    /// What the system says of sending to the endpoint, if it complained lately: most likely this machine has no network.
-    /// Without it, what Sift sends leaves and the endpoint does not answer.
-    pub socket: Option<ErrorKind>,
-    /// The sandbox does not let the socket take another address of this machine. Should that be the reason, only a new
-    /// crawler brings the tunnel back. Known from the first try on, less than 30 s after a loss.
-    pub fixed: bool,
-}
 
 pub(super) struct Health {
     /// Since when it is lost.

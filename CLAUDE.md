@@ -93,7 +93,7 @@ What was run, where, and what never was. Do not paper over them.
 * The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker
   container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. No whole
   crawl ran in it, since there is none yet: a system call that one needs and the list lacks fails with `EPERM`.
-  `no_more_sockets` has a test and no caller.
+  `no_more_sockets` is called in tests only, one of them with the tunnel; the crawler is to call it (#24).
 * On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
   and outlive its keeper.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
@@ -116,7 +116,7 @@ What was run, where, and what never was. Do not paper over them.
   ever run to see what it shows.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
-* The emission check sees only what goes through the simulator. No way out exists yet; the packets of a tunnel, a proxy,
+* The emission check sees only what goes through the simulator. The tunnel has tests of its own for what leaves it; a proxy,
   the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.

@@ -1268,6 +1268,37 @@ fn a_login_refused_for_peers_only_is_tried_less_and_less_and_by_one() {
     });
 }
 
+/// It was asked for before the loss, so it ends with it, even if there is a new relay when its turn comes.
+#[test]
+fn a_connection_that_waits_for_its_turn_ends_at_a_loss() {
+    live(async {
+        for loss in [false, true] {
+            let login = Some((USER, PASSWORD));
+            let fake = Fake::new(How {
+                login,
+                ..How::default()
+            })
+            .await;
+            let way = fake.way_with(Some("plum\npe ar")).await;
+            ready(&way).await;
+            let (_listener, peer) = listener().await;
+            let turn = way.shared.first.lock().await;
+            let mut waits = std::pin::pin!(way.connect(peer));
+            assert!(timeout(50 * MS, waits.as_mut()).await.is_err());
+            if loss {
+                fake.hang_up();
+                lost(&way).await;
+                ready(&way).await;
+            }
+            let before = fake.connections();
+            drop(turn);
+            let made = waits.await;
+            assert_eq!(made.is_err(), loss);
+            assert_eq!(fake.connections() - before, u64::from(!loss));
+        }
+    });
+}
+
 /// Seen from outside: a try that comes to nothing is followed by a longer pause, and a relay that worked by the shortest.
 #[test]
 fn the_proxy_is_not_asked_all_the_time() {

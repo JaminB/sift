@@ -488,7 +488,7 @@ impl Shared {
         let first = self.first.lock().await;
         let turn = self.turn();
         // A loss while it waited closes this one like all others
-        match turn.number == number && !turn.rejected {
+        match turn.number == number {
             true => Ok((!turn.taken).then_some(first)),
             false => Err(Lost.into()),
         }

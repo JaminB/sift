@@ -72,7 +72,8 @@ impl fmt::Debug for Wiped {
     }
 }
 
-fn wipe(bytes: &mut [u8]) {
+/// For memory that is somebody else's, or used again.
+pub fn wipe(bytes: &mut [u8]) {
     bytes.fill(0);
     #[cfg(test)]
     tests::wiped(bytes);

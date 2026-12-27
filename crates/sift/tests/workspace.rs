@@ -586,6 +586,110 @@ fn only_the_filter_clears_a_torrent() {
     assert_eq!(made, allowed);
 }
 
+/// The one place that asks the filter, as it is there. With `if`, a feature or a setting beside it there would be a way
+/// around, and a line that reads differently has to be looked at again.
+const ASKED: &str = "pub fn filter(self, filter: &mut impl Filter) -> Result<Cleared<'a>, Refused> { \
+    self.parts.show(filter); match filter.passes() { true => Ok(Cleared { parts: self.parts, hashes: self.hashes, }), \
+    false => Err(Refused), } }";
+
+/// What it is asked about: every string there is. A condition around one of them would be a way around as well.
+const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |place, raw: &[u8]| filter.read(place, \
+    Readings::of(raw).all(raw)); for name in [Some(self.name), self.name_beside].into_iter().flatten() { \
+    show(Place::Name, name); } let is_name = |&(up, part): &(Option<u32>, &[u8])| up.is_none() && part == self.name; let alone = self.single && self.name_beside.is_none_or(|n| n == self.name) \
+    && self.paths.parts.iter().all(is_name); let parts = if alone { 0 } else { self.paths.parts.len() }; let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
+    0..parts as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
+    Some(part) = at.filter(|part| path.get(depth) != Some(part)) { missing.push(part); at = self.paths.parts[part \
+    as usize].0; depth = depth.saturating_sub(1); } while let Some(part) = missing.pop() { let depth = \
+    self.paths.depth(part); path.truncate(depth); path.push(part); show( Place::Component { depth }, \
+    self.paths.parts[part as usize].1, ); } } let others = [self.source, self.publisher, self.publisher_url]; for \
+    other in others .into_iter() .flatten() .chain(self.other_keys.iter().copied()) { show(Place::Other, other); \
+    } }";
+
+/// SPEC 4.1: no flag, no key, no build feature.
+#[test]
+fn nothing_can_turn_the_filter_off() {
+    let mut asked = Vec::new();
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir) {
+            let source = read(&f);
+            if f.ends_with("tests/workspace.rs") {
+                continue;
+            }
+            if name == "sift-filter" {
+                assert_eq!(switches(&source), Vec::<&str>::new(), "{}", f.display());
+            }
+            asked.extend(asks(&source));
+        }
+        if name == "sift-filter" {
+            let manifest = read(&dir.join("Cargo.toml"));
+            assert!(!has_features(&manifest), "features of the filter");
+        }
+    }
+    assert_eq!(asked, [ASKED]);
+    let info = read(&crates()["sift-core"].join("src/info.rs"));
+    assert_eq!(functions(&info, "fn show("), [SHOWN]);
+}
+
+/// Every function that asks a filter for its answer, on one line.
+fn asks(source: &str) -> Vec<String> {
+    functions(source, ".passes(")
+}
+
+/// Every function that has this in it, on one line, as often as it has it.
+fn functions(source: &str, what: &str) -> Vec<String> {
+    let code = code(source);
+    let words = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+    for (at, _) in words.match_indices(what) {
+        // From the attributes before the function to where its braces close
+        let from = words[..at + what.len()].rfind("fn ").unwrap_or(0);
+        let from = words[..from].rfind(['}', ';', '{']).map_or(0, |n| n + 1);
+        let mut depth = 0;
+        let end = words[from..].char_indices().find(|(_, c)| {
+            depth += i32::from(*c == '{') - i32::from(*c == '}');
+            *c == '}' && depth == 0
+        });
+        let end = end.map_or(words.len(), |(n, _)| from + n + 1);
+        out.push(words[from..end].trim().to_owned());
+    }
+    out
+}
+
+/// Lines by which a build could differ from another, or a run.
+fn switches(source: &str) -> Vec<&str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            let test = l
+                .replace("#[cfg(test)]", "")
+                .replace("#[cfg_attr(test, ", "");
+            [
+                "cfg",
+                "env!",
+                "env::",
+                "feature",
+                "static mut",
+                "thread_local",
+                "Atomic",
+                "OnceLock",
+                "OnceCell",
+                "LazyLock",
+                "LazyCell",
+                "RwLock",
+                "Mutex",
+            ]
+            .iter()
+            .any(|w| test.contains(w))
+        })
+        .collect()
+}
+
+fn has_features(manifest: &str) -> bool {
+    let mut lines = manifest.lines().map(str::trim);
+    lines.any(|l| l.starts_with("[features") || l.contains("optional = true"))
+}
+
 /// Whether it implements a `Filter`, however the lines are broken, or gives the trait a name this would not find.
 fn is_a_filter(source: &str) -> bool {
     let code = code(source);
@@ -1068,7 +1172,11 @@ fn waivers(source: &str) -> Vec<String> {
         .filter(|l| !l.starts_with("//"))
         .filter(|l| {
             let ways = ["waive", "waived", "allow_lookups"];
-            names(l, &ways).is_some() || l.contains("emission::") || l.contains("Rule::")
+            // `BadRule` is the filter's. Another name for `Rule` itself takes a line with `emission::`
+            let rule = l
+                .match_indices("Rule::")
+                .any(|(at, _)| !l[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_'));
+            names(l, &ways).is_some() || l.contains("emission::") || rule
         })
         .map(str::to_owned)
         .collect()
@@ -1088,6 +1196,8 @@ fn a_planted_waiver_is_found() {
         assert_eq!(waivers(bad), [bad]);
     }
     assert!(waivers("/// Nobody may waive( this").is_empty());
+    assert!(waivers("return Err(BadRule::Empty);").is_empty());
+    assert_eq!(waivers("(BadRule::Empty, Rule::Ping)").len(), 1);
 }
 
 /// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.
@@ -1400,6 +1510,62 @@ fn the_scans_see_what_they_look_for() {
     ] {
         assert!(is_a_filter(bad), "{bad}");
     }
+    let info = read(&root().join("crates/sift-core/src/info.rs"));
+    assert_eq!(asks(&info), [ASKED]);
+    for (from, to) in [
+        (
+            "    pub fn filter(self",
+            "    #[cfg(feature = \"filter\")]\n    pub fn filter(self",
+        ),
+        ("match filter.passes()", "match off || filter.passes()"),
+        (
+            "self.parts.show(filter);",
+            "if on { self.parts.show(filter); }",
+        ),
+        ("false => Err(Refused)", "false => Ok(other)"),
+    ] {
+        assert!(info.contains(from), "{from}");
+        assert_ne!(asks(&info.replace(from, to)), [ASKED], "{to}");
+    }
+    for (from, to) in [
+        (
+            "    fn show(&self",
+            "    #[cfg(feature = \"filter\")]\n    fn show(&self",
+        ),
+        (
+            "show(Place::Name, name);",
+            "if on { show(Place::Name, name); }",
+        ),
+        ("Place::Component { depth },", "Place::Other,"),
+        (".chain(self.other_keys.iter().copied())", ""),
+    ] {
+        assert!(info.contains(from), "{from}");
+        let changed = functions(&info.replace(from, to), "fn show(");
+        assert_ne!(changed, [SHOWN], "{to}");
+    }
+    assert_eq!(
+        asks("fn a() { x.passes() } fn b() { if y { y.passes() } }").len(),
+        2
+    );
+    for bad in [
+        "#[cfg(feature = \"lax\")]",
+        "if cfg!(debug_assertions) {",
+        "option_env!(\"LAX\")",
+        "static OFF: AtomicBool = AtomicBool::new(false);",
+        "if std::env::var(\"LAX\").is_ok() {",
+        "static OFF: RwLock<bool> = RwLock::new(false);",
+        "static OFF: LazyLock<bool> = LazyLock::new(lax);",
+        "static OFF: LazyCell<bool> = LazyCell::new(lax);",
+        "static OFF: Mutex<bool> = Mutex::new(false);",
+        "static OFF: OnceLock<bool> = OnceLock::new();",
+        "off: OnceCell<bool>,",
+    ] {
+        assert_eq!(switches(bad).len(), 1, "{bad}");
+    }
+    assert!(switches("#[cfg(test)]\n// a feature\n#[cfg_attr(test, derive(Clone))]").is_empty());
+    assert!(has_features("[features]\nlax = []"));
+    assert!(has_features("x = { version = \"1\", optional = true }"));
+    assert!(!has_features("sha2 = { version = \"1\", features = [] }"));
     for good in [
         "fn filter(self, f: &mut impl Filter) {",
         "// Filter for text",

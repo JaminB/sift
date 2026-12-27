@@ -114,6 +114,9 @@ What was run, where, and what never was. Do not paper over them.
 * What the filter is shown of text that is turned around (4.1) leaves out Hebrew or Arabic written backwards under a
   left-to-right override (U+202D), and screens whose line runs from right to left. No client was
   ever run to see what it shows.
+* The filter has only read invented names and a few books. How many real torrents it refuses for a name that is not UTF-8
+  (SPEC 4.2) is not known. Nothing runs it yet, and there is no rule set. Its speed was measured on one x86-64 desktop
+  with instructions for SHA-256; without them, or on a small machine, the worst torrent takes longer than SPEC 4.2 says.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
 * The emission check sees only what goes through the simulator. The tunnel has tests of its own for what leaves it; a proxy,

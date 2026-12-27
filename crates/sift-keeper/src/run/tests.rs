@@ -275,6 +275,7 @@ fn the_crawler_is_handed_the_key_the_tunnel_and_the_budgets() {
         install_key: Some(InstallKey::new([7; 32])),
         tunnel: Some(b"invented".to_vec().into()),
         direct: None,
+        dns: None,
         forbid: vec![],
         budget: config.budget,
     };

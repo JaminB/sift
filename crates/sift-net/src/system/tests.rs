@@ -10,6 +10,13 @@ const MS: Duration = Duration::from_millis(1);
 /// Refuses a connection: no system gives this port to a test that asks for any, and nothing listens on it.
 pub const NOBODY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
 
+impl System {
+    /// Of the socket that nodes know.
+    pub fn port(&self) -> u16 {
+        self.udp.local_addr().unwrap().port()
+    }
+}
+
 /// With the system's clock and sockets, and an end.
 fn live<T>(test: impl Future<Output = T>) -> T {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -370,8 +377,11 @@ fn a_build_for_tests_reaches_this_machine_only() {
         assert!(system.udp.local_addr().unwrap().ip().is_loopback());
         let send = AssertUnwindSafe(|| system.send(outside, b"x"));
         assert!(std::panic::catch_unwind(send).is_err());
-        let connect = tokio::spawn(async move { system.connect(outside).await.map(drop) });
+        let other = system.clone();
+        let connect = tokio::spawn(async move { other.connect(outside).await.map(drop) });
         assert!(connect.await.unwrap_err().is_panic());
+        let ask = tokio::spawn(async move { system.ask(outside, b"x", |_, _| Some(())).await });
+        assert!(ask.await.unwrap_err().is_panic());
     });
 }
 
@@ -386,4 +396,115 @@ fn the_system_says_where_packets_would_leave_from() {
     for own in [inside, Ipv4Addr::UNSPECIFIED] {
         assert!(leaves_from(own, there) == Look::Nowhere(io::ErrorKind::NetworkUnreachable));
     }
+}
+
+/// The port of the only question that is open.
+fn port_of(system: &System) -> u16 {
+    let connection = system.core().connections[0].upgrade().unwrap();
+    let inside = connection.inside();
+    let Slot::Asking(udp) = &inside.slot else {
+        panic!("no question");
+    };
+    udp.local_addr().unwrap().port()
+}
+
+fn is_free(port: u16) -> bool {
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+/// Though whoever asked did not look, and when it was given up.
+#[test]
+fn a_loss_closes_the_socket_of_a_question() {
+    live(async {
+        let system = system().await;
+        let (server, at) = node().await;
+        for lost in [true, false] {
+            let mut asking = Box::pin(system.ask(at, b"question", |_, _| Some(())));
+            assert!(timeout(50 * MS, &mut asking).await.is_err());
+            assert_eq!(arrives(&server).await.unwrap(), b"question");
+            let port = port_of(&system);
+            assert!(!is_free(port));
+            if lost {
+                system.lose(None);
+                assert!(is_free(port));
+                system.ready();
+                let e = asking.await.unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NetworkDown);
+            } else {
+                drop(asking);
+                assert!(is_free(port));
+            }
+        }
+    });
+}
+
+#[test]
+fn no_question_leaves_while_the_way_out_is_lost() {
+    live(async {
+        let system = Arc::new(System::open().await.unwrap());
+        let (server, at) = node().await;
+        let e = system.ask(at, b"x", |_, _| Some(())).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NetworkDown);
+        assert_eq!(arrives(&server).await, None);
+        // Lost before it could leave: nobody has polled since it was opened
+        system.ready();
+        let held = system.hold(|| asking(0, at, false).map(Slot::Asking));
+        let held = held.unwrap();
+        system.lose(None);
+        system.ready();
+        let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, b"x")));
+        assert_eq!(sent.await.unwrap_err().kind(), io::ErrorKind::NetworkDown);
+        assert_eq!(arrives(&server).await, None);
+    });
+}
+
+/// The answer, however much nonsense comes first, and only what `read` takes for it. A question is no connection.
+#[test]
+fn a_question_waits_for_its_answer() {
+    live(async {
+        let system = system().await;
+        let (server, at) = node().await;
+        let answer = tokio::spawn(async move {
+            let mut buffer = [0; 100];
+            let (_, from) = server.recv_from(&mut buffer).await.unwrap();
+            for wrong in [&[1; 5000][..], &[2; MAX_DATAGRAM + 1], b"", b"wrong"] {
+                server.send_to(wrong, from).await.unwrap();
+            }
+            server.send_to(b"right", from).await.unwrap();
+            server
+        });
+        let read = |from, data: &[u8]| (from == at && data == b"right").then_some(data.len());
+        assert_eq!(system.ask(at, b"question", read).await.unwrap(), 5);
+        let server = answer.await.unwrap();
+
+        let mut held = system
+            .hold(|| asking(0, at, false).map(Slot::Asking))
+            .unwrap();
+        assert!(held.write(b"x").await.is_err());
+        assert!(poll_fn(|cx| held.poll_open(cx)).await.is_err());
+        assert_eq!(arrives(&server).await, None);
+    });
+}
+
+/// Some systems say so, and it changes nothing: whoever asks has a time limit.
+#[test]
+fn a_server_that_is_not_there_is_a_silent_one() {
+    live(async {
+        let system = system().await;
+        let asking = system.ask(NOBODY, b"x", |_, _| Some(()));
+        assert!(timeout(300 * MS, asking).await.is_err());
+    });
+}
+
+/// The program refuses one, and a build for tests has no other.
+#[test]
+fn a_server_on_this_machine_is_known_before_anything_is_sent() {
+    live(async {
+        let (server, at) = node().await;
+        let e = asking(0, at, true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(!e.to_string().contains("127."));
+        assert!(asking(0, at, false).is_ok());
+        assert_eq!(arrives(&server).await, None);
+    });
 }

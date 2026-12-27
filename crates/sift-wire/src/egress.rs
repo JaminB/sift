@@ -1,7 +1,10 @@
-//! What the owner says about the way out, as every crate knows it: that `direct` shows their address, and which addresses
-//! must never be seen (SPEC 6.4).
+//! What the owner says about the way out, as every crate knows it: that `direct` shows their address, which addresses
+//! must never be seen (SPEC 6.4), and who is asked for the address of a name (6.5).
 
-use std::{fmt, net::Ipv4Addr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddrV4},
+};
 
 /// The owner typed that `direct` shows their address. The only way to one is [`Understood::read`], and the `direct` way
 /// out does not open without one:
@@ -18,6 +21,42 @@ impl Understood {
     /// Word for word: no other case, no space around it.
     pub fn read(words: &str) -> Option<Self> {
         (words == Self::WORDS).then_some(Self(()))
+    }
+}
+
+/// An address something can be sent to. Private ones are fine: the owner wrote it, not a stranger.
+pub fn usable(a: Ipv4Addr) -> bool {
+    a.octets()[0] != 0 && a.octets()[0] < 224
+}
+
+/// Who may be asked for the address of a name: inside the tunnel, or by `direct`. Often a private address. The owner's
+/// word, not the network's, so it is no `Contact`; a scan in `workspace.rs` looks that only what reads a config makes one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Resolver(SocketAddrV4);
+
+impl Resolver {
+    /// None for an address on this machine: a resolver here asks onward by its own way, not by the way out.
+    pub fn new(address: Ipv4Addr) -> Option<Self> {
+        let fine = usable(address) && !address.is_loopback();
+        fine.then(|| Self(SocketAddrV4::new(address, 53)))
+    }
+
+    /// For tests with real sockets: only on this machine, and at any port. The program is built without it, and a scan in
+    /// `workspace.rs` looks that only tests name it.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn only_here(at: SocketAddrV4) -> Self {
+        assert!(at.ip().is_loopback(), "tests ask nobody else");
+        Self(at)
+    }
+
+    pub fn addr(self) -> SocketAddrV4 {
+        self.0
+    }
+}
+
+impl fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Resolver")
     }
 }
 

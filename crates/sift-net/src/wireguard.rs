@@ -22,6 +22,7 @@ pub use tcp::MAX_CONNECTIONS;
 
 use crate::{
     gate::{Gate, Lost, Outage, State},
+    names::{Names, Question, on_a_port, random},
     transport::{Inspect, MAX_DATAGRAM, MAX_SENT, Transport},
 };
 use link::Link;
@@ -29,16 +30,16 @@ use noise::{Heard, Noise};
 use outer::{Outer, Socket};
 use packet::Inner;
 use sift_wire::{
-    addr::Contact,
-    dns::{self, Answer, Name},
-    tunnel::{Resolver, Tunnel},
+    addr::{Contact, Filter},
+    dns::{Answer, Name},
+    tunnel::Tunnel,
     wiped::wipe,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     future::{Future, poll_fn},
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::SocketAddrV4,
     pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     task::{Context, Poll},
@@ -49,7 +50,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{Notify, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until},
 };
 
 /// How often the tunnel's own timers are looked at.
@@ -60,18 +61,13 @@ const OUTSIDE: usize = 64 * 1024;
 const BATCH: usize = 64;
 /// Datagrams that wait for `recv`. One more is dropped.
 const INBOX: usize = 1024;
-/// Names looked up at once.
-const ASKS: usize = 16;
-/// How long a name server has, and how often the list of them is gone through.
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const DNS_ROUNDS: usize = 2;
 /// After an error of the socket, so that one that stays does not keep a processor busy.
 const PAUSE: Duration = Duration::from_millis(10);
 
 /// The tunnel. Dropping it ends everything.
 pub struct Wireguard {
     shared: Arc<Shared>,
-    dns: Vec<Resolver>,
+    names: Names,
     driver: JoinHandle<()>,
 }
 
@@ -118,18 +114,8 @@ struct Core {
 struct Ask {
     /// Which one of the run.
     nth: u64,
-    id: u16,
-    name: Name,
-    server: SocketAddrV4,
+    question: Question,
     tell: oneshot::Sender<Answer>,
-}
-
-/// Bytes nobody can guess, from the system.
-fn random<const N: usize>() -> io::Result<[u8; N]> {
-    let mut out = [0; N];
-    getrandom::getrandom(&mut out)
-        .map_err(|_| io::Error::other("the system gives no random numbers"))?;
-    Ok(out)
 }
 
 impl Wireguard {
@@ -167,7 +153,7 @@ impl Wireguard {
         let driver = tokio::spawn(shared.clone().drive());
         Ok(Self {
             shared,
-            dns: config.dns,
+            names: Names::new(config.dns),
             driver,
         })
     }
@@ -188,48 +174,35 @@ impl Wireguard {
     }
 
     /// Asks the config's name servers, inside the tunnel, for the IPv4 addresses of a name. Each server has 2 s, and all
-    /// are asked twice at most. The addresses are a stranger's claim: each has to pass the address filter.
-    pub async fn resolve(&self, name: &Name) -> io::Result<Vec<Ipv4Addr>> {
-        if self.dns.is_empty() {
-            let why = "the tunnel's config names no DNS server";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, why));
-        }
-        for server in self.dns.repeat(DNS_ROUNDS) {
-            let asking = self.ask(server, name);
-            // One that stays silent, or cannot say, gives way to the next
-            if let Ok(answer) = timeout(DNS_TIMEOUT, asking).await {
-                match answer? {
-                    Answer::Addresses(all) => return Ok(all),
-                    Answer::Nothing => return Err(io::ErrorKind::NotFound.into()),
-                    Answer::Failed => {}
-                }
-            }
-        }
-        Err(io::ErrorKind::TimedOut.into())
+    /// are asked twice at most. The addresses are a stranger's claim: only those that `filter` lets through come back, with
+    /// this port.
+    pub async fn resolve(
+        &self,
+        name: &Name,
+        port: u16,
+        filter: &Filter,
+    ) -> io::Result<Vec<Contact>> {
+        let ask = |question| self.ask(question);
+        self.names.look_up(name, port, filter, ask).await
     }
 
-    async fn ask(&self, server: Resolver, name: &Name) -> io::Result<Answer> {
-        let id = u16::from_le_bytes(random()?);
+    async fn ask(&self, question: Question) -> io::Result<Answer> {
+        let (server, packet) = (question.server(), question.packet());
         let (tell, told) = oneshot::channel();
         // Takes the question back when this future is dropped
         let asked = {
             let mut core = self.shared.core();
-            if core.asks.len() >= ASKS {
-                return Err(io::ErrorKind::QuotaExceeded.into());
-            }
             let port = core.free_port()?;
             core.asked += 1;
             let nth = core.asked;
             let ask = Ask {
                 nth,
-                id,
-                name: name.clone(),
-                server: server.addr(),
+                question,
                 tell,
             };
             self.shared.gate.pass(|| {
                 core.asks.insert(port, ask);
-                core.datagram(port, server.addr(), &dns::question(id, name));
+                core.datagram(port, server, &packet);
                 core.link.flush_data(&*self.shared.outer, Instant::now());
             })?;
             Asked {
@@ -390,12 +363,14 @@ impl Shared {
 impl Core {
     /// One of the ports for passing use that is free, as likely as any other.
     fn free_port(&self) -> io::Result<u16> {
-        loop {
-            let port = u16::from_le_bytes(random()?) | 0xc000;
-            if port != self.own.port() && !self.tcp.uses(port) && !self.asks.contains_key(&port) {
-                return Ok(port);
+        on_a_port(|port| {
+            let used =
+                port == self.own.port() || self.tcp.uses(port) || self.asks.contains_key(&port);
+            match used {
+                true => Err(io::ErrorKind::AddrInUse.into()),
+                false => Ok(port),
             }
-        }
+        })
     }
 
     /// Only inside `Gate::pass`.
@@ -424,8 +399,8 @@ impl Core {
                 return true;
             }
             Inner::Udp { from, port, data } => {
-                let ask = self.asks.get(&port).filter(|a| a.server == from);
-                if let Some(answer) = ask.and_then(|a| dns::answer(data, a.id, &a.name))
+                let ask = self.asks.get(&port);
+                if let Some(answer) = ask.and_then(|a| a.question.answer(from, data))
                     && let Some(ask) = self.asks.remove(&port)
                 {
                     // Whoever asked may have given up
@@ -562,4 +537,4 @@ impl Drop for Stream {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

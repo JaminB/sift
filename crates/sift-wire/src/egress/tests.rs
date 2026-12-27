@@ -48,3 +48,31 @@ fn a_prefix_comes_back_from_its_parts_and_shows_no_address() {
     assert_eq!(Prefix4::new(p.network(), 33), None);
     assert_eq!(format!("{p:?}"), "Prefix4");
 }
+
+#[test]
+fn a_resolver_is_an_address_that_is_not_on_this_machine() {
+    for fine in ["10.0.0.1", "192.168.1.1", "9.9.9.9", "223.255.255.255"] {
+        let resolver = Resolver::new(fine.parse().unwrap()).unwrap();
+        assert_eq!(resolver.addr().to_string(), format!("{fine}:53"));
+        assert_eq!(format!("{resolver:?}"), "Resolver");
+    }
+    for no in [
+        "127.0.0.1",
+        "127.0.0.53",
+        "127.255.255.255",
+        "0.0.0.0",
+        "0.1.2.3",
+        "224.0.0.251",
+        "255.255.255.255",
+    ] {
+        assert_eq!(Resolver::new(no.parse().unwrap()), None, "{no}");
+    }
+}
+
+#[test]
+fn a_resolver_for_tests_is_on_this_machine() {
+    let here: SocketAddrV4 = "127.0.0.1:4000".parse().unwrap();
+    assert_eq!(Resolver::only_here(here).addr(), here);
+    let elsewhere = || Resolver::only_here("192.0.2.1:53".parse().unwrap());
+    assert!(std::panic::catch_unwind(elsewhere).is_err());
+}

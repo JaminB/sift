@@ -1,12 +1,14 @@
-//! The system's own sockets: one for datagrams, and one for each connection. The only file of `sift-net` that opens any.
+//! The system's own sockets: one for datagrams, one for each connection and one for each question to a name server. The only
+//! file of `sift-net` that opens any.
 //!
 //! IPv4 only, and nothing here can wait for a connection from outside. Whoever holds a [`System`] says which addresses it
-//! may be told ([`Direct`](crate::direct::Direct): contacts), and whether the way out is there. A loss closes every
+//! may be told ([`Direct`](crate::direct::Direct): contacts, and the name server of the config), and whether the way out is there. A loss closes every
 //! connection at once and in here, not when its owner next looks: a socket that stays open goes on sending by itself what
 //! the system still holds, and asks again for what it misses.
 
 use crate::{
     gate::{Gate, Lost, Outage, State},
+    names::on_a_port,
     transport::{Inspect, MAX_DATAGRAM, MAX_SENT},
 };
 use socket2::SockRef;
@@ -95,6 +97,21 @@ fn leaves_from(own: Ipv4Addr, to: Ipv4Addr) -> Look {
     } else {
         Look::Nowhere(io::ErrorKind::NetworkUnreachable)
     }
+}
+
+/// A socket for one question, which hears only this server. The system finds the way there and sends nothing yet. Refused, if
+/// `elsewhere`, when the server turns out to be this machine: a resolver here asks onward by its own way.
+fn asking(port: u16, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {
+    let udp = std::net::UdpSocket::bind((HERE, port))?;
+    udp.set_nonblocking(true)?;
+    udp.connect(to)?;
+    let own = udp.local_addr()?.ip();
+    // To one of its own addresses a machine sends from that same one
+    if elsewhere && (own.is_loopback() || own == *to.ip()) {
+        let why = "the DNS server is this machine itself";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    UdpSocket::from_std(udp)
 }
 
 pub(crate) struct System {
@@ -280,26 +297,70 @@ impl System {
             socket.set_nodelay(true)?;
             socket.connect(to.into()).await
         };
-        let stream = Stream {
-            system: self.clone(),
-            connection: Arc::new(Connection(Mutex::new(Inside {
-                slot: Slot::Opening(Box::pin(opening)),
-                waiting: [None, None],
-            }))),
-        };
-        {
-            let mut core = self.core();
-            // Found by a loss from here on, or there was one
-            self.gate.pass(|| {
-                core.connections.retain(|c| c.strong_count() > 0);
-                core.connections.push(Arc::downgrade(&stream.connection));
-            })?;
-        }
+        let stream = self.hold(|| Ok(Slot::Opening(Box::pin(opening))))?;
         let opened = poll_fn(|cx| stream.poll_open(cx)).await;
         if opened.is_err() {
             self.trouble.notify_one();
         }
         opened.map(|()| stream)
+    }
+
+    /// Found by a loss from here on, or there was one.
+    fn hold(self: &Arc<Self>, slot: impl FnOnce() -> io::Result<Slot>) -> io::Result<Stream> {
+        let mut core = self.core();
+        let connection = self.gate.pass(|| {
+            let waiting = [None, None];
+            let inside = Inside {
+                slot: slot()?,
+                waiting,
+            };
+            let connection = Arc::new(Connection(Mutex::new(inside)));
+            core.connections.retain(|c| c.strong_count() > 0);
+            core.connections.push(Arc::downgrade(&connection));
+            io::Result::Ok(connection)
+        })??;
+        Ok(Stream {
+            system: self.clone(),
+            connection,
+        })
+    }
+
+    /// Puts a question to a name server from a socket and a port of its own, and waits without end for what `read` takes for
+    /// the answer. A server that is not there is as good as a silent one. Only a loss, or no socket, is an error.
+    pub async fn ask<T>(
+        self: &Arc<Self>,
+        to: SocketAddrV4,
+        question: &[u8],
+        read: impl Fn(SocketAddrV4, &[u8]) -> Option<T>,
+    ) -> io::Result<T> {
+        assert!(question.len() <= MAX_SENT, "Sift sends nothing this long");
+        fence(to);
+        let open = || on_a_port(|port| asking(port, to, !FENCED));
+        let held = self.hold(|| {
+            open()
+                .map(Slot::Asking)
+                .inspect_err(|_| self.trouble.notify_one())
+        })?;
+        let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, question)));
+        if sent.await?.is_err() {
+            self.trouble.notify_one();
+        }
+        let mut buffer = [0; MAX_DATAGRAM + 1];
+        loop {
+            let mut into = ReadBuf::new(&mut buffer);
+            let from =
+                poll_fn(|cx| held.asking(READER, cx, |udp, cx| udp.poll_recv_from(cx, &mut into)));
+            match from.await? {
+                Ok(SocketAddr::V4(from)) => {
+                    if let Some(answer) = read(from, into.filled()) {
+                        return Ok(answer);
+                    }
+                }
+                Ok(_) => {}
+                // The server is not there, or its answer is too long
+                Err(_) => sleep(Duration::from_millis(10)).await,
+            }
+        }
     }
 }
 
@@ -308,6 +369,8 @@ type Opening = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
 enum Slot {
     Opening(Opening),
     Open(TcpStream),
+    /// For one question.
+    Asking(UdpSocket),
     /// The way out was lost since it began.
     Broken,
 }
@@ -350,7 +413,7 @@ impl Stream {
                 *slot = Slot::Open(tcp);
             }),
             Slot::Open(_) => Poll::Ready(Ok(())),
-            Slot::Broken => Poll::Ready(Err(Lost.into())),
+            Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),
         })
     }
 
@@ -362,7 +425,20 @@ impl Stream {
     ) -> Poll<io::Result<T>> {
         self.with(who, cx, |slot, cx| match slot {
             Slot::Open(tcp) => f(Pin::new(tcp), cx),
-            Slot::Opening(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),
+            Slot::Opening(_) | Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),
+        })
+    }
+
+    /// The outer error is a loss, the inner one what the system says.
+    fn asking<T>(
+        &self,
+        who: usize,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&UdpSocket, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<io::Result<T>>> {
+        self.with(who, cx, |slot, cx| match slot {
+            Slot::Asking(udp) => f(udp, cx).map(Ok),
+            _ => Poll::Ready(Err(Lost.into())),
         })
     }
 

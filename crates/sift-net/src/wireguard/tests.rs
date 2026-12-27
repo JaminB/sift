@@ -1,15 +1,24 @@
 pub(super) mod far;
 
 use super::*;
-use crate::sim::{Rng, run};
+use crate::{
+    names::{
+        self,
+        tests::{Seen, reply},
+    },
+    sim::{Rng, run},
+};
 use far::{DEAF, ECHO, ENDLESS, FLOOD, Far, GONE, OWN, RESET, Wire, config, flood, join};
-use sift_wire::addr::Filter;
+use sift_wire::egress::Resolver;
 use smoltcp::{
     socket::tcp::State as TcpState,
     wire::{IpProtocol, Ipv4Packet, TcpPacket},
 };
-use std::io::ErrorKind;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{io::ErrorKind, net::Ipv4Addr};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 
 const MTU: usize = 1420;
 const DNS: &str = "DNS = 10.64.0.1, 10.64.0.2";
@@ -590,8 +599,9 @@ fn whoever_waits_hears_of_the_loss() {
         let resolving = tokio::spawn(async move {
             sleep(seconds(24)).await;
             let start = Instant::now();
-            let lost = sift.resolve(&name).await.map(drop);
-            assert!(start.elapsed() < DNS_TIMEOUT, "it hears of it at once");
+            let filter = Filter::new(vec![]);
+            let lost = sift.resolve(&name, 6881, &filter).await.map(drop);
+            assert!(start.elapsed() < names::TIMEOUT, "it hears of it at once");
             lost
         });
         for lost in [
@@ -888,7 +898,7 @@ fn nothing_goes_out_beside_the_tunnel() {
                 } => {
                     assert_ne!(from.port(), port);
                     let name = Name::new("start.example").unwrap();
-                    assert_eq!(data[2..], dns::question(0, &name)[2..]);
+                    assert_eq!(data[2..], sift_wire::dns::question(0, &name)[2..]);
                     assert!(["10.64.0.1", "10.64.0.2"].contains(&&*to.to_string()));
                     dns += 1;
                 }
@@ -1516,59 +1526,93 @@ fn many_connections(lossy: u64) {
     });
 }
 
-// Names
+// Names. What holds for `direct` too is in `names/tests.rs`
 
-/// Answers a question with one address.
-fn dns_reply(question: &[u8], ip: [u8; 4]) -> Vec<u8> {
-    let mut out = question.to_vec();
-    (out[2], out[3]) = (0x81, 0x80);
-    out[7] = 1;
-    out.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-    out.extend(ip);
-    out
+pub(crate) async fn with_names(servers: bool) -> impl names::tests::Way {
+    let pair = match servers {
+        true => Pair::new(),
+        false => Pair::with(plain(""), Far::new(2, false, MTU)),
+    };
+    pair.until(State::Ready).await;
+    pair
 }
 
-async fn resolve(pair: &Pair) -> Result<Vec<Ipv4Addr>, ErrorKind> {
+impl names::tests::Way for Pair {
+    fn script(&self, mut script: names::tests::Script) {
+        self.far().answers = Box::new(move |to, data| {
+            let server = usize::from(to.ip().octets()[3]) - 1;
+            let from = |from| match from {
+                names::tests::From::Asked => to,
+                names::tests::From::Elsewhere => SocketAddrV4::new(*to.ip(), 54),
+            };
+            let all = script(server, data).into_iter();
+            all.map(|(f, answer)| (from(f), answer)).collect()
+        });
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        let far = self.far();
+        let inside = far.inside.iter().filter_map(|p| {
+            let to = Ipv4Packet::new_checked(&p[..]).unwrap().dst_addr();
+            match packet::read(p, to) {
+                Inner::Udp {
+                    from,
+                    port: 53,
+                    data,
+                } => Some(Seen {
+                    server: usize::from(to.octets()[3]) - 1,
+                    port: from.port(),
+                    packet: data.to_vec(),
+                }),
+                _ => None,
+            }
+        });
+        inside.collect()
+    }
+
+    fn node_port(&self) -> u16 {
+        self.sift.shared.core().own.port()
+    }
+
+    fn blink(&self) {
+        self.sift.shared.lose(&mut self.sift.shared.core());
+    }
+
+    async fn lose(&self) {
+        self.far().silent = true;
+        self.sift.send(peer(1), b"x").unwrap();
+        self.until(State::Lost).await;
+    }
+
+    async fn resolve(&self, name: &Name, filter: &Filter) -> io::Result<Vec<Contact>> {
+        self.sift.resolve(name, 6881, filter).await
+    }
+}
+
+async fn resolve(pair: &Pair) -> Result<Vec<Contact>, ErrorKind> {
     let name = Name::new("start.example").unwrap();
-    pair.sift.resolve(&name).await.map_err(|e| e.kind())
+    let filter = Filter::new(vec![]);
+    let found = pair.sift.resolve(&name, 6881, &filter).await;
+    found.map_err(|e| e.kind())
 }
 
 #[test]
-fn names_are_looked_up_at_the_owners_servers() {
+fn a_silent_name_server_leaves_nothing_behind() {
     run(async {
         let pair = Pair::ready().await;
-        pair.far().answers = Box::new(|to, data| {
-            assert_eq!(to.to_string(), "10.64.0.1:53");
-            vec![(to, dns_reply(data, [192, 0, 2, 1]))]
-        });
-        assert_eq!(resolve(&pair).await, Ok(vec![Ipv4Addr::new(192, 0, 2, 1)]));
-
-        // No such name: the next server is not asked
-        pair.far().answers = Box::new(|to, data| {
-            assert_eq!(to.to_string(), "10.64.0.1:53");
-            let mut no = dns_reply(data, [0; 4]);
-            no[3] = 0x83;
-            vec![(to, no)]
-        });
-        assert_eq!(resolve(&pair).await, Err(ErrorKind::NotFound));
-
-        // The first cannot say
-        pair.far().answers = Box::new(|to, data| {
-            let mut reply = dns_reply(data, [192, 0, 2, 2]);
-            if to.ip().octets()[3] == 1 {
-                reply[3] = 0x82;
-            }
-            vec![(to, reply)]
-        });
-        assert_eq!(resolve(&pair).await, Ok(vec![Ipv4Addr::new(192, 0, 2, 2)]));
-
-        // None answers: two servers, twice, 2 s each
         pair.far().answers = Box::new(|_, _| Vec::new());
-        let start = Instant::now();
         assert_eq!(resolve(&pair).await, Err(ErrorKind::TimedOut));
-        assert_eq!(start.elapsed().as_secs(), 8);
         assert!(pair.sift.shared.core().asks.is_empty());
-        // None of it is a datagram for `recv`
+    });
+}
+
+/// None of it is a datagram for `recv`.
+#[test]
+fn an_answer_about_a_name_is_not_for_nodes() {
+    run(async {
+        let pair = Pair::ready().await;
+        pair.far().answers = Box::new(|to, data| vec![(to, reply(data, &[[9, 9, 9, 9]]))]);
+        assert_eq!(resolve(&pair).await, Ok(vec![contact("9.9.9.9:6881")]));
         assert_eq!(pair.recv().await, None);
     });
 }
@@ -1578,9 +1622,11 @@ fn names_are_looked_up_at_the_owners_servers() {
 fn one_question_does_not_take_back_another() {
     run(async {
         let pair = Pair::ready().await;
-        pair.far().answers = Box::new(|to, data| vec![(to, dns_reply(data, [192, 0, 2, 1]))]);
+        pair.far().answers = Box::new(|to, data| vec![(to, reply(data, &[[192, 0, 2, 1]]))]);
         let name = Name::new("start.example").unwrap();
-        let mut first = Box::pin(pair.sift.ask(pair.sift.dns[0], &name));
+        let server = Resolver::new([10, 64, 0, 1].into()).unwrap();
+        let question = || Question::new(server, &name).unwrap();
+        let mut first = Box::pin(pair.sift.ask(question()));
         assert!(timeout(Duration::ZERO, &mut first).await.is_err());
         let taken = {
             let core = pair.sift.shared.core();
@@ -1591,67 +1637,17 @@ fn one_question_does_not_take_back_another() {
         let (tell, mut told) = oneshot::channel();
         let second = Ask {
             nth: 2,
-            id: 0,
-            name: name.clone(),
-            server: pair.sift.dns[0].addr(),
+            question: question(),
             tell,
         };
         pair.sift.shared.core().asks.insert(taken, second);
-        let found = vec![Ipv4Addr::new(192, 0, 2, 1)];
+        let found = vec![[192, 0, 2, 1].into()];
         assert_eq!(first.await.unwrap(), Answer::Addresses(found));
         assert!(pair.sift.shared.core().asks.contains_key(&taken));
         assert_eq!(told.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         // Each has a number of its own
         assert_eq!(pair.sift.shared.core().asked, 1);
-        resolve(&pair).await.unwrap();
+        assert!(resolve(&pair).await.is_err());
         assert_eq!(pair.sift.shared.core().asked, 2);
-    });
-}
-
-#[test]
-fn a_made_up_answer_does_not_stand_in_the_way() {
-    run(async {
-        let pair = Pair::ready().await;
-        pair.far().answers = Box::new(|to, data| {
-            let bad = dns_reply(data, [6, 6, 6, 6]);
-            let mut other_id = bad.clone();
-            other_id[0] ^= 1;
-            let other_place = SocketAddrV4::new(Ipv4Addr::new(6, 6, 6, 6), 53);
-            let other_port = SocketAddrV4::new(*to.ip(), 54);
-            vec![
-                (to, other_id),
-                (to, vec![0; 3]),
-                (other_place, bad.clone()),
-                (other_port, bad),
-                (to, dns_reply(data, [192, 0, 2, 1])),
-            ]
-        });
-        assert_eq!(resolve(&pair).await, Ok(vec![Ipv4Addr::new(192, 0, 2, 1)]));
-    });
-}
-
-#[test]
-fn only_so_many_names_at_once_and_none_without_a_server() {
-    run(async {
-        let pair = Pair::ready().await;
-        pair.far().answers = Box::new(|_, _| Vec::new());
-        let asking: Vec<_> = (0..ASKS)
-            .map(|_| {
-                let sift = pair.sift.clone();
-                tokio::spawn(async move { sift.resolve(&Name::new("a.example").unwrap()).await })
-            })
-            .collect();
-        sleep(seconds(1)).await;
-        assert_eq!(resolve(&pair).await, Err(ErrorKind::QuotaExceeded));
-        // Given up, they leave nothing
-        asking.iter().for_each(JoinHandle::abort);
-        sleep(Duration::from_millis(10)).await;
-        assert!(pair.sift.shared.core().asks.is_empty());
-
-        let pair = Pair::with(plain(""), Far::new(2, false, MTU));
-        pair.until(State::Ready).await;
-        let before = pair.far().inside.len();
-        assert_eq!(resolve(&pair).await, Err(ErrorKind::Unsupported));
-        assert_eq!(pair.far().inside.len(), before);
     });
 }

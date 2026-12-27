@@ -8,7 +8,7 @@
 //! not passed on.
 
 use crate::places;
-use sift_wire::egress::{Prefix4, Understood};
+use sift_wire::egress::{Prefix4, Resolver, Understood, usable};
 use std::{
     fmt, fs,
     io::{self, Read},
@@ -83,14 +83,14 @@ pub enum Egress {
     Interface {
         name: String,
         /// Always there when a name must be looked up.
-        dns: Option<Ipv4Addr>,
+        dns: Option<Resolver>,
     },
     Socks5 {
         proxy: SocketAddrV4,
     },
     Direct {
         /// As for `Interface`.
-        dns: Option<Ipv4Addr>,
+        dns: Option<Resolver>,
         /// There is no such mode without it.
         understood: Understood,
     },
@@ -431,7 +431,7 @@ impl File<'_> {
             "dns",
             "the IPv4 address of a resolver that is not on this machine",
             // One on this machine asks onward by its own way, not by the egress
-            |s| s.parse().ok().filter(|a| usable(*a) && !a.is_loopback()),
+            |s| s.parse().ok().and_then(Resolver::new),
         )?;
         let understood = self.text("egress", "i_understand", "\"my address is visible\"", |s| {
             Understood::read(s)
@@ -489,11 +489,6 @@ fn whole(s: &str) -> Option<u32> {
 
 fn port(s: &str) -> Option<u16> {
     whole(s)?.try_into().ok().filter(|p| *p != 0)
-}
-
-/// An address something can be sent to. Private ones are fine: the owner wrote it, not a stranger.
-fn usable(a: Ipv4Addr) -> bool {
-    a.octets()[0] != 0 && a.octets()[0] < 224
 }
 
 fn target(a: &SocketAddrV4) -> bool {

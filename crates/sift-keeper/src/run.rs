@@ -95,9 +95,9 @@ fn start(
         Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
         _ => None,
     };
-    let direct = match config.egress {
-        Egress::Direct { understood, .. } => Some(understood),
-        _ => None,
+    let (direct, dns) = match config.egress {
+        Egress::Direct { understood, dns } => (Some(understood), dns),
+        _ => (None, None),
     };
     let (mut deny, mut events) = (None, Vec::new());
     if let Some(key) = install_key.clone() {
@@ -110,6 +110,7 @@ fn start(
         install_key,
         tunnel,
         direct,
+        dns,
         forbid: config.forbid.clone(),
         budget: config.budget,
     });

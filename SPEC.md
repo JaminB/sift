@@ -47,7 +47,7 @@ Main decisions:
 | Filter | Rule set compiled to keyed hashes, signed, built in plus updates; refusal remembered only in a keyed probabilistic set shared by every refusal reason |
 | Malware | Signals from metadata, exact file identity and local hash sets; known-bad matches hidden by default; anything that can run code is labelled, and shortcuts apart from it; words never say "safe" |
 | Trackers | none: never asked, never asked for; a magnet carries the hash and the name only |
-| Store | redb as the store of record, Tantivy for search, zstd file lists; gated by a benchmark against SQLite + FTS5 |
+| Store | redb as the store of record, Tantivy for search, zstd file lists; chosen by a benchmark against SQLite + FTS5 (8.6) |
 | API | `/v1`, loopback, bearer token, `Host` and `Origin` checks, found through an owner-only file, no broadcast |
 | Interface | Served by the daemon on loopback; plain ES modules with no build step; the look is DESIGN.md's |
 | Releases | Mote's pipeline: per-target builds, Ed25519-signed manifest, `release` environment, SHA256SUMS |
@@ -1276,26 +1276,69 @@ If a target is missed the number is published as it is; the budgets are not rais
 
 ### 8.6 Storage and index
 
-Decision: **redb** as the store of record and **Tantivy** for search, both embedded, both pure Rust, both
-permissively licensed per their repositories (confirmed in CI by a licence check, 16.1). No published
-benchmark compares the candidates on this workload, so the choice is gated: at M2 the same 10 M synthetic
-torrents go into redb + Tantivy and into SQLite + FTS5, and SQLite wins if it is within 20% on ingest and
-query time and smaller on disk, because one engine is simpler than two.
+Decision: **redb** as the store of record and **Tantivy** for search, both embedded and permissively licensed (16.1
+checks it), both Rust throughout. The rule was fixed before anything was measured: SQLite with FTS5 wins if it is within
+20% on ingest and query time and smaller on disk, because one engine is simpler than two. `bench/` compared them, with
+invented torrents only; every number, the machine and what else ran on it are in #34.
+
+| Measured in #34, SQLite's cost over the other's | 200,000 torrents, 3 rounds | 1 M, 1 round |
+| --- | --- | --- |
+| A common word, first page, warm | 24 to 50 times (33 ms against 1.1) | 53 times (305 ms against 5.7, 204,000 hits in the middle) |
+| Two rare words | 3.9 to 4.6 times (0.2 ms against 0.05) | not clear: both under 0.3 ms |
+| Phrase; prefix; common word with a filter | 9 to 20; 4 to 7; 1.6 to 2.7 times | prefix 4.6 times, the others not clear |
+| Loading: CPU time | 1.2 to 1.4 times | 1.3 times |
+| 25 to a commit: CPU time | 0.5 to 0.7 times | 0.8 times |
+| Bytes a torrent when loaded | 1,907 against 1,870 | 1,726 against 2,583 |
+| Bytes a torrent when compacted | 1,713 against 1,588 | 1,643 against 1,501 |
+
+**Why it is not SQLite.** With both, a question takes longer the more torrents match, since the order of 8.7 looks at every
+match. At 1 M torrents a match cost FTS5 about 1.2 µs and Tantivy about 25 ns. So a word with a million hits takes over
+a second and about 25 ms [EST], where 8.5 allows 100. FTS5's own order, by the score of the text alone, was hardly quicker
+(276 ms for the common word). This fails the rule by itself, whatever the other rows say.
+
+**What speaks for SQLite**, and is accepted. It is one engine and one file, so store and index cannot differ. It brings
+6 crates nobody we import has vetted, against 96. Small commits cost it less CPU time and a third of the waiting (7 ms
+against 23), though both are far quicker than the 5 torrents a second of 8.5 need. Its file was a third smaller at 1 M
+before compacting, since redb grows its file ahead of need; compacted, it was a tenth larger. Loading speed says
+nothing against it either: on the shared machine the same load ran at 600 and at 8,000 torrents a second, and on a
+runner of CI that did nothing else (Linux, 20,000 torrents) the two loaded equally fast. The questions gave the same
+picture there: 24 times for the common word, 4 to 11 for the others.
+
+**Not measured:** 10 M torrents, which the gate named: they would not fit the disk there was, and the choice rests on a
+gap that grows with the number. Real torrents; a machine with nothing else to do, but for that run in CI; macOS; a
+power cut.
+
+**For the store (#35):**
+
+* **Quick repair on.** After a kill redb otherwise reads the whole file before it opens. With 200,000 torrents that took
+  0.8 s at best, and 44 to 215 ms with quick repair, for which a commit wrote 4% more. With 1 M and without it, 2.5 s
+  with the file in the system's cache, so about 25 s with 10 M [EST], and longer from the disk.
+* **File lists.** redb gives a value that does not fit a page its own pages, in powers of two, so 624 bytes of list take 885.
+* **After a kill** the index is behind the store: the store commits first and keeps a list of what changed until the
+  index has it. Neither engine lost a commit that had returned in 13 kills each at work, and store and index had the
+  same torrents each time.
 
 Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `identity -> ids`, `meta`. File lists are
 zstd blobs with a trained dictionary. One document per torrent in the index: the name with positions (phrase
 queries), path tokens without positions, and fast fields for size, counts, dates, type, risk and estimates.
 The store commits first; the index is derived and can be rebuilt (`sift reindex`).
 
-Bytes per torrent [EST], to be measured at M2:
+Bytes per torrent, measured in #34 with 1 M invented torrents of 33 files on average (950,660,089 files in 28,606,694
+torrents [PAPER]) and lists compressed by zstd with a trained dictionary:
 
-| Part | Bytes | Basis |
+| Part | Put in | On the disk |
 | --- | --- | --- |
-| Record | 150 | hash, cleaned name, numbers, flags |
-| File list | 450 | 33 files per torrent on average (950,660,089 files in 28,606,694 torrents [PAPER]) x about 50 bytes, compressed about 3.5x |
-| Index | 250 | name and path postings, fast fields |
-| File identities | 110 | 2 per torrent [EST, weak]: 21 bytes each in the record (kind, file, 16 bytes), and about 35 in `identity -> ids` (key 17, id 8, the rest the tree) |
-| Total | about 950 | about 9.5 GB per 10 M |
+| Record, with 4 keys of 17 bytes on average | 193 | 209 |
+| File list | 624 | 885 |
+| `identity -> ids` and `group key -> ids` | 102 | 147 |
+| `hash -> id`, and the numbers a search sorts by | 55 | 71 |
+| Index | | 301 |
+| Free in redb's file, which it grows ahead of need | | 969 |
+| Total | | 2,583, and 1,501 after compacting |
+
+So 10 M take 15 GB compacted and up to 26 as they grow [EST], where this section had estimated 9.5, and the 20 GB of
+`store.max_gb` hold 8 to 13 M. The largest unknown is what real names and paths look like: the file list is the largest
+part, and how well invented ones compress says little about real ones. How many identities a torrent has is a guess too (5.1).
 
 **The worst torrent for identities** is a hybrid with 64 small files of the list of 5.4: 128 identities and 64 hashes of
 whole files, 5 KB in the record and, with a key for each, about 7 KB in `identity -> ids`. Anyone can make one. It is
@@ -1846,7 +1889,7 @@ of its own.
 | "Fastest" is claimed without evidence | 8.10 is the only source of a comparison |
 | A VPN's NAT drops state under load | H4; low default rates |
 | Crawlers are unwelcome on the DHT | read-only, honoured intervals, one node, fixed courtesy limits |
-| Storage engine choice is wrong | benchmark gate at M2; the index is rebuildable |
+| Storage engine choice is wrong | measured (8.6), on invented torrents and up to 1 M; the index is rebuildable |
 | A plate looks true and is not | "drawn from" on each, ranges on estimates, comparison with raw counts at M5 |
 | The interface weakens the API | one-time code, strict policy, names as text only (10.5) |
 | Targets are missed | numbers published as measured |
@@ -1863,7 +1906,8 @@ of its own.
 * That bitmagnet's glob entries all compile to the five rule kinds.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
 * Whether MalwareBazaar offers a hash-only export and under what terms.
-* redb's and Tantivy's performance on this workload; the bytes-per-torrent and memory estimates.
+* redb's and Tantivy's performance with more than 1 M torrents and with real ones; the bytes per torrent of real ones; the
+  memory estimates.
 * Every [SELF] number; none was reproduced.
 * That nodes commonly include the `ip` key in responses.
 * The default port's availability.

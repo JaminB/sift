@@ -29,16 +29,22 @@ use sift_core::info::{Filter, Place};
 use std::{fmt, mem, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
-/// same torrent. A step took 0.5 to 0.8 ns on the machine it was measured on (a Ryzen 7 7800X3D shared with other builds),
-/// whatever a name is made of, so the worst torrents take about 1.5 s there. The largest ordinary ones, whose names fill
-/// all of 4 MiB, take up to 0.63 of it with a rule set that has as many lengths of windows as it may, and up to 0.94 when
-/// every name has escapes, signs, numbers and letters with two looks all at once: a test counts them.
+/// same torrent. Each loop whose length a stranger chooses is counted where it runs, here and in the normaliser.
+///
+/// Measured on a Ryzen 7 7800X3D that other builds were using, with about 60 kinds of names of 24 and 255 bytes against
+/// four rule sets, the quickest of many runs over a few names: a step took 0.3 to 0.8 ns in the quieter hours and up to
+/// 1.2 in the busiest, whatever a name was made of. So the worst torrents take 1.3 to 1.5 s there, and up to 2.4 s on the
+/// busy machine. The largest ordinary ones, whose names fill all of 4 MiB, take up to 0.63 of it with a rule set that has
+/// as many lengths of windows as it may, and up to 0.94 when every name has escapes, signs, numbers and letters with two
+/// looks all at once: a test counts them.
 pub const BUDGET: u64 = 2_000_000_000;
 
 /// What a string costs before any of it is read.
 const STRING: u64 = 200;
 /// To ask the bitmap about one text, and one more for every 8 bytes of it.
 const ASK: u64 = 8;
+/// To begin with the pieces that end with one token.
+const LAST: u64 = 4;
 /// To begin with the windows of one length in one stretch.
 const WINDOWS: u64 = 4;
 /// To ask about one of them.
@@ -335,7 +341,7 @@ impl Search {
             let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {
                 let end = start + form.sequence(n, 1)?.len();
-                if !form.is_known(n) {
+                if form.known(n) == 0 {
                     self.token(run, start, end)?;
                 }
                 start = end;
@@ -347,30 +353,28 @@ impl Search {
         }
     }
 
-    /// Every token, sequence and joined piece that ends with the token `last`.
+    /// Every token, sequence and joined piece that ends with the token `last`. Each it looks at is counted, and it begins
+    /// behind those that an earlier form had: a loop over them would cost without being seen.
     fn ending(&mut self, form: &Form, last: usize) -> Option<()> {
-        let longest = self.rules.longest();
-        let most = self.rules.longest_sequence();
-        let (mut single, mut bytes, mut work) = (true, 0, ASK);
-        for (count, known) in (1..).zip(form.known_back(last)) {
+        let singles = form.singles(last);
+        // Longer ones are of single characters only
+        let most = self.rules.longest_sequence().max(2).max(singles);
+        let mut work = LAST;
+        for count in form.known(last) + 1..=most.min(last + 1) {
+            #[cfg(test)]
+            tests::looked();
             let from = last + 1 - count;
-            let token = form.sequence(from, 1)?;
-            bytes += token.len();
-            // One of them alone is looked at in any case, and all others hold more
-            if bytes > longest {
+            let joined = form.joined(from, count)?;
+            // All others hold more
+            if joined.len() > self.rules.longest() {
                 break;
             }
-            single &= token.chars().nth(1).is_none();
-            if !known {
-                work += ASK + bytes as u64 / 8;
-                self.whole(form.joined(from, count)?, count == 2, count <= 2 || single)?;
-                if self.rules.has_sequences_of(count) {
-                    work += ASK + (bytes + count) as u64 / 8;
-                    self.whole(form.sequence(from, count)?, false, true)?;
-                }
-            }
-            if count >= most.max(2) && !single {
-                break;
+            work += ASK + joined.len() as u64 / 8;
+            self.whole(joined, count == 2, count <= 2 || count <= singles)?;
+            if self.rules.has_sequences_of(count) {
+                let sequence = form.sequence(from, count)?;
+                work += ASK + sequence.len() as u64 / 8;
+                self.whole(sequence, false, true)?;
             }
         }
         self.spend(work)

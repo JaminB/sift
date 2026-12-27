@@ -595,8 +595,9 @@ const ASKED: &str = "pub fn filter(self, filter: &mut impl Filter) -> Result<Cle
 /// What it is asked about: every string there is. A condition around one of them would be a way around as well.
 const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |place, raw: &[u8]| filter.read(place, \
     Readings::of(raw).all(raw)); for name in [Some(self.name), self.name_beside].into_iter().flatten() { \
-    show(Place::Name, name); } let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
-    0..self.paths.parts.len() as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
+    show(Place::Name, name); } let alone = self.single && self.name_beside.is_none_or(|n| n == self.name); \
+    let parts = if alone { 0 } else { self.paths.parts.len() }; let (mut path, mut missing) = (Vec::new(), Vec::new()); for n in \
+    0..parts as u32 { let mut at = Some(n); let mut depth = self.paths.depth(n); while let \
     Some(part) = at.filter(|part| path.get(depth) != Some(part)) { missing.push(part); at = self.paths.parts[part \
     as usize].0; depth = depth.saturating_sub(1); } while let Some(part) = missing.pop() { let depth = \
     self.paths.depth(part); path.truncate(depth); path.push(part); show( Place::Component { depth }, \

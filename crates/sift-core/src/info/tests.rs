@@ -270,7 +270,7 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
     let Record {
         hashes: _,
         name,
-        single: _,
+        single,
         files,
         padding: _,
         piece_length: _,
@@ -314,7 +314,8 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
         assert!(words(&all).contains(&words(s)));
     }
     let mut out = vec![(Place::Name, name.clone())];
-    for f in files {
+    // A file alone is called what the torrent is, and that was read as its name
+    for f in files.iter().filter(|f| !single || f.path != *name) {
         out.extend(parts(&f.path).map(|(place, p)| (place, p.to_owned())));
     }
     let others = [source, publisher, publisher_url].into_iter().flatten();
@@ -546,6 +547,30 @@ fn one_name_for_the_file_and_the_torrent_is_read_in_both_spellings() {
     }
 }
 
+/// A file alone lies in no directory, so its name must not be read as if it stood in itself.
+#[test]
+fn the_name_of_a_file_alone_is_read_once() {
+    let parts = |d: Dict| {
+        let (_, seen) = both_of(&Out::Dict(d).encode());
+        assert!(seen.contains(&(Place::Name, b"kka vex".to_vec())));
+        let part = |s: &&(Place, Vec<u8>)| matches!(s.0, Place::Component { .. });
+        seen.iter().filter(part).count()
+    };
+    let named = |d: Dict| with(d, "name", text("kka vex"));
+    let beside = |d: Dict, name: &str| with(d, "name.utf-8", text(name));
+    // v1, v2 and hybrid, and with the same name again
+    let one = &[("kka vex", 9)];
+    assert_eq!(parts(single("kka vex", 9)), 0);
+    assert_eq!(parts(beside(single("kka vex", 9), "kka vex")), 0);
+    assert_eq!(parts(named(v2(one))), 0);
+    assert_eq!(parts(hybrid(single("kka vex", 9), one)), 0);
+    // In a directory of the same name, or with a second name that a program may take for the directory
+    assert_eq!(parts(named(v1(one))), 1);
+    assert_eq!(parts(named(v2(&[one[0], ("z", 9)]))), 2);
+    assert_eq!(parts(beside(single("kka vex", 9), "quo")), 2);
+    assert_eq!(parts(beside(named(v2(&[("quo", 9)])), "quo")), 1);
+}
+
 /// Asked too early, this filter would say yes: the word stands in the string shown last.
 #[test]
 fn the_filter_is_asked_when_it_has_read_everything() {
@@ -653,11 +678,12 @@ fn a_refused_torrent_leaves_two_marks() {
 
 #[test]
 fn nothing_comes_back_from_a_filter_that_refuses() {
-    let bytes = Out::Dict(single("a", 1)).encode();
+    let bytes = Out::Dict(with(single("a", 1), "source", text("b"))).encode();
     let mut no = Seen(Vec::new(), false);
     assert_eq!(parse(&bytes).unwrap().filter(&mut no).err(), Some(Refused));
     // It is asked once it has read all of it
-    assert_eq!(no.0.len(), 2);
+    let places: Vec<_> = no.0.iter().map(|s| s.0).collect();
+    assert_eq!(places, [Place::Name, Place::Other]);
 }
 
 /// `encode` cannot write a key twice, so this is done to the bytes.

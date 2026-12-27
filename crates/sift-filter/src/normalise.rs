@@ -17,7 +17,7 @@
 //!   capital that looks like another letter than its small form (`Ν`, `Η`, `Υ`) as either.
 //!
 //! A rule matches a name when it matches any one of its forms. Release names with numbers mostly have 4 to 9;
-//! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::known_back`] says what
+//! [`MAX_FORMS`] is the most there can be. Most tokens are the same in all of them: [`Form::known`] says what
 //! needs no second look.
 //!
 //! **The alphabet.** A form's text holds the characters for which [`is_letter`] is true, and single spaces between its
@@ -75,7 +75,7 @@ pub const ASCII: &str = "0123456789abcdefghijklmnopqrstuvwxyz";
 pub const MAX_FORMS: usize = 124;
 
 /// With how many forms each one is compared: the first of its [`Source`], which are the ones nearest to the name.
-const COMPARED: usize = Known::BITS as usize;
+const COMPARED: usize = 16;
 
 /// Room kept from the start in each buffer for text. A name of the longest length allowed (1,024 bytes, SPEC 13) fits
 /// whatever it holds, so its text is not moved. Where more is needed, behind a long [`Tail`] or in a buffer that began
@@ -165,13 +165,23 @@ struct Token {
     end: usize,
     /// Where it began in [`Spelt`].
     from: usize,
-    /// A bit for each of the forms compared that has it too, and one for each that has the token before it beside it.
-    known: Known,
-    beside: Known,
+    length: usize,
+    /// Its first eight bytes.
+    head: u64,
+    /// How many tokens that end with this one an earlier form has too, side by side there as well.
+    known: usize,
+    /// How many tokens of one character end with this one.
+    singles: usize,
 }
 
-/// A bit for each of the first forms of one [`Source`].
-type Known = u16;
+/// What became of a word that can be read in several ways: its tokens, from the first to before `end`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    first: usize,
+    end: usize,
+    /// How many tokens before `end` an earlier form has too, with nothing else there between them and what comes next.
+    known: usize,
+}
 
 /// One way to read a name: its tokens, and all of them run together.
 #[derive(Default, PartialEq, Eq)]
@@ -180,6 +190,8 @@ pub struct Form {
     text: String,
     run: String,
     tokens: Vec<Token>,
+    /// One for each word that is not the same in every reading. Between them all forms of one [`Source`] are alike.
+    parts: Vec<Part>,
     /// How many tokens stand before the name itself.
     before: usize,
 }
@@ -190,6 +202,7 @@ impl Form {
             text: String::with_capacity(ROOM),
             run: String::with_capacity(ROOM),
             tokens: Vec::new(),
+            parts: Vec::new(),
             before: 0,
         }
     }
@@ -222,23 +235,15 @@ impl Form {
         self.before
     }
 
-    /// Whether token `n` is also a token of an earlier form, from the same place in the name.
-    pub fn is_known(&self, n: usize) -> bool {
-        self.tokens.get(n).is_some_and(|t| t.known != 0)
+    /// How many tokens that end with the token `last` an earlier form has too, from the same places in the name and side
+    /// by side there as well. Whatever is made of so many or fewer was then looked up with that form.
+    pub fn known(&self, last: usize) -> usize {
+        self.tokens.get(last).map_or(0, |t| t.known)
     }
 
-    /// For 1, 2, 3 and so on tokens that end with the token `last`: whether one earlier form has all of them, side by
-    /// side there too. Whatever is made of them was then looked up with that form.
-    pub fn known_back(&self, last: usize) -> impl Iterator<Item = bool> {
-        let (mut all, mut beside) = (Known::MAX, Known::MAX);
-        (0..=last)
-            .rev()
-            .map_while(|n| self.tokens.get(n))
-            .map(move |t| {
-                all &= t.known & beside;
-                beside = t.beside;
-                all != 0
-            })
+    /// How many tokens of one character each end with the token `last`.
+    pub fn singles(&self, last: usize) -> usize {
+        self.tokens.get(last).map_or(0, |t| t.singles)
     }
 
     /// `count` adjacent tokens from the token `first` on, with one space between them: a piece of [`Form::text`], ready
@@ -270,6 +275,7 @@ impl Form {
         self.text.clear();
         self.run.clear();
         self.tokens.clear();
+        self.parts.clear();
         self.before = 0;
         // No reading makes a text longer
         room_for_text(&mut self.text, spelt.out.len());
@@ -283,17 +289,29 @@ impl Form {
             let text = spelt.word(n);
             let each = if word.open == Open::default() { 1 } else { 8 };
             work += 10 + each * text.len() as u64;
+            let first = self.tokens.len();
             if !(word.open.sign || word.open.ornament) {
                 self.word(text, word.start, word.open, reading);
-                continue;
-            }
-            for part in text.split(|c| reading.signs.separate(c)) {
-                let from = word.start + (part.as_ptr() as usize - text.as_ptr() as usize);
-                // At the end of a word these are what they look like
-                let part = part.trim_end_matches(['!', 'L']);
-                if !part.is_empty() {
-                    self.word(part, from, word.open, reading);
+            } else {
+                for part in text.split(|c| reading.signs.separate(c)) {
+                    let from = word.start + (part.as_ptr() as usize - text.as_ptr() as usize);
+                    // At the end of a word these are what they look like
+                    let part = part.trim_end_matches(['!', 'L']);
+                    if !part.is_empty() {
+                        self.word(part, from, word.open, reading);
+                    }
                 }
+            }
+            if word.open != Open::default() {
+                let end = self.tokens.len();
+                push(
+                    &mut self.parts,
+                    Part {
+                        first,
+                        end,
+                        known: 0,
+                    },
+                );
             }
         }
         if own >= spelt.words.len() {
@@ -307,6 +325,7 @@ impl Form {
         if !self.text.is_empty() {
             self.text.push(' ');
         }
+        let start = self.text.len();
         // Most words can be read in one way only
         if open == Open::default() {
             self.text.push_str(word);
@@ -343,42 +362,92 @@ impl Form {
                 }
             }
         }
+        let token = &self.text[start..];
+        let singles = match token.len() <= 4 && token.chars().nth(1).is_none() {
+            true => 1 + self.tokens.last().map_or(0, |t| t.singles),
+            false => 0,
+        };
+        let head = head(token.as_bytes());
         push(
             &mut self.tokens,
             Token {
                 end: self.text.len(),
                 from,
+                length: self.text.len() - start,
+                head,
                 known: 0,
-                beside: 0,
+                singles,
             },
         );
     }
 
-    /// Marks the tokens that `other` has too, with this bit. Both are in the order of the name, and their places are
-    /// places in the same [`Spelt`].
-    fn compare(&mut self, other: &Form, bit: Known) {
-        let (mut theirs, mut start, mut their_start) = (0, 0, 0);
-        // Where the one before was
-        let mut last = None;
-        for token in &mut self.tokens {
-            while let Some(t) = other.tokens.get(theirs).filter(|t| t.from < token.from) {
-                their_start = t.end + 1;
-                theirs += 1;
-            }
-            let same = other.tokens.get(theirs).is_some_and(|t| {
-                t.from == token.from
-                    && other.text.as_bytes().get(their_start..t.end)
-                        == self.text.as_bytes().get(start..token.end)
-            });
-            start = token.end + 1;
-            if same {
-                token.known |= bit;
-                if last.is_some_and(|last| last + 1 == theirs) {
-                    token.beside |= bit;
+    /// Counts for the tokens of each [`Part`] how many up to them `other` has too, a form of the same [`Source`]. Gives
+    /// the steps it took. The words between the parts are the same in both, and [`spread`](Self::spread) counts those.
+    fn compare(&mut self, other: &Form) -> u64 {
+        let mut steps = 0;
+        // How many before the part at hand are the same, up to it in both
+        let (mut row, mut end) = (0, 0);
+        for (own, others) in self.parts.iter_mut().zip(&other.parts) {
+            row += own.first - end;
+            end = own.end;
+            // The next one that would go on with the row
+            let mut next = others.first;
+            let mut theirs = others.first;
+            for token in own.first..own.end {
+                let from = self.tokens[token].from;
+                while theirs < others.end && other.tokens[theirs].from < from {
+                    theirs += 1;
                 }
+                let same = theirs < others.end && self.tokens[token].is(other, theirs, &self.text);
+                row = match (same, theirs == next) {
+                    (true, true) => row + 1,
+                    (true, false) => 1,
+                    (false, _) => 0,
+                };
+                if same {
+                    theirs += 1;
+                    next = theirs;
+                }
+                let known = &mut self.tokens[token].known;
+                *known = row.max(*known);
             }
-            last = same.then_some(theirs);
+            if next != others.end {
+                row = 0;
+            }
+            own.known = row.max(own.known);
+            steps += 1 + (own.end - own.first + others.end - others.first) as u64;
         }
+        steps
+    }
+
+    /// Counts for the words between the parts, after all that was compared. Whatever they are, they go on with the longest
+    /// row before them.
+    fn spread(&mut self) {
+        let (mut from, mut known) = (0, 0);
+        let end = Part {
+            first: self.tokens.len(),
+            ..Part::default()
+        };
+        for part in self.parts.iter().chain([&end]) {
+            for token in &mut self.tokens[from..part.first] {
+                known += 1;
+                token.known = known;
+            }
+            (from, known) = (part.end, part.known);
+        }
+    }
+}
+
+impl Token {
+    /// Whether it is this one of another form: at the same place in the name, and the same text. `text` is that of its own
+    /// form.
+    fn is(&self, other: &Form, n: usize, text: &str) -> bool {
+        let theirs = &other.tokens[n];
+        (self.from, self.head, self.length) == (theirs.from, theirs.head, theirs.length)
+            // Only a long one needs a look at the text
+            && (self.length <= 8
+                || text.as_bytes()[self.end - self.length..self.end]
+                    == other.text.as_bytes()[theirs.end - self.length..theirs.end])
     }
 }
 
@@ -386,6 +455,14 @@ impl fmt::Debug for Form {
     /// Never what it holds: this is a stranger's text.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} tokens, {} bytes", self.len(), self.text.len())
+    }
+}
+
+/// The first eight bytes, with zeros behind when there are fewer. No text has a zero.
+fn head(text: &[u8]) -> u64 {
+    match text.first_chunk::<8>() {
+        Some(eight) => u64::from_le_bytes(*eight),
+        None => text.iter().rev().fold(0, |all, b| all << 8 | u64::from(*b)),
     }
 }
 
@@ -1045,10 +1122,14 @@ impl Normaliser {
                     continue;
                 }
                 let form = &mut rest[0];
-                for (n, other) in before[begin..].iter().take(COMPARED).enumerate() {
-                    form.compare(other, 1 << n);
-                    work += form.len() as u64;
+                for other in before[begin..].iter().take(COMPARED) {
+                    work += form.compare(other);
                 }
+                if used > begin {
+                    form.spread();
+                }
+                #[cfg(test)]
+                tests::read(&self.forms[begin..=used]);
                 used += 1;
             }
         }
@@ -1087,6 +1168,7 @@ impl Normaliser {
             wipe_text(&mut form.text);
             wipe_text(&mut form.run);
             wipe(&mut form.tokens);
+            wipe(&mut form.parts);
         }
     }
 }

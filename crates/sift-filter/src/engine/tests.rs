@@ -474,6 +474,7 @@ pub(super) fn spent() {
 
 thread_local! {
     static DROPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LOOKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// After how much more counting to panic. By default never in any test's time.
     static PANIC_IN: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
@@ -613,7 +614,63 @@ fn what_is_done_is_counted() {
         work("vel", [&"v ".repeat(200); WAYS]),
         work("vel", [&"zorb".repeat(100); WAYS]),
     ];
-    assert_eq!(counted, [880, 5750, 2515, 3986, 111_565, 31_623]);
+    assert_eq!(counted, [871, 5464, 2495, 3970, 110_683, 31_615]);
+}
+
+/// Two kinds of names that once took 5 to 7 s and stayed within the budget for most of it: many readings, whose words are
+/// nearly all the same. What was not counted was a loop over pieces that were known, and texts that were compared.
+#[test]
+fn what_is_known_already_is_not_gone_through_again() {
+    let end = " ○ a|b a1 1a1 2 aÍaΝ";
+    let name = |word: &str| word.repeat(230 / word.len()) + end;
+    let mut works = Vec::new();
+    for longest in [8, 16, 32, 128] {
+        let mut e = engine(|d| {
+            d.whole(&"zq".repeat(64)[..longest], Then::Refuse, false)?;
+            d.whole("zorb blick quen veldro", Then::Refuse, false)
+        });
+        for word in ["v ", "ve ", "vert "] {
+            let name = name(word);
+            LOOKED.set(0);
+            e.read(Place::Name, alike(&name));
+            let (looked, work) = (LOOKED.get(), e.search.work);
+            assert!(e.passes());
+            // All that it looks at is counted
+            assert!(work > ASK * looked, "{word} {longest}: {looked} {work}");
+            works.push((looked, work));
+        }
+        // The normaliser counts a comparison for the words that can differ, and passes over the others
+        let mut n = Normaliser::new();
+        let (many, few) = (
+            n.read(name("ve ").as_bytes()).work,
+            n.read(end.as_bytes()).work,
+        );
+        let forms = n.read(name("ve ").as_bytes()).forms.len() as u64;
+        assert!(many - few < forms * 230 * 6, "{many} {few} {forms}");
+    }
+    // How many pieces, and steps. Pinned like those above
+    assert_eq!(
+        works,
+        [
+            (3035, 173_464),
+            (675, 102_920),
+            (555, 83_210),
+            (3035, 189_864),
+            (675, 103_120),
+            (555, 83_410),
+            (4050, 162_690),
+            (675, 118_540),
+            (555, 83_530),
+            (8616, 299_492),
+            (675, 106_052),
+            (555, 85_570)
+        ]
+    );
+}
+
+/// Called for each piece that is looked at.
+pub(super) fn looked() {
+    LOOKED.set(LOOKED.get() + 1);
 }
 
 #[test]
@@ -1170,6 +1227,19 @@ mod through_the_parser {
         let dict = fetched(dict);
         let info = Unfiltered::parse(&dict, 1 << 22).expect("an info dict");
         info.filter(e).map(|cleared| cleared.record())
+    }
+
+    /// The end of the name and its beginning make the word, but nothing ever shows the one behind the other.
+    #[test]
+    fn a_file_alone_does_not_stand_behind_itself() {
+        let mut e = engine(|d| d.whole("quokkel", Then::Refuse, false));
+        let name = "kel vex quok";
+        let mut kept = |name: &str, paths: &[&str]| {
+            read(&mut e, &torrent(&[], name.as_bytes(), paths)).is_ok()
+        };
+        assert!(kept(name, &[name]));
+        assert!(!kept(name, &[name, "vel"]));
+        assert!(!kept("vex quokkel", &["vex quokkel"]));
     }
 
     #[test]

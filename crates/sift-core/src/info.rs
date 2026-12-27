@@ -787,9 +787,13 @@ impl<'a> Parts<'a> {
         for name in [Some(self.name), self.name_beside].into_iter().flatten() {
             show(Place::Name, name);
         }
+        // A file alone lies in no directory, so its name does not stand behind itself. With a second name that differs, a
+        // program may still take one for the directory and the other for the file
+        let alone = self.single && self.name_beside.is_none_or(|n| n == self.name);
+        let parts = if alone { 0 } else { self.paths.parts.len() };
         // The parts shown last, one for each depth
         let (mut path, mut missing) = (Vec::new(), Vec::new());
-        for n in 0..self.paths.parts.len() as u32 {
+        for n in 0..parts as u32 {
             // Back to the directory it stands in, and from there on what another path has replaced since
             let mut at = Some(n);
             let mut depth = self.paths.depth(n);

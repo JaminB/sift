@@ -507,6 +507,9 @@ fn what_many_names_hold_by_accident_is_named() {
         ("latin", "word", "ｚｏｒｂ"),
         ("", "word", "жzorb"),
         ("", "word", "ZORB"),
+        // Not only of the last alternative
+        ("digits", "glob", "7531|zorb"),
+        ("latin", "glob", "zоrb|zorb"),
     ];
     let lines = entries.iter().enumerate();
     let lines = lines.map(|(n, (_, kind, pattern))| format!("e{n}\tm\t{kind}\t{pattern}\n"));

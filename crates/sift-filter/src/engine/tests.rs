@@ -1106,6 +1106,24 @@ fn chains_that_begin_alike_are_all_found() {
     assert!(refused > 1_000 && kept > 1_000, "{refused} {kept}");
 }
 
+/// Another rule has windows of this length anywhere, so the last window is found in both places.
+#[test]
+fn the_last_window_may_lie_further_on() {
+    let mut e = engine(|d| {
+        d.chain(&["zorb", "blick"], BOTH, Then::Refuse)?;
+        d.chain(&["quokk"], ANY, Then::Refuse)
+    });
+    for (name, wanted) in [
+        ("zorbblickblick", false),
+        ("zorbblickxblick", false),
+        ("zorbblick", false),
+        ("zorbblickx", true),
+        ("xzorbblickblick", true),
+    ] {
+        assert_eq!(passes(&mut e, "a", &[name]), wanted, "{name}");
+    }
+}
+
 /// The engine remembers what it looked up. Only for the torrent, and only the same question.
 #[test]
 fn what_is_remembered_hides_nothing() {

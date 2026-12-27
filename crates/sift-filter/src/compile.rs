@@ -487,7 +487,7 @@ impl Making {
         }
         // A `*` between digits changes nothing
         let letters = self.names.plain(&text(alternative));
-        let digits = |f: &Form| !f.is_empty() && f.run().bytes().all(|b| b.is_ascii_digit());
+        let digits = |f: &Form| f.run().bytes().all(|b| b.is_ascii_digit());
         seen.digits |= letters.is_some_and(digits);
         if !alternative.contains(&Sign::Star) {
             return self.whole(alternative, seen);

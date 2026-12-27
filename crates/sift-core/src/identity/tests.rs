@@ -586,6 +586,17 @@ fn large_files_and_those_that_can_run_code() {
     assert_eq!(none, []);
 }
 
+/// Some programs write it under the name that is not kept.
+#[test]
+fn a_program_by_its_other_name_keeps_one_too() {
+    let mut other = plain("a.txt", 9);
+    other.beside = crate::code::Beside::Runs(crate::code::Code::Program);
+    let mut files = vec![(plain("data.bin", 9 << 30), 0), (other, 99)];
+    assert_eq!(chosen(&files), [0, 1]);
+    files.extend((1..90).map(|n| (plain("b.py", 9 << 20), n)));
+    assert!(chosen(&files).contains(&1));
+}
+
 #[test]
 fn no_more_than_64_files_and_which() {
     // 70 parts of one size, a small installer behind them, and the film

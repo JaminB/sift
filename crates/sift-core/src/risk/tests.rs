@@ -279,6 +279,13 @@ fn torrents_made_to_deceive() {
         // "Tide exe.mp3" as well, by other marks and without a letter that is written so
         ("Tide \u{202b}mp3\u{200f}.exe", vec![("Tide \u{202b}mp3\u{200f}.exe", M)], vec![(Backwards, 60)]),
         ("Tide \u{2067}mp3\u{200f}.exe", vec![("Tide \u{2067}mp3\u{200f}.exe", M)], vec![(Backwards, 60)]),
+        ("Tide \u{202b}mp3 \u{200f}.exe", vec![("Tide \u{202b}mp3 \u{200f}.exe", M)], vec![(Backwards, 60)]),
+        // Its folder has Hebrew letters and it has none
+        ("Tide", vec![("סרט/Tide \u{202b}mp3\u{200f}.exe", M)], vec![(Backwards, 60)]),
+        // Honest names: a word changes places with the ending, or a dot in front does
+        ("\u{202b}Tide.דרך.exe", vec![("\u{202b}Tide.דרך.exe", M)], vec![]),
+        ("\u{202b}.Tide.exe", vec![("\u{202b}.Tide.exe", M)], vec![]),
+        ("Tide", vec![("\u{2067}a.b/mp3\u{200f}.exe", M)], vec![]),
         // Only behind its folder is the name shown so
         ("Tide", vec![("\u{2067}a/Tide.mp3\u{200f}.exe", M)], vec![(Backwards, 60), (SecondEnding, 40)]),
         ("Tide \u{202b}мр3\u{200f}.exe", vec![("Tide \u{202b}мр3\u{200f}.exe", M)], vec![(Backwards, 60)]),
@@ -316,6 +323,7 @@ fn torrents_made_to_deceive() {
         ("Tide", vec![("a.zip", G), ("password.txt", M)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", G), ("password.txt", 1)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip.", G), ("password.txt. ", 1)], vec![(Password, 20)]),
+        ("Tide", vec![("a.r00", G), ("a.r01", G), ("password.txt", K)], vec![(Password, 20)]),
         ("Tide", vec![("a.zip", M), ("a.mkv", M + 1), ("password.txt", 0)], vec![]),
         ("Tide", vec![("a.iso", G), ("password.txt", K)], vec![]),
         ("Tide", vec![("password.txt", 0)], vec![]),
@@ -636,6 +644,10 @@ fn two_names_that_disagree() {
         of("Tide", "a.url", runs(Code::Program)),
         (vec![(TwoNames, 60)], 2)
     );
+    // An empty file runs by neither name
+    let mut r = torrent("Tide", &[("a.mkv", 0), ("a.txt", K)]);
+    r.files[0].beside = runs(Code::Program);
+    assert_eq!(signs(&r), []);
     let film = "Glass Road 2011 1080p BluRay";
     let (found, _) = of(film, "a.mkv", runs(Code::Program));
     assert_eq!(found, [(InsteadOfMedia, 60), (TwoNames, 60)]);

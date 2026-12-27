@@ -111,11 +111,13 @@ pub(crate) fn with_keys(
         });
         // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
-        crawler.run(program, argument, start, desk.clone(), Limits::default())
-    });
-    desk.write(match ended {
-        Ok(Err(fault)) => Event::CrawlerEnded(fault),
-        _ => Event::Stopped,
+        let ended = crawler.run(program, argument, start, desk.clone(), Limits::default());
+        // Before the wait for these threads: when Windows shuts down, little of its 5 s is left
+        desk.write(match ended {
+            Ok(Err(fault)) => Event::CrawlerEnded(fault),
+            _ => Event::Stopped,
+        });
+        ended
     });
     if let Some(failed) = desk.with(|inside| inside.failed.take()).flatten() {
         return Err(failed.into());

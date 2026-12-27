@@ -139,26 +139,38 @@ Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
-Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to end
-by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is then
-killed. The time the store takes for what the crawler hands over meanwhile does not count, up to 1,024 messages or 32
-MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it ends the keeper 5 s later,
-so there the crawler has 3 s, store included. A crawler that says it is done and stays is killed before the last commit,
-so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The
-crawler's standard error goes nowhere, since a panic message can quote what a stranger sent, and a panic outside the
-filter (4.9) ends the process without the abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the
-crawler does not hear the terminal, the keeper halts it and lets it go on.
+Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
+end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and
+is then killed. The time the store takes for what the crawler hands over meanwhile does not count, up to 1,024
+messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it ends the
+keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays for 2 s is
+killed before the last commit, so that it holds no socket while the store writes; the one exception is below. Ctrl+C
+is the keeper's to act on: the crawler leaves it alone. The crawler's standard error goes nowhere, since a panic
+message can quote what a stranger sent, and a panic outside the filter (4.9) ends the process without the abort that
+could leave a memory dump. Ctrl+Z halts both: on Linux, where the crawler does not hear the terminal, the keeper halts
+it and lets it go on.
 
 **A crash that Windows holds on to.** An abort (no memory left, a heap that was found broken) goes past everything a
-process can ask for: the kernel halts all threads of the crawler and waits for its service for crash reports, which starts
-`WerFault.exe` twice. That takes about 0.1 s, and as long as the disk stands still if it does: 29 s was measured (issue 118).
-Meanwhile the process is still there and its sockets are open, but no thread runs, so it sends nothing; what the kernel
+process can ask for: the kernel halts all threads of the crawler and waits for its service for crash reports, which
+starts `WerFault.exe` twice. That takes about 0.1 s, and as long as the disk stands still if it does (issue 118): 28.8
+s was the longest in the whole sandbox. In a run without the error mode that the crawler sets itself, the sockets
+closed after 21.6 s and the process was seen to be gone after 71.6 s; the measurement could not look in between.
+Meanwhile the process is there and its sockets are open, but no thread runs, so it sends nothing; what the kernel
 holds of a TCP connection it can still deliver, by reasoning and not tried. A keeper that waited for the process would
-neither commit nor say anything. So it also looks whether the crawler is halted whole. If it is for 2 s, that is a crash:
-the keeper reads what is left in the pipe for 2 s at most, ends the crawler, commits, and ends with the same words as for
-any other crash. Ending it closes the sockets, mostly within 0.2 s; on a disk that stands still that took 15 and 37 s too, so
-the commit waits for it 2 s at most. A panic, a wild pointer and a full stack are not
-held.
+neither commit nor say anything. So it also looks whether the crawler is halted whole. If it is for 2 s, that is a
+crash: the keeper reads what is left in the pipe for 2 s at most, ends the crawler, commits, and ends with the same
+words as for any other crash. A panic, a wild pointer and a full stack are not held.
+
+* The flag that says "halted" is one that Microsoft does not describe. If Windows does not know the question, the answer
+  counts as no, and the keeper waits for as long as Windows holds the crawler.
+* A debugger that halts the crawler for 2 s looks the same: the crawler is ended, and the owner reads "the crawler died".
+
+**When ending it takes long.** On Windows the call that ends a process can itself block while the disk stands still:
+18.5 s when it was timed, about 40 s by the length of whole runs, and once the sockets closed 38 s after a call that
+had returned at once. All of these were processes that a debugger held. The commit waits 2 s at most for the crawler
+to be gone (0.3 s when Windows shuts down), whatever it is ended for. After that Sift commits, says that it is over
+and ends, while the old process can still be there with open sockets. Its threads are ended first, so it sends
+nothing, by reasoning and not shown. A second Sift can be started in that time.
 
 What the split does not do:
 

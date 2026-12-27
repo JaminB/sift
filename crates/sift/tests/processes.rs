@@ -852,7 +852,7 @@ fn slow_keeper() {
 
 /// Windows holds on to a process that aborts until its service for crash reports has started a program that looks at it,
 /// and gives that a minute. Usually it takes 0.1 s, and 0.6 s when the service was not running. On a disk that
-/// stands still it was seen to take over 20 s, and this test over 80 s (issue 118).
+/// stands still it took 29 s, once between 22 and 72 s, and this test over 80 s (issue 118).
 fn crash() {
     // The last thing before it crashes is a record. What came before is the time that a program needs to start
     let (tell, told) = std::sync::mpsc::channel();
@@ -864,7 +864,7 @@ fn crash() {
     assert_eq!(seen.sizes, [1]);
     let (record, commit) = (told.recv().unwrap(), told.recv().unwrap());
     let (noticed, left) = (commit - record, over - commit);
-    // The keeper needs no disk for this and waits for the crash 5 s at most, so more than that is not Windows' hold on the
+    // The keeper needs no disk for this and waits for the crash 7 s at most, so more than that is not Windows' hold on the
     // crawler: the test itself stood still
     let words = format!("the end was noticed after {noticed:?}, and the rest took {left:?}");
     assert!(noticed + left < Duration::from_secs(40), "{words}");
@@ -876,15 +876,16 @@ fn frozen() {
     let (listener, address) = listener();
     let (tell, told) = std::sync::mpsc::channel();
     let (result, seen) = keep(
-        &format!("frozen"),
+        &format!("frozen@{address}"),
         Start::default(),
         limits(),
         move |seen, stopper| {
             if seen.finished == 1 {
                 return tell.send((Instant::now(), None)).unwrap();
             }
+            let begun = Instant::now();
             let hold = testkit::Hold::on(seen.counted.try_into().unwrap());
-            tell.send((Instant::now(), Some(hold))).unwrap();
+            tell.send((begun, Some(hold))).unwrap();
             // So that this fails, and does not hang, when the keeper sees nothing
             let stopper = stopper.clone();
             thread::spawn(move || {
@@ -896,9 +897,11 @@ fn frozen() {
     let ((begun, hold), (noticed, _)) = (told.recv().unwrap(), told.recv().unwrap());
     let took = noticed - begun;
     assert_eq!((result, seen.finished), (Err(Fault::Died), 1), "{took:?}");
-    // One that is halted for a moment is not given up: a computer that wakes up may do that
-    assert!(took > Duration::from_secs(2), "{took:?}");
-    // Ending it goes past what halts it, and closes what it had open. On a disk that stands still that took 37 s once
+    // One that is halted for a moment is not given up: a computer that wakes up may do that. The pipe does not end, so the
+    // last 2 s went to reading it
+    let noticed = took.saturating_sub(Duration::from_secs(2));
+    assert!(noticed >= Duration::from_secs(2), "{noticed:?}");
+    // Ending it goes past what halts it, and closes what it had open. On a disk that stands still that took 38 s once
     let (mut crawler, _) = listener.accept().unwrap();
     assert!(is_gone(&mut crawler) || is_gone(&mut crawler));
     drop(hold);
@@ -1009,21 +1012,38 @@ fn is_gone(end: &mut TcpStream) -> bool {
     }
 }
 
-/// It must not hold its sockets while the store writes.
+/// It must not hold its sockets while the store writes, unless ending it takes longer than the 2 s the commit waits.
 fn stays() {
-    for (role, want) in [
-        ("stays", Fault::Left),
-        ("babbles", Fault::Message(Bad::Kind)),
+    // What it is given to leave by itself
+    for (role, want, grace) in [
+        ("stays", Fault::Left, Duration::from_secs(2)),
+        ("babbles", Fault::Message(Bad::Kind), Duration::ZERO),
     ] {
         let (listener, address) = listener();
+        // It connects before it says anything
+        let crawler = thread::spawn(move || (listener.accept().unwrap().0, Instant::now()));
+        let mut crawler = Some(crawler);
         let (result, _) = keep(
             &format!("{role}@{address}"),
             Start::default(),
             limits(),
             move |seen, _| {
                 if seen.finished == 1 {
-                    let (mut crawler, _) = listener.accept().unwrap();
-                    assert!(is_gone(&mut crawler), "still there at the commit");
+                    let (mut crawler, begun) = crawler.take().unwrap().join().unwrap();
+                    let took = begun.elapsed();
+                    assert!(took >= grace, "{role}: {took:?}");
+                    // Only for as long as word of the end takes on its way
+                    let moment = Some(Duration::from_millis(100));
+                    crawler.set_read_timeout(moment).unwrap();
+                    let closed = match crawler.read(&mut [0]) {
+                        Ok(n) => n == 0,
+                        Err(e) => e.kind() == io::ErrorKind::ConnectionReset,
+                    };
+                    let waited = took >= grace + Duration::from_secs(2);
+                    assert!(
+                        closed || waited,
+                        "{role}: there at the commit after {took:?}"
+                    );
                 }
             },
         );

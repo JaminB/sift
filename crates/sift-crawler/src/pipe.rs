@@ -276,8 +276,8 @@ fn listen(
             let start = match heard {
                 Ok(Heard::More) => continue,
                 Ok(Heard::Start(start)) => Some(Box::new(start)),
-                Ok(Heard::MayLeave(yes)) => {
-                    may.send_replace(yes.then(Instant::now));
+                Ok(Heard::MayLeave(left)) => {
+                    may.send_replace((!left.is_zero()).then(|| Instant::now() + left));
                     continue;
                 }
                 Ok(Heard::Stop) => {

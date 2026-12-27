@@ -439,7 +439,7 @@ fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
         let mut memory = Memory::new(data.clone());
         let mut signs = signs.iter().copied();
         let every = Duration::from_millis(1);
-        let may_leave = |yes| crawler.stopper().may_leave(yes);
+        let may_leave = |until| crawler.stopper().may_leave(until);
         desk.watch_the_way(over, every, &mut memory, may_leave, || signs.next());
         crawler.told()
     };
@@ -478,7 +478,7 @@ fn a_desk_that_is_busy_does_not_stop_the_looks() {
     let (looking, stopper) = (desk.clone(), crawler.stopper());
     let looks = thread::spawn(move || {
         let (mut memory, mut n) = (Memory::new(data), 0);
-        let may_leave = |yes| stopper.may_leave(yes);
+        let may_leave = |until| stopper.may_leave(until);
         looking.watch_the_way(
             &over,
             Duration::from_millis(1),
@@ -516,9 +516,9 @@ fn words_with_a_vpn(dir: &Dir, before: impl Fn(u32) -> bool) -> Vec<(bool, bool)
     let words = std::cell::RefCell::new(Vec::new());
     let (_done, over) = mpsc::channel();
     let (mut memory, mut n) = (Memory::new(data), 0);
-    let word = |yes| {
+    let word = |until: Option<Instant>| {
         let there = dir.0.join("vpn.seen").exists();
-        words.borrow_mut().push((yes, there));
+        words.borrow_mut().push((until.is_some(), there));
     };
     desk.watch_the_way(&over, Duration::from_millis(1), &mut memory, word, || {
         n += 1;
@@ -561,4 +561,24 @@ fn a_write_that_fails_does_not_hold_up_the_looks() {
     );
     let log = fs::read_to_string(dir.0.join("sift.log")).unwrap();
     assert_eq!(log.matches("vpn.seen").count(), 1);
+}
+
+/// A look or a write that takes its time uses up the yes that comes of it.
+#[test]
+fn a_yes_is_as_old_as_the_look() {
+    let dir = Dir::new("run-old");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let slow = Duration::from_millis(200);
+    let (_done, over) = mpsc::channel();
+    let left = std::cell::Cell::new(None);
+    let word = |until: Option<Instant>| left.set(until.map(|until| until - Instant::now()));
+    let mut signs = [Sign::Vpn].into_iter();
+    let sign = || {
+        let sign = signs.next()?;
+        thread::sleep(slow);
+        Some(sign)
+    };
+    let desk = desk(&data);
+    desk.watch_the_way(&over, Duration::ZERO, &mut Memory::new(data), word, sign);
+    assert!(left.get().unwrap() <= YES_LASTS - slow);
 }

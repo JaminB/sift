@@ -18,7 +18,7 @@ use crate::{
 use sift_wire::{
     addr::{Contact, Filter},
     dns::{Answer, Name},
-    egress::{self, Resolver, Understood},
+    egress::{Resolver, Understood},
 };
 use std::{
     future::{Future, poll_fn},
@@ -35,8 +35,8 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
-/// When the keeper last said that packets may leave; none if it said no, or nothing yet. Each word counts, also the same
-/// again.
+/// Until when packets may leave, by the last word of the keeper; none if it said no, or nothing yet. Each word counts, also
+/// the same again.
 pub type Leave = watch::Receiver<Option<Instant>>;
 
 /// How often the system is asked for the way out, at least.
@@ -141,11 +141,9 @@ struct Permit {
 }
 
 impl Permit {
-    /// The word of the keeper, with the time it came.
-    fn hear(&mut self, yes: Option<Instant>) {
-        self.until = yes
-            .filter(|_| !self.late)
-            .map(|heard| heard + egress::YES_LASTS);
+    /// The word of the keeper.
+    fn hear(&mut self, until: Option<Instant>) {
+        self.until = until.filter(|_| !self.late);
         self.late = false;
     }
 
@@ -209,7 +207,9 @@ impl<D: Door> Watch<D> {
 
     async fn run(mut self, mut look: impl FnMut() -> Look) {
         loop {
-            sleep(PAUSE).await;
+            // Not beyond the end of the permit
+            let left = self.permit.until.map(|until| until - Instant::now());
+            sleep(left.map_or(PAUSE, |left| left.min(PAUSE))).await;
             // A word from before is found at once
             let news = self.wait().await;
             self.see(look(), news, Instant::now());

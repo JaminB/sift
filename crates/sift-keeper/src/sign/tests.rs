@@ -157,6 +157,21 @@ fn a_vpn_that_could_not_be_written_down_holds_all_the_same() {
     assert!(!memory.judge(Sign::NoVpn).held);
 }
 
+/// As when the file was made and the folder could not be synced after that.
+#[test]
+fn a_write_that_failed_and_left_the_file_does_not_undo_what_the_owner_says() {
+    let dir = Dir::new("sign-half");
+    let mut memory = Memory::new(Arc::new(Data::open(&dir.0).unwrap()));
+    fs::create_dir(dir.0.join("vpn.seen.tmp")).unwrap();
+    assert!(memory.remember(Sign::Vpn).is_some());
+    fs::write(dir.0.join("vpn.seen"), "").unwrap();
+    memory.try_again();
+    assert!(memory.judge(Sign::NoVpn).held);
+    go_on(Some(places(&dir))).unwrap();
+    memory.try_again();
+    assert!(!memory.judge(Sign::NoVpn).held);
+}
+
 /// SPEC 6.4: only a directory that is there and has no such file says that no VPN was ever seen.
 #[test]
 fn what_cannot_be_told_holds() {
@@ -203,7 +218,12 @@ fn what_cannot_be_told_holds() {
         mode(&away, 0);
         let hidden = fs::symlink_metadata(&seen).unwrap_err().kind();
         let held = memory.judge(Sign::NoVpn).held;
+        let said = go_on(places());
         mode(&away, 0o700);
+        // The owner hears why, and not that the file is not there
+        if hidden != std::io::ErrorKind::NotFound {
+            assert_eq!(said, Err(files::Error::Io("vpn.seen", hidden)));
+        }
         assert_eq!(held, hidden != std::io::ErrorKind::NotFound);
     }
 }

@@ -910,8 +910,8 @@ nothing for it and asks no service what its address is.
 
 * **The keeper looks**, every second. The crawler cannot: on Linux its sandbox shows it neither. The keeper asks the system
   for its list of cards and its IPv4 routes: on Windows and macOS by plain calls, on Linux through one netlink socket to
-  the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only a yes or a no goes over
-  the pipe, "packets may leave", each second. No name of a card and no address goes there, into the log or onto the
+  the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only for how long packets may leave goes over
+  the pipe, each second: 5 s at most, and zero is a no. No name of a card and no address goes there, into the log or onto the
   terminal, since a card can be named after its owner or an employer.
 * **The sign.** The terminal and the log say which way out it is, and so will the interface (#59): Sift's own tunnel, the proxy, "a VPN
   seems to be on", "no VPN was seen", or "whether a VPN is on is not known". The last two say that nodes and peers see the owner's
@@ -943,7 +943,7 @@ nothing for it and asks no service what its address is.
   holds until it can be and `sift go-on` takes it away, or until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
   That none was seen follows only from a data directory that is there and has no such file. If it is gone or cannot be looked into, the stop holds.
 * **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper that says nothing**
-  stops the crawler as a no does: a yes counts for 5 s, and until the first one nothing leaves.
+  stops the crawler as a no does: a yes counts for 5 s from the beginning of the look it comes from, however long it was on its way, and until the first one nothing leaves.
 * **Packets can leave from the owner's own address** between the moment a VPN goes and the stop: up to about 1 s, and up to 5 s if the
   keeper hangs. The stop lowers the risk and does not remove it. `wireguard` and `socks5` have no such gap.
 
@@ -1967,7 +1967,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | `direct`: the keeper looks for a VPN / its yes counts (6.4) | every 1 s / 5 s | all sending stops |
 | `direct`: addresses that a VPN may leave out (6.4) | 65,536 | not known whether it is on |
 | `direct`: changes of the sign told as they come | 20 an hour | told once the state has lasted 1 minute; that a VPN is gone at once (6.4) |
-| Linux: one list of routes that is read | 8 MiB | not known whether a VPN is on |
+| Linux: one list of routes that is read / routes of all rules together | 8 MiB / 262,144 | not known whether a VPN is on |
 | Proxy: user name, password | 1 to 255 bytes each, one line each | Sift does not start |
 | DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed or apart; anyone else is left out |
 | Nodes that one /16 names | 256 new ones a minute (8.2) | left out |

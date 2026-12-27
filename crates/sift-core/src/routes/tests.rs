@@ -234,3 +234,19 @@ fn exactly_half_by_an_ordinary_card_is_enough() {
     assert_eq!(seen(&BOTH, &[below(low), vec![vpn]].concat()), NotSeen);
     assert_eq!(seen(&BOTH, &[below(low - 1), vec![vpn]].concat()), NotKnown);
 }
+
+/// Linux: many rules, each to a table that sends on. Looked through anew for each, this would take minutes.
+#[test]
+fn many_turns_that_send_on_are_gone_through_once() {
+    let onward = |turn| Route {
+        turn,
+        to: To::Onward,
+        ..to("0.0.0.0/0", HOME, 0)
+    };
+    let mut routes: Vec<_> = (0..100_000).map(onward).collect();
+    routes.push(Route {
+        turn: 100_000,
+        ..to("0.0.0.0/0", VPN, 0)
+    });
+    assert_eq!(seen(&BOTH, &routes), On);
+}

@@ -19,7 +19,10 @@ use sift_core::{
 };
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
-use sift_wire::{egress::LOOKED, wiped::Wiped};
+use sift_wire::{
+    egress::{LOOKED, YES_LASTS},
+    wiped::Wiped,
+};
 use std::{
     error::Error,
     io::{self, Write},
@@ -103,7 +106,7 @@ pub(crate) fn with_keys(
         let egress = &config.egress;
         scope.spawn(move || {
             let sign = || Sign::of(egress, || looker.look());
-            let may_leave = |yes| stopper.may_leave(yes);
+            let may_leave = |until| stopper.may_leave(until);
             looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
         });
         // Dropped at the end, also by a panic, so that these threads end
@@ -242,7 +245,7 @@ impl Desk {
         over: &Receiver<()>,
         every: Duration,
         memory: &mut Memory,
-        may_leave: impl Fn(bool),
+        may_leave: impl Fn(Option<Instant>),
         mut sign: impl FnMut() -> Option<Sign>,
     ) {
         let began = Instant::now();
@@ -254,14 +257,17 @@ impl Desk {
             let _telling = telling;
             told.iter().for_each(|event| desk.tell(event));
         });
-        while let Some(sign) = sign() {
+        loop {
+            // What the look finds can be over by the time it is written down, so a yes counts from here
+            let looked = Instant::now();
+            let Some(sign) = sign() else { break };
             if matches!(sign, Sign::Tunnel | Sign::Proxy) {
                 let _ = tell.send(Event::Way(sign));
                 break;
             }
             let failed = memory.remember(sign);
             let status = memory.judge(sign);
-            may_leave(!status.held);
+            may_leave((!status.held).then(|| looked + YES_LASTS));
             if failed.is_none() {
                 memory.try_again();
             }

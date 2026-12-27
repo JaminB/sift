@@ -122,7 +122,8 @@ impl Memory {
 
     fn write(&mut self) -> Result<(), files::Error> {
         let saved = self.data.save(Kept::VpnSeen, |_| Ok(()));
-        self.unsaved = saved.is_err();
+        // It can be there although something went wrong after that. Then it holds by itself, and can be taken away
+        self.unsaved = saved.is_err() && self.data.has(Kept::VpnSeen) != Some(true);
         saved
     }
 

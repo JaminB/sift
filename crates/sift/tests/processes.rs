@@ -45,7 +45,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process::{self, Command, ExitCode, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -781,6 +781,11 @@ fn crawl(
     crawler.run(&myself(), &role, start, sink, limits).unwrap()
 }
 
+/// Longer than any yes, which the pipe makes as long as one can be.
+fn yes() -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(60))
+}
+
 fn keep(
     role: &str,
     start: Start,
@@ -790,10 +795,21 @@ fn keep(
     let crawler = Crawler::default();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let notes = Notes(seen.clone(), crawler.stopper(), then);
+    // As the keeper does it, for as long as the crawler runs
+    let (done, over) = std::sync::mpsc::channel::<()>();
     if role.starts_with("direct@") {
-        crawler.stopper().may_leave(true);
+        let stopper = crawler.stopper();
+        thread::spawn(move || {
+            loop {
+                stopper.may_leave(yes());
+                if over.recv_timeout(Duration::from_secs(1)) != Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        });
     }
     let result = crawl(crawler, role, start, notes, limits);
+    drop(done);
     let seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(seen.finished, 1, "the sink commits, however it ended");
     (result, seen)
@@ -1277,9 +1293,9 @@ fn held() {
         ..Settings::default()
     });
     let (result, seen) = keep(&role, start, limits(), |seen, stopper| match seen.counted {
-        1 => stopper.may_leave(true),
-        2 => stopper.may_leave(false),
-        3 => stopper.may_leave(true),
+        1 => stopper.may_leave(yes()),
+        2 => stopper.may_leave(None),
+        3 => stopper.may_leave(yes()),
         _ => stopper.stop(),
     });
     assert_eq!((result, seen.counted), (Ok(()), 4));

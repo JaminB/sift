@@ -440,22 +440,24 @@ fn a_rule_set_is_no_part_like_the_others() {
 }
 
 #[test]
-fn whether_packets_may_leave_is_a_yes_or_a_no() {
+fn packets_may_leave_for_five_seconds_at_most() {
     let read = |body: &[u8]| {
         let mut d = Decoder::<ToCrawler>::default();
         d.feed(&[&(body.len() as u32).to_le_bytes()[..], &[0x86], body].concat());
         d.next()
     };
-    for yes in [false, true] {
-        assert_eq!(read(&[yes.into()]), Ok(Some(ToCrawler::MayLeave(yes))));
+    for (left, sent) in [(0, 0), (1, 1), (5000, 5000), (5001, 5000), (90_000, 5000)] {
+        let frame = may_leave(Duration::from_millis(left));
+        let sent = Duration::from_millis(sent);
         assert_eq!(
-            may_leave(yes).bytes(),
-            [&1u32.to_le_bytes()[..], &[0x86, yes.into()]].concat()
+            read(&frame.bytes()[5..]),
+            Ok(Some(ToCrawler::MayLeave(sent)))
         );
-        let heard = Gather::default().take(ToCrawler::MayLeave(yes));
-        assert_eq!(heard, Ok(Heard::MayLeave(yes)));
+        let heard = Gather::default().take(ToCrawler::MayLeave(sent));
+        assert_eq!(heard, Ok(Heard::MayLeave(sent)));
     }
-    for bad in [&[][..], &[2], &[1, 1]] {
+    let longer = 5001u32.to_le_bytes();
+    for bad in [&[][..], &[1], &[1, 0, 0], &longer] {
         assert!(read(bad).is_err());
     }
 }

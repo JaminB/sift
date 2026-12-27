@@ -23,7 +23,7 @@ fn live<T>(test: impl Future<Output = T>) -> T {
 
 /// The keeper has just said yes.
 fn leave() -> Leave {
-    watch::channel(Some(tokio::time::Instant::now())).1
+    watch::channel(Some(tokio::time::Instant::now() + 5 * SEC)).1
 }
 
 /// The keeper reads the owner's words from the config, so without them the settings name no way out.

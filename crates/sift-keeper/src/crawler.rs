@@ -154,7 +154,7 @@ enum Notice {
     /// Ctrl+Z.
     Halt,
     /// See [`Stopper::may_leave`].
-    MayLeave(bool),
+    MayLeave(Option<Instant>),
     /// The pipe from the crawler has ended, or is not worth reading any further.
     Over(Result<(), Fault>),
 }
@@ -163,7 +163,7 @@ enum Notice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ask {
     Stop,
-    MayLeave(bool),
+    MayLeave(Option<Instant>),
 }
 
 /// Asks the crawler to stop, from any thread. Asking twice changes nothing.
@@ -181,9 +181,9 @@ impl Stopper {
         let _ = self.0.send(Notice::StopNow);
     }
 
-    /// Tells the crawler whether packets may leave in `direct` mode (SPEC 6.4). It believes a yes for a few seconds only.
-    pub fn may_leave(&self, yes: bool) {
-        let _ = self.0.send(Notice::MayLeave(yes));
+    /// Tells the crawler until when packets may leave in `direct` mode (SPEC 6.4); none if they may not.
+    pub fn may_leave(&self, until: Option<Instant>) {
+        let _ = self.0.send(Notice::MayLeave(until));
     }
 
     /// Halts the crawler and then this whole process, until something lets it go on. Only on Linux, where the crawler does
@@ -330,8 +330,8 @@ impl Watch<'_> {
                     let _ = self.ask.send(Ask::Stop);
                 }
                 Ok(Notice::Stop) => {}
-                Ok(Notice::MayLeave(yes)) => {
-                    let _ = self.ask.send(Ask::MayLeave(yes));
+                Ok(Notice::MayLeave(until)) => {
+                    let _ = self.ask.send(Ask::MayLeave(until));
                 }
                 Ok(Notice::StopNow) if !self.now => {
                     self.now = true;
@@ -508,7 +508,7 @@ fn gone_within(child: &mut Child, limit: Duration) -> bool {
 fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
     let mut put = |frame: &Frame| to.write_all(frame.bytes()).and_then(|()| to.flush());
     let Ok(frames) = start.frames() else { return };
-    let mut leave = None;
+    let mut waiting = None;
     for frame in frames {
         if put(&frame).is_err() {
             return;
@@ -519,20 +519,21 @@ fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
                 while asked.recv().is_ok() {}
                 return;
             }
-            Ok(Ask::MayLeave(yes)) => leave = Some(yes),
+            Ok(word) => waiting = Some(word),
             Err(_) => {}
         }
     }
     // The keys and filters are not needed here any longer
     drop(start);
-    if leave.is_some_and(|yes| put(&pipe::may_leave(yes)).is_err()) {
-        return;
-    }
-    while let Ok(first) = asked.recv() {
-        // While the crawler did not read, more came: a yes from then says nothing about now
+    while let Some(first) = waiting.take().or_else(|| asked.recv().ok()) {
+        // While the crawler did not read, more came, and only the last word is about now
         let all: Vec<_> = std::iter::once(first).chain(asked.try_iter()).collect();
         let frame = match all.last() {
-            Some(Ask::MayLeave(yes)) if !all.contains(&Ask::Stop) => pipe::may_leave(*yes),
+            Some(Ask::MayLeave(until)) if !all.contains(&Ask::Stop) => {
+                // What is used up while it waited here does not begin anew
+                let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+                pipe::may_leave(left.unwrap_or_default())
+            }
             _ => pipe::stop(),
         };
         if put(&frame).is_err() {

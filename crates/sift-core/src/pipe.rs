@@ -29,11 +29,11 @@ use crate::{
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
-    egress::{Prefix4, Resolver, Understood},
+    egress::{Prefix4, Resolver, Understood, YES_LASTS},
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
-use std::net::SocketAddrV4;
+use std::{net::SocketAddrV4, time::Duration};
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -441,9 +441,11 @@ pub fn stop() -> Frame {
     empty(STOP)
 }
 
-/// Says whether packets may leave in `direct` mode, as the keeper sees it now (SPEC 6.4).
-pub fn may_leave(yes: bool) -> Frame {
-    made(LEAVE, |w| w.u8(yes.into()))
+/// Says for how long from now on packets may leave in `direct` mode: [`YES_LASTS`] at most, and zero is a no (SPEC 6.4). A
+/// yes is as old as the look it comes from, and only the keeper knows how much of it is used up.
+pub fn may_leave(left: Duration) -> Frame {
+    let left = left.min(YES_LASTS).as_millis() as u32;
+    made(LEAVE, |w| w.u32(left))
 }
 
 fn empty(kind: u8) -> Frame {
@@ -478,7 +480,7 @@ pub enum ToCrawler {
     Go,
     Stop,
     /// Whether packets may leave, in `direct` mode. Comes again and again, and a yes is good for a while only.
-    MayLeave(bool),
+    MayLeave(Duration),
 }
 
 impl Message for ToCrawler {
@@ -489,7 +491,7 @@ impl Message for ToCrawler {
             PART => 1 + 4,
             PIECES => PIECE,
             GO | STOP => 0,
-            LEAVE => 1,
+            LEAVE => 4,
             _ => return None,
         })
     }
@@ -501,11 +503,10 @@ impl Message for ToCrawler {
             PIECES => Self::Piece(r.rest().to_vec().into()),
             GO => Self::Go,
             STOP => Self::Stop,
-            LEAVE => Self::MayLeave(match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            }),
+            LEAVE => {
+                let left = Duration::from_millis(r.u32()?.into());
+                Self::MayLeave((left <= YES_LASTS).then_some(left)?)
+            }
             _ => return None,
         })
     }
@@ -529,14 +530,14 @@ pub enum Heard {
     More,
     Start(Start),
     Stop,
-    MayLeave(bool),
+    MayLeave(Duration),
 }
 
 impl Gather {
     pub fn take(&mut self, message: ToCrawler) -> Result<Heard, Bad> {
         match message {
             ToCrawler::Stop => return Ok(Heard::Stop),
-            ToCrawler::MayLeave(yes) => return Ok(Heard::MayLeave(yes)),
+            ToCrawler::MayLeave(left) => return Ok(Heard::MayLeave(left)),
             ToCrawler::Settings(s) if self.settings.is_none() => self.settings = Some(s),
             ToCrawler::Part(part, len) if self.settings.is_some() && self.whole() => {
                 let len = len as usize;

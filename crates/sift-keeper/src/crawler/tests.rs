@@ -227,8 +227,16 @@ fn each_end_is_named_for_what_it_was() {
     }
 }
 
-/// What the crawler reads after its start message, when all of this was asked before it read anything.
+/// What the crawler reads after its start message.
 fn written(asked: &[Ask]) -> Vec<pipe::ToCrawler> {
+    let all = frames(asked).into_iter();
+    all.skip_while(|m| *m != pipe::ToCrawler::Go)
+        .skip(1)
+        .collect()
+}
+
+/// What the crawler reads, when all of this was asked before it read anything.
+fn frames(asked: &[Ask]) -> Vec<pipe::ToCrawler> {
     let (ask, asks) = mpsc::channel();
     asked.iter().for_each(|a| ask.send(*a).unwrap());
     drop(ask);
@@ -236,34 +244,50 @@ fn written(asked: &[Ask]) -> Vec<pipe::ToCrawler> {
     write(&mut bytes, Start::default(), &asks);
     let mut decoder = Decoder::default();
     decoder.feed(&bytes);
-    let all = std::iter::from_fn(|| decoder.next().unwrap());
-    all.skip_while(|m| *m != pipe::ToCrawler::Go)
-        .skip(1)
-        .collect()
+    std::iter::from_fn(|| decoder.next().unwrap()).collect()
 }
 
-/// A yes that waited behind a no, or the other way round, is of no use.
+/// A yes that waited behind a no, or the other way round, is never sent.
 #[test]
 fn the_crawler_is_told_the_last_word_on_whether_packets_may_leave() {
     use pipe::ToCrawler::{MayLeave, Stop};
-    let last = |asked: &[Ask]| written(asked).pop();
-    let (yes, no) = (Ask::MayLeave(true), Ask::MayLeave(false));
-    assert_eq!(last(&[]), None);
-    assert_eq!(last(&[yes]), Some(MayLeave(true)));
-    assert_eq!(last(&[yes, yes, yes, yes, no]), Some(MayLeave(false)));
-    assert_eq!(last(&[no, no, no, no, yes]), Some(MayLeave(true)));
-    let many = [yes; 50];
-    assert!(written(&many).len() <= 3);
-    // A stop is never lost among them
-    let late = [&many[..], &[Ask::Stop]].concat();
-    assert_eq!(last(&late), Some(Stop));
+    let whole = Duration::from_secs(5);
+    let (yes, no) = (
+        Ask::MayLeave(Some(Instant::now() + LONG)),
+        Ask::MayLeave(None),
+    );
+    assert_eq!(written(&[]), []);
+    assert_eq!(written(&[yes]), [MayLeave(whole)]);
+    assert_eq!(written(&[no]), [MayLeave(Duration::ZERO)]);
+    // However many of them were there while the start message was written
+    for before in 1..12 {
+        let asked = [vec![yes; before], vec![no]].concat();
+        assert_eq!(written(&asked), [MayLeave(Duration::ZERO)], "{before}");
+        let asked = [vec![no; before], vec![yes]].concat();
+        assert_eq!(written(&asked), [MayLeave(whole)], "{before}");
+        // A stop is never lost among them. During the start message it comes at once
+        let asked = [vec![yes; before], vec![Ask::Stop]].concat();
+        assert!(frames(&asked).contains(&Stop), "{before}");
+    }
     let result = watched(
-        &[Notice::MayLeave(true), Notice::Ready, Notice::Over(Ok(()))],
+        &[Notice::MayLeave(None), Notice::Ready, Notice::Over(Ok(()))],
         ALL_LONG,
         &Slack::default(),
         |_| false,
     );
     assert_eq!(result, (Err(Fault::Left), 1));
+}
+
+/// It is as old as the look it comes from, however long it waited to be written.
+#[test]
+fn a_yes_that_waited_is_shorter_and_an_old_one_is_a_no() {
+    let left = |ahead: Duration| match written(&[Ask::MayLeave(Some(Instant::now() + ahead))])[..] {
+        [pipe::ToCrawler::MayLeave(left)] => left,
+        _ => panic!("another word"),
+    };
+    let some = left(Duration::from_secs(3));
+    assert!(!some.is_zero() && some <= Duration::from_secs(3));
+    assert_eq!(left(Duration::ZERO), Duration::ZERO);
 }
 
 #[test]
@@ -434,7 +458,7 @@ impl Crawler {
     /// What it was told since the last time on whether packets may leave.
     pub(crate) fn told(&self) -> Vec<bool> {
         let word = |notice| match notice {
-            Notice::MayLeave(yes) => Some(yes),
+            Notice::MayLeave(until) => Some(until.is_some()),
             _ => None,
         };
         self.notices.try_iter().filter_map(word).collect()

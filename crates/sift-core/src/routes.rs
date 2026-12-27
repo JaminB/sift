@@ -139,10 +139,12 @@ impl Sums {
 
     /// Where a packet goes for which all of these routes are.
     fn taken(&self, mut routes: Vec<&Route>) -> Kind {
-        let rank = |route: &&Route| (route.turn, Reverse(route.bits), route.cost);
-        while let Some(best) = routes.iter().min_by_key(|route| rank(route)).copied() {
+        let rank = |route: &Route| (route.turn, Reverse(route.bits), route.cost);
+        routes.sort_unstable_by_key(|route| rank(route));
+        for turn in routes.chunk_by(|a, b| a.turn == b.turn) {
+            let best = turn[0];
             // Several at once: a route over more than one card, or two that nothing tells apart
-            let mut equal = routes.iter().filter(|route| rank(route) == rank(&best));
+            let mut equal = turn.iter().take_while(|route| rank(route) == rank(best));
             let kind = self.kind(best.to);
             if !equal.all(|route| self.kind(route.to) == kind) {
                 return Kind::Unclear;
@@ -150,7 +152,6 @@ impl Sums {
             if best.to != To::Onward {
                 return kind;
             }
-            routes.retain(|route| route.turn != best.turn);
         }
         Kind::Idle
     }

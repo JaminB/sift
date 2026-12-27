@@ -11,7 +11,7 @@ use crate::{
 use sha1::{Digest, Sha1};
 use sift_wire::{
     addr::Filter,
-    egress::Prefix4,
+    egress::{self, Prefix4},
     id::{InfoHash, NodeId},
     krpc::{self, Message, Query, Tx},
     peer::{Fetch, PeerId, Step},
@@ -48,11 +48,16 @@ pub fn contact(at: SocketAddr) -> Contact {
     Filter::only_loopback().allow(at).unwrap()
 }
 
+/// A whole yes from now on.
+fn yes() -> Option<tokio::time::Instant> {
+    Some(tokio::time::Instant::now() + egress::YES_LASTS)
+}
+
 /// The keeper says yes over and over, for as long as anybody listens.
 fn always() -> Leave {
-    let (say, leave) = watch::channel(Some(tokio::time::Instant::now()));
+    let (say, leave) = watch::channel(yes());
     tokio::spawn(async move {
-        while say.send(Some(tokio::time::Instant::now())).is_ok() {
+        while say.send(yes()).is_ok() {
             sleep(100 * MS).await;
         }
     });
@@ -60,7 +65,7 @@ fn always() -> Leave {
 }
 
 fn once() -> Leave {
-    watch::channel(Some(tokio::time::Instant::now())).1
+    watch::channel(yes()).1
 }
 
 /// The way out of a machine that the test can change.
@@ -695,28 +700,66 @@ fn names_are_looked_up_behind_the_guard_until_it_stops_all() {
 #[test]
 fn a_permit_ends_and_does_not_follow_to_another_address() {
     let at = tokio::time::Instant::now();
-    let lasts = egress::YES_LASTS;
+    let until = at + 1000 * MS;
     let mut permit = Permit::default();
     assert!(!permit.holds(at));
-    permit.hear(Some(at));
-    assert!(permit.holds(at) && permit.holds(at + lasts - MS));
-    assert!(!permit.holds(at + lasts));
+    permit.hear(Some(until));
+    assert!(permit.holds(at) && permit.holds(until - MS));
+    assert!(!permit.holds(until));
     permit.hear(None);
     assert!(!permit.holds(at));
 
-    permit.hear(Some(at));
+    permit.hear(Some(until));
     permit.moved();
     assert!(!permit.holds(at));
     // This one can be about the time before
-    permit.hear(Some(at + MS));
-    assert!(!permit.holds(at + MS));
-    permit.hear(Some(at + 2 * MS));
-    assert!(permit.holds(at + 2 * MS));
+    permit.hear(Some(until));
+    assert!(!permit.holds(at));
+    permit.hear(Some(until));
+    assert!(permit.holds(at));
     // A no in between is the late word
     permit.moved();
     permit.hear(None);
-    permit.hear(Some(at));
+    permit.hear(Some(until));
     assert!(permit.holds(at));
+}
+
+/// Trouble once, at this time.
+struct Once(Sim, tokio::time::Instant);
+
+impl Door for Once {
+    fn ready(&self) {
+        self.0.set(State::Ready);
+    }
+
+    fn lose(&self, _: Option<io::ErrorKind>) {
+        self.0.set(State::Lost);
+    }
+
+    async fn trouble(&self) {
+        if tokio::time::Instant::now() >= self.1 {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep_until(self.1).await;
+    }
+}
+
+/// Trouble just before the end is looked at, and the pause after that ends with the permit.
+#[test]
+fn a_permit_ends_on_time_whatever_happens_before() {
+    crate::sim::run(async {
+        let begun = tokio::time::Instant::now();
+        let sim = Sim::new(5, Link::default(), Mute);
+        let (_say, leave) = watch::channel(Some(begun + 1000 * MS));
+        let door = Arc::new(Once(sim.clone(), begun + 950 * MS));
+        let mut watch = Watch::new(door, leave);
+        watch.see(ONE, true, begun);
+        tokio::spawn(watch.run(|| ONE));
+        let mut state = sim.state();
+        assert_eq!(*state.borrow(), State::Ready);
+        state.wait_for(|s| *s == State::Lost).await.unwrap();
+        assert!((1000 * MS..1010 * MS).contains(&begun.elapsed()));
+    });
 }
 
 impl Door for Sim {
@@ -740,7 +783,7 @@ fn a_yes_does_not_outlast_a_loss_that_ends_at_another_address() {
         let ends_at = |after: Look| {
             let sim = Sim::new(5, Link::default(), Mute);
             let now = tokio::time::Instant::now();
-            let (say, leave) = watch::channel(Some(now));
+            let (say, leave) = watch::channel(yes());
             let mut watch = Watch::new(Arc::new(sim.clone()), leave);
             watch.see(ONE, true, now);
             assert_eq!(*sim.state().borrow(), State::Ready);
@@ -749,7 +792,7 @@ fn a_yes_does_not_outlast_a_loss_that_ends_at_another_address() {
             watch.see(after, false, now);
             let mut states = vec![*sim.state().borrow()];
             for _ in 0..2 {
-                say.send_replace(Some(now));
+                say.send_replace(yes());
                 watch.see(after, true, now);
                 states.push(*sim.state().borrow());
             }
@@ -815,7 +858,7 @@ fn sending(machine: &'static [Machine], secs: u64) -> Vec<u64> {
             sleep(700 * MS).await;
             loop {
                 if let Some(yes) = now().2 {
-                    say.send_replace(yes.then(tokio::time::Instant::now));
+                    say.send_replace(if yes { self::yes() } else { None });
                 }
                 sleep(egress::LOOKED).await;
             }

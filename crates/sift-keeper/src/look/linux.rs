@@ -10,6 +10,9 @@ use std::{cmp::Reverse, net::Ipv4Addr};
 #[cfg(target_os = "linux")]
 pub const MOST: usize = 8 << 20;
 
+/// So many routes for all rules together, since each rule brings in its table anew. More than one list can hold.
+const ROUTES_IN_ALL: usize = 1 << 18;
+
 // linux/netlink.h, rtnetlink.h, if_link.h and fib_rules.h
 const DONE: u16 = 3;
 const CARDS: [u16; 2] = [18, 16];
@@ -285,6 +288,9 @@ fn rule_routes(body: &[u8], turn: u32, entries: &[Entry], all: &mut Vec<Route>) 
             let of: Vec<_> = of.collect();
             for area in areas {
                 within(area, turn, &of, all);
+                if all.len() > ROUTES_IN_ALL {
+                    return None;
+                }
             }
         }
         3 => {}

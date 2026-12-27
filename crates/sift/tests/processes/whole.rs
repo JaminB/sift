@@ -131,7 +131,9 @@ pub fn says_what_it_sees() {
         assert!(lines.any(|l| l.starts_with("a VPN was seen before and is not seen now")));
         // What `sift go-on` does. The keeper has given up its connections by now, and looks all the same
         fs::remove_file(home.0.join("data/vpn.seen")).unwrap();
-        assert!(lines.any(|l| l == "Sift goes on without the VPN that was seen before"));
+        // Or the owner of this machine has just switched one on
+        let goes_on = "Sift goes on without the VPN that was seen before";
+        assert!(lines.any(|l| l == goes_on || l.starts_with(signs[0])));
     }
     assert!(keeper.0.try_wait().unwrap().is_none());
     drop(keeper);

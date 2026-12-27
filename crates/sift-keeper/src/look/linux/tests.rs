@@ -349,6 +349,18 @@ fn a_rule_for_some_receivers_counts_for_them() {
     assert_eq!((of_seven[0].bits, of_seven[0].to), (8, To::Card(2)));
 }
 
+/// Each rule brings in its table anew.
+#[test]
+fn a_table_that_many_rules_ask_has_a_limit() {
+    let many: Vec<_> = (0..1u32 << 10)
+        .map(|n| via((0x0900_0000 + n).to_be_bytes(), 32, 7, 3))
+        .collect();
+    let with = |rules| machine(wireguard(), &many, &vec![a_rule(1, 0, 7, &[]); rules]);
+    let (_, routes) = with(255).lists().unwrap();
+    assert!(routes.len() > 255 << 10);
+    assert!(with(257).lists().is_none());
+}
+
 #[test]
 fn a_rule_for_a_sender_counts_only_if_it_can_be_this_machine() {
     let with = |rule| {

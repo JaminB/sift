@@ -590,11 +590,10 @@ fn errors_are_plain_words() {
 }
 
 impl Data {
-    /// Of a directory that need not be there.
+    /// Of a directory that need not be there, in one of the test's own.
     pub(crate) fn nowhere(dir: &Path) -> Data {
-        let lock = std::env::temp_dir().join(format!("sift-no-lock-{}", std::process::id()));
-        let file = File::create(&lock).unwrap();
-        let _ = fs::remove_file(&lock);
+        let lock = dir.parent().unwrap().join("no.lock");
+        let file = File::create_new(lock).unwrap();
         Data {
             dir: dir.to_owned(),
             lock: file,

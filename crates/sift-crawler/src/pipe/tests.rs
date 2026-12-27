@@ -69,11 +69,13 @@ fn it_says_ready_first_and_done_last() {
 fn the_crawl_hears_whether_packets_may_leave() {
     let (mut to, mut from, end) = crawler(async |_, out: Outbox, stopping: Stopping| {
         let mut leave = stopping.leave();
-        for (n, want) in [true, true, false, true].into_iter().enumerate() {
+        for (n, want) in [5000, 5000, 0, 70].into_iter().enumerate() {
             leave.changed().await.unwrap();
             let said = *leave.borrow_and_update();
-            assert_eq!(said.is_some(), want);
-            assert!(said.is_none_or(|at| at.elapsed() < Duration::from_secs(60)));
+            assert_eq!(said.is_some(), want > 0);
+            // Counted from when it came, and no longer than it said
+            let end = Instant::now() + Duration::from_millis(want);
+            assert!(said.is_none_or(|until| until <= end));
             out.count(Counter::PeersTried, n as u32).await.unwrap();
         }
     });
@@ -90,8 +92,9 @@ fn the_crawl_hears_whether_packets_may_leave() {
         }
     };
     assert_eq!(next(), ToKeeper::Ready);
-    for (n, yes) in [true, true, false, true].into_iter().enumerate() {
-        to.write_all(may_leave(yes).bytes()).unwrap();
+    for (n, left) in [5000, 5000, 0, 70].into_iter().enumerate() {
+        to.write_all(may_leave(Duration::from_millis(left)).bytes())
+            .unwrap();
         assert_eq!(next(), ToKeeper::Count(Counter::PeersTried, n as u32));
     }
     assert_eq!(next(), ToKeeper::Done);

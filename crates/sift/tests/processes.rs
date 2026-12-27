@@ -1251,8 +1251,9 @@ fn direct() {
 /// `random`, with a counter in its lowest byte, and the key from boringtun, which makes it with the same crate (issue 115).
 fn tunnel_begins() {
     let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    // Less than all tests together have, so that it fails by itself
-    far.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    // Longer than the crawler has to start. One that dies is noticed at once, by its result
+    let wait = limits().start + limits().stop;
+    far.set_read_timeout(Some(wait)).unwrap();
     let role = format!("tunnel@{}", far.local_addr().unwrap());
     let crawler = Crawler::default();
     let stopper = crawler.stopper();
@@ -1284,19 +1285,26 @@ fn tunnel_begins() {
 }
 
 /// `bcrypt.dll` cannot start in the sandbox, and with it the crawler would not (SPEC 3). This program holds the tunnel;
-/// Sift itself is looked at too, for what it will hold.
+/// Sift itself is looked at too, for what it will hold. Not seen are a name without `.dll`, which Windows would complete,
+/// one that is put together only when the program runs, and what another library loads.
 #[cfg(windows)]
 fn imports() {
+    let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    // In an import, in one that is loaded late, or in a call that loads it, which may take UTF-16
+    let names = |bytes: &[u8], library: &str| {
+        let name = format!("{library}.dll");
+        let bytes = bytes.to_ascii_lowercase();
+        [wide(&name), name.into_bytes()]
+            .iter()
+            .any(|name| bytes.windows(name.len()).any(|w| w == name))
+    };
+    let upper = ["BCRYPT", "DLL"].join(".");
+    assert!(names(&wide(&upper), "bcrypt") && names(upper.as_bytes(), "bcrypt"));
     for program in [myself(), env!("CARGO_BIN_EXE_sift").into()] {
-        let bytes = std::fs::read(&program).unwrap().to_ascii_lowercase();
-        // The name in an import, in one that is loaded late, or in a call that loads it
-        let names = |library: &str| {
-            let name = format!("{library}.dll");
-            bytes.windows(name.len()).any(|w| w == name.as_bytes())
-        };
-        // Shows that it is found when it is there. The random numbers come from this one
-        assert!(names("bcryptprimitives"), "{}", program.display());
-        assert!(!names("bcrypt"), "{}", program.display());
+        let bytes = std::fs::read(&program).unwrap();
+        // Shows that a real import is found. The random numbers come from this one
+        assert!(names(&bytes, "bcryptprimitives"), "{}", program.display());
+        assert!(!names(&bytes, "bcrypt"), "{}", program.display());
     }
 }
 

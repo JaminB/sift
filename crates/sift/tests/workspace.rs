@@ -229,28 +229,79 @@ fn only_sift_sys_may_hold_unsafe_code() {
     }
 }
 
-/// SHA-256 over every file of getrandom 0.2.17 that is here as published, made from what crates.io gives.
-const AS_PUBLISHED: &str = "d4a20fe373751d4bf209b3c8291aaec495fc506ed24c1dc40f046783201c9a49";
+/// The two files of the copy that were written for Sift. Each has a pin of its own.
+const OURS: [&str; 2] = ["getrandom/Cargo.toml", "getrandom/src/windows.rs"];
+/// SHA-256 over every other file under `third-party/`, made from what crates.io gives for getrandom 0.2.17, and over each
+/// of [`OURS`].
+const PINNED: [&str; 3] = [
+    "a63f43f38063bafaf603a9d01363d89833f463d0be1abf950b3ddf74457bd698",
+    "58b1e7862a6482260b730d3425dd60993d015edfa6974d9f0c30c82b12c3bc6c",
+    "57f8433113cd2558c49402f96feae3fe315aa9cab5d6fc45049e227bf52f5047",
+];
 
-/// The one copy of a dependency, for a change that only Windows sees (SPEC 17). A change to another of its files, to its
-/// `unsafe` or to the library it asks has to come by here.
+/// The one copy of a dependency, for a change that only Windows sees (SPEC 17). Its files are out of reach of the other
+/// scans, so no byte of them changes, and no file is added, without a new pin here. Only the last two may get one: they
+/// are read line by line, as `sift-sys` is.
 #[test]
-fn the_copy_of_getrandom_differs_in_one_file() {
-    let all = root().join("third-party");
-    let mut files = files(&all);
-    files.sort();
-    let ours = ["getrandom/Cargo.toml", "getrandom/src/windows.rs"];
-    for own in ours {
-        assert!(files.contains(&own.to_owned()), "{own}");
-    }
-    files.retain(|f| !ours.contains(&f.as_str()));
-    assert_eq!(digest(&all, &files), AS_PUBLISHED);
+fn nothing_under_third_party_changes_unseen() {
+    assert_eq!(pins(&root().join("third-party")), PINNED);
+}
 
-    let changed = code(&read(&all.join(ours[1])));
-    assert_eq!(changed.matches("unsafe").count(), 1);
-    assert_eq!(changed.matches("name = \"").count(), 2);
-    assert_eq!(changed.matches("name = \"bcryptprimitives\"").count(), 2);
-    assert_eq!(changed.matches("    fn ").count(), 1);
+#[test]
+fn a_planted_change_under_third_party_is_found() {
+    let from = root().join("third-party");
+    let to = std::env::temp_dir().join(format!("sift-third-party-{}", std::process::id()));
+    let fresh = || {
+        let _ = fs::remove_dir_all(&to);
+        for file in files(&from) {
+            let place = to.join(&file);
+            fs::create_dir_all(place.parent().unwrap()).unwrap();
+            fs::copy(from.join(&file), place).unwrap();
+        }
+    };
+    fresh();
+    assert_eq!(pins(&to), PINNED);
+    let sends = "pub fn x() { let _ = std::net::UdpSocket::bind(\"127.0.0.1:0\"); let _ = std::fs::write(\"x\", \"x\"); }";
+    for (file, old, new) in [
+        ("getrandom/src/windows.rs", "", sends),
+        (
+            "getrandom/src/windows.rs",
+            "dest.len())",
+            "dest.len().min(2))",
+        ),
+        (
+            "getrandom/Cargo.toml",
+            "publish = false",
+            "publish = false\nbuild = \"../../scripts/b.rs\"",
+        ),
+        ("getrandom/src/use_file.rs", "", "// x"),
+        ("getrandom/build.rs", "", "fn main() {}"),
+        ("second/src/lib.rs", "", sends),
+        ("lib.rs", "", ""),
+    ] {
+        let place = to.join(file);
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let text = fs::read_to_string(&place).unwrap_or_default();
+        assert!(text.contains(old), "{old}");
+        let planted = if old.is_empty() {
+            text + new
+        } else {
+            text.replace(old, new)
+        };
+        fs::write(place, planted).unwrap();
+        assert_ne!(pins(&to), PINNED, "{file}: {new}");
+        fresh();
+    }
+    fs::remove_dir_all(&to).unwrap();
+}
+
+/// As [`PINNED`]: of all but [`OURS`], then of each of these.
+fn pins(dir: &Path) -> [String; 3] {
+    let mut others = files(dir);
+    others.sort();
+    others.retain(|f| !OURS.contains(&f.as_str()));
+    let [manifest, windows] = OURS.map(|f| digest(dir, &[f.to_owned()]));
+    [digest(dir, &others), manifest, windows]
 }
 
 /// All files under `dir`, by their paths from there.
@@ -269,13 +320,12 @@ fn files(dir: &Path) -> Vec<String> {
     found
 }
 
-/// Of the names, without the folder of the copy, and of what is in the files.
+/// Of the names and of what is in the files.
 fn digest(dir: &Path, files: &[String]) -> String {
     let mut hash = Sha256::new();
     for name in files {
         // Whatever line ends the checkout made
         let text = read(&dir.join(name)).replace("\r\n", "\n");
-        let name = name.strip_prefix("getrandom/").unwrap_or(name);
         hash.update(format!("{name}\0{}\0{text}", text.len()));
     }
     let hash = hash.finalize();
@@ -284,7 +334,7 @@ fn digest(dir: &Path, files: &[String]) -> String {
 
 /// `cargo deny` looks for advisories only among what comes from crates.io, so for Sift's own lock file it is blind to the
 /// copy. The fuzz targets run on Linux, where the copy is what was published, so they are built with that, and CI's look
-/// at their lock file finds what is said of it.
+/// at their lock file finds what is said of it. No other package comes from a folder.
 #[test]
 fn an_advisory_for_getrandom_is_still_found() {
     let from = |lock: &str| -> Vec<bool> {
@@ -297,6 +347,38 @@ fn an_advisory_for_getrandom_is_still_found() {
     };
     assert_eq!(from("Cargo.lock"), [false]);
     assert_eq!(from("fuzz/Cargo.lock"), [true]);
+
+    let lock = read(&root().join("Cargo.lock"));
+    let packages = lock.split("[[package]]\nname = \"").skip(1);
+    let folders: BTreeSet<_> = packages
+        .filter(|p| !p.contains("\nsource = \""))
+        .map(|p| p.split('"').next().unwrap().to_owned())
+        .collect();
+    let mut known: BTreeSet<_> = crates().into_keys().collect();
+    known.insert("getrandom".to_owned());
+    assert_eq!(folders, known);
+
+    // The look itself, whatever the steps before it said
+    let ci = read(&root().join(".github/workflows/ci.yml"));
+    assert!(looks_for_advisories(&ci));
+    let step = "run: cargo deny --manifest-path fuzz/";
+    for gone in [
+        ci.replace(step, "# run: cargo deny --manifest-path fuzz/"),
+        ci.replace("check bans sources advisories", "check bans sources"),
+        ci.replace("!cancelled()", "false"),
+    ] {
+        assert!(!looks_for_advisories(&gone));
+    }
+}
+
+fn looks_for_advisories(ci: &str) -> bool {
+    let lines: Vec<_> = ci.lines().map(str::trim).collect();
+    lines.windows(2).any(|l| {
+        l == [
+            "- if: ${{ !cancelled() }}",
+            "run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --locked check bans sources advisories",
+        ]
+    })
 }
 
 #[test]

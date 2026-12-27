@@ -1819,7 +1819,7 @@ feature that lets the key of a test count (4.9); a dependency check for licences
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
 line. Dependencies hold `unsafe` too, and one of them is here as a copy, `third-party/getrandom` (17): its one call was
-written for Sift and is reviewed in the same way, and a test holds the rest to what was published.
+written for Sift and is reviewed in the same way, and tests pin every file of the copy.
 New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
 Concurrency and permissions as in Mote's `ci.yml` (`contents: read`, superseded PR runs cancelled). No Pages
 deploy: Sift has no site.
@@ -1873,7 +1873,14 @@ macOS get what was published. Looked at first and not possible: a newer boringtu
 x25519-dalek 2 and ring 0.17 need getrandom 0.2 as well), and getrandom's own way to register a source, which it does
 not use on a system it knows. `cargo deny` looks for advisories only in what comes from crates.io. So the fuzz targets,
 which run on Linux only, are built with the published 0.2.17, and the look at their lock file finds an advisory for it;
-a test holds that. The copy goes when nothing needs getrandom 0.2 any more.
+a test holds both, the lock file and that step of `ci.yml`. Another test pins every byte under `third-party/`, since
+the other scans do not read it. The copy goes when nothing needs getrandom 0.2 any more.
+
+Possible and not taken: a small crate named getrandom 0.2.17 that passes the call on to a published newer one. It would
+need no `unsafe`, but Linux and macOS would get other code for their random numbers as well, and there would be more
+packages to vet: four with getrandom 0.3.4, which in a release build also ignores a result of `ProcessPrng` that is not
+TRUE, and two with 0.4.4, which looks at it. The copy changes Windows alone, and there by one call that can be read in
+a minute.
 
 ## 18. Milestones
 

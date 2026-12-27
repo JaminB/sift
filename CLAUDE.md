@@ -86,7 +86,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 `fuzz/` holds the fuzz targets, a workspace of its own. `fuzz.yml` runs each for a minute on a PR and half an hour at night.
 
 `third-party/getrandom` is getrandom 0.2.17 with another `src/windows.rs`, since `bcrypt.dll` keeps the crawler from starting in
-its sandbox (SPEC 3, 17). A test holds every other file to the published one: do not format or tidy it.
+its sandbox (SPEC 3, 17). A test pins every byte of the folder: do not format or tidy it.
 
 To come, each with its issue: `ui/` (the interface), `bench/`.
 

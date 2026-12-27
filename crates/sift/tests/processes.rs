@@ -874,6 +874,11 @@ fn crash() {
 #[cfg(windows)]
 fn frozen() {
     let (listener, address) = listener();
+    // Ending it goes past what halts it, and closes what it had open. On a disk that stands still that took 38 s once
+    let closed = thread::spawn(move || {
+        let (mut crawler, _) = listener.accept().unwrap();
+        (is_gone(&mut crawler) || is_gone(&mut crawler)).then(Instant::now)
+    });
     let (tell, told) = std::sync::mpsc::channel();
     let (result, seen) = keep(
         &format!("frozen@{address}"),
@@ -881,11 +886,11 @@ fn frozen() {
         limits(),
         move |seen, stopper| {
             if seen.finished == 1 {
-                return tell.send((Instant::now(), None)).unwrap();
+                return;
             }
             let begun = Instant::now();
             let hold = testkit::Hold::on(seen.counted.try_into().unwrap());
-            tell.send((begun, Some(hold))).unwrap();
+            tell.send((begun, hold)).unwrap();
             // So that this fails, and does not hang, when the keeper sees nothing
             let stopper = stopper.clone();
             thread::spawn(move || {
@@ -894,17 +899,14 @@ fn frozen() {
             });
         },
     );
-    let ((begun, hold), (noticed, _)) = (told.recv().unwrap(), told.recv().unwrap());
-    let took = noticed - begun;
-    assert_eq!((result, seen.finished), (Err(Fault::Died), 1), "{took:?}");
-    // One that is halted for a moment is not given up: a computer that wakes up may do that. The pipe does not end, so the
-    // last 2 s went to reading it
+    let (begun, hold) = told.recv().unwrap();
+    assert_eq!((result, seen.finished), (Err(Fault::Died), 1));
+    let took = closed.join().unwrap().expect("still there") - begun;
+    drop(hold);
+    // One that is halted for a moment is not given up: a computer that wakes up may do that. The pipe does not end, so
+    // reading it took the last 2 s before it was ended
     let noticed = took.saturating_sub(Duration::from_secs(2));
     assert!(noticed >= Duration::from_secs(2), "{noticed:?}");
-    // Ending it goes past what halts it, and closes what it had open. On a disk that stands still that took 38 s once
-    let (mut crawler, _) = listener.accept().unwrap();
-    assert!(is_gone(&mut crawler) || is_gone(&mut crawler));
-    drop(hold);
 }
 
 fn leaves() {

@@ -85,10 +85,13 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 `fuzz/` holds the fuzz targets, a workspace of its own. `fuzz.yml` runs each for a minute on a PR and half an hour at night.
 
+`bench/` holds the storage benchmark of SPEC 8.6, a workspace of its own too: `cargo vet` does not cover it, and nothing in
+it may become a dependency of Sift by way of it. CI runs it small, for its answers and its kills, not for its times.
+
 `third-party/getrandom` is getrandom 0.2.17 with another `src/windows.rs`, since `bcrypt.dll` keeps the crawler from starting in
 its sandbox (SPEC 3, 17). A test pins every byte of the folder: do not format or tidy it.
 
-To come, each with its issue: `ui/` (the interface), `bench/`.
+To come, with its issue: `ui/` (the interface).
 
 ## Known gaps
 

@@ -29,8 +29,10 @@ use crate::{
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
     egress::{Prefix4, Understood},
+    socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
+use std::net::SocketAddrV4;
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -78,6 +80,21 @@ closed! {
         NoLandlock = 3,
         /// A node saw Sift at an address of `egress.forbid`. Nothing leaves any more in this run (SPEC 6.4).
         AddressForbidden = 4,
+        // Why the way out through a proxy is lost
+        /// There was no connection to it.
+        ProxyUnreachable = 5,
+        /// It did not answer, or its relay gave nothing back.
+        ProxySilent = 6,
+        /// It ended the connection that the relay hangs on.
+        ProxyClosed = 7,
+        /// It does not take the user name and password, or wants one and there is none.
+        ProxyLogin = 8,
+        /// It does not relay datagrams.
+        ProxyNoDatagrams = 9,
+        /// It wants datagrams sent to another address than its own.
+        ProxyRelay = 10,
+        /// It does not speak SOCKS5.
+        ProxyNonsense = 11,
     }
 }
 
@@ -196,6 +213,13 @@ impl Default for Budget {
     }
 }
 
+/// A proxy, and the user name and password for it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProxyWay {
+    pub at: Proxy,
+    pub login: Option<Login>,
+}
+
 /// The short part of the start message.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -203,8 +227,10 @@ pub struct Settings {
     pub install_key: Option<InstallKey>,
     /// The imported tunnel config, private key included. Without a way out no packet is sent (SPEC 6.4).
     pub tunnel: Option<Wiped>,
-    /// The way out is `direct`, and the owner knows what that shows. Never beside a tunnel.
+    /// The way out is `direct`, and the owner knows what that shows. Never beside a tunnel or a proxy.
     pub direct: Option<Understood>,
+    /// The way out is this proxy. Never beside another.
+    pub proxy: Option<ProxyWay>,
     /// Where Sift must never be seen, at most [`MAX_FORBID`] of them.
     pub forbid: Vec<Prefix4>,
     pub budget: Budget,
@@ -226,6 +252,13 @@ impl Settings {
         // The words themselves, so that the crawler too opens nothing without them
         let words = self.direct.map_or("", |_| Understood::WORDS);
         w.bytes(words.as_bytes(), Understood::WORDS.len())?;
+        w.u8(self.proxy.is_some().into());
+        if let Some(ProxyWay { at, login }) = &self.proxy {
+            let at = at.addr();
+            w.raw(&at.ip().octets());
+            w.raw(&at.port().to_be_bytes());
+            w.bytes(login.as_ref().map_or(&[], Login::message), MAX_LOGIN)?;
+        }
         if self.forbid.len() > MAX_FORBID {
             return Err(TooLong);
         }
@@ -261,8 +294,23 @@ impl Settings {
             b"" => None,
             words => Some(Understood::read(str::from_utf8(words).ok()?)?),
         };
+        let proxy = match r.u8()? {
+            0 => None,
+            1 => {
+                let ip = r.array::<4>()?;
+                let port = u16::from_be_bytes(r.array()?);
+                let at = Proxy::new(SocketAddrV4::new(ip.into(), port))?;
+                let login = match r.bytes(MAX_LOGIN)? {
+                    b"" => None,
+                    message => Some(Login::from_message(message)?),
+                };
+                Some(ProxyWay { at, login })
+            }
+            _ => return None,
+        };
         // Two ways out would mean that one of them was not chosen
-        if direct.is_some() && tunnel.is_some() {
+        let ways = [tunnel.is_some(), direct.is_some(), proxy.is_some()];
+        if ways.iter().filter(|chosen| **chosen).count() > 1 {
             return None;
         }
         let count = usize::from(r.u8()?);
@@ -282,6 +330,7 @@ impl Settings {
             install_key,
             tunnel,
             direct,
+            proxy,
             forbid,
             budget,
         })

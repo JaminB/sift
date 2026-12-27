@@ -126,10 +126,14 @@ What was run, where, and what never was. Do not paper over them.
   cards and nothing behind them. On Windows and macOS only invented answers of the system were tried, never a real card, VPN or
   sleep. No capture on a real interface was taken.
 * `direct` watches the way to one address, `192.0.2.1`. A VPN whose routes leave it out can drop unnoticed (SPEC 6.4).
+* The `socks5` way out (`sift-net/src/socks.rs`) only ever met the proxies its tests make, on `127.0.0.1`: never a program
+  others wrote, a paid proxy or a real network, and no capture was taken. How many real proxies name a relay at their own
+  address, the only one taken, is not known. In this mode, as in `direct`, nothing but Sift's code keeps the crawler from
+  other addresses, on every system (SPEC 3).
 * Nothing looks at the system's limit of open files. Where it is below the budget of connections (macOS: 256 by default) the
   attempts beyond it fail and look like peers that could not be reached. Never tried.
 * The emission check sees only what goes through the simulator, and what a node and a peer on `127.0.0.1` get from the system's
-  sockets. The tunnel has tests of its own for what leaves it; a proxy, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+  sockets, or in `socks5` mode at a proxy in the test. The tunnel has tests of its own for what leaves it; DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

@@ -138,4 +138,4 @@ impl Drop for Direct {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

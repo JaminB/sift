@@ -8,6 +8,7 @@ pub mod gate;
 pub mod guard;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
+pub mod socks;
 mod system;
 pub mod transport;
 pub mod wireguard;

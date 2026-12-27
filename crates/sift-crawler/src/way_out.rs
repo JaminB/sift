@@ -1,40 +1,94 @@
 //! The way out that the owner chose, and what the keeper hears of it (SPEC 6.4).
 
 use crate::pipe::{NotSent, Outbox};
-use sift_core::pipe::{Event, Settings};
-use sift_net::{direct::Direct, gate::State, guard::Guarded, transport::Transport};
+use sift_core::pipe::{Event, ProxyWay, Settings};
+use sift_net::{
+    direct::Direct,
+    gate::State,
+    guard::Guarded,
+    socks::{Socks, Trouble},
+    transport::Transport,
+};
 use std::{
     future::{Future, poll_fn},
     io,
     pin::pin,
-    task::Poll,
 };
+use tokio::sync::watch;
 
-/// Opens it, and sends nothing. None if the settings name none: then no socket is opened and nothing can be sent.
-pub async fn open(settings: &Settings) -> io::Result<Option<Guarded<Direct>>> {
+/// The one that was chosen.
+pub enum Way {
+    Direct(Guarded<Direct>),
+    Socks(Guarded<Socks>),
+}
+
+/// Opens it. Through `direct` nothing is sent yet; a proxy is asked for its relay. None if the settings name none: then no
+/// socket is opened and nothing can be sent. The login is taken out of the settings.
+pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
+    let forbid = settings.forbid.clone();
+    if let Some(ProxyWay { at, login }) = settings.proxy.take() {
+        let socks = Socks::open(at, login).await?;
+        return Ok(Some(Way::Socks(Guarded::new(socks, forbid))));
+    }
     let Some(understood) = settings.direct else {
         return Ok(None);
     };
     let direct = Direct::open(understood).await?;
-    Ok(Some(Guarded::new(direct, settings.forbid.clone())))
+    Ok(Some(Way::Direct(Guarded::new(direct, forbid))))
 }
 
-/// Tells the keeper how it stands with the way out and each time that changes. Returns when the guard has stopped it for
-/// good, or the keeper is gone.
-pub async fn report<T: Transport>(way: &Guarded<T>, out: &Outbox) -> Result<(), NotSent> {
+impl Way {
+    /// See [`report`].
+    pub async fn report(&self, out: &Outbox) -> Result<(), NotSent> {
+        match self {
+            Way::Direct(way) => {
+                let (_nobody, nothing) = watch::channel(None);
+                report(way, nothing, out).await
+            }
+            Way::Socks(way) => report(way, way.way().trouble(), out).await,
+        }
+    }
+}
+
+fn why(trouble: Trouble) -> Event {
+    match trouble {
+        Trouble::Unreachable => Event::ProxyUnreachable,
+        Trouble::Silent => Event::ProxySilent,
+        Trouble::Closed => Event::ProxyClosed,
+        Trouble::Login => Event::ProxyLogin,
+        Trouble::NoDatagrams => Event::ProxyNoDatagrams,
+        Trouble::Relay => Event::ProxyRelay,
+        Trouble::Nonsense => Event::ProxyNonsense,
+    }
+}
+
+/// Tells the keeper how it stands with the way out and each time that changes, and what is wrong with a proxy, once for each
+/// reason. Returns when the guard has stopped it for good, or the keeper is gone.
+pub async fn report<T: Transport>(
+    way: &Guarded<T>,
+    mut trouble: watch::Receiver<Option<Trouble>>,
+    out: &Outbox,
+) -> Result<(), NotSent> {
     let mut state = way.state();
     let mut hit = way.hit();
     let mut said = None;
+    let mut told = None;
+    // Whether the state changed, also when it is the same again
+    let mut news = true;
     loop {
-        let now = *state.borrow_and_update();
+        let now = {
+            let state = state.borrow_and_update();
+            news |= state.has_changed();
+            *state
+        };
         if *hit.borrow_and_update() {
             return out.event(Event::AddressForbidden).await;
         }
-        if said == Some(now) && now == State::Ready {
+        if said == Some(now) && now == State::Ready && news {
             // It was lost in between, too briefly to be seen
             out.event(Event::WayOutLost).await?;
         }
-        if said != Some(now) || now == State::Ready {
+        if said != Some(now) || now == State::Ready && news {
             out.event(match now {
                 State::Ready => Event::WayOutReady,
                 State::Lost => Event::WayOutLost,
@@ -42,14 +96,29 @@ pub async fn report<T: Transport>(way: &Guarded<T>, out: &Outbox) -> Result<(), 
             .await?;
         }
         said = Some(now);
+        let wrong = *trouble.borrow_and_update();
+        if now == State::Ready {
+            told = None;
+        } else if wrong != told {
+            told = wrong;
+            if let Some(wrong) = wrong {
+                out.event(why(wrong)).await?;
+            }
+        }
         // Whichever comes first: the guard can speak up during a loss too
         let (mut other, mut stopped) = (pin!(state.changed()), pin!(hit.changed()));
-        let news = poll_fn(|cx| match stopped.as_mut().poll(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            _ => other.as_mut().poll(cx),
+        let mut wrong = pin!(trouble.changed());
+        let changed = poll_fn(|cx| {
+            for changed in [stopped.as_mut().poll(cx), wrong.as_mut().poll(cx)] {
+                if changed.is_ready() {
+                    return changed.map_ok(|()| false);
+                }
+            }
+            other.as_mut().poll(cx).map_ok(|()| true)
         });
-        if news.await.is_err() {
-            return Ok(());
+        match changed.await {
+            Ok(state) => news = state,
+            Err(_) => return Ok(()),
         }
     }
 }

@@ -109,6 +109,25 @@ impl fmt::Display for Event {
             Event::Crawler(pipe::Event::AddressForbidden) => f.write_str(
                 "a node saw Sift at an address that egress.forbid names: nothing is sent until Sift is started again",
             ),
+            Event::Crawler(pipe::Event::ProxyUnreachable) => {
+                f.write_str("there is no connection to the proxy")
+            }
+            Event::Crawler(pipe::Event::ProxySilent) => {
+                f.write_str("the proxy does not answer, or nothing comes back through it")
+            }
+            Event::Crawler(pipe::Event::ProxyClosed) => f.write_str("the proxy hung up"),
+            Event::Crawler(pipe::Event::ProxyLogin) => f.write_str(
+                "the proxy does not take the user name and password, or wants one and egress.proxy_login names none",
+            ),
+            Event::Crawler(pipe::Event::ProxyNoDatagrams) => f.write_str(
+                "the proxy does not relay UDP (UDP ASSOCIATE), without which Sift finds nothing: Tor's does not, nor do many others",
+            ),
+            Event::Crawler(pipe::Event::ProxyRelay) => f.write_str(
+                "the proxy wants UDP sent to another address than its own, which Sift does not do",
+            ),
+            Event::Crawler(pipe::Event::ProxyNonsense) => {
+                f.write_str("what answers at egress.proxy does not speak SOCKS5")
+            }
             Event::Crawler(pipe::Event::NoLandlock) => {
                 f.write_str("this kernel has no Landlock: one of two locks on files is missing")
             }

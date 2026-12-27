@@ -8,7 +8,10 @@
 //! not passed on.
 
 use crate::places;
-use sift_wire::egress::{Prefix4, Understood};
+use sift_wire::{
+    egress::{Prefix4, Understood},
+    socks::Proxy,
+};
 use std::{
     fmt, fs,
     io::{self, Read},
@@ -26,6 +29,7 @@ const KEYS: [(&str, &[&str]); 6] = [
             "wireguard",
             "interface",
             "proxy",
+            "proxy_login",
             "dns",
             "forbid",
             "i_understand",
@@ -86,7 +90,9 @@ pub enum Egress {
         dns: Option<Ipv4Addr>,
     },
     Socks5 {
-        proxy: SocketAddrV4,
+        proxy: Proxy,
+        /// The file with the user name and password. It is not opened here.
+        login: Option<PathBuf>,
     },
     Direct {
         /// As for `Interface`.
@@ -423,9 +429,10 @@ impl File<'_> {
         let proxy = self.text(
             "egress",
             "proxy",
-            "an IPv4 address and a port, such as \"192.0.2.1:1080\", without a user name",
-            |s| s.parse().ok().filter(target),
+            "an IPv4 address and a port, such as \"192.0.2.1:1080\". A user name and password go in the file of proxy_login",
+            |s| Proxy::new(s.parse().ok()?),
         )?;
+        let login = self.text("egress", "proxy_login", PATH, local_path)?;
         let dns = self.text(
             "egress",
             "dns",
@@ -458,6 +465,7 @@ impl File<'_> {
             },
             Some("socks5") => Egress::Socks5 {
                 proxy: proxy.ok_or_else(|| missing("egress.proxy", "in this mode"))?,
+                login,
             },
             Some(_) => {
                 let understood = understood.ok_or_else(|| {

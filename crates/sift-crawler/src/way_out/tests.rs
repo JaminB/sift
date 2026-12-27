@@ -7,6 +7,7 @@ use sift_wire::{
     egress::{Prefix4, Understood},
     id::NodeId,
     krpc::{self, Query, Tx},
+    socks::{Login, Proxy},
 };
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -25,18 +26,20 @@ fn live<T>(test: impl Future<Output = T>) -> T {
 fn without_the_owners_words_there_is_no_way_out() {
     live(async {
         let mut settings = Settings::default();
-        assert!(open(&settings).await.unwrap().is_none());
+        assert!(open(&mut settings).await.unwrap().is_none());
         settings.direct = Understood::read("yes");
-        assert!(open(&settings).await.unwrap().is_none());
+        assert!(open(&mut settings).await.unwrap().is_none());
         // Not built into this yet
         settings.tunnel = Some(b"invented".to_vec().into());
-        assert!(open(&settings).await.unwrap().is_none());
+        assert!(open(&mut settings).await.unwrap().is_none());
 
-        let settings = Settings {
+        let mut settings = Settings {
             direct: Understood::read("my address is visible"),
             ..Settings::default()
         };
-        let way = open(&settings).await.unwrap().unwrap();
+        let Some(Way::Direct(way)) = open(&mut settings).await.unwrap() else {
+            panic!("another way out");
+        };
         assert_eq!(*way.state().borrow(), State::Ready);
     });
 }
@@ -98,6 +101,7 @@ fn the_keeper_hears_of_a_forbidden_address_during_a_loss() {
         let forbid = vec![Prefix4::parse("198.51.100.0/24").unwrap()];
         let way = Guarded::new(sim.clone(), forbid);
         let (out, mut frames) = Outbox::new(100, 10_000);
+        let (_nobody, nothing) = watch::channel(None);
         let steps = async {
             way.send(node(), &question()).unwrap();
             sleep(SEC / 2).await;
@@ -106,7 +110,7 @@ fn the_keeper_hears_of_a_forbidden_address_during_a_loss() {
             timeout(SEC, way.recv()).await.unwrap_err();
         };
         let mut steps = std::pin::pin!(steps);
-        let mut report = std::pin::pin!(report(&way, &out));
+        let mut report = std::pin::pin!(report(&way, nothing, &out));
         let mut looked = false;
         let reported = std::future::poll_fn(|cx| {
             looked = looked || steps.as_mut().poll(cx).is_ready();
@@ -130,6 +134,7 @@ fn the_keeper_hears_of_every_loss_and_why_it_is_the_last() {
         let forbid = vec![Prefix4::parse("198.51.100.0/24").unwrap()];
         let way = Guarded::new(sim.clone(), forbid);
         let (out, mut frames) = Outbox::new(100, 10_000);
+        let (_nobody, nothing) = watch::channel(None);
         let steps = async {
             sleep(SEC).await;
             assert_eq!(told(&mut frames), [WayOutReady]);
@@ -149,7 +154,7 @@ fn the_keeper_hears_of_every_loss_and_why_it_is_the_last() {
             assert_eq!(told(&mut frames), [AddressForbidden]);
         };
         let mut steps = std::pin::pin!(steps);
-        let mut report = std::pin::pin!(report(&way, &out));
+        let mut report = std::pin::pin!(report(&way, nothing, &out));
         let mut reported = None;
         std::future::poll_fn(|cx| {
             if reported.is_none()
@@ -163,4 +168,93 @@ fn the_keeper_hears_of_every_loss_and_why_it_is_the_last() {
         // It has nothing more to say
         assert_eq!(reported, Some(Ok(())));
     });
+}
+
+/// A proxy that nobody runs: nothing on this machine takes a connection at port 1.
+#[test]
+fn a_proxy_is_the_way_out_when_it_is_chosen_and_is_told_of() {
+    live(async {
+        let at = Proxy::new("127.0.0.1:1".parse().unwrap()).unwrap();
+        let mut settings = Settings {
+            proxy: Some(ProxyWay {
+                at,
+                login: Some(Login::read(b"plum\npear").unwrap()),
+            }),
+            ..Settings::default()
+        };
+        let way = open(&mut settings).await.unwrap().unwrap();
+        assert!(matches!(way, Way::Socks(_)) && settings.proxy.is_none());
+        let (out, mut frames) = Outbox::new(100, 10_000);
+        // Windows tries again for 2 s before it says so
+        let _ = timeout(5 * SEC, way.report(&out)).await;
+        assert_eq!(
+            told(&mut frames),
+            [Event::WayOutLost, Event::ProxyUnreachable]
+        );
+    });
+}
+
+/// Each reason once, and again after the way out was there.
+#[test]
+fn the_keeper_hears_what_is_wrong_with_a_proxy() {
+    use Event::{ProxyClosed, ProxySilent, WayOutLost, WayOutReady};
+    run(async {
+        let sim = Sim::new(1, Link::default(), Home);
+        sim.set(State::Lost);
+        let way = Guarded::new(sim.clone(), vec![]);
+        let (out, mut frames) = Outbox::new(100, 10_000);
+        let (say, trouble) = watch::channel(None);
+        let steps = async {
+            sleep(SEC).await;
+            assert_eq!(told(&mut frames), [WayOutLost]);
+            for (wrong, want) in [
+                (Trouble::Silent, &[ProxySilent][..]),
+                (Trouble::Silent, &[]),
+                (Trouble::Closed, &[ProxyClosed]),
+            ] {
+                say.send_replace(Some(wrong));
+                sleep(SEC).await;
+                assert_eq!(told(&mut frames), want);
+            }
+            for _ in 0..2 {
+                say.send_replace(None);
+                sim.set(State::Ready);
+                sleep(SEC).await;
+                assert_eq!(told(&mut frames), [WayOutReady]);
+                // Known a moment before the loss, and no news until then
+                say.send_replace(Some(Trouble::Closed));
+                sleep(SEC).await;
+                assert_eq!(told(&mut frames), []);
+                sim.set(State::Lost);
+                sleep(SEC).await;
+                assert_eq!(told(&mut frames), [WayOutLost, ProxyClosed]);
+            }
+        };
+        let mut steps = std::pin::pin!(steps);
+        let mut report = std::pin::pin!(report(&way, trouble, &out));
+        std::future::poll_fn(|cx| {
+            assert!(report.as_mut().poll(cx).is_pending());
+            steps.as_mut().poll(cx)
+        })
+        .await;
+    });
+}
+
+#[test]
+fn every_trouble_has_a_word_of_its_own() {
+    use Trouble::*;
+    let all = [
+        Unreachable,
+        Silent,
+        Closed,
+        Login,
+        NoDatagrams,
+        Relay,
+        Nonsense,
+    ]
+    .map(why);
+    for (n, event) in all.iter().enumerate() {
+        assert!(!all[..n].contains(event));
+    }
+    assert_eq!(all[3], Event::ProxyLogin);
 }

@@ -109,7 +109,7 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
 | Cannot | create, write or rename a file | connect anywhere, or send a datagram |
-| Gets from the other side | at start: rule set, node cache, budgets, tunnel config or the owner's words for `direct` (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
+| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, the owner's words for `direct` or the proxy with its login (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
@@ -177,6 +177,12 @@ the network. None of it needs administrator rights, and none of it changes anyth
 * **`wireguard` mode, Linux:** once its one socket is open the crawler also gives up `socket`, `connect`, `bind` and any
   send that names an address, so that socket is the only way out. Tested, and to be called by whoever opens the tunnel in
   the crawler.
+* **`socks5` mode, Linux:** it stays as wide as in `direct` mode. Each connection to a peer is a new one to the proxy, so
+  the crawler needs `socket` and `connect` to the end, and a filter cannot see where a `connect` goes. What was looked at and
+  left out: Landlock can hold TCP to the proxy's port from Linux 6.7 on [SPEC, not tried], but not to its address, and
+  whoever took the crawler over would listen on that port; refusing further UDP sockets closes nothing while TCP is open. A
+  third process that holds the proxy's address and hands over connected sockets would close it. That is not built. So here
+  "nothing but the proxy" rests on Sift's code and its tests, and only `wireguard` is held by the system.
 * **To whom, Linux:** a filter cannot see an address. In every other mode a crawler that was taken over can connect to a
   program that listens on this machine, Sift's own interface included, and send datagrams to a multicast address where
   the machine has a route for it.
@@ -771,11 +777,11 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | 7 | BEP 10 extended handshake holding only `m: {ut_metadata}`, then `ut_metadata` requests | that peer | BEP 9 | that Sift wants metadata; nothing else: no `v`, `p`, `yourip`, `reqq`, `metadata_size` |
 | 8 | HTTPS GET of the signed rule set from one fixed host | through the egress | goal 1 (6.7); can be turned off | egress address, time, a generic User-Agent |
 | 9 | HTTPS GET of the release manifest and build, only when the owner runs `sift update` | through the egress | none; it is asked for | as 8 |
-| 10 | SOCKS5 control messages, or WireGuard handshake, data and keepalive packets | the configured proxy, or the tunnel's endpoint | only in `socks5` or `wireguard` mode; in `wireguard` mode these are the only packets on the machine's own network, and rows 1 to 9 travel inside them | whatever the owner arranged with it |
+| 10 | SOCKS5: a TCP connection for the relay and one for each of row 5, 8 and 9, on each the greeting, the login if the proxy asks for it, and one request; and datagrams to the relay with the SOCKS5 header in front. Or WireGuard handshake, data and keepalive packets | the configured proxy, or the tunnel's endpoint | only in `socks5` or `wireguard` mode; these are then the only packets on the machine's own network, and rows 2 to 9 travel inside them, in `wireguard` mode row 1 too | whatever the owner arranged with it. The proxy, and whoever is on the way to it, read all of it: nothing of SOCKS5 is encrypted, the login included |
 | 11 | HTTP answers | loopback clients | the API | nothing leaves the machine |
 
 The operating system may emit ICMP errors or TCP resets for packets arriving at closed ports; Sift cannot
-stop that and opens no listening port that would invite traffic. In `direct` mode a connection that Sift is done with ends
+stop that and opens no listening port that would invite traffic. In `direct` and `socks5` mode a connection that Sift is done with ends
 with a reset, which is part of row 5: a regular end would let the system go on sending what the peer has not confirmed, for
 minutes and also after the way out was lost.
 
@@ -846,6 +852,46 @@ nothing for it and asks no service what its address is.
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
 contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
 Mote measures: how many of them relay UDP, without which nothing can be crawled.
+
+**How `socks5` works.**
+
+* **To whom.** Every socket is told the address of `egress.proxy` or of the proxy's relay, and nothing else. The proxy is
+  named by an IPv4 address. A host name is refused: to look one up a packet would have to go around the proxy. The owner
+  looks it up by hand, as for a tunnel's endpoint.
+* **The relay's address is hostile input.** The proxy answers UDP ASSOCIATE with an address and a port. Taken are the proxy's
+  own address, and `0.0.0.0`, which stands for it; Sift always sends to the proxy's address, on the port named. Refused are any
+  other address, port 0, IPv6 and a name: else the proxy, or whoever changes its unencrypted answers, could aim Sift at
+  anybody. The cost: a proxy whose relay has another address, or that names one of its inside, cannot be used [UNK how many].
+* **What Sift tells it of itself:** nothing. The address in UDP ASSOCIATE is all zeros, which RFC 1928 allows, and not this
+  machine's address on its own network.
+* **Ready:** the proxy has given a relay that is taken. Sift asks for it at the start. **Lost**, each with a reason of its own in
+  the log: no connection to the proxy; no relay within 10 s; the login refused, or wanted and not there; UDP ASSOCIATE
+  refused; a relay at another address; an answer that is no SOCKS5; the connection that the relay hangs on ended, or said
+  anything more; nothing came back from the relay for 20 s after a datagram was sent. A login refused on the connection
+  for a peer is a loss too, or it would be tried again with each peer.
+* **A silent proxy is noticed from the silence alone.** Sift sends nothing to ask: no keepalive, no probe. While it sends
+  nothing there is no telling, and no harm. The 20 s begin with the first datagram that nothing followed, and anything whole
+  from the relay ends them. Two things look the same: a proxy that is gone, and nodes that all stay silent. The second is
+  taken for the first, which costs a new relay and what was open. That connections fail while the relay works is no loss:
+  each counts as a peer that could not be reached.
+* **At a loss** all sending stops and every connection is closed at that moment, as in `direct` mode, and the state stays "lost"
+  until a new relay stands. Only the connection that asks for it is made meanwhile. Pauses between tries begin at 1 s and
+  double, up to 60 s, or up to 10 min after an answer that was a no (login, UDP, relay, no SOCKS5). They begin anew
+  once a relay has given something back.
+* **From the relay** only datagrams from its address count. Dropped are pieces of a longer one (`FRAG` not 0), other than zeros in
+  the reserved bytes, a source that is no IPv4 address with a port, and what is shorter than the header. The source is
+  the proxy's claim: it can invent any answer of any node, as every way out can. The second guard looks at what is inside.
+* **The login** (RFC 1929) stands in a file of its own, which `egress.proxy_login` names: the user name on the first line, the
+  password on the second, in UTF-8. The file must be owner-only like `tunnel.conf`, and Sift does not start with one that is not.
+  `proxy.login` in the data directory is a fitting place; on Linux and macOS the owner sets its mode to 0600, on Windows a file made there is for its owner alone as it is (tried on one machine). The login is never in
+  `sift.toml`, the log or an error. It is offered, and sent only when the proxy asks for it, on every connection.
+  **It reaches the proxy unencrypted, and so does everything else:** whoever is between this machine and the proxy can read
+  the login, use it, and see which torrents Sift asks about. A login used nowhere else is the least to choose.
+* A proxy on this machine (`127.0.0.0/8`) is taken. What that program sends, and where to, is outside Sift's control.
+* The time limit for a connection (13) covers up to four round trips to the proxy: to connect, the greeting, the login and the
+  request, the last with the proxy's own attempt in it. In `direct` mode it covers one, to the peer.
+* The filter of addresses has to refuse the proxy's own address too, or a node could have the proxy connect to itself (12;
+  the wiring is #24).
 
 Facts and unknowns:
 
@@ -945,7 +991,7 @@ Facts and unknowns:
 ### 6.5 DNS, IPv6, bootstrap
 
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
-  through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
+  through the egress: in `socks5` mode by a domain-typed destination, so the proxy looks it up (the answer of a node asked by its name says from which address it comes, a stranger's claim that has to pass the address filter), otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
   names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
   marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
@@ -1526,7 +1572,7 @@ Config: `sift.toml` in the per-user config directory (`%APPDATA%\sift`, `~/Libra
 
 | Section | Keys, with bounds and defaults |
 | --- | --- |
-| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is not noticed); `forbid` (up to 32 addresses or prefixes); `i_understand` |
+| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `proxy_login` (the full path of the file with the user name and password for it, which must be owner-only, 6.4); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is not noticed); `forbid` (up to 32 addresses or prefixes); `i_understand` |
 | `budget` | `queries` 1 to 400 (200); `connections` 1 to 512 (128); `metadata_mb` 1 to 256 (64); `lookups` 0 to 16 (8); `info_dict_mb` 1 to 16 (4), never over `metadata_mb`. Memory (8.4) is a target and has no key |
 | `rules` | `auto` (true) |
 | `api` | `port` 1024 to 65535 (6785); `origins` (up to 32, written as a browser sends them) |
@@ -1551,6 +1597,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `install.key` | key for `deny.bin`; owner-only | yes |
 | `endpoint.json` | port and token; owner-only | yes |
 | `tunnel.conf` | the WireGuard config that `sift setup` imported (6.4); owner-only | yes: the tunnel's private key |
+| `proxy.login` | the user name and password for the proxy, if the owner puts them here (6.4); written by the owner, owner-only | yes |
 | `nodes.bin` | DHT node addresses; the interval table (keyed hashes and times) | public infrastructure addresses |
 | `rules/` | the signed compiled rule set | obfuscated (4.3) |
 | `hashes/` | imported hash sets | no |
@@ -1582,6 +1629,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   special-purpose registry (private, loopback, carrier-grade NAT, link-local and the rest), multicast or reserved
   space, port 0, or one of this machine's own addresses are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
   `interval` only slows Sift toward itself.
+* **The proxy** (`socks5` mode) is the owner's choice, but its answers are not encrypted, and anyone on the way can write
+  them. No answer can name a place where Sift then sends (6.4), each has a fixed longest length, and what does not fit ends the
+  attempt.
 * **Nodes that answer only in the slower rounds** of the send rate (8.4) make every other round look like a loss. An attacker
   whose nodes get a large part of the queries, and who can tell the rounds apart, can hold Sift at about a third of its budget (56 of 200 a second
   in simulation, where 900 of 1,000 answered in slower rounds and 300 in others). It costs speed only; no limit gets looser.
@@ -1603,7 +1653,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 
 | Limit | Value | Over it |
 | --- | --- | --- |
-| UDP packet accepted | 2,048 bytes | dropped |
+| UDP packet accepted | 2,048 bytes, in `socks5` mode with the 10 bytes of the proxy's header | dropped |
+| Proxy: its relay stands / nothing comes back from the relay (6.4) | 10 s / 20 s | the way out is lost |
+| Proxy: user name, password | 1 to 255 bytes each, one line each | Sift does not start |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
@@ -1716,17 +1768,24 @@ loopback, so an accidental public send fails the build.
     write down what reaches them, and `emission::check` judges it with no rule left out. It shows what arrived, not packets to
     somebody else: against those, a build for tests refuses every address but this machine's before the system is asked, and a
     scan lists the three places where a socket is told an address.
-  * *Not covered:* what goes around both: the tunnel's own packets and its DNS questions, SOCKS5 and HTTPS (rows 1 and 8 to 10
+  * *The proxy* (`socks5` mode, row 10) is one in the test process, on `127.0.0.1`, that carries UDP and TCP to a node and a peer
+    there. It writes down every byte that reaches it. `emission::proxied`, written from the RFCs and not from Sift's encoder,
+    allows the greeting, the login only where it was asked for, one request that says nothing of this machine, and the header of
+    a datagram, and takes them off. What is left has to be exactly what the node and the peer got, and that is judged by
+    `emission::check` with no rule left out. Each fault it knows is planted by a test. A scan lists each line where the sockets
+    of this mode are used. As in `direct` mode it shows what arrived, not packets to somebody else.
+  * *Not covered:* what goes around these: the tunnel's own packets and its DNS questions, and HTTPS (rows 1, 8 and 9
     of 6.2), and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
     the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
-* **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:
-  sending stops within the stated time in the simulator. In `wireguard` mode the outer socket's bytes are
+* **Egress:** interface vanishing, address changing, a `forbid` hit:
+  sending stops within the stated time in the simulator. Each way in which a proxy fails (6.4) stops all sending and is told,
+  shown with real sockets and shorter times. In `wireguard` mode the outer socket's bytes are
   recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
 * **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
   factor of it; with invented hashes injected it rises, and the test records by how much.
 * **Fuzz** (cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes, `ut_metadata` message,
-  info dict to record, messages of the pipe, normaliser, rule-set file, query parser, config, manifest, WireGuard and IP packets
+  info dict to record, messages of the pipe, a proxy's answers, normaliser, rule-set file, query parser, config, manifest, WireGuard and IP packets
   into the tunnel stack.
 * **Property:** a stored record round-trips; the index never returns an id the store lacks.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;

@@ -10,7 +10,7 @@ use crate::{
 };
 use sift_core::{
     mark::{InstallKey, Mark},
-    pipe::{self, Counter, Part, Settings, Start},
+    pipe::{self, Counter, Part, ProxyWay, Settings, Start},
     record::Record,
 };
 use sift_store::deny::marks_an_hour;
@@ -95,6 +95,13 @@ fn start(
         Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
         _ => None,
     };
+    let proxy = match &config.egress {
+        Egress::Socks5 { proxy, login } => Some(ProxyWay {
+            at: *proxy,
+            login: login.as_deref().map(files::load_login).transpose()?,
+        }),
+        _ => None,
+    };
     let direct = match config.egress {
         Egress::Direct { understood, .. } => Some(understood),
         _ => None,
@@ -110,6 +117,7 @@ fn start(
         install_key,
         tunnel,
         direct,
+        proxy,
         forbid: config.forbid.clone(),
         budget: config.budget,
     });

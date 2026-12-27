@@ -23,10 +23,10 @@
 
 use crate::{
     normalise::{Form, Normaliser, Tail, push, room, wipe},
-    rules::{RuleSet, Then},
+    rules::{MAX_PARTIAL, RuleSet, Then},
 };
 use sift_core::info::{Filter, Place};
-use std::{fmt, mem, sync::Arc};
+use std::{fmt, mem, ops::Range, sync::Arc};
 
 /// How much work one torrent may take, counted in steps and not in time, so that every machine says the same of the
 /// same torrent. Each loop whose length a stranger chooses is counted where it runs, here and in the normaliser.
@@ -34,9 +34,12 @@ use std::{fmt, mem, sync::Arc};
 /// Measured on a Ryzen 7 7800X3D that other builds were using, with about 60 kinds of names of 24 and 255 bytes against
 /// four rule sets, the quickest of many runs over a few names: a step took 0.3 to 0.8 ns in the quieter hours and up to
 /// 1.2 in the busiest, whatever a name was made of. So the worst torrents take 1.3 to 1.5 s there, and up to 2.4 s on the
-/// busy machine. The largest ordinary ones, whose names fill all of 4 MiB, take up to 0.63 of it with a rule set that has
-/// as many lengths of windows as it may, and up to 0.94 when every name has escapes, signs, numbers and letters with two
-/// looks all at once: a test counts them.
+/// busy machine; up to 2.6 s with a rule set made of the pieces of just these names.
+///
+/// The largest ordinary torrents, whose names fill all of 4 MiB, take up to 0.85 of it, with sets made to cost them as
+/// much as the limits on a set allow: a test counts them. Names of about 40 random hex digits or more can go over with such
+/// a set, the worst found from some 7,000 files with 128 digits each. Without those limits there would be a set for
+/// which they are too much ([`MAX_PARTIAL`], [`MAX_STEMS`](crate::rules::MAX_STEMS)).
 pub const BUDGET: u64 = 2_000_000_000;
 
 /// What a string costs before any of it is read.
@@ -51,6 +54,18 @@ const WINDOWS: u64 = 4;
 const WINDOW: u64 = 2;
 /// To hash one in earnest and look it up.
 const LOOK_UP: u64 = 200;
+
+/// To ask whether a chain goes on with a window.
+const GO_ON: u64 = 3;
+/// To look whether a text was looked up before, and one more for every 8 bytes of it.
+const SEEN: u64 = 4 * ASK;
+
+/// How many texts of a torrent are remembered as looked up, and how many windows: twice as many as a set may have that a
+/// name can hold without being refused, so that nearly all of those are hashed in earnest once in a torrent.
+const TEXTS: usize = 2_048;
+const FOUND: usize = 2 * MAX_PARTIAL;
+/// Bytes of the longest of them.
+const SHORT: usize = 31;
 
 /// Parts of a path, more than a parser lets through (SPEC 13).
 const MAX_DEPTH: usize = 64;
@@ -98,6 +113,9 @@ impl Engine {
                 hits: Vec::new(),
                 sums: Vec::new(),
                 news: Vec::new(),
+                texts: Memory::default(),
+                found: Memory::default(),
+                torrent: 1,
             },
             roots: 0,
             path: Vec::new(),
@@ -124,6 +142,8 @@ impl Engine {
         wipe(&mut self.search.hits);
         wipe(&mut self.search.sums);
         wipe(&mut self.search.news);
+        wipe(&mut self.search.texts.0);
+        wipe(&mut self.search.found.0);
     }
 
     fn look(&mut self, place: Place, ways: [&[u8]; WAYS]) -> Option<()> {
@@ -240,6 +260,7 @@ impl Filter for Engine {
         self.unreadable_torrents += u64::from(self.unreadable);
         self.search.work = 0;
         self.search.classes = 0;
+        self.search.torrent += 1;
         (self.roots, self.depth) = (0, 0);
         (self.refused, self.begun, self.unreadable) = (false, false, false);
         passes
@@ -288,6 +309,79 @@ struct Search {
     sums: Vec<u64>,
     /// The stretches of it that are new.
     news: Vec<(usize, usize)>,
+    /// Texts that were looked up. The files of a torrent mostly have the same words, and whatever a word gave the first
+    /// time is in `classes`.
+    texts: Memory,
+    /// Texts that are windows of some rule.
+    found: Memory,
+    /// Which torrent this is. What was looked up for another one was not for this one.
+    torrent: u64,
+}
+
+/// What was looked for in a short text, and what was found.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Sought {
+    /// Its windows, as those of a token.
+    #[default]
+    Windows,
+    /// All of it.
+    Whole,
+    /// All of it, made of two tokens.
+    Pair,
+    /// Itself as a window of a token, which has this number.
+    InToken(u32),
+    /// The same for one of the run.
+    InRun(u32),
+    /// Itself as a window of a token, which it is not, though the bitmap has it.
+    NotInToken,
+    NotInRun,
+}
+
+/// A short text of a torrent. The whole of it: a mark alone is not strong enough to pass over a name.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    torrent: u64,
+    sought: Sought,
+    length: u8,
+    text: [u8; SHORT],
+}
+
+/// Short texts, each at the one place that follows from its mark, where the next one replaces it. Empty at first and after
+/// a wipe.
+#[derive(Default)]
+struct Memory(Vec<Seen>);
+
+impl Memory {
+    fn find(&self, mark: u64, torrent: u64, text: &[u8]) -> Option<Sought> {
+        let place = mark as usize % self.0.len().max(1);
+        let seen = self
+            .0
+            .get(place)
+            .filter(|s| s.torrent == torrent && s.text.get(..usize::from(s.length)) == Some(text));
+        Some(seen?.sought)
+    }
+
+    /// Does nothing with a longer one.
+    fn keep(&mut self, size: usize, mark: u64, torrent: u64, sought: Sought, text: &[u8]) {
+        let mut short = [0; SHORT];
+        let Some(room_for_it) = short.get_mut(..text.len()) else {
+            return;
+        };
+        room_for_it.copy_from_slice(text);
+        if self.0.is_empty() {
+            room(&mut self.0, size);
+            self.0.resize(size, Seen::default());
+        }
+        let place = mark as usize % self.0.len();
+        if let Some(seen) = self.0.get_mut(place) {
+            *seen = Seen {
+                torrent,
+                sought,
+                length: text.len() as u8,
+                text: short,
+            };
+        }
+    }
 }
 
 /// A window that was found in the token or run at hand.
@@ -295,6 +389,17 @@ struct Search {
 struct Hit {
     window: u32,
     start: usize,
+    end: usize,
+}
+
+/// How the windows of a chain lie in a token so far.
+#[derive(Clone, Copy)]
+struct Lies {
+    /// The first is where the token begins.
+    at_start: bool,
+    /// The last is also where the token ends, there or further to the right.
+    at_end: bool,
+    /// Where that is.
     end: usize,
 }
 
@@ -340,9 +445,12 @@ impl Search {
         if in_token != 0 {
             let mut start = form.joined(0, form.before()).map_or(0, str::len);
             for n in form.before()..form.len() {
-                let end = start + form.sequence(n, 1)?.len();
-                if form.known(n) == 0 {
+                let token = form.sequence(n, 1)?;
+                let end = start + token.len();
+                let token = token.as_bytes();
+                if form.known(n) == 0 && !self.is_known(Sought::Windows, token)? {
                     self.token(run, start, end)?;
+                    self.remember(Sought::Windows, token);
                 }
                 start = end;
             }
@@ -385,11 +493,61 @@ impl Search {
         if !wanted || !self.rules.may_hold(text.as_bytes()) {
             return Some(());
         }
+        let sought = if pair { Sought::Pair } else { Sought::Whole };
+        if self.is_known(sought, text.as_bytes())? {
+            return Some(());
+        }
         self.spend(LOOK_UP)?;
         match self.rules.whole(text.as_bytes()) {
-            Some(rule) if !(pair && rule.apart) => self.then(rule.then),
-            _ => Some(()),
+            Some(rule) if !(pair && rule.apart) => self.then(rule.then)?,
+            _ => {}
         }
+        self.remember(sought, text.as_bytes());
+        Some(())
+    }
+
+    /// Whether this was looked up in the same way for this torrent, and it is remembered.
+    fn is_known(&mut self, sought: Sought, text: &[u8]) -> Option<bool> {
+        self.spend(SEEN + text.len() as u64 / 8)?;
+        let mark = self.rules.mark(text);
+        Some(self.texts.find(mark, self.torrent, text) == Some(sought))
+    }
+
+    /// Remembers that it was. Only for what is through: a text that refuses must never be passed over.
+    fn remember(&mut self, sought: Sought, text: &[u8]) {
+        let mark = self.rules.mark(text);
+        self.texts.keep(TEXTS, mark, self.torrent, sought, text);
+    }
+
+    /// The number of the window that this text is, in a token or in the run.
+    fn window(&mut self, text: &[u8], in_run: bool) -> Option<Option<u32>> {
+        self.spend(SEEN + text.len() as u64 / 8)?;
+        // One text can be both, each at a place of its own
+        let mark = self.rules.mark(text) ^ u64::from(in_run);
+        match (self.found.find(mark, self.torrent, text), in_run) {
+            (Some(Sought::InToken(n)), false) | (Some(Sought::InRun(n)), true) => {
+                return Some(Some(n));
+            }
+            _ => {}
+        }
+        let not = if in_run {
+            Sought::NotInRun
+        } else {
+            Sought::NotInToken
+        };
+        if self.texts.find(mark, self.torrent, text) == Some(not) {
+            return Some(None);
+        }
+        self.spend(LOOK_UP)?;
+        let window = self.rules.window(text, in_run);
+        let (memory, size, sought) = match (window, in_run) {
+            (Some(n), false) => (&mut self.found, FOUND, Sought::InToken(n)),
+            (Some(n), true) => (&mut self.found, FOUND, Sought::InRun(n)),
+            // Names that can be read in several ways bring it each time
+            (None, _) => (&mut self.texts, TEXTS, not),
+        };
+        memory.keep(size, mark, self.torrent, sought, text);
+        Some(window)
     }
 
     /// The windows of the token that lies there in the run, and the chains they make.
@@ -404,14 +562,14 @@ impl Search {
             let last = end - length;
             let bit = 1 << (length - 1);
             if lengths.any & bit != 0 {
-                self.windows(run, length, start, last + 1)?;
+                self.windows(run, length, start..last + 1, false)?;
                 continue;
             }
             if lengths.start & bit != 0 {
-                self.windows(run, length, start, start + 1)?;
+                self.windows(run, length, start..start + 1, false)?;
             }
             if lengths.end & bit != 0 && (last > start || lengths.start & bit == 0) {
-                self.windows(run, length, last, last + 1)?;
+                self.windows(run, length, last..last + 1, false)?;
             }
         }
         if self.hits.is_empty() {
@@ -421,27 +579,32 @@ impl Search {
         self.chains(start, end)
     }
 
-    /// Looks up the windows of `length` bytes that begin at `from` and up to before `to`.
-    fn windows(&mut self, run: &[u8], length: usize, from: usize, to: usize) -> Option<()> {
-        self.spend(WINDOWS + WINDOW * to.saturating_sub(from) as u64)?;
-        let Search {
-            rules, hits, sums, ..
-        } = self;
-        if from >= to {
-            return Some(());
-        }
-        // Never missing. If one were, its windows would go unread, so that is a refusal too
-        let before = sums.get(from..to)?;
-        let after = sums.get(from + length..to + length)?;
-        let mut looked = 0;
-        for n in rules.may_hold_windows(before, after, length) {
-            looked += 1;
-            let (start, end) = (from + n, from + n + length);
-            if let Some(window) = run.get(start..end).and_then(|w| rules.window(w)) {
-                push(hits, Hit { window, start, end });
+    /// Looks up the windows of `length` bytes that begin at one of these places.
+    fn windows(
+        &mut self,
+        run: &[u8],
+        length: usize,
+        from: Range<usize>,
+        in_run: bool,
+    ) -> Option<()> {
+        self.spend(WINDOWS + WINDOW * from.len() as u64)?;
+        let rules = Arc::clone(&self.rules);
+        let mut at = from.start;
+        while at < from.end {
+            // Never missing. If one were, its windows would go unread, so that is a refusal too
+            let before = self.sums.get(at..from.end)?;
+            let after = self.sums.get(at + length..from.end + length)?;
+            let worth = |n| rules.may_hold_windows(before, after, n, in_run).next();
+            let Some(n) = worth(length) else {
+                break;
+            };
+            let (start, end) = (at + n, at + n + length);
+            if let Some(window) = self.window(run.get(start..end)?, in_run)? {
+                push(&mut self.hits, Hit { window, start, end });
             }
+            at = start + 1;
         }
-        self.spend(LOOK_UP * looked)
+        Some(())
     }
 
     /// The chains in the token that lies there. All its windows are in `hits`, in order, and stay there: a panic in here
@@ -450,26 +613,77 @@ impl Search {
         let rules = Arc::clone(&self.rules);
         self.spend(ASK * self.hits.len() as u64)?;
         let mut next = 0;
-        while let Some(&Hit { window, .. }) = self.hits.get(next) {
-            next += self.hits[next..].partition_point(|h| h.window == window);
-            for chain in rules.chains(window) {
-                self.spend(ASK * 4)?;
-                if chain.in_run() {
-                    continue;
+        while let Some(&first) = self.hits.get(next) {
+            let last = self.of_one_window(next)?;
+            next = last + 1;
+            let lies = Lies {
+                at_start: first.start == start,
+                at_end: self.hits.get(last)?.end == end,
+                end,
+            };
+            self.follow(&rules, rules.chains(first.window), 1, first, lies)?;
+        }
+        Some(())
+    }
+
+    /// The last of the hits that have the same window as this one.
+    fn of_one_window(&self, first: usize) -> Option<usize> {
+        let mut same = self.hits.get(first..)?.windows(2);
+        let more = same.position(|h| h[0].window != h[1].window);
+        Some(more.map_or(self.hits.len() - 1, |n| first + n))
+    }
+
+    /// Goes through `chains`, whose first `done` windows are the same and lie one behind the other in the token, each as
+    /// far to the left as it can: that leaves the most room for the next. The last of them is `last`.
+    ///
+    /// However many chains there are, what this costs follows from what the token has: a set may hold thousands that
+    /// begin alike.
+    fn follow(
+        &mut self,
+        rules: &RuleSet,
+        chains: Range<usize>,
+        done: usize,
+        last: Hit,
+        lies: Lies,
+    ) -> Option<()> {
+        self.spend(search_in(chains.len()))?;
+        let [longer, ended] = rules.split(chains, done);
+        // One for each way to lie in the token
+        for chain in rules.all_chains().get(ended)? {
+            self.spend(ASK)?;
+            // The same window at both ends of a chain with only one is one place, and not two
+            let one_place = done == 1 && chain.at_start();
+            let at_end = if one_place {
+                last.end == lies.end
+            } else {
+                lies.at_end
+            };
+            if (lies.at_start || !chain.at_start()) && (at_end || !chain.at_end()) {
+                self.then(chain.then())?;
+            }
+        }
+        if longer.is_empty() {
+            return Some(());
+        }
+        self.spend(GO_ON * self.hits.len() as u64)?;
+        let mut hits = 0;
+        while let Some(&hit) = self.hits.get(hits) {
+            // Of those with one window, the first that is behind `last`, and whether the last lies at the end
+            let (mut next, mut at_end) = (None, false);
+            while let Some(same) = self.hits.get(hits).filter(|h| h.window == hit.window) {
+                if next.is_none() && same.start >= last.end {
+                    next = Some(*same);
                 }
-                let mut seen = 0;
-                let lies = lies(
-                    chain.steps(),
-                    (chain.at_start(), chain.at_end()),
-                    &self.hits,
-                    (start, end),
-                    &mut seen,
-                );
-                // Many rules may ask for one window that a name repeats without end
-                self.spend(seen)?;
-                if lies {
-                    self.then(chain.then())?;
-                }
+                at_end = same.end == lies.end;
+                hits += 1;
+            }
+            let Some(next) = next else {
+                continue;
+            };
+            if rules.may_go_on(&longer, next.window, lies.at_start, at_end) {
+                self.spend(search_in(longer.len()))?;
+                let these = rules.go_on(&longer, done, next.window);
+                self.follow(rules, these, done + 1, next, Lies { at_end, ..lies })?;
             }
         }
         Some(())
@@ -513,16 +727,15 @@ impl Search {
                 // A stretch without any length still is a place where two sides met
                 let from = done.max((from + 1).saturating_sub(length));
                 done = from.max(end.min(to));
-                self.windows(run, length, from, done)?;
+                self.windows(run, length, from..done, true)?;
             }
         }
         let rules = Arc::clone(&self.rules);
         for n in 0..self.hits.len() {
-            for chain in rules.chains(self.hits[n].window) {
+            let chains = rules.chains(self.hits[n].window);
+            for chain in rules.all_chains().get(chains)? {
                 self.spend(ASK)?;
-                if chain.in_run() {
-                    self.then(chain.then())?;
-                }
+                self.then(chain.then())?;
             }
         }
         Some(())
@@ -573,34 +786,9 @@ fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
     })
 }
 
-/// Whether these windows lie one behind the other in the token from `start` to `last`. The leftmost place for each leaves
-/// the most room for the next, and the last one of all must be at the end if it has to be. Adds to `seen` for each place
-/// it looked at.
-fn lies(
-    steps: impl Iterator<Item = u32>,
-    (at_start, at_end): (bool, bool),
-    hits: &[Hit],
-    (start, last): (usize, usize),
-    seen: &mut u64,
-) -> bool {
-    let mut end = start;
-    let mut steps = steps.enumerate().peekable();
-    while let Some((n, window)) = steps.next() {
-        let of_one = &hits[hits.partition_point(|h| h.window < window)..];
-        let mut of_one = of_one.iter().take_while(|h| h.window == window);
-        let is_last = steps.peek().is_none();
-        let found = of_one.find(|h| {
-            *seen += 1;
-            h.start >= end
-                && (n > 0 || !at_start || h.start == start)
-                && (!is_last || !at_end || h.end == last)
-        });
-        match found {
-            Some(hit) => end = hit.end,
-            None => return false,
-        }
-    }
-    true
+/// What it costs to search in so many.
+fn search_in(count: usize) -> u64 {
+    ASK + 4 * u64::from(usize::BITS - count.leading_zeros())
 }
 
 #[cfg(test)]

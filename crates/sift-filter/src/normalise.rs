@@ -87,6 +87,11 @@ pub fn is_letter(c: char) -> bool {
     matches!(Kind::of(c), Kind::Letter | Kind::Alone | Kind::Mark(_))
 }
 
+/// Whether marks of the same letter that come before or after `c` change places with it.
+pub(crate) fn is_moved_mark(c: char) -> bool {
+    matches!(Kind::of(c), Kind::Mark(1..))
+}
+
 /// What the table says of a character.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -647,6 +652,39 @@ impl Reading {
     }
 }
 
+/// Whether a separator is all or part of what `c` becomes: a number with its full stop is one character, too.
+pub(crate) fn separates(c: char) -> bool {
+    match Kind::of(c) {
+        Kind::Separator => true,
+        Kind::Text(text) => text.contains(' '),
+        _ => false,
+    }
+}
+
+/// How many characters of a form a reader sees. In a form the two or three letters of a Hangul syllable stand one by one,
+/// and so do vowel signs. A consonant that stands alone behind a syllable counts as part of it, so it is never too many.
+pub(crate) fn shown(text: &str) -> usize {
+    let is_consonant = |c: char| matches!(c, '\u{1100}'..='\u{115F}' | '\u{11A8}'..='\u{11FF}');
+    let is_vowel = |c: char| matches!(c, '\u{1160}'..='\u{11A7}');
+    let mut letters = text.chars().peekable();
+    let (mut count, mut before) = (0, None);
+    // Whether a vowel stands in the Hangul before
+    let mut in_syllable = false;
+    while let Some(c) = letters.next() {
+        let counts = if is_consonant(c) {
+            !in_syllable || letters.peek().is_some_and(|c| is_vowel(*c))
+        } else if is_vowel(c) {
+            !before.is_some_and(is_consonant)
+        } else {
+            !matches!(Kind::of(c), Kind::Mark(_))
+        };
+        count += usize::from(counts);
+        in_syllable = is_vowel(c) || in_syllable && is_consonant(c);
+        before = Some(c);
+    }
+    count
+}
+
 /// The letter that something looks like which is as often an ornament beside a word, or a number: circles, for one. The
 /// table names them by private characters.
 fn ornament(c: char) -> Option<char> {
@@ -1155,6 +1193,12 @@ impl Normaliser {
         self.forms
             .first()
             .filter(|_| !self.spelt[0].text.open().sign)
+    }
+
+    /// Whether one of its letters is drawn like another one than it is, so that names use it for either.
+    pub(crate) fn has_two_looks(&mut self, text: &str) -> bool {
+        self.read(text.as_bytes());
+        self.spelt[0].text.open().drawn
     }
 
     /// Overwrites everything it still holds of the names it read. Called for a refused torrent (SPEC 4.1).

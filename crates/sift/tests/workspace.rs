@@ -487,7 +487,7 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 18] = [
+const MAY_OPEN_SOCKETS: [&str; 19] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // Starts itself, to be killed while it writes to the store
@@ -503,6 +503,8 @@ const MAY_OPEN_SOCKETS: [&str; 18] = [
     "sift-net/src/wireguard/outer.rs",
     // Its tests, on 127.0.0.1
     "sift-net/src/wireguard/outer/tests.rs",
+    // Starts the system's own tool for permissions
+    "sift-rules/src/tool/tests.rs",
     // Starts itself, to read damaged files that may end it
     "sift-store/src/records/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
@@ -1149,7 +1151,7 @@ fn nothing_can_turn_the_filter_off() {
 }
 
 /// Which file asks whose signature counts, and all it says about it. Another place would be a key beside the owner's.
-const KEYS: [(&str, &str); 5] = [
+const KEYS: [(&str, &str); 6] = [
     (
         "sift-keeper/src/rules.rs",
         "pub(crate) struct Keys(Vec<[u8; 32]>);",
@@ -1171,11 +1173,20 @@ const KEYS: [(&str, &str); 5] = [
         "sift-keeper/src/testkit.rs",
         "run::with_keys(places, crawler, program, argument, &Keys::read(keys))",
     ),
+    // The owner's tool says whether the key it signed with is one of them. It decides nothing by it
+    (
+        "sift-rules/src/tool.rs",
+        "const KNOWN: &str = include_str!(\"../../../rules-keys.txt\");",
+    ),
 ];
 
 /// The only readers of a rule set: the keeper, behind the signature, and the crawler, with what the keeper read. One that
-/// is read anywhere else could be anybody's.
-const READS_RULES: [&str; 2] = ["sift-crawler/src/lib.rs", "sift-keeper/src/rules.rs"];
+/// is read anywhere else could be anybody's. The owner's tool reads the one it has just made, to see that Sift will take it.
+const READS_RULES: [&str; 3] = [
+    "sift-crawler/src/lib.rs",
+    "sift-keeper/src/rules.rs",
+    "sift-rules/src/tool.rs",
+];
 
 /// Every check of a rule set, in its order: the signature before the first byte is looked at.
 const CHECKED: &str = "fn check(mut file: Vec<u8>, keys: &Keys) -> Result<Signed, Refused> { \
@@ -1310,6 +1321,75 @@ fn reads_rules(source: &str) -> bool {
         .any(|w| code.contains(w))
 }
 
+/// The files that can make a rule set. Beside the filter, which holds the compiler, it is the owner's own tool, and what
+/// tests of other crates use, which does not compile in a release build.
+const MAKES_RULES: [&str; 4] = [
+    "sift-filter/src/compile.rs",
+    "sift-filter/src/rules.rs",
+    "sift-keeper/src/testkit.rs",
+    "sift-rules/src/tool.rs",
+];
+
+/// All that the filter's crate shows. Another line could give the compiler a name that no scan looks for.
+const FILTER_SHOWS: [&str; 5] = [
+    "pub mod compile;",
+    "pub mod engine;",
+    "pub mod normalise;",
+    "pub mod rules;",
+    "pub mod sieve;",
+];
+
+/// What is in the file apart from its attributes, a line each.
+fn items(source: &str) -> Vec<String> {
+    let code = code(source);
+    let lines = code.lines().map(str::trim);
+    let lines = lines.filter(|l| !l.is_empty() && !l.starts_with("#!["));
+    lines.map(str::to_owned).collect()
+}
+
+/// SPEC 4.3: the program holds no way to make rules or to read readable ones. The compiler is a pure part of the filter's
+/// crate, so nothing but this keeps the program from calling it.
+#[test]
+fn only_the_owners_tool_makes_rules() {
+    let mut found = Vec::new();
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir.join("src")) {
+            if makes_rules(&read(&f)) {
+                let file = f.strip_prefix(root().join("crates")).unwrap();
+                found.push(file.to_str().unwrap().replace('\\', "/"));
+            }
+        }
+        // A dependency in any table, also under another name
+        let manifest = read(&dir.join("Cargo.toml"));
+        assert_eq!(manifest.contains("sift-rules"), name == "sift-rules");
+    }
+    found.sort();
+    assert_eq!(found, MAKES_RULES);
+    let filter = read(&crates()["sift-filter"].join("src/lib.rs"));
+    assert_eq!(items(&filter), FILTER_SHOWS);
+    let lock = read(&root().join("Cargo.lock"));
+    assert!(!needs(&lock, "sift").contains("sift-rules"));
+    // The tool is a program and no more, so there is nothing of it to be called
+    assert!(!crates()["sift-rules"].join("src/lib.rs").exists());
+}
+
+/// Whether it names the compiler or what writes a rule-set file, or takes in everything of the filter at once.
+fn makes_rules(source: &str) -> bool {
+    let code = code(source);
+    let words = [
+        "Draft",
+        "sift_filter::compile",
+        "crate::compile",
+        "super::compile",
+        "self::compile",
+        "sift_filter::{self",
+        "sift_filter::*",
+        "sift_filter as",
+        "rules::*",
+    ];
+    names(&code, &words).is_some()
+}
+
 /// The one way through the filter. Whatever a panic left behind, the answer is no.
 const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> Result<Cleared<'a>, Refused> { \
     let engine = &mut self.engine; caught(|| torrent.filter(engine)).unwrap_or_else(|| { self.panics += 1; \
@@ -1317,11 +1397,13 @@ const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> R
 
 /// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
 /// it leaves is one that nobody thought of.
-const PANICS: [(&str, &str); 6] = [
+const PANICS: [(&str, &str); 7] = [
     ("sift-core/src/caught.rs", "catch_unwind"),
     ("sift-crawler/src/pipe.rs", "set_hook"),
     ("sift-filter/src/sieve.rs", "caught("),
     ("sift-keeper/src/run.rs", "set_hook"),
+    // Ends the rule compiler without the message, which can quote a rule
+    ("sift-rules/src/main.rs", "set_hook"),
     ("sift/tests/processes.rs", "catch_unwind"),
     ("sift/tests/processes.rs", "caught("),
 ];
@@ -2363,6 +2445,33 @@ fn the_scans_see_what_they_look_for() {
         assert!(reads_rules(bad), "{bad}");
     }
     assert!(!reads_rules("// RuleSet::load\nrules: Arc<RuleSet>,"));
+    for bad in [
+        "use sift_filter::compile::compile;",
+        "use sift_filter::{\n    compile::{self as seam},\n};",
+        "sift_filter::compile::Set { key,",
+        "crate::compile::compile(&files, &words, &set)",
+        "use sift_filter::{engine, rules::{Draft, Then}};",
+        "use sift_filter::rules::*;",
+        "use sift_filter::*;",
+        "use sift_filter as seam;",
+        "use sift_filter::{self as seam, engine};",
+        "pub use super::compile as seam;",
+        "pub use self::compile as seam;",
+    ] {
+        assert!(makes_rules(bad), "{bad}");
+    }
+    // In the crate's own file it needs no path
+    let filter = read(&root().join("crates/sift-filter/src/lib.rs"));
+    for bad in [
+        "pub use compile as seam;",
+        "mod seam { pub use super::*; }",
+        "pub(crate) use compile::compile as seam;",
+    ] {
+        assert_ne!(items(&format!("{filter}\n{bad}\n")), FILTER_SHOWS, "{bad}");
+    }
+    assert!(!makes_rules(
+        "// Draft\ncompile_error!(\"\");\nuse sift_filter::rules::{self, RuleSet};"
+    ));
     let rules = read(&root().join("crates/sift-keeper/src/rules.rs"));
     for (from, to) in [
         ("    if keys.0.is_empty() {", "    if false {"),

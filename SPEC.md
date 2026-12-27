@@ -270,12 +270,13 @@ A deterministic rule engine, not a learned model. Stages:
      that are not single letters is found only by a window over the run. A rule can say that it does not match two
      tokens that were joined. Counted on the words of five books in the public domain: of 608,218 pairs of neighbours
      2,591 make another word of the same books, and nearly all of those words consist, like `into`, of two common ones.
-     With the 11% of the words that do so marked, 43 are left. So the rule compiler (#31) splits each
-     term in two in every place, marks it when both halves are in an ordinary word list, and says which it marked.
-     A marked term that is written apart is then missed.
+     With the 11% of the words that do so marked, 43 are left. So the rule compiler (4.3) splits each
+     term in two in every place, once it is expanded, marks it when both halves are in an ordinary word list, and says which
+     entries it marked. A marked term that is written apart is then missed.
      The mark is only for single words. The windows of an entry with a wildcard are never looked up in joined tokens, only
      within one, so such a term is missed when it is written apart, unless it is a window over the run; and a word of a
-     sequence that is itself pulled apart is missed too. What the compiler does about both is in #31.
+     sequence that is itself pulled apart is missed too. The compiler names the entries with a wildcard and
+     does no more: a window over the run would find them, but also inside other words, which is another rule.
    * **Names that are not UTF-8** are read with their bad bytes as separators, and again as Windows-1252 and as
      Windows-1251. Any other encoding (GBK, Big5, Shift-JIS, EUC-KR) is not read, so its words are lost. What
      cannot be read must not pass as if it had been, so **a torrent with a name that is not UTF-8 is refused**, also
@@ -295,7 +296,8 @@ A deterministic rule engine, not a learned model. Stages:
      they make together (`car pet` as `carpet`). Not undone: `rn` for `m`; look-alikes Unicode does not list (`+` for
      `t`, `Я` for `r`); letters turned upside down, reversed, doubled, left out or masked (`qu*kkel`); `6` for `b` and
      `9` for `q`; a capital `I` for `l` at the start of a word or among capitals; both looks of `1` in one word or in
-     neighbouring words of a sequence; letters used as digits; hiragana for katakana; traditional for simplified
+     neighbouring words of a sequence; an inner digit of a rule, when the name also disguises another inner letter
+     (`quok5vel` as `qu0k5vel`), since a name is read with all its inner digits as letters or with none; letters used as digits; hiragana for katakana; traditional for simplified
      Chinese. A number glued to a word (`quokkel20`) takes a window.
 2. **Match.** Rules are of five kinds: a token; a sequence of up to 8 adjacent tokens; a combination (a token, a
    sequence, a window or a chain of one class together with one of another class anywhere in the same torrent: in scripts
@@ -318,10 +320,15 @@ A deterministic rule engine, not a learned model. Stages:
      time, a step took 0.3 to 0.8 ns in the quieter hours and up to 1.2 in the busiest. So the worst torrents take 1.3 to
      1.5 s there, and up to 2.4 s when the machine is busy (measured: 60 kinds of names, four rule sets, the time for one
      name times the names that the budget or 4 MiB allows). The largest
-     ordinary torrents, whose names fill an info dict of 4 MiB, take 350 to 1,240 million with the most expensive rule set
-     there can be (4.3), and 1,880 million if every name has escapes, signs, numbers and letters with two looks all at
-     once; a test counts them. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as
-     releases have can go over.
+     ordinary torrents, whose names fill an info dict of 4 MiB, take 130 to 1,700 million with sets that the limits of
+     4.3 allow and that are made of the pieces of just their names, so that each piece costs what it can: a test counts 14
+     such kinds of names against six such sets, and the next kind at three lengths. The most are names of made-up words of
+     which hardly one comes twice, and names with escapes, signs, numbers and letters with two looks all at once. *One
+     kind goes over:* names of about 40 random hex digits or more, each read as digits and as letters. With a set that
+     names nothing in them, all for which there is room fit. With one made of just their pieces, a torrent is refused
+     from about 51,000 files with 40 digits (SHA-1), 23,000 with 64 (SHA-256) and 7,000 with 128 (SHA-512), the worst
+     found. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as releases have can go
+     over.
    * **Outside the budget** is what works out the ways of 4.1, before the filter reads a string. It grows with the length
      of the names alone: at most 0.7 s for 4 MiB of names full of marks for the direction of text (measured), and 0.003 s
      for 4 MiB of plain ones.
@@ -372,6 +379,14 @@ A readable term list in a public repository is a guide for the people it is mean
   both alike.
 * **Every length of window costs every name**, so the lengths of a set may count to 48 at most: one of windows at the
   start or the end of a token counts once, one of windows anywhere in it or in the run three times.
+* **What a name can hold without being refused is limited too**, since names full of it would cost up to the budget. At
+  most 4,096 different windows may be such that finding one says nothing yet: all but those that refuse alone wherever they
+  lie in a token, or in the run. And at most 1,024 different beginnings of chains, which are rows of windows that another
+  one must follow. The engine asks which chains go on with what a token has and does not try each, so it does not matter
+  how many begin alike. Both limits hold for the whole set, in the compiler and when a file is read. *What can still be
+  written:* `*zorb*(vel|vek|vem|ven)###*` has one beginning and 4,001 windows, and 28 entries that differ only in the
+  first word, all of one length, fit together; two such entries with different ends do not. `*###*vel*` takes 1,000 of
+  the 1,024 beginnings and `*vel*###*` one. Entries without `*`, and those of the kind `*zorb*`, count for neither.
 * **Sources.** The private repository holds 18 always-on patterns taken from bitmagnet (MIT) and an adult
   class taken from bitmagnet and from LDNOOBW (CC BY 4.0). Every build that ships a rule set, and the docs,
   carry both notices (`sift licenses` prints them; `NOTICE` is in each release). Those entries are public in
@@ -379,18 +394,50 @@ A readable term list in a public repository is a guide for the people it is mean
   out of this repository.
 * **Wildcards.** bitmagnet's entries use a small syntax, read from its parser (`internal/keywords/parser.go`):
   `(`, `)` and `|` group and separate alternatives; `?` makes the character or group before it optional; `+` allows
-  the character before it once or more; `#` is one digit; `*` is any number of word characters, also none, and never
-  crosses a separator; a space is one separator; `\` takes the next character as it is. An entry matches whole words.
+  the character before it once or more; `#` is one digit; `*` is any number of letters and digits, also none, and never
+  crosses a separator; a space is one separator; `\` takes the next character as it is. An entry matches whole words. A
+  group in a group and `?` behind `*` are errors there too; an empty alternative is one unless it is the last, which is
+  passed over there and refused here.
   There is no wildcard for exactly one character of any kind. A keyed hash can only match fixed text, so the rule
-  compiler translates each entry. A sign that can stand for a letter (`$` for `s`) is refused in a rule's text, since the plain
-  reading would drop it and match something else. Groups, alternatives, optional parts and digits are expanded into every
+  compiler translates each entry: groups, alternatives, optional parts and digits are expanded into every
   alternative; `*` at an edge becomes a window over the fixed text beside it, and one in the middle a chain of the
-  windows on each side, both within one token. An entry that cannot be expressed exactly fails the build and is
-  never skipped: `+`, fixed text shorter than 3 characters, more than 4,096 alternatives, more than four windows. The
-  compiler's tests require the same answer as a reference matcher on generated strings.
+  windows on each side, both within one token.
+* **The rule compiler** is `crates/sift-filter/src/compile.rs`, a pure function, and around it the program `sift-rules`,
+  which is no part of a release: the owner builds it from this repository. `sift` holds no way to make a rule set or to
+  read readable rules, and a source scan keeps it so. `cargo build` at the root builds `sift-rules` too, so a release builds
+  `-p sift` and packs nothing else.
+  * *Input:* lines of `id`, `source`, `kind` and `pattern` with one tab between them, in UTF-8, with LF or CRLF and with or
+    without a byte order mark. The kinds are `word` (one word), `phrase` (two or more with one space between them) and
+    `glob` (the syntax above). There are no comments and no empty lines: what is passed over is a rule somebody believes in.
+    No two ids are alike.
+  * *Classes:* each entry refuses alone. The input does not say which entries are always on and which are for adult
+    content, since the compiled set could not say it either and the engine treats both alike. No kind makes a combination
+    (4.2) yet.
+  * *Patterns are read like names.* Each alternative, once expanded, is brought into the plain reading of 4.2 and no other: a
+    digit in it is a digit. Capitals, accents and most look-alikes are the letters they are in names, and the entries of
+    which nothing but ASCII is left though they were written with other letters are named. A letter with two looks (4.2:
+    Greek capitals such as the one drawn as `N`, and a few more) is refused: names use it for either, and the
+    pattern does not say which was meant. What the plain reading would drop is refused as well, since the rule would become a
+    wider one: a sign that can stand for a letter (`$` for `s`), any separator but the space, also inside one character (`⒈`
+    is `1.`), and a mark without its letter, also beside a `*`.
+  * *Exactly or not at all.* An entry that cannot be said fails the whole build and is never left out: `+`; fewer than 3
+    characters in a piece of fixed text beside a `*`, counted as a reader sees them, so a Hangul syllable is one and a vowel
+    sign none; more than 4,096 alternatives, or 240,000 in all entries together, the same ones counted each time; more
+    than four windows; a `*` in an alternative of several words; an alternative without text; two spaces side by side or one
+    at an edge; and whatever the grammar does not know. A text without `*` may be shorter than 3 characters: it is matched
+    whole, so it is exact, and the compiler names the entries that have a text of such words only, since many names hold it
+    by accident; so it does with a text of digits only (`###`).
+  * *What it says:* every fault at once, each by file, line, id and reason, never by text. When a limit on the whole set is
+    passed it names up to five entries, those that took the most of it. A list of ordinary words that has something in it
+    and no word is a fault; an empty one is not, and is said. An id is printed, so it must not say the term. After a build: the ids of the marked entries (4.2), of those with a wildcard, which are missed when
+    written apart, and of those named above.
+  * *Evidence:* the tests hold compiled entries against a reference that tries everything on the pattern as written and
+    shares nothing with the compiler but the normaliser. A long run compared 1.6 million names with 133,000 generated
+    patterns and found no difference (#31).
+  * *Not the same as in bitmagnet*, by the rules of 4.2: a word also matches when two neighbours make it; a space stands for
+    any run of separators; and in scripts written without spaces a word ends at each letter, so that `*` spans none there.
 * A window is short, so its hash falls to trying every string of that length (36^5 is about 60 million [EST]).
   Windows and chains are the weakest part of the obfuscation and are used only where a source pattern needs them.
-
 * Tests use synthetic rule sets built in the test from invented tokens. CI never sees the real set's source.
 * The compiled set is signed with a rules key separate from the release key (16.3), carries a version and a
   minimum-binary version, and a baseline is compiled into the binary.
@@ -1991,6 +2038,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB, and 64 bytes for its signature / 64 MiB | refused |
 | Rule set: texts and chains / bytes of a text / tokens of a sequence / bytes of a window / count of window lengths (4.3) | 120,000 / 128 / 8 / 64 / 48 | the rule compiler fails, and Sift refuses the file |
+| Rule set: windows that say nothing alone / beginnings of chains (4.3) | 4,096 / 1,024 | the rule compiler fails, and Sift refuses the file |
+| All rule-source entries together, compiled | 240,000 alternatives, the same ones counted each time | the rule build fails |
+| Version of a rule set above the last one, or of the first one (16.3) | 1,000 | `sift-rules` makes none |
 | Work of the filter on one torrent (4.2) | 2,000 million steps | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
@@ -2000,7 +2050,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | File list read from the store | 16 MiB unpacked, looked at before memory is taken | the store is damaged |
 | Stored-hash filter | 100 M hashes, 125 MB | more are not added: a stored torrent may be fetched again and is then a sighting |
 | Saving the store or the do-not-fetch set fails | for 60 s, tried every 5 s | the crawler stops, and Sift ends |
-| One rule-source entry, compiled | 4,096 alternatives, 4 windows, 3 characters of fixed text at least | the rule build fails |
+| One rule-source entry, compiled | 1,024 bytes of pattern, 32 of the id, 4,096 alternatives, 4 windows, 3 characters at least in each piece of fixed text beside a `*` | the rule build fails |
+| One file of rule sources, or the list of ordinary words | 16 MiB | the rule build fails |
 
 "Refused" means refused whole and added to the do-not-fetch set (rule 2 of 4.1). Every row has a test for
 the refusing case.
@@ -2098,8 +2149,8 @@ loopback, so an accidental public send fails the build.
 * **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
   factor of it; with invented hashes injected it rises, and the test records by how much.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
-  `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, query
-  parser, config, manifest, the answers of a name server and of a proxy, the WireGuard config, datagrams from outside to the tunnel's
+  `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, rule
+  sources, query parser, config, manifest, the answers of a name server and of a proxy, the WireGuard config, datagrams from outside to the tunnel's
   socket, IP packets into the tunnel stack, `nodes.bin`, and a record as the store keeps it. A target asserts what has to hold, not only that nothing panics: what has
   one written form is the same when written again, what is taken is bounded by what came, no address the filter of
   section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
@@ -2157,6 +2208,20 @@ debug build. This is Mote's `update.rs` contract.
 Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the binary; file and
 signature are described in 4.3), published as a release asset on the public repository. A rules signer cannot ship a
 binary and the release key cannot ship rules.
+
+`sift-rules` (4.3) does both in one step, so that no unsigned set lies about: `sift-rules key FILE` makes the key and prints
+the line for `rules-keys.txt`; `sift-rules build` compiles, signs and writes a new file, which is what `rules/rules.bin`
+holds; `sift-rules check` compiles and writes nothing, and needs no key. The key is read from a file that only its owner
+can open, or not at all.
+
+The version is given by hand, and with it the last rule set that was published (`--after FILE`), or `--first` when there is
+none. A Sift that has seen a version never takes a lower one (4.9), so the new one must be higher than that of the file, and
+by 1,000 at most: a slip that lands far too high could never be taken back. Of the old file the digest has to fit, and
+the signature need not, since its key may be gone: the program says the version of that file and whether it is signed
+with the key given now, with one Sift knows, or with neither. `--oldest` may not be newer than the program itself. The
+finished file goes through the check of 4.9 with the key that signed it before it is written. The program says which
+version of the normaliser the set is for, and whether its key is in the `rules-keys.txt` it was built with: if not, no
+Sift uses the set.
 
 ### 16.4 Git workflow
 
@@ -2234,7 +2299,8 @@ a minute.
 * How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
   from bytes, by the BEPs; none was compared with a torrent that another program made.
 * `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
-* That bitmagnet's glob entries all compile to the five rule kinds.
+* That bitmagnet's glob entries all compile. The compiler takes its whole syntax but `+`, and refuses what it cannot say
+  exactly (4.3); whether an entry of the real list needs that shows only in the private repository.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
 * Whether MalwareBazaar offers a hash-only export and under what terms.
 * redb's and Tantivy's performance with more than 1 M torrents and with real ones; the bytes per torrent of real ones; the

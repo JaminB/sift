@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "compiler"
+path = "fuzz_targets/compiler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
 test = false

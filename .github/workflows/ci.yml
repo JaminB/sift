@@ -75,3 +75,8 @@ jobs:
         run: cargo deny --locked check advisories
       - if: ${{ !cancelled() }}
         run: cargo vet --locked
+      # The same for what only the fuzz targets need. No licences: nothing of it ships (libFuzzer's is NCSA)
+      - if: ${{ !cancelled() }}
+        run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --locked check bans sources advisories
+      - if: ${{ !cancelled() }}
+        run: cargo vet --locked --manifest-path fuzz/Cargo.toml --store-path supply-chain

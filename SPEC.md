@@ -763,7 +763,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
 | 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
-| 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, and walking past nodes without BEP 51 | egress address and port; this run's node id |
+| 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
 | 5 | TCP connection set-up and close | a peer | BEP 9 runs over a peer connection | egress address |

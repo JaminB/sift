@@ -1505,3 +1505,38 @@ fn a_tail_says_nothing_and_is_wiped() {
     tail.wipe();
     assert_eq!(tail, Tail::NONE);
 }
+
+#[test]
+fn what_a_reader_sees_is_counted() {
+    let mut n = Normaliser::new();
+    for (text, count) in [
+        ("", 0),
+        ("zorb", 4),
+        ("zörb7", 5),
+        ("夭夬", 2),
+        // Syllables, with a consonant at the end or two or none, and letters that are none
+        ("한", 1),
+        ("하", 1),
+        ("한하닭한", 4),
+        ("ㅋㅋㅋ", 3),
+        ("ㅏ", 1),
+        ("ㅏㅏ", 2),
+        ("한z한", 3),
+        // Vowel signs, which belong to the letter before them
+        ("कि", 1),
+        ("कखगि", 3),
+    ] {
+        let form = n.plain(text).unwrap();
+        assert_eq!(shown(form.run()), count, "{text}");
+    }
+}
+
+#[test]
+fn a_character_can_have_a_separator_in_it() {
+    for c in ['-', ' ', '⒈', '⑴', '½'] {
+        assert!(separates(c), "{c}");
+    }
+    for c in ['z', 'é', 'ß', '7', '한', '夭', '\u{301}', 'Ν'] {
+        assert!(!separates(c), "{c}");
+    }
+}

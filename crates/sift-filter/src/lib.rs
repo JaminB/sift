@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compile;
 pub mod engine;
 pub mod normalise;
 pub mod rules;

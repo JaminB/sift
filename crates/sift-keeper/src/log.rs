@@ -7,6 +7,7 @@ use crate::{
     crawler::Fault,
     files::{self, Data, Error, Kept},
     rules::{Refused, Source},
+    sign::Sign,
 };
 use sift_core::pipe;
 use sift_sys::{owner_only, sandbox};
@@ -29,6 +30,12 @@ pub enum Event {
     Stopped,
     /// No way out is chosen, so nothing is sent.
     NoWayOut,
+    /// What Sift sees of the way out.
+    Way(Sign),
+    /// A VPN was seen before and is not seen now, so nothing is sent.
+    VpnGone,
+    /// The owner said to go on after that.
+    WithoutVpn,
     /// The crawler has started, held by what this system has for that.
     Sandboxed,
     /// The system would not take the right to open connections from the keeper.
@@ -76,6 +83,11 @@ impl fmt::Display for Event {
             Event::Started => write!(f, "started, version {}", env!("CARGO_PKG_VERSION")),
             Event::Stopped => f.write_str("stopped"),
             Event::NoWayOut => f.write_str("no way out is chosen: nothing is sent"),
+            Event::Way(sign) => sign.fmt(f),
+            Event::VpnGone => f.write_str(
+                "a VPN was seen before and is not seen now: nothing is sent until it is back. To send without it, run: sift go-on",
+            ),
+            Event::WithoutVpn => f.write_str("Sift goes on without the VPN that was seen before"),
             Event::SetAside(k) => write!(f, "{} could not be read and was set aside", k.name()),
             Event::Unreadable(k) => {
                 write!(

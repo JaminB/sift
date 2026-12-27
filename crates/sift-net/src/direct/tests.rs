@@ -3,7 +3,7 @@ use crate::{
     guard::Guarded,
     names::tests::{From, Script, Seen, Way, reply},
     sim::{
-        Rng, Sent, What,
+        Answer, Link, Reply, Rng, Sent, Sim, What, World,
         emission::{self, Event, Rule},
     },
     system::tests::NOBODY,
@@ -11,7 +11,7 @@ use crate::{
 use sha1::{Digest, Sha1};
 use sift_wire::{
     addr::Filter,
-    egress::Prefix4,
+    egress::{self, Prefix4},
     id::{InfoHash, NodeId},
     krpc::{self, Message, Query, Tx},
     peer::{Fetch, PeerId, Step},
@@ -48,11 +48,31 @@ pub fn contact(at: SocketAddr) -> Contact {
     Filter::only_loopback().allow(at).unwrap()
 }
 
+/// A whole yes from now on.
+fn yes() -> Option<tokio::time::Instant> {
+    Some(tokio::time::Instant::now() + egress::YES_LASTS)
+}
+
+/// The keeper says yes over and over, for as long as anybody listens.
+fn always() -> Leave {
+    let (say, leave) = watch::channel(yes());
+    tokio::spawn(async move {
+        while say.send(yes()).is_ok() {
+            sleep(100 * MS).await;
+        }
+    });
+    leave
+}
+
+fn once() -> Leave {
+    watch::channel(yes()).1
+}
+
 /// The way out of a machine that the test can change.
 async fn on(first: Look) -> (Direct, Arc<Mutex<Look>>) {
     let look = Arc::new(Mutex::new(first));
     let seen = look.clone();
-    let direct = Direct::over(move || *seen.lock().unwrap(), vec![]);
+    let direct = Direct::over(move || *seen.lock().unwrap(), vec![], always());
     let direct = direct.await.unwrap();
     (direct, look)
 }
@@ -77,7 +97,7 @@ fn a_look_decides_where_packets_leave_from() {
 fn it_is_ready_when_the_system_has_a_way_and_says_each_change() {
     live(async {
         let understood = Understood::read(Understood::WORDS).unwrap();
-        let real = Direct::open(understood, None).await.unwrap();
+        let real = Direct::open(understood, None, once()).await.unwrap();
         assert_eq!(*real.state().borrow(), State::Ready);
 
         let (direct, look) = on(GONE).await;
@@ -185,7 +205,7 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
             count.fetch_add(1, SeqCst);
             ONE
         };
-        let direct = Direct::over(look, vec![]);
+        let direct = Direct::over(look, vec![], once());
         let direct = direct.await.unwrap();
         assert_eq!(looks.load(SeqCst), 1);
         let nobody = contact(NOBODY.into());
@@ -527,7 +547,7 @@ async fn servers(servers: usize) -> Named {
     }
     let look = Arc::new(Mutex::new(ONE));
     let now = look.clone();
-    let direct = Direct::over(move || *now.lock().unwrap(), dns);
+    let direct = Direct::over(move || *now.lock().unwrap(), dns, always());
     Named {
         direct: direct.await.unwrap(),
         look,
@@ -675,4 +695,252 @@ fn names_are_looked_up_behind_the_guard_until_it_stops_all() {
         assert_eq!(after.unwrap_err().kind(), io::ErrorKind::NetworkDown);
         assert_eq!(named.seen.lock().unwrap().len(), 2);
     });
+}
+
+#[test]
+fn a_permit_ends_and_does_not_follow_to_another_address() {
+    let at = tokio::time::Instant::now();
+    let until = at + 1000 * MS;
+    let mut permit = Permit::default();
+    assert!(!permit.holds(at));
+    permit.hear(Some(until));
+    assert!(permit.holds(at) && permit.holds(until - MS));
+    assert!(!permit.holds(until));
+    permit.hear(None);
+    assert!(!permit.holds(at));
+
+    permit.hear(Some(until));
+    permit.moved();
+    assert!(!permit.holds(at));
+    // This one can be about the time before
+    permit.hear(Some(until));
+    assert!(!permit.holds(at));
+    permit.hear(Some(until));
+    assert!(permit.holds(at));
+    // A no in between is the late word
+    permit.moved();
+    permit.hear(None);
+    permit.hear(Some(until));
+    assert!(permit.holds(at));
+}
+
+/// Trouble once, at this time.
+struct Once(Sim, tokio::time::Instant);
+
+impl Door for Once {
+    fn ready(&self) {
+        self.0.set(State::Ready);
+    }
+
+    fn lose(&self, _: Option<io::ErrorKind>) {
+        self.0.set(State::Lost);
+    }
+
+    async fn trouble(&self) {
+        if tokio::time::Instant::now() >= self.1 {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep_until(self.1).await;
+    }
+}
+
+/// Trouble just before the end is looked at, and the pause after that ends with the permit.
+#[test]
+fn a_permit_ends_on_time_whatever_happens_before() {
+    crate::sim::run(async {
+        let begun = tokio::time::Instant::now();
+        let sim = Sim::new(5, Link::default(), Mute);
+        let (_say, leave) = watch::channel(Some(begun + 1000 * MS));
+        let door = Arc::new(Once(sim.clone(), begun + 950 * MS));
+        let mut watch = Watch::new(door, leave);
+        watch.see(ONE, true, begun);
+        tokio::spawn(watch.run(|| ONE));
+        let mut state = sim.state();
+        assert_eq!(*state.borrow(), State::Ready);
+        state.wait_for(|s| *s == State::Lost).await.unwrap();
+        assert!((1000 * MS..1010 * MS).contains(&begun.elapsed()));
+    });
+}
+
+impl Door for Sim {
+    fn ready(&self) {
+        self.set(State::Ready);
+    }
+
+    fn lose(&self, _: Option<io::ErrorKind>) {
+        self.set(State::Lost);
+    }
+
+    fn trouble(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
+    }
+}
+
+/// The yes from before the loss still counts for the address from before, and for no other.
+#[test]
+fn a_yes_does_not_outlast_a_loss_that_ends_at_another_address() {
+    crate::sim::run(async {
+        let ends_at = |after: Look| {
+            let sim = Sim::new(5, Link::default(), Mute);
+            let now = tokio::time::Instant::now();
+            let (say, leave) = watch::channel(yes());
+            let mut watch = Watch::new(Arc::new(sim.clone()), leave);
+            watch.see(ONE, true, now);
+            assert_eq!(*sim.state().borrow(), State::Ready);
+            watch.see(GONE, false, now);
+            assert_eq!(*sim.state().borrow(), State::Lost);
+            watch.see(after, false, now);
+            let mut states = vec![*sim.state().borrow()];
+            for _ in 0..2 {
+                say.send_replace(yes());
+                watch.see(after, true, now);
+                states.push(*sim.state().borrow());
+            }
+            states
+        };
+        assert_eq!(ends_at(ONE), [State::Ready; 3]);
+        assert_eq!(ends_at(OTHER), [State::Lost, State::Lost, State::Ready]);
+    });
+}
+
+/// Is asked twice before it says that there is trouble.
+struct Hesitant;
+
+impl Door for Hesitant {
+    fn ready(&self) {}
+
+    fn lose(&self, _: Option<io::ErrorKind>) {}
+
+    fn trouble(&self) -> impl Future<Output = ()> + Send {
+        tokio::task::yield_now()
+    }
+}
+
+#[test]
+fn a_keeper_that_is_gone_is_not_waited_for_again() {
+    crate::sim::run(async {
+        let begun = tokio::time::Instant::now();
+        let mut watch = Watch::new(Arc::new(Hesitant), once());
+        assert!(!watch.wait().await);
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+    });
+}
+
+struct Mute;
+
+impl World for Mute {
+    fn datagram(&mut self, _: SocketAddrV4, _: &[u8], _: Duration) -> Vec<Reply> {
+        vec![]
+    }
+
+    fn connection(&mut self, _: SocketAddrV4, _: Duration) -> Answer {
+        Answer::Silent
+    }
+}
+
+/// What the machine is like from this second on: where packets leave from, and what the keeper says each second, if
+/// anything.
+type Machine = (u64, Look, Option<bool>);
+
+/// The real loop over the simulator, with somebody who sends without end. In which tenths of a second something left.
+fn sending(machine: &'static [Machine], secs: u64) -> Vec<u64> {
+    crate::sim::run(async move {
+        let sim = Sim::new(5, Link::default(), Mute);
+        sim.set(State::Lost);
+        let begun = tokio::time::Instant::now();
+        let now = move || {
+            let secs = begun.elapsed().as_secs();
+            *machine.iter().rfind(|(from, ..)| *from <= secs).unwrap()
+        };
+        let (say, leave) = watch::channel(None);
+        tokio::spawn(async move {
+            // Its looks are not in step with the changes
+            sleep(700 * MS).await;
+            loop {
+                if let Some(yes) = now().2 {
+                    say.send_replace(if yes { self::yes() } else { None });
+                }
+                sleep(egress::LOOKED).await;
+            }
+        });
+        let watch = Watch::new(Arc::new(sim.clone()), leave);
+        tokio::spawn(watch.run(move || now().1));
+        let mut rng = Rng::new(8);
+        let own = NodeId(random(&mut rng));
+        for n in 0..secs * 10 {
+            sleep(100 * MS).await;
+            let at = SocketAddrV4::new([185, 0, (n / 200) as u8, (n % 200) as u8].into(), 6881);
+            let node = Filter::new(vec![]).allow(at).unwrap();
+            let target = NodeId(random(&mut rng));
+            let query = Query::FindNode { target };
+            let query = query.encode(&own, Tx(random(&mut rng)));
+            let _ = sim.send(node, &query);
+        }
+        let sent = sim.sent();
+        sent.iter().map(|s| s.at.as_millis() as u64 / 100).collect()
+    })
+}
+
+/// The first and the last tenth of each stretch in which something left.
+fn stretches(sent: &[u64]) -> Vec<(u64, u64)> {
+    let mut all: Vec<(u64, u64)> = Vec::new();
+    for &at in sent {
+        match all.last_mut() {
+            Some((_, last)) if at <= *last + 1 => *last = at,
+            _ => all.push((at, at)),
+        }
+    }
+    all
+}
+
+/// SPEC 6.4: a VPN goes at 10 s, and is back or done without at 20 s.
+#[test]
+fn a_vpn_that_is_gone_stops_all_sending_until_the_keeper_lets_it() {
+    let close = |at: u64, from: u64, most: u64| assert!((from..=from + most).contains(&at), "{at}");
+    // Nothing before the keeper's first word. The address says nothing, as with routes that leave out 192.0.2.1
+    let same: &[Machine] = &[
+        (0, ONE, Some(true)),
+        (10, ONE, Some(false)),
+        (20, ONE, Some(true)),
+    ];
+    let sent = sending(same, 30);
+    let [first, second] = stretches(&sent)[..] else {
+        panic!("{sent:?}");
+    };
+    close(first.0, 7, 2);
+    close(first.1, 100, 11);
+    close(second.0, 200, 11);
+    close(second.1, 298, 2);
+
+    // The address changes with it, and the keeper sees it later than the crawler
+    let other: &[Machine] = &[
+        (0, OTHER, Some(true)),
+        (10, ONE, Some(true)),
+        (11, ONE, Some(false)),
+        (20, OTHER, Some(true)),
+    ];
+    let sent = sending(other, 30);
+    let [first, second] = stretches(&sent)[..] else {
+        panic!("{sent:?}");
+    };
+    // The yes of 10.7 s comes with the look that finds the new address, and is not taken for it
+    close(first.1, 100, 8);
+    // At another address the second yes counts
+    close(second.0, 200, 40);
+
+    // The keeper says nothing any more
+    let silent: &[Machine] = &[(0, ONE, Some(true)), (10, ONE, None)];
+    let sent = sending(silent, 30);
+    let [only] = stretches(&sent)[..] else {
+        panic!("{sent:?}");
+    };
+    close(only.1, 100, 50);
+    // Never a word, and never a yes
+    for word in [&[(0, ONE, None)][..], &[(0, ONE, Some(false))]] {
+        let word: &'static [Machine] = Box::leak(word.to_vec().into_boxed_slice());
+        assert!(sending(word, 30).is_empty());
+    }
+    // It goes on as long as the keeper says yes
+    let sent = sending(&[(0, ONE, Some(true))], 60);
+    assert_eq!(stretches(&sent).len(), 1);
 }

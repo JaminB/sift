@@ -438,3 +438,26 @@ fn a_crawler_of_another_version_does_not_start() {
 fn a_rule_set_is_no_part_like_the_others() {
     Start::default().set(Part::Rules, Wiped::default());
 }
+
+#[test]
+fn packets_may_leave_for_five_seconds_at_most() {
+    let read = |body: &[u8]| {
+        let mut d = Decoder::<ToCrawler>::default();
+        d.feed(&[&(body.len() as u32).to_le_bytes()[..], &[0x86], body].concat());
+        d.next()
+    };
+    for (left, sent) in [(0, 0), (1, 1), (5000, 5000), (5001, 5000), (90_000, 5000)] {
+        let frame = may_leave(Duration::from_millis(left));
+        let sent = Duration::from_millis(sent);
+        assert_eq!(
+            read(&frame.bytes()[5..]),
+            Ok(Some(ToCrawler::MayLeave(sent)))
+        );
+        let heard = Gather::default().take(ToCrawler::MayLeave(sent));
+        assert_eq!(heard, Ok(Heard::MayLeave(sent)));
+    }
+    let longer = 5001u32.to_le_bytes();
+    for bad in [&[][..], &[1], &[1, 0, 0], &longer] {
+        assert!(read(bad).is_err());
+    }
+}

@@ -3,7 +3,7 @@
 use crate::pipe::{NotSent, Outbox};
 use sift_core::pipe::{Event, ProxyWay, Settings};
 use sift_net::{
-    direct::Direct,
+    direct::{Direct, Leave},
     gate::State,
     guard::Guarded,
     socks::{Socks, Trouble},
@@ -23,8 +23,9 @@ pub enum Way {
 }
 
 /// Opens it. Through `direct` nothing is sent yet; a proxy is asked for its relay. None if the settings name none: then no
-/// socket is opened and nothing can be sent. The login is taken out of the settings.
-pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
+/// socket is opened and nothing can be sent. The login is taken out of the settings. `leave` is for `direct`, which sends only
+/// while the keeper says that it may.
+pub async fn open(settings: &mut Settings, leave: Leave) -> io::Result<Option<Way>> {
     let forbid = settings.forbid.clone();
     if let Some(ProxyWay { at, login }) = settings.proxy.take() {
         let socks = Socks::open(at, login).await?;
@@ -33,7 +34,7 @@ pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
     let Some(understood) = settings.direct else {
         return Ok(None);
     };
-    let direct = Direct::open(understood, settings.dns).await?;
+    let direct = Direct::open(understood, settings.dns, leave).await?;
     Ok(Some(Way::Direct(Guarded::new(direct, forbid))))
 }
 

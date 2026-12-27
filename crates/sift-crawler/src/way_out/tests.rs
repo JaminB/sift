@@ -21,23 +21,28 @@ fn live<T>(test: impl Future<Output = T>) -> T {
     rt.unwrap().block_on(test)
 }
 
+/// The keeper has just said yes.
+fn leave() -> Leave {
+    watch::channel(Some(tokio::time::Instant::now() + 5 * SEC)).1
+}
+
 /// The keeper reads the owner's words from the config, so without them the settings name no way out.
 #[test]
 fn without_the_owners_words_there_is_no_way_out() {
     live(async {
         let mut settings = Settings::default();
-        assert!(open(&mut settings).await.unwrap().is_none());
+        assert!(open(&mut settings, leave()).await.unwrap().is_none());
         settings.direct = Understood::read("yes");
-        assert!(open(&mut settings).await.unwrap().is_none());
+        assert!(open(&mut settings, leave()).await.unwrap().is_none());
         // Not built into this yet
         settings.tunnel = Some(b"invented".to_vec().into());
-        assert!(open(&mut settings).await.unwrap().is_none());
+        assert!(open(&mut settings, leave()).await.unwrap().is_none());
 
         let mut settings = Settings {
             direct: Understood::read("my address is visible"),
             ..Settings::default()
         };
-        let Some(Way::Direct(way)) = open(&mut settings).await.unwrap() else {
+        let Some(Way::Direct(way)) = open(&mut settings, leave()).await.unwrap() else {
             panic!("another way out");
         };
         assert_eq!(*way.state().borrow(), State::Ready);
@@ -182,7 +187,7 @@ fn a_proxy_is_the_way_out_when_it_is_chosen_and_is_told_of() {
             }),
             ..Settings::default()
         };
-        let way = open(&mut settings).await.unwrap().unwrap();
+        let way = open(&mut settings, leave()).await.unwrap().unwrap();
         assert!(matches!(way, Way::Socks(_)) && settings.proxy.is_none());
         let (out, mut frames) = Outbox::new(100, 10_000);
         // Windows tries again for 2 s before it says so

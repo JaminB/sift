@@ -1,6 +1,6 @@
 use super::*;
 use sift_core::{
-    pipe::{Settings, stop},
+    pipe::{Settings, may_leave, stop},
     testkit,
 };
 use std::{
@@ -61,6 +61,43 @@ fn it_says_ready_first_and_done_last() {
         ToKeeper::Done,
     ];
     assert_eq!(hear(&mut from), want);
+    assert!(end.join().unwrap().is_ok());
+}
+
+/// The same word again is news too.
+#[test]
+fn the_crawl_hears_whether_packets_may_leave() {
+    let (mut to, mut from, end) = crawler(async |_, out: Outbox, stopping: Stopping| {
+        let mut leave = stopping.leave();
+        for (n, want) in [5000, 5000, 0, 70].into_iter().enumerate() {
+            leave.changed().await.unwrap();
+            let said = *leave.borrow_and_update();
+            assert_eq!(said.is_some(), want > 0);
+            // Counted from when it came, and no longer than it said
+            let end = Instant::now() + Duration::from_millis(want);
+            assert!(said.is_none_or(|until| until <= end));
+            out.count(Counter::PeersTried, n as u32).await.unwrap();
+        }
+    });
+    send_start(&mut to);
+    let mut decoder = Decoder::default();
+    let mut next = || -> ToKeeper {
+        let mut byte = [0];
+        loop {
+            if let Some(message) = decoder.next().unwrap() {
+                return message;
+            }
+            from.read_exact(&mut byte).unwrap();
+            decoder.feed(&byte);
+        }
+    };
+    assert_eq!(next(), ToKeeper::Ready);
+    for (n, left) in [5000, 5000, 0, 70].into_iter().enumerate() {
+        to.write_all(may_leave(Duration::from_millis(left)).bytes())
+            .unwrap();
+        assert_eq!(next(), ToKeeper::Count(Counter::PeersTried, n as u32));
+    }
+    assert_eq!(next(), ToKeeper::Done);
     assert!(end.join().unwrap().is_ok());
 }
 
@@ -221,7 +258,9 @@ impl Read for Interrupted {
 fn a_broken_pipe_counts_as_a_keeper_that_is_gone() {
     let (started, start) = oneshot::channel();
     let (stop, stopping) = watch::channel(false);
-    listen(Interrupted(0), started, &stop);
+    let (may, leave) = watch::channel(Some(Instant::now()));
+    listen(Interrupted(0), started, &stop, &may);
+    assert!(leave.borrow().is_none());
     assert!(start.blocking_recv().is_err());
     assert!(*stopping.borrow());
     let e = End::System(io::ErrorKind::OutOfMemory.into());
@@ -232,6 +271,6 @@ impl Stopping {
     /// With what tells it.
     pub(crate) fn when_told() -> (watch::Sender<bool>, Stopping) {
         let (stop, stopping) = watch::channel(false);
-        (stop, Stopping(stopping))
+        (stop, Stopping(stopping, watch::channel(None).1))
     }
 }

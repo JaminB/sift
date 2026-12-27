@@ -7,9 +7,11 @@ pub mod crawler;
 pub mod deny;
 pub mod files;
 pub mod log;
+mod look;
 pub mod places;
 pub mod rules;
 pub mod run;
 pub mod setup;
+pub mod sign;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

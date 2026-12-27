@@ -26,7 +26,7 @@ pub enum Need {
     /// Hashes of few networks wait.
     More,
     Plain,
-    /// More torrents are known than are fetched: the walk asks no two questions in a row.
+    /// More torrents are known than are fetched, and the first hour is over: the walk asks no two questions in a row.
     Less,
 }
 

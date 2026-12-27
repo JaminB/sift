@@ -19,8 +19,8 @@
 //!   had nothing.
 //! * One /16 gets [`NET_MINUTE`] questions a minute, also if strangers name it.
 //!
-//! **Nothing waits for anything.** Every queue is bounded. While many torrents wait to be fetched, no more questions are
-//! asked than are needed for those that are. An address of a peer is held in memory with its torrent until that is fetched, and
+//! **Nothing waits for anything.** Every queue is bounded. While 5,000 torrents wait to be fetched, no question
+//! is asked until one is. An address of a peer is held in memory with its torrent until that is fetched, and
 //! is never shown (SPEC 10.1).
 
 mod line;
@@ -54,14 +54,12 @@ use std::{
 const CANDIDATES: usize = 50_000;
 /// Of these, from one /24.
 const CANDIDATES_NET: usize = 128;
-/// Torrents with peers that wait to be fetched.
-const RANKED: usize = 10_000;
-/// With so many of them, only as many questions are asked as torrents are fetched: this many for each, and so many at once.
-const FILLED: usize = RANKED / 2;
-const CREDIT: u32 = 2;
-const CREDITS: u32 = 64;
+/// Torrents with peers that wait to be fetched, together with the questions under way that may bring one more. With so many,
+/// nobody is asked until one is fetched, so nothing that was found is dropped.
+const RANKED: usize = 5000;
 /// While hashes of fewer /16 networks wait than this, the walk gets more of the questions. Not for ever, as a DHT can be small,
-/// but a gang that has whole networks is only passed after half an hour.
+/// but a gang that has whole networks is only passed after half an hour. The time begins with the first answer, and anew after
+/// the way out was lost.
 const YOUNG: usize = 2048;
 const YOUNG_FOR: Duration = Duration::from_secs(3600);
 /// Peers kept of one torrent. More are not tried in one round.
@@ -127,8 +125,8 @@ pub struct Tally {
     pub from_others: u64,
     /// Hashes that nobody knew a peer of.
     pub nobody: u64,
-    /// Dropped for want of room: hashes, lookups and torrents with peers.
-    pub dropped: [u64; 3],
+    /// Dropped for want of room: hashes and lookups.
+    pub dropped: [u64; 2],
 }
 
 /// Where a hash is on its way.
@@ -166,6 +164,8 @@ struct Round {
     names: Names,
     /// Whether others than samplers were asked.
     others: bool,
+    /// Whether a fetch failed in it. Then it counts as failed, however it ends.
+    failed: bool,
     /// Known only from a stranger's question.
     heard: bool,
 }
@@ -237,12 +237,12 @@ pub struct Peers<S> {
     /// Questions to each /16 in this minute.
     asked: Vec<u16>,
     minute: u64,
-    /// Questions that may be asked while enough waits to be fetched, and when the last one came for nothing.
-    credit: u32,
-    second: u64,
     count: u64,
-    /// When somebody last answered.
+    /// Questions that are under way.
+    open: usize,
+    /// When somebody last answered, and when somebody first did, since the way out was last lost.
     answer: Duration,
+    began: Option<Duration>,
     tally: Tally,
     /// H1 (SPEC 8.3). Only its measurement turns it off.
     sampler_first: bool,
@@ -274,10 +274,10 @@ impl<S: Stored> Peers<S> {
             silent: Table::new(SILENT),
             asked: vec![0; 1 << 16],
             minute: 0,
-            credit: 0,
-            second: 0,
             count: 0,
+            open: 0,
             answer: Duration::ZERO,
+            began: None,
             tally: Tally::default(),
             sampler_first: true,
         }
@@ -293,31 +293,43 @@ impl<S: Stored> Peers<S> {
         self.tally
     }
 
-    /// How much of the questions the walk should have: see [`Turns::order`](crate::turn::Turns::order). Few networks count
-    /// before a full queue: a gang alone can fill it, and then the walk is what finds others.
+    /// How much of the questions the walk should have: see [`Turns::order`](crate::turn::Turns::order). In the first
+    /// hour in which somebody answers it is never slowed, however much waits to be fetched: a gang alone can fill that queue,
+    /// and then the walk is what finds others.
     pub fn need(&self, now: Duration) -> Need {
-        if now < YOUNG_FOR && self.waiting.nets() < YOUNG {
+        let young = self.began.is_none_or(|b| now < b.saturating_add(YOUNG_FOR));
+        if young && self.waiting.nets() < YOUNG {
             Need::More
-        } else if self.filled() {
+        } else if self.filled() && !young {
             Need::Less
         } else {
             Need::Plain
         }
     }
 
-    /// Whether more torrents wait to be fetched than there will soon be time for.
+    /// Whether there is no room for one more torrent, if every question under way brings one.
     fn filled(&self) -> bool {
-        self.ranked.len() >= FILLED
+        self.ranked.len() + self.open >= RANKED
+    }
+
+    /// Somebody answered, which shows that the way out is there.
+    fn alive(&mut self, now: Duration) {
+        self.answer = now;
+        self.began.get_or_insert(now);
     }
 
     /// Takes the samples of a node. Gives back those that are in the store already: each was sampled once more (SPEC 7), by
     /// `f.from`. That stays here, since no address may go to the keeper with a torrent (SPEC 10.1).
     pub fn found(&mut self, f: &Found, now: Duration) -> Vec<InfoHash> {
         self.settle(now);
-        self.answer = now;
+        self.alive(now);
         self.near.note(f.id, f.from);
         let mut stored = Vec::new();
         for (n, hash) in f.samples.hashes.iter().enumerate() {
+            // One answer is one sighting
+            if f.samples.hashes[..n].contains(hash) {
+                continue;
+            }
             self.count += 1;
             let late = !f.counts || n >= FIRST;
             let rank = Rank::new(late, n.max(self.crowd(f.from)).min(127) as u8, self.count);
@@ -363,6 +375,7 @@ impl<S: Stored> Peers<S> {
             left,
             names: Names::default(),
             others: false,
+            failed: false,
             heard: false,
         }
     }
@@ -482,6 +495,7 @@ impl<S: Stored> Peers<S> {
     /// Whom to ask now, if anybody, in the turn of samplers or of lookups; the walk's is not known here. The question is
     /// counted as sent. `random` is the system's generator. Not to be called while
     /// [`Discover::quiet`](crate::discover::Discover::quiet) says that nobody answers.
+    /// While enough waits to be fetched it says to wait, but as soon as [`best`](Self::best) gave a torrent there is room again.
     pub fn next(
         &mut self,
         turn: Turn,
@@ -500,13 +514,7 @@ impl<S: Stored> Peers<S> {
         }
         // More questions would only reach people for torrents that are dropped again
         if self.filled() {
-            if now.as_secs() > self.second {
-                self.second = now.as_secs();
-                self.credit = self.credit.max(1);
-            }
-            if self.credit == 0 {
-                return Next::Wait(Duration::from_secs(self.second + 1));
-            }
+            return Next::Wait(Duration::from_secs(now.as_secs() + 1));
         }
         let go = match turn {
             Turn::Sampler => self.ask_sampler(q, now, random),
@@ -516,7 +524,7 @@ impl<S: Stored> Peers<S> {
             Go::Ask(asked, ticket) => {
                 let to = usize::from(net16(asked.to));
                 self.asked[to] = self.asked[to].saturating_add(1);
-                self.credit = self.credit.saturating_sub(1);
+                self.open += 1;
                 match asked.tag {
                     Who::Sampler => self.tally.samplers += 1,
                     Who::Other => self.tally.others += 1,
@@ -711,6 +719,10 @@ impl<S: Stored> Peers<S> {
             At::Open | At::Taken => {}
         }
         self.heard -= usize::from(r.heard);
+        let end = match end {
+            End::GivenUp if r.failed => End::Failed,
+            end => end,
+        };
         // What a stranger asked for, and what Sift had no room for, is no failed round. But then strangers are not asked
         // about it again today
         let counts = match end {
@@ -730,10 +742,11 @@ impl<S: Stored> Peers<S> {
 
     /// Takes the answer to a question of [`next`](Self::next). `None` is an error in place of an answer.
     pub fn answered(&mut self, asked: &Asked<Who>, answer: Option<Response>, now: Duration) {
-        self.answer = now;
+        self.alive(now);
         let Some((hash, r)) = open(&mut self.rounds, asked) else {
             return;
         };
+        self.open -= 1;
         let Some(answer) = answer else {
             return self.go_on(hash, now);
         };
@@ -746,7 +759,7 @@ impl<S: Stored> Peers<S> {
             Who::Sampler => self.tally.from_sampler += 1,
             Who::Other => self.tally.from_others += 1,
         }
-        self.rank(hash, asked.to, &answer.peers, now);
+        self.rank(hash, asked.to, &answer.peers);
     }
 
     /// No answer came in time.
@@ -754,6 +767,7 @@ impl<S: Stored> Peers<S> {
         let Some((hash, _)) = open(&mut self.rounds, asked) else {
             return;
         };
+        self.open -= 1;
         // Unless somebody answered since, it may be the way out that is silent
         if self.answer <= asked.at {
             return self.over(&hash, End::GivenUp, now);
@@ -768,7 +782,7 @@ impl<S: Stored> Peers<S> {
 
     /// Somebody answered the walk, which shows that the way out is there.
     pub fn heard(&mut self, now: Duration) {
-        self.answer = now;
+        self.alive(now);
     }
 
     /// The way out was lost, and [`Open::clear`](crate::open::Open::clear) dropped the questions. What waits stays.
@@ -779,10 +793,12 @@ impl<S: Stored> Peers<S> {
         for hash in open {
             self.over(&hash, End::GivenUp, now);
         }
+        self.open = 0;
+        self.began = None;
     }
 
     /// Puts a torrent in line to be fetched, with the peers that this node named.
-    fn rank(&mut self, hash: InfoHash, by: Contact, named: &[Contact], now: Duration) {
+    fn rank(&mut self, hash: InfoHash, by: Contact, named: &[Contact]) {
         let (peers, count) = choose(named);
         let all: BTreeSet<u32> = named.iter().map(|c| ip(*c)).collect();
         self.count += 1;
@@ -799,12 +815,6 @@ impl<S: Stored> Peers<S> {
             peers,
             seen: all.len().try_into().unwrap_or(u16::MAX),
         }));
-        if self.ranked.len() > RANKED
-            && let Some(last) = self.ranked.last()
-        {
-            self.tally.dropped[2] += 1;
-            self.over(&last, End::GivenUp, now);
-        }
     }
 
     /// The torrent to fetch next. Whoever takes it holds its claim until it is decided. The networks of those who named the
@@ -829,7 +839,6 @@ impl<S: Stored> Peers<S> {
             let At::Known(k) = std::mem::replace(&mut r.at, At::Taken) else {
                 continue;
             };
-            self.credit = (self.credit + CREDIT).min(CREDITS);
             return Some(Torrent {
                 hash,
                 peers: k.peers,
@@ -855,9 +864,12 @@ impl<S: Stored> Peers<S> {
     fn settle(&mut self, now: Duration) {
         let ended = std::mem::take(&mut *lock(&self.ended));
         for (hash, end) in ended {
-            let others = |r: &&Round| matches!(end, End::Failed) && !r.samplers.is_empty();
-            match self.rounds.get(&hash).filter(others) {
-                Some(_) => self.wait(hash, now),
+            let others = |r: &&mut Round| matches!(end, End::Failed) && !r.samplers.is_empty();
+            match self.rounds.get_mut(&hash).filter(others) {
+                Some(r) => {
+                    r.failed = true;
+                    self.wait(hash, now);
+                }
                 None => self.over(&hash, end, now),
             }
         }

@@ -352,7 +352,7 @@ fn a_run_repeats_from_its_seed() {
 #[test]
 fn the_limits_are_those_of_the_spec() {
     assert_eq!((CANDIDATES, CANDIDATES_NET), (50_000, 128));
-    assert_eq!((RANKED, FILLED, CREDIT, CREDITS), (10_000, 5000, 2, 64));
+    assert_eq!(RANKED, 5000);
     assert_eq!((PEERS, PEERS_NET, MANY), (32, 4, 3));
     assert_eq!((YOUNG, YOUNG_FOR), (2048, 3600 * SEC));
     assert_eq!((FIRST, SAMPLERS, WHO, LOOKING), (20, 4, 16, 4096));
@@ -664,7 +664,7 @@ fn a_network_has_128_places_among_the_hashes_that_wait() {
     b.found(node(0), 0..100);
     b.found(at("20.0.0.9:1"), 100..129);
     assert_eq!(b.p.lengths()[0], 128);
-    assert_eq!(b.p.tally().dropped, [1, 0, 0]);
+    assert_eq!(b.p.tally().dropped, [1, 0]);
     b.found(node(1), [200]);
     assert_eq!(b.p.lengths()[0], 129);
     b.all(&[], &[]);
@@ -698,11 +698,79 @@ fn a_network_gets_no_more_places_when_the_first_sampler_had_nothing() {
     let last = &b.p.rounds[&hash(299)];
     assert_eq!(last.samplers[0].0, node(1600 * 16));
     // The others are let go, and that was no failed round
-    assert_eq!(b.p.tally().dropped, [298, 0, 0]);
+    assert_eq!(b.p.tally().dropped, [298, 0]);
     assert!(!b.p.rounds.contains_key(&hash(5)));
     // The second one would bar it
     b.p.past.ended(&hash(5), End::Failed, false, b.now);
     assert_eq!(b.p.past.look(&hash(5), b.now), Look::New);
+}
+
+/// It was sooner when it came, and is full when its turn comes.
+#[test]
+fn a_sampler_whose_network_is_full_is_passed_over_for_the_next() {
+    let mut b = Bench::new(8);
+    b.found(node(160), [1]);
+    let a = b.ask().unwrap();
+    b.found(node(16), 100..110);
+    b.found(node(0), [1]);
+    b.found(node(16), [1]);
+    let samplers = |b: &Bench| -> Vec<_> {
+        let r = &b.p.rounds[&hash(1)];
+        r.samplers.iter().map(|s| s.0).collect()
+    };
+    assert_eq!(samplers(&b), [node(0), node(16)]);
+    b.found(node(0), 1000..1128);
+    b.p.answered(&a, Some(answer(&[], &[])), b.now);
+    assert_eq!(samplers(&b), [node(16), node(0)]);
+    assert_eq!(b.p.nets[&net(node(0))], 128);
+    assert!(b.p.tally().dropped == [0; 2]);
+}
+
+/// Else a dead torrent would be fetched anew with every sighting, as long as a sampler of a full /24 has it too.
+#[test]
+fn a_round_in_which_a_fetch_failed_counts_however_it_ends() {
+    let full_net = |b: &mut Bench, from: u32| {
+        b.found(node(16), from..from + 200);
+        assert_eq!(b.p.nets[&net(node(16))], 128);
+    };
+    // Another way: the line is full, and its network has the most
+    let full_line = |b: &mut Bench, from: u32| {
+        for n in 0..CANDIDATES as u32 - 1500 {
+            let by = node(16 * (2 + n / 200) + n % 16);
+            b.found(by, [from * 100_000 + n]);
+        }
+        for n in 0..1600 {
+            b.found(node(16 + n % 16), [from * 100_000 + 50_000 + n]);
+        }
+        assert_eq!(b.p.lengths()[0], CANDIDATES);
+        // Its worst is the hash itself
+        b.sampled(at("20.1.0.9:1"), false, [1]);
+    };
+    for way in 0..2 {
+        let mut b = Bench::new(8);
+        for (from, look) in [(1000, Look::New), (2000, Look::Never)] {
+            b.found(node(160_000), [1]);
+            let a = loop {
+                let a = b.ask().unwrap();
+                if about(&a) == hash(1) {
+                    break a;
+                }
+                b.p.answered(&a, None, b.now);
+            };
+            if way == 0 {
+                full_net(&mut b, from);
+                b.found(at("20.1.0.9:1"), [1]);
+            } else {
+                full_line(&mut b, from);
+            }
+            assert!(!b.p.rounds[&hash(1)].samplers.is_empty());
+            b.p.answered(&a, Some(answer(&names(), &[])), b.now);
+            b.p.best(b.now).unwrap().claim.end(End::Failed);
+            b.p.settle(b.now);
+            assert!(!b.p.rounds.contains_key(&hash(1)), "{way}");
+            assert_eq!(b.p.past.look(&hash(1), b.now), look, "{way}");
+        }
+    }
 }
 
 /// Who has no place left cannot take a lookup from a hash either.
@@ -761,7 +829,7 @@ fn when_there_is_no_room_the_network_with_the_most_loses_its_worst() {
         b.found(from, 10_000 + 20 * n..10_020 + 20 * n);
     }
     assert_eq!(b.p.lengths()[0], CANDIDATES);
-    assert_eq!(b.p.tally().dropped, [0; 3]);
+    assert_eq!(b.p.tally().dropped, [0; 2]);
     // Nobody else loses anything, whoever comes and whoever rests
     for n in 0..30 {
         let a = b.ask().unwrap();
@@ -781,7 +849,7 @@ fn when_there_is_no_room_the_network_with_the_most_loses_its_worst() {
     let dropped = b.p.tally().dropped;
     b.sampled(at("60.1.255.1:1"), false, [800_000]);
     assert!(!b.p.rounds.contains_key(&hash(800_000)));
-    assert_eq!(b.p.tally().dropped, [dropped[0] + 1, 0, 0]);
+    assert_eq!(b.p.tally().dropped, [dropped[0] + 1, 0]);
     // It was no round of theirs
     assert_eq!(b.p.past.look(&hash(800_000), b.now), Look::New);
 }
@@ -801,7 +869,7 @@ fn when_there_is_no_room_for_a_lookup_the_last_one_goes() {
         look(&mut b, 100_000 + n, n == 6, (n % 3).min(1) as u16);
     }
     assert_eq!((b.p.lengths()[1], b.p.rounds.len()), (LOOKING, LOOKING));
-    assert_eq!(b.p.tally().dropped, [0, 1, 0]);
+    assert_eq!(b.p.tally().dropped, [0, 1]);
     assert!(b.p.rounds.contains_key(&hash(100_006)));
     // The oldest of that one. Nobody was asked, so it was no round
     assert!(!b.p.rounds.contains_key(&hash(100_001)));
@@ -814,7 +882,7 @@ fn give(b: &mut Bench, n: u32, late: bool, peers: u32, by: Contact) {
     let mut r = b.p.round(&hash(n), Rank::new(late, 0, 0), 0, b.now);
     r.others = n == 0;
     b.p.rounds.insert(hash(n), r);
-    b.p.rank(hash(n), by, &peers, b.now);
+    b.p.rank(hash(n), by, &peers);
 }
 
 fn order(b: &mut Bench) -> Vec<InfoHash> {
@@ -867,17 +935,61 @@ fn what_a_network_had_fetched_counts_half_after_ten_minutes() {
     }
 }
 
+/// SPEC 8.2: nothing that was found is dropped, whatever the answers to the questions under way are. More questions would only
+/// reach people for torrents that nobody has time for.
 #[test]
-fn when_there_is_no_room_for_a_torrent_the_last_one_goes() {
-    let mut b = Bench::new(0);
-    for n in 0..RANKED as u32 {
-        give(&mut b, n, false, 1 + u32::from(n > 0), node(0));
+fn while_enough_wait_to_be_fetched_nobody_is_asked() {
+    let mut b = Bench::new(8);
+    b.p.near.note(NodeId([0; 20]), node(9000));
+    look(&mut b, 1, false, 5);
+    for n in 0..100 {
+        b.found(node(16 * n), [100 + n]);
     }
-    assert_eq!(b.p.tally().dropped, [0; 3]);
-    give(&mut b, 900_000, false, 2, node(16));
-    assert_eq!((b.p.lengths()[2], b.p.rounds.len()), (RANKED, RANKED));
-    assert_eq!(b.p.tally().dropped, [0, 0, 1]);
-    assert!(!b.p.rounds.contains_key(&hash(0)));
+    for n in 0..RANKED as u32 - 3 {
+        give(&mut b, 10_000 + n, false, 1, node(n % 4096));
+    }
+    let mut open = vec![];
+    for left in [3, 2, 1] {
+        assert_eq!((b.p.filled(), b.p.open), (false, 3 - left));
+        let turn = if left == 2 {
+            Turn::Lookup
+        } else {
+            Turn::Sampler
+        };
+        let Next::Ask(a, _) = b.next(turn) else {
+            panic!("there was room for {left}")
+        };
+        open.push(a);
+        b.now += SEC;
+    }
+    let full = |b: &mut Bench| {
+        for turn in [Turn::Sampler, Turn::Lookup] {
+            let Next::Wait(until) = b.next(turn) else {
+                panic!("asked for nothing")
+            };
+            assert!(until > b.now && until <= b.now + SEC);
+        }
+    };
+    full(&mut b);
+    // All three bring one
+    for a in &open {
+        b.p.answered(a, Some(answer(&names(), &[])), b.now);
+    }
+    assert_eq!((b.p.lengths()[2], b.p.open), (RANKED, 0));
+    full(&mut b);
+    assert!(b.p.tally().dropped == [0; 2]);
+    // One is fetched, so one is asked about
+    b.p.best(b.now).unwrap().claim.end(End::Kept);
+    let Next::Ask(a, _) = b.next(Turn::Sampler) else {
+        panic!("one was fetched")
+    };
+    full(&mut b);
+    // Whoever is silent leaves the room to another, and so does a lost way out
+    b.p.silent(&a, b.now);
+    assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
+    full(&mut b);
+    b.p.lost(b.now);
+    assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
 }
 
 /// SPEC 8.4: it was no failed round, but no more strangers hear of it today.
@@ -977,75 +1089,65 @@ fn one_call_puts_64_to_rest_at_most() {
     assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
 }
 
-/// Its questions would reach people for torrents that are dropped again.
 #[test]
-fn while_enough_wait_to_be_fetched_two_questions_are_asked_for_each_that_is() {
-    let mut b = Bench::new(0);
-    for n in 0..2000 {
-        b.found(node(16 * n), [n]);
-    }
-    b.p.credit = 0;
-    for n in 0..FILLED as u32 {
-        assert!(!b.p.filled());
-        give(&mut b, 10_000 + n, false, 1, node(n % 4096));
-    }
-    // How many questions there are in two seconds, when each is answered
-    let asked = |b: &mut Bench| {
-        let (mut n, end) = (0, b.now + 2 * SEC);
-        while b.now < end {
-            match b.next(Turn::Sampler) {
-                Next::Ask(a, _) => {
-                    n += 1;
-                    b.p.answered(&a, None, b.now);
-                }
-                Next::Wait(until) => b.now = until.min(end),
-                Next::Nothing => break,
-            }
-        }
-        n
-    };
-    b.now = b.now.max(100 * SEC);
-    assert_eq!(asked(&mut b), 2);
-    // Neither may ask then
-    assert!(matches!(b.next(Turn::Sampler), Next::Ask(..)));
-    assert!(matches!(b.next(Turn::Lookup), Next::Wait(until) if until == b.now + SEC));
-    for n in 0..5 {
-        b.p.best(b.now).unwrap().claim.end(End::Kept);
-        give(&mut b, 20_000 + n, false, 1, node(0));
-    }
-    assert_eq!(asked(&mut b), 10 + 1);
-    // Nothing is saved up for later
-    for n in 0..200 {
-        b.p.best(b.now).unwrap().claim.end(End::Kept);
-        give(&mut b, 30_000 + n, false, 1, node(0));
-    }
-    assert_eq!(b.p.credit, CREDITS);
-}
-
-#[test]
-fn the_walk_has_more_until_enough_networks_are_known_and_less_when_enough_waits() {
+fn the_walk_has_more_until_enough_networks_are_known_or_an_hour_is_over() {
     let mut b = Bench::new(0);
     for n in 0..YOUNG as u32 {
-        assert_eq!(b.p.need(YOUNG_FOR - SEC), Need::More);
-        assert_eq!(b.p.need(YOUNG_FOR), Need::Plain);
+        assert_eq!(b.p.need(SEC + YOUNG_FOR - SEC), Need::More);
         b.found(node(16 * n), [n]);
+        assert_eq!(b.p.need(SEC + YOUNG_FOR), Need::Plain);
     }
     assert_eq!(b.p.need(SEC), Need::Plain);
-    for n in 0..FILLED as u32 {
-        give(&mut b, 10_000 + n, false, 1, node(0));
-    }
-    assert_eq!(b.p.need(SEC), Need::Less);
 }
 
-/// A gang alone can fill the queue. Then the walk is what finds others.
+/// A way out that comes up late, or comes back, has an hour of its own: who answers first is as much a matter of luck as
+/// after a start.
 #[test]
-fn few_networks_give_the_walk_more_also_when_enough_waits() {
+fn the_hour_begins_with_the_first_answer_and_anew_after_a_loss() {
+    for how in 0..3 {
+        let mut b = Bench::new(0);
+        assert_eq!(b.p.need(9 * YOUNG_FOR), Need::More);
+        let mut began = 9 * YOUNG_FOR;
+        for _ in 0..2 {
+            b.now = began;
+            match how {
+                0 => b.p.heard(b.now),
+                1 => drop(b.found(node(0), [1])),
+                _ => {
+                    let info_hash = hash(9);
+                    let what = Query::GetPeers { info_hash };
+                    let (at, to, tag) = (b.now, node(0), Who::Sampler);
+                    b.p.answered(&Asked { at, to, what, tag }, None, b.now);
+                }
+            }
+            // Later answers change nothing
+            b.p.heard(began + 60 * SEC);
+            assert_eq!(b.p.need(began + YOUNG_FOR - SEC), Need::More);
+            assert_eq!(b.p.need(began + YOUNG_FOR), Need::Plain);
+            began += 2 * YOUNG_FOR;
+            b.p.lost(began);
+            assert_eq!(b.p.need(began + 5 * YOUNG_FOR), Need::More);
+            began += 5 * YOUNG_FOR;
+        }
+    }
+}
+
+/// A gang alone can fill the queue. Then the walk is what finds others, so in the first hour it is never slowed.
+#[test]
+fn the_walk_is_slowed_only_after_the_hour() {
     let mut b = Bench::new(0);
-    for n in 0..FILLED as u32 {
-        give(&mut b, n, false, 1, node(0));
+    b.p.heard(SEC);
+    for n in 0..RANKED as u32 {
+        assert_eq!(b.p.need(SEC + YOUNG_FOR), Need::Plain);
+        give(&mut b, 10_000 + n, false, 1, node(0));
     }
     assert_eq!(b.p.need(SEC), Need::More);
-    assert_eq!(b.p.need(YOUNG_FOR), Need::Less);
+    assert_eq!(b.p.need(SEC + YOUNG_FOR), Need::Less);
+    for n in 0..YOUNG as u32 {
+        b.found(node(16 * n), [n]);
+    }
+    assert_eq!(b.p.need(YOUNG_FOR), Need::Plain);
+    assert_eq!(b.p.need(SEC + YOUNG_FOR), Need::Less);
 }
 
 /// It may be somebody who is no node at all.
@@ -1235,7 +1337,7 @@ fn one_lookup_question_in_four_is_a_strangers() {
     for n in 0..100 {
         b.p.harvested(hash(n), b.now);
     }
-    assert_eq!((b.p.heard, b.p.tally().dropped), (100, [0; 3]));
+    assert_eq!((b.p.heard, b.p.tally().dropped), (100, [0; 2]));
     let mut theirs = 0;
     for n in 0..40u32 {
         let a = b.ask().unwrap();
@@ -1383,6 +1485,8 @@ fn who_lies_about_a_torrent_does_not_bar_it_while_somebody_else_has_it() {
             let t = b.p.best(b.now).unwrap();
             assert_eq!(t.hash, hash(1));
             if true_one {
+                // Only so that it can be looked for again tomorrow
+                b.p.rounds.get_mut(&hash(1)).unwrap().failed = false;
                 t.claim.end(End::GivenUp);
                 break;
             }
@@ -1451,6 +1555,55 @@ fn of_too_many_samplers_the_one_whose_network_waits_with_the_most_is_left_out() 
     b.found(node(16 * 9), [1]);
     let r = &b.p.rounds[&hash(1)];
     assert!(r.samplers.is_empty() && matches!(r.at, At::Looking));
+}
+
+/// Its place in the line is in that one's name.
+#[test]
+fn the_sampler_that_a_hash_waits_for_is_never_left_out() {
+    let mut b = Bench::new(8);
+    b.found(node(0), [1]);
+    // It gets by far the most, and those who come later have no place left, so none of them is first
+    for n in 0..4 {
+        b.found(node(n), 1000 * n + 100..1000 * n + 220);
+    }
+    for net in 1..6 {
+        b.found(node(16 * net), 10_000 * net..10_000 * net + 128);
+        b.found(node(16 * net), [1]);
+    }
+    let r = &b.p.rounds[&hash(1)];
+    assert_eq!((r.samplers.len(), r.samplers[0].0), (SAMPLERS, node(0)));
+    assert_eq!(b.p.nets[&net(node(0))], 121);
+    b.all(&[], &[]);
+    assert!(b.p.nets.is_empty() && b.p.waiting.len() == 0);
+}
+
+#[test]
+fn networks_take_turns_in_lookups_too() {
+    let mut b = Bench::new(8);
+    b.p.near.note(NodeId([0; 20]), node(9000));
+    // The newest first, but for what a network had
+    for (n, net) in [(1, 6), (2, 5), (3, 5)] {
+        look(&mut b, n, false, net);
+    }
+    let turn = |b: &mut Bench| {
+        b.now += 10 * SEC;
+        let Next::Ask(a, _) = b.next(Turn::Lookup) else {
+            panic!("nobody was asked")
+        };
+        about(&a)
+    };
+    assert_eq!([(); 3].map(|()| turn(&mut b)), [3, 1, 2].map(hash));
+}
+
+/// One packet with one hash a hundred times.
+#[test]
+fn an_answer_is_one_sighting_of_a_torrent() {
+    let mut b = Bench::new(8);
+    b.p.past.ended(&hash(1), End::Kept, false, b.now);
+    let met = b.found(node(0), [1, 1, 2, 1, 2].into_iter().chain([1; 95]));
+    assert_eq!(met, [hash(1)]);
+    assert_eq!(b.p.lengths(), [1, 0, 0]);
+    assert_eq!(b.found(node(16), [1]), [hash(1)]);
 }
 
 /// A house with sixty nodes, among others of its /16.

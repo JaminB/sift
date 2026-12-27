@@ -395,29 +395,32 @@ impl Crowd {
 /// 3,600 hosts with a /24 each. Nothing went to honest nodes with them when the order went by /24 only.
 const WIDE: Gang = Gang::new(240, 15, 1, 5, Says::Peers);
 
-/// SPEC 8.2: from minute 5 on. In two of 24 seeds, this one among them, the walk takes far longer to get past the gang than in
-/// the others, and then a tenth is invented.
+/// SPEC 8.2: from minute 5 on. The seeds are those in which a fault shows most. When the walk has no extra questions, the
+/// second gang keeps nine in ten of them; when it is slowed while enough waits to be fetched, the last one does.
 #[test]
 fn who_invents_hashes_and_peers_gets_no_more_than_his_networks_are_worth() {
-    let run = |gang| {
-        let mut c = Crowd::new(gang, 1);
+    let run = |gang, seed| {
+        let mut c = Crowd::new(gang, seed);
         c.go(10 * 60 * SEC, 20);
         c.courteous();
         let full = c.w.p.lengths();
         assert!(full[0] <= CANDIDATES && full[1] <= LOOKING + HEARD && full[2] <= RANKED);
         (c.shares(5..10), c.aimed())
     };
-    let (none, _) = run(None);
+    let (none, _) = run(None, 1);
     assert!(none.fetched == 6000 && none.good == 1.0, "{none:?}");
     let aims = Says::Aims;
-    for gang in [
-        WIDE,
-        Gang { says: aims, ..WIDE },
-        Gang::new(64, 15, 1, 5, Says::Peers),
+    for (gang, seed, walk, good) in [
+        (WIDE, 1, 0.5, 0.9),
+        (Gang { says: aims, ..WIDE }, 3, 0.5, 0.9),
+        (Gang::new(64, 15, 1, 5, Says::Peers), 1, 0.9, 0.9),
+        (Gang::new(3600, 1, 1, 5, Says::Peers), 1, 0.4, 0.7),
     ] {
-        let (s, aimed) = run(Some(gang));
-        assert!(s.good > 0.8 && s.peers > 0.8, "{gang:?}: {s:?}");
-        assert!(s.fetched > 5000, "{gang:?}: {s:?}");
+        let (s, aimed) = run(Some(gang), seed);
+        assert!(s.walk > walk && s.good > good, "{gang:?}: {s:?}");
+        assert!(s.peers > 0.8, "{gang:?}: {s:?}");
+        // Twenty a second
+        assert!(s.fetched as f64 > 6000.0 * good, "{gang:?}: {s:?}");
         // 256 addresses of one /24, which gets 120 at most (SPEC 8.4)
         assert!(aimed < 100, "{gang:?}: {aimed}");
     }

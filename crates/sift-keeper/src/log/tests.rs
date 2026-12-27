@@ -61,6 +61,7 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::Crawler(pipe::Event::ProxyClosed),
         Event::Crawler(pipe::Event::ProxyLogin),
         Event::Crawler(pipe::Event::ProxyNoDatagrams),
+        Event::Crawler(pipe::Event::ProxyRefused),
         Event::Crawler(pipe::Event::ProxyRelay),
         Event::Crawler(pipe::Event::ProxyNonsense),
         Event::Sandboxed,

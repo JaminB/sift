@@ -95,6 +95,8 @@ closed! {
         ProxyRelay = 10,
         /// It does not speak SOCKS5.
         ProxyNonsense = 11,
+        /// It gave no relay for datagrams, and no reason that would last.
+        ProxyRefused = 12,
     }
 }
 

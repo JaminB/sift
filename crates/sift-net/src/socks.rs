@@ -10,7 +10,7 @@
 
 use crate::{
     gate::{Lost, Outage, State},
-    guard::Guarded,
+    guard::{Guarded, KEPT},
     system::{Stream, System},
     transport::{Inspect, Transport},
 };
@@ -44,12 +44,15 @@ struct Times {
     setup: Duration,
     /// Before the first new try.
     pause: Duration,
+    /// After a no a relay has to stand this long before the pauses begin anew.
+    steady: Duration,
 }
 
 const TIMES: Times = Times {
     silence: Duration::from_secs(20),
     setup: Duration::from_secs(10),
     pause: Duration::from_secs(1),
+    steady: LONGEST_AFTER_NO,
 };
 /// The longest pauses there are. An answer that was a no will most likely stay one, and some proxies lock an account after a
 /// few wrong passwords.
@@ -69,6 +72,8 @@ pub enum Trouble {
     Login,
     /// It does not relay datagrams.
     NoDatagrams,
+    /// It gave no relay for datagrams, and no reason that would last.
+    Refused,
     /// It wants the datagrams at another address than its own.
     Relay,
     /// It does not speak SOCKS5.
@@ -93,6 +98,31 @@ fn pause(first: Duration, failed: u32, trouble: Trouble) -> Duration {
     first.saturating_mul(longer).min(longest)
 }
 
+/// The tries that came to nothing, or to a relay that did not last.
+#[derive(Default)]
+struct Tries {
+    failed: u32,
+    /// One of them ended with a no.
+    refused: bool,
+}
+
+impl Tries {
+    /// How long to wait after this one. `worked` is how long its relay stood, if there was one and it gave something back.
+    ///
+    /// Such a relay lets the pauses begin anew. Not so after a no, its own or one before: a proxy that takes the login for
+    /// the relay and refuses it for the peers would else get it every second. Then it has to have stood for `steady`.
+    fn pause(&mut self, times: &Times, worked: Option<Duration>, trouble: Trouble) -> Duration {
+        let refused = self.refused || trouble.is_no();
+        if worked.is_some_and(|stood| !refused || stood >= times.steady) {
+            *self = Self::default();
+        }
+        let pause = pause(times.pause, self.failed, trouble);
+        self.failed = self.failed.saturating_add(1);
+        self.refused |= trouble.is_no();
+        pause
+    }
+}
+
 /// Dropping it ends everything.
 ///
 /// Somebody has to call `recv` all the time: an answer that nobody reads is neither shown to the guard nor heard as a sign
@@ -112,6 +142,8 @@ struct Shared {
     /// Locked before everything else, and while a relay is taken into use or given up for a refused login.
     turn: Mutex<Turn>,
     look: Notify,
+    /// Held by the one connection that tries the login, until the proxy took it from one.
+    first: tokio::sync::Mutex<()>,
 }
 
 /// Which relay it is.
@@ -122,6 +154,8 @@ struct Turn {
     /// The proxy did not take the login on some connection since. So it is wrong by now, and must not be sent again and
     /// again.
     rejected: bool,
+    /// It took the login on one.
+    taken: bool,
 }
 
 /// What goes through the relay, and what is known of it.
@@ -135,6 +169,9 @@ struct Relayed {
 struct Now {
     /// The last one there was, also during a loss: what still comes from it has to be inspected.
     relay: Option<Relay>,
+    /// Those before it, and when each was replaced. For [`KEPT`] an answer through them is still shown to the guard, which
+    /// believes it as long, but it is no sign of the relay in use.
+    before: Vec<(Relay, Instant)>,
     /// When the first datagram was sent since the last one came.
     waits: Option<Instant>,
     /// Whether this relay ever gave something back.
@@ -142,6 +179,17 @@ struct Now {
 }
 
 impl Now {
+    fn replace(&mut self, relay: Relay) {
+        let mut before = std::mem::take(&mut self.before);
+        before.retain(|(_, at)| at.elapsed() < KEPT);
+        before.extend(self.relay.map(|old| (old, Instant::now())));
+        *self = Self {
+            relay: Some(relay),
+            before,
+            ..Self::default()
+        };
+    }
+
     fn open<'a>(&self, from: SocketAddrV4, packet: &'a [u8]) -> Option<(SocketAddrV4, &'a [u8])> {
         (self.relay?.addr() == from).then(|| socks::open(packet))?
     }
@@ -170,11 +218,18 @@ impl Relayed {
     /// Sees each datagram as it arrives, also one that nobody else gets to see. True ends all sending.
     fn sees(&self, from: SocketAddrV4, packet: &[u8]) -> bool {
         let mut now = self.now();
-        let Some((source, data)) = now.open(from, packet) else {
-            return false;
+        let (source, data) = if let Some(opened) = now.open(from, packet) {
+            now.waits = None;
+            now.works = true;
+            opened
+        } else {
+            let mut before = now.before.iter();
+            let late = before.any(|(relay, at)| relay.addr() == from && at.elapsed() < KEPT);
+            let Some(opened) = late.then(|| socks::open(packet)).flatten() else {
+                return false;
+            };
+            opened
         };
-        now.waits = None;
-        now.works = true;
         drop(now);
         self.guard.get().is_some_and(|look| look(source, data))
     }
@@ -205,7 +260,11 @@ impl From<Failed> for Trouble {
             Failed::Io(_) => Trouble::Closed,
             Failed::Bad(Bad::Nonsense) => Trouble::Nonsense,
             Failed::Bad(Bad::Login) => Trouble::Login,
-            Failed::Bad(Bad::Refused(_)) => Trouble::NoDatagrams,
+            Failed::Bad(Bad::Refused(Refusal::Rules | Refusal::Unsupported)) => {
+                Trouble::NoDatagrams
+            }
+            // A general failure among them: the proxy may be busy
+            Failed::Bad(Bad::Refused(_)) => Trouble::Refused,
         }
     }
 }
@@ -255,6 +314,7 @@ impl Socks {
             trouble: watch::Sender::new(None),
             turn: Mutex::default(),
             look: Notify::new(),
+            first: tokio::sync::Mutex::default(),
         });
         let driver = tokio::spawn(shared.clone().drive());
         Ok(Self { shared, driver })
@@ -299,17 +359,17 @@ impl Shared {
 
     /// Runs until all sending is ended for good.
     async fn drive(self: Arc<Self>) {
-        let mut failed = 0;
+        let mut tries = Tries::default();
         loop {
             let asked = timeout(self.times.setup, self.associate()).await;
+            let mut worked = None;
             let (trouble, why) = match asked {
                 Ok(Ok((mut control, relay))) => {
                     self.begin(relay);
+                    let begun = Instant::now();
                     let trouble = self.hold(&mut control).await;
                     self.lose(trouble, None);
-                    if self.relayed.now().works {
-                        failed = 0;
-                    }
+                    worked = self.relayed.now().works.then(|| begun.elapsed());
                     (trouble, None)
                 }
                 Ok(Err(e)) => e,
@@ -319,8 +379,7 @@ impl Shared {
             if self.system.stopped() {
                 return;
             }
-            sleep(pause(self.times.pause, failed, trouble)).await;
-            failed += 1;
+            sleep(tries.pause(&self.times, worked, trouble)).await;
         }
     }
 
@@ -353,13 +412,10 @@ impl Shared {
         let mut turn = self.turn();
         // What the last relay sent belongs to questions from before the loss
         self.system.forget();
-        *self.relayed.now() = Now {
-            relay: Some(relay),
-            ..Now::default()
-        };
+        self.relayed.now().replace(relay);
         *turn = Turn {
             number: turn.number + 1,
-            rejected: false,
+            ..Turn::default()
         };
         self.trouble.send_replace(None);
         self.system.ready();
@@ -419,7 +475,27 @@ impl Shared {
         }
     }
 
+    /// None if the proxy took the login from a peer's connection since there is this relay, or there is no login. Else this
+    /// connection is the only one that tries it, for as long as what comes back is held.
+    async fn alone(&self) -> io::Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
+        let number = {
+            let turn = self.turn();
+            if self.login.is_none() || turn.taken {
+                return Ok(None);
+            }
+            turn.number
+        };
+        let first = self.first.lock().await;
+        let turn = self.turn();
+        // A loss while it waited closes this one like all others
+        match turn.number == number && !turn.rejected {
+            true => Ok((!turn.taken).then_some(first)),
+            false => Err(Lost.into()),
+        }
+    }
+
     async fn connect(&self, to: To<'_>) -> io::Result<Stream> {
+        let alone = self.alone().await?;
         let mut stream = self.system.connect(self.proxy.addr()).await.map_err(|e| {
             // Else it would look as if the peer had refused
             match e.kind() {
@@ -431,6 +507,11 @@ impl Shared {
         let number = self.turn().number;
         let asked = async {
             self.greet(&mut stream).await?;
+            {
+                let mut turn = self.turn();
+                turn.taken |= turn.number == number;
+            }
+            drop(alone);
             write_all(&mut stream, &socks::connect(to)).await?;
             answer(&mut stream).await
         };

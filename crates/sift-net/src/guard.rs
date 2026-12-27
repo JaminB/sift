@@ -27,7 +27,7 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 /// How long an answer is believed. Sift itself waits 2 s (SPEC 13), and one that is late has seen the address too.
-const KEPT: Duration = Duration::from_secs(3);
+pub(crate) const KEPT: Duration = Duration::from_secs(3);
 /// Questions kept, answered ones included. The largest budget asks 1,200 in [`KEPT`].
 const MAX_OPEN: usize = 4096;
 

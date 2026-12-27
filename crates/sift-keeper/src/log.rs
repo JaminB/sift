@@ -131,6 +131,9 @@ impl fmt::Display for Event {
             Event::Crawler(pipe::Event::ProxyNoDatagrams) => f.write_str(
                 "the proxy does not relay UDP (UDP ASSOCIATE), without which Sift finds nothing: Tor's does not, nor do many others",
             ),
+            Event::Crawler(pipe::Event::ProxyRefused) => f.write_str(
+                "the proxy refused to relay UDP (UDP ASSOCIATE) this time: it may be busy or have trouble of its own, or not do it at all",
+            ),
             Event::Crawler(pipe::Event::ProxyRelay) => f.write_str(
                 "the proxy wants UDP sent to another address than its own, which Sift does not do",
             ),

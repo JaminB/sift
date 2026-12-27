@@ -57,6 +57,7 @@ fn why(trouble: Trouble) -> Event {
         Trouble::Closed => Event::ProxyClosed,
         Trouble::Login => Event::ProxyLogin,
         Trouble::NoDatagrams => Event::ProxyNoDatagrams,
+        Trouble::Refused => Event::ProxyRefused,
         Trouble::Relay => Event::ProxyRelay,
         Trouble::Nonsense => Event::ProxyNonsense,
     }

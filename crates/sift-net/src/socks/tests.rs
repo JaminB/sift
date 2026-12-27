@@ -32,6 +32,7 @@ const QUICK: Times = Times {
     silence: Duration::from_millis(5000),
     setup: Duration::from_millis(5000),
     pause: Duration::from_millis(100),
+    steady: Duration::from_millis(60_000),
 };
 /// For those in which it does not, or that wait for the look at the silence.
 const HASTY: Times = Times {
@@ -58,6 +59,8 @@ struct How {
     silent: bool,
     /// Carries datagrams there and nothing back.
     mute: bool,
+    /// Refuses every login while there is a relay.
+    full: bool,
 }
 
 impl Default for How {
@@ -69,6 +72,7 @@ impl Default for How {
             connect: None,
             silent: false,
             mute: false,
+            full: false,
         }
     }
 }
@@ -96,6 +100,9 @@ struct Inside {
     /// The last relay, and where the datagrams to it come from.
     relay: Mutex<Option<(Arc<UdpSocket>, SocketAddr)>>,
     count: AtomicU64,
+    relays: AtomicU64,
+    /// Logins refused because it was full.
+    refusals: AtomicU64,
 }
 
 impl Fake {
@@ -112,6 +119,8 @@ impl Fake {
             controls: Mutex::default(),
             relay: Mutex::default(),
             count: AtomicU64::new(0),
+            relays: AtomicU64::new(0),
+            refusals: AtomicU64::new(0),
         });
         let mut accepting = JoinSet::new();
         accepting.spawn(inside.clone().accept(listener));
@@ -217,6 +226,10 @@ impl Inside {
                 let part = self.hear(&mut stream, id, n.into()).await?;
                 said.push(String::from_utf8(part).unwrap());
             }
+            if how.full && self.relays.load(SeqCst) > 0 {
+                self.refusals.fetch_add(1, SeqCst);
+                return stream.write_all(&[1, 1]).await;
+            }
             if said != [user, password] {
                 return stream.write_all(&[1, 1]).await;
             }
@@ -280,6 +293,7 @@ impl Inside {
     async fn relay(self: Arc<Self>, mut control: TcpStream, id: u64) {
         let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let out = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        self.relays.fetch_add(1, SeqCst);
         let answer = (self.how().relay)(relay.local_addr().unwrap().port());
         control.write_all(&answer).await.unwrap();
         let mut both = JoinSet::new();
@@ -321,6 +335,7 @@ impl Inside {
         while let Ok(n @ 1..) = control.read(&mut buffer).await {
             self.reach(Reached::Bytes(id, buffer[..n].to_vec()));
         }
+        self.relays.fetch_sub(1, SeqCst);
     }
 }
 
@@ -526,7 +541,7 @@ fn a_proxy_that_does_not_do_stops_all_sending_and_is_told() {
         (method(&[]), None, Trouble::Closed),
         (method(&[5]), None, Trouble::Closed),
         (relay(refuses), None, Trouble::NoDatagrams),
-        (relay(refuses_and_says_no_more), None, Trouble::NoDatagrams),
+        (relay(refuses_and_says_no_more), None, Trouble::Refused),
         (relay(elsewhere), None, Trouble::Relay),
         (relay(no_port), None, Trouble::Relay),
         (relay(long), None, Trouble::Relay),
@@ -907,6 +922,83 @@ fn an_answer_during_a_loss_counts_and_is_not_handed_on() {
     });
 }
 
+/// The new one stands before the guard has stopped believing the answer.
+#[test]
+fn an_answer_through_the_relay_before_is_shown_to_the_guard_only() {
+    live(async {
+        for (seen, hit) in [([192, 0, 2, 7], true), ([192, 0, 2, 8], false)] {
+            let node = far(seen).await.node;
+            let fake = Fake::new(How {
+                mute: true,
+                ..How::default()
+            })
+            .await;
+            let forbid = vec![Prefix4::parse("192.0.2.7").unwrap()];
+            let way = Guarded::new(fake.way().await, forbid);
+            ready(&way).await;
+            let asked = question(6);
+            way.send(node, &asked).unwrap();
+            while fake.datagrams() == 0 {
+                sleep(MS).await;
+            }
+            // Its socket, which this keeps open
+            let old = fake.inside.relay.lock().unwrap().clone();
+            fake.hang_up();
+            lost(&way).await;
+            ready(&way).await;
+            way.send(node, &question(7)).unwrap();
+            let at = asked.windows(5).position(|w| w == b"1:t4:").unwrap() + 5;
+            let tx = &asked[at..at + 4];
+            let answer = [&b"d2:ip6:"[..], &seen, b"\x1a\xe11:t4:", tx, b"1:y1:re"].concat();
+            let (relay, sift) = old.unwrap();
+            let answer = in_front(node.addr(), &answer);
+            relay.send_to(&answer, sift).await.unwrap();
+            assert!(timeout(300 * MS, way.recv()).await.is_err(), "handed on");
+            assert_eq!(*way.hit().borrow(), hit);
+            assert_eq!(*way.state().borrow() == State::Lost, hit);
+            let now = way.way().shared.relayed.now();
+            assert!(now.waits.is_some() && !now.works, "no sign of the new one");
+        }
+    });
+}
+
+#[test]
+fn relays_before_are_forgotten_in_time() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let relayed = Relayed::default();
+        let seen = Arc::new(AtomicU64::new(0));
+        let count = seen.clone();
+        let look = move |_, _: &[u8]| {
+            count.fetch_add(1, SeqCst);
+            false
+        };
+        assert!(relayed.guard.set(Box::new(look)).is_ok());
+        let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let proxy = Proxy::new(at(1)).unwrap();
+        let packet = in_front("185.0.0.1:6881".parse().unwrap(), b"late");
+        for port in [10, 11, 12] {
+            relayed.now().replace(proxy.relay(at(port)).unwrap());
+            sleep(KEPT / 2 - MS).await;
+        }
+        // Replaced a little less than 3 s ago, and half of that; and one that never was
+        for (port, shown) in [(10, 1), (11, 2), (13, 2)] {
+            relayed.sees(at(port), &packet);
+            assert_eq!(seen.load(SeqCst), shown);
+            assert!(!relayed.now().works);
+        }
+        sleep(2 * MS).await;
+        relayed.sees(at(10), &packet);
+        assert_eq!(seen.load(SeqCst), 2);
+        relayed.now().replace(proxy.relay(at(14)).unwrap());
+        assert_eq!(relayed.now().before.len(), 2);
+    });
+}
+
 #[test]
 fn names_go_to_the_proxy_as_names() {
     live(async {
@@ -1053,11 +1145,16 @@ fn pauses_grow_and_grow_longer_after_a_no() {
     let sec = Duration::from_secs;
     // SPEC 6.4
     assert_eq!(
-        (TIMES.silence, TIMES.setup, TIMES.pause),
-        (sec(20), sec(10), sec(1))
+        (TIMES.silence, TIMES.setup, TIMES.pause, TIMES.steady),
+        (sec(20), sec(10), sec(1), sec(600))
     );
     let after = |failed, trouble| pause(TIMES.pause, failed, trouble);
-    for trouble in [Trouble::Unreachable, Trouble::Silent, Trouble::Closed] {
+    for trouble in [
+        Trouble::Unreachable,
+        Trouble::Silent,
+        Trouble::Closed,
+        Trouble::Refused,
+    ] {
         let all = [0, 1, 2, 5, 6, 31, 32, u32::MAX].map(|n| after(n, trouble));
         assert_eq!(all, [1, 2, 4, 32, 60, 60, 60, 60].map(sec));
     }
@@ -1070,6 +1167,105 @@ fn pauses_grow_and_grow_longer_after_a_no() {
         let all = [0, 1, 2, 9, 10, 32, u32::MAX].map(|n| after(n, trouble));
         assert_eq!(all, [1, 2, 4, 512, 600, 600, 600].map(sec));
     }
+}
+
+#[test]
+fn after_a_no_a_relay_has_to_last_before_the_pauses_begin_anew() {
+    use Trouble::{Closed, Login, Silent};
+    let sec = Duration::from_secs;
+    let (short, long) = (Some(sec(599)), Some(sec(600)));
+    let all = |steps: &[(Option<Duration>, Trouble)]| -> Vec<u64> {
+        let mut tries = Tries::default();
+        let pauses = steps.iter().map(|(w, t)| tries.pause(&TIMES, *w, *t));
+        pauses.map(|p| p.as_secs()).collect()
+    };
+    // Nothing was refused: whatever gave something back is enough
+    let calm = [
+        (None, Silent),
+        (None, Silent),
+        (Some(sec(1)), Closed),
+        (None, Closed),
+    ];
+    assert_eq!(all(&calm), [1, 2, 1, 2]);
+    // The relay works each time, and the login is refused each time
+    let mut want: Vec<_> = (0..10).map(|n| 1 << n).collect();
+    want.extend([600, 600]);
+    assert_eq!(all(&[(short, Login); 12]), want);
+    // Another end in between changes nothing, nor does a relay that gave nothing back
+    let mixed = [
+        (short, Login),
+        (short, Closed),
+        (None, Silent),
+        (short, Login),
+    ];
+    assert_eq!(all(&mixed), [1, 2, 4, 8]);
+    // One that lasted does, and then a short one is enough again
+    let lasted = [
+        (short, Login),
+        (short, Login),
+        (long, Closed),
+        (None, Closed),
+        (short, Closed),
+    ];
+    assert_eq!(all(&lasted), [1, 2, 1, 2, 1]);
+    let again = [
+        (short, Login),
+        (short, Login),
+        (long, Login),
+        (short, Login),
+    ];
+    assert_eq!(all(&again), [1, 2, 1, 2]);
+}
+
+/// A proxy with a limit on sessions, that has no other word for it.
+#[test]
+fn a_login_refused_for_peers_only_is_tried_less_and_less_and_by_one() {
+    live(async {
+        let login = Some((USER, PASSWORD));
+        let how = |full| How {
+            login,
+            full,
+            ..How::default()
+        };
+        let fake = Fake::new(how(true)).await;
+        let way = Arc::new(fake.way_with(Some("plum\npe ar")).await);
+        let (node, _tasks) = echo().await;
+        let begun = Instant::now();
+        // The pauses are 100, 200, 400 and 800 ms
+        for n in 1..=4 {
+            ready(&*way).await;
+            way.send(node, b"question").unwrap();
+            way.recv().await;
+            let mut all = JoinSet::new();
+            for _ in 0..32 {
+                let way = way.clone();
+                all.spawn(async move { way.connect(node).await.is_ok() });
+            }
+            while let Some(made) = all.join_next().await {
+                assert!(!made.unwrap());
+            }
+            assert_eq!(fake.inside.refusals.load(SeqCst), n);
+        }
+        assert!(begun.elapsed() >= 700 * MS);
+
+        // Taken once, they go side by side
+        let fake = Fake::new(how(false)).await;
+        let way = Arc::new(fake.way_with(Some("plum\npe ar")).await);
+        ready(&*way).await;
+        let (_listener, peer) = listener().await;
+        let mut all = JoinSet::new();
+        for _ in 0..8 {
+            let way = way.clone();
+            all.spawn(async move { way.connect(peer).await.is_ok() });
+        }
+        while let Some(made) = all.join_next().await {
+            assert!(made.unwrap());
+        }
+        let _one = way.shared.first.lock().await;
+        let made = timeout(2_000 * MS, way.connect(peer)).await;
+        assert!(made.unwrap().is_ok(), "it waits for nobody");
+        assert_eq!(*way.state().borrow(), State::Ready);
+    });
 }
 
 /// Seen from outside: a try that comes to nothing is followed by a longer pause, and a relay that worked by the shortest.

@@ -29,7 +29,9 @@ fn holds(m: &ToKeeper) -> &'static str {
         ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
         ToKeeper::Event(Event::ProxyUnreachable | Event::ProxySilent) => "one of a list",
         ToKeeper::Event(Event::ProxyClosed | Event::ProxyLogin) => "one of a list",
-        ToKeeper::Event(Event::ProxyNoDatagrams | Event::ProxyRelay) => "one of a list",
+        ToKeeper::Event(Event::ProxyNoDatagrams | Event::ProxyRefused | Event::ProxyRelay) => {
+            "one of a list"
+        }
         ToKeeper::Event(Event::ProxyNonsense) => "one of a list",
     }
 }

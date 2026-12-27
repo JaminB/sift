@@ -257,6 +257,7 @@ fn every_trouble_has_a_word_of_its_own() {
         Closed,
         Login,
         NoDatagrams,
+        Refused,
         Relay,
         Nonsense,
     ]

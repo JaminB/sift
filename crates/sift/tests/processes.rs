@@ -24,7 +24,7 @@ use sift_crawler::{
     way_out::{self, Way},
 };
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
-use sift_net::{gate::State, guard::Guarded, transport::Transport};
+use sift_net::{gate::State, guard::Guarded, transport::Transport, wireguard::Wireguard};
 use sift_sys::{
     sandbox::{self, Held},
     testkit::{self, Ground, Try},
@@ -34,6 +34,7 @@ use sift_wire::{
     egress::{Prefix4, Understood},
     id::InfoHash,
     socks::{Login, Proxy},
+    tunnel,
 };
 use std::{
     env,
@@ -134,6 +135,9 @@ const TESTS: &[(&str, fn())] = &[
         "a_proxy_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
         proxy,
     ),
+    ("the_tunnel_begins_in_the_sandbox", tunnel_begins),
+    #[cfg(windows)]
+    ("no_program_with_the_tunnel_imports_bcrypt", imports),
     ("without_the_owners_words_the_crawler_opens_nothing", unset),
     #[cfg(unix)]
     ("a_crash_leaves_no_dump", no_dump),
@@ -294,6 +298,10 @@ fn play(role: &str) {
         }),
         "direct" | "socks" => real(held, async |start: Start, out: Outbox, _| {
             use_way(address, start, &out).await;
+        }),
+        "tunnel" => real(held, async |_, _, mut stopping: Stopping| {
+            let _open = (open_tunnel(address).await, open_tunnel(address).await);
+            stopping.wait().await;
         }),
         "unset" => real(held, async |mut start: Start, out: Outbox, _| {
             let way = way_out::open(&mut start.settings).await.unwrap();
@@ -558,6 +566,19 @@ async fn use_it<T: Transport>(way: &Guarded<T>, there: &str) {
     assert!(stream.write_all(b"question").await.is_err());
     assert!(way.send(node, SECOND).is_err());
     assert!(way.connect(peer).await.is_err());
+}
+
+/// Its keys are invented: 32 times the same byte.
+async fn open_tunnel(endpoint: &str) -> Wireguard {
+    let key = |three: &str, last| three.repeat(10) + last;
+    let text = format!(
+        "[Interface]\nPrivateKey = {}\nAddress = 10.64.1.2/32\n\n[Peer]\nPublicKey = {}\nEndpoint = {endpoint}\n\
+         AllowedIPs = 0.0.0.0/0\n",
+        key("AQEB", "AQE="),
+        key("AgIC", "AgI="),
+    );
+    let config = tunnel::parse(text.as_bytes()).unwrap().0;
+    Wireguard::open(config).await.unwrap()
 }
 
 /// As in `wireguard` mode, once the tunnel's socket is open. The bytes tell the test how far it came.
@@ -1309,6 +1330,67 @@ fn way_in_a_crawler(name: &str, settings: Settings) {
     assert_eq!((seen.counted, seen.events), (1, 1));
     assert_eq!(node.join().unwrap(), [FIRST, SECOND]);
     peer.join().unwrap();
+}
+
+/// The real tunnel, in a real crawler, begins two handshakes. In each the number after the type is from Sift's own
+/// `random`, with a counter in its lowest byte, and the key from boringtun, which makes it with the same crate (issue 115).
+fn tunnel_begins() {
+    let far = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Longer than the crawler has to start. One that dies is noticed at once, by its result
+    let wait = limits().start + limits().stop;
+    far.set_read_timeout(Some(wait)).unwrap();
+    let role = format!("tunnel@{}", far.local_addr().unwrap());
+    let crawler = Crawler::default();
+    let stopper = crawler.stopper();
+    let far = thread::spawn(move || {
+        let came = [(); 2].map(|()| {
+            let mut buffer = [0; 2048];
+            let n = far.recv(&mut buffer).ok()?;
+            Some(buffer[..n].to_vec())
+        });
+        stopper.stop();
+        came
+    });
+    let notes = Notes(
+        Arc::default(),
+        crawler.stopper(),
+        |_: &Seen, _: &Stopper| {},
+    );
+    let result = crawl(crawler, &role, Start::default(), notes, limits());
+    assert_eq!(result, Ok(()));
+    let [one, two] = far.join().unwrap().map(|m| m.expect("a handshake"));
+    for message in [&one, &two] {
+        assert_eq!((message.len(), &message[..4]), (148, &[1, 0, 0, 0][..]));
+    }
+    for random in [5..8, 8..40] {
+        let (one, two) = (&one[random.clone()], &two[random]);
+        assert_ne!(one, two);
+        assert!(![one, two].iter().any(|r| r.iter().all(|b| *b == 0)));
+    }
+}
+
+/// `bcrypt.dll` cannot start in the sandbox, and with it the crawler would not (SPEC 3). This program holds the tunnel;
+/// Sift itself is looked at too, for what it will hold. Not seen are a name without `.dll`, which Windows would complete,
+/// one that is put together only when the program runs, and what another library loads.
+#[cfg(windows)]
+fn imports() {
+    let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    // In an import, in one that is loaded late, or in a call that loads it, which may take UTF-16
+    let names = |bytes: &[u8], library: &str| {
+        let name = format!("{library}.dll");
+        let bytes = bytes.to_ascii_lowercase();
+        [wide(&name), name.into_bytes()]
+            .iter()
+            .any(|name| bytes.windows(name.len()).any(|w| w == name))
+    };
+    let upper = ["BCRYPT", "DLL"].join(".");
+    assert!(names(&wide(&upper), "bcrypt") && names(upper.as_bytes(), "bcrypt"));
+    for program in [myself(), env!("CARGO_BIN_EXE_sift").into()] {
+        let bytes = std::fs::read(&program).unwrap();
+        // Shows that a real import is found. The random numbers come from this one
+        assert!(names(&bytes, "bcryptprimitives"), "{}", program.display());
+        assert!(!names(&bytes, "bcrypt"), "{}", program.display());
+    }
 }
 
 fn unset() {

@@ -122,6 +122,11 @@ fn what_is_not_allowed_is_named() {
             &NOTHING,
             Wrong::Destination,
         ),
+        (
+            &[both, b"\x05\x01\x00\x03\x0cfigs.example\x1a\xe1"],
+            &not_asked,
+            Wrong::Destination,
+        ),
         // The connection ended before it was whole
         (&[begin, b"\x05\x01\x00\x03"], &NOTHING, Wrong::Destination),
         (

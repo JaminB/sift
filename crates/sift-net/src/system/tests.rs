@@ -7,6 +7,8 @@ use tokio::{
 };
 
 const MS: Duration = Duration::from_millis(1);
+/// Refuses a connection: no system gives this port to a test that asks for any, and nothing listens on it.
+pub const NOBODY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
 
 /// With the system's clock and sockets, and an end.
 fn live<T>(test: impl Future<Output = T>) -> T {
@@ -219,8 +221,8 @@ fn a_connection_does_not_hold_small_writes_back() {
     });
 }
 
-/// Linux and macOS refuse a datagram to port 0; Windows takes it.
-#[cfg(unix)]
+/// Linux refuses a datagram to port 0; Windows and macOS take it.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_datagram_that_cannot_be_sent_calls_for_a_look() {
     live(async {
@@ -352,10 +354,7 @@ fn an_attempt_does_not_outlive_a_loss() {
 fn a_refused_connection_says_so_without_the_address_and_calls_for_a_look() {
     live(async {
         let system = system().await;
-        // Taken, so that no other test gets it, and nobody listens
-        let taken = TcpSocket::new_v4().unwrap();
-        taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let at = v4(taken.local_addr().unwrap());
+        let at = NOBODY;
         let e = system.connect(at).await.err().unwrap();
         assert!(!format!("{e} {e:?}").contains("127."), "{e:?}");
         timeout(100 * MS, system.trouble()).await.unwrap();

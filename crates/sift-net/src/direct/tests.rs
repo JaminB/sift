@@ -5,6 +5,7 @@ use crate::{
         Rng, Sent, What,
         emission::{self, Event, Rule},
     },
+    system::tests::NOBODY,
 };
 use sha1::{Digest, Sha1};
 use sift_wire::{
@@ -24,7 +25,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, UdpSocket},
+    net::{TcpListener, UdpSocket},
 };
 
 const GONE: Look = Look::Nowhere(io::ErrorKind::NetworkUnreachable);
@@ -161,10 +162,7 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
         });
         let direct = direct.await.unwrap();
         assert_eq!(looks.load(SeqCst), 1);
-        // Taken, so that no other test gets it, and nobody listens
-        let taken = TcpSocket::new_v4().unwrap();
-        taken.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        let nobody = contact(taken.local_addr().unwrap());
+        let nobody = contact(NOBODY.into());
         assert!(direct.connect(nobody).await.is_err());
         let (begun, before) = (Instant::now(), looks.load(SeqCst));
         while looks.load(SeqCst) == before {

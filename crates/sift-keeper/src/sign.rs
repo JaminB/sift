@@ -99,19 +99,31 @@ impl Memory {
         Status { sign, held }
     }
 
-    /// Writes down that a VPN was seen, if that is still to do. It can take a while, so the crawler hears first. Returns
-    /// what there is to tell when it fails, the first time.
+    /// Writes down that a VPN was seen, if it is not. To be called before the crawler hears that packets may leave: if Sift
+    /// ends right after that, the next start has to know. A slow disk only makes the first packet later. Returns what there
+    /// is to tell when it fails. Then the memory of this run has to do, and [`try_again`](Self::try_again) goes on.
     pub fn remember(&mut self, sign: Sign) -> Option<Event> {
-        let seen = sign == Sign::Vpn && self.data.has(Kept::VpnSeen) != Some(true);
-        if !seen && !self.unsaved {
+        if self.unsaved || sign != Sign::Vpn || self.data.has(Kept::VpnSeen) == Some(true) {
             return None;
         }
-        let saved = self.data.save(Kept::VpnSeen, |_| Ok(()));
-        let before = std::mem::replace(&mut self.unsaved, saved.is_err());
-        match saved {
-            Err(files::Error::Io(_, kind)) if !before => Some(Event::NotSaved(Kept::VpnSeen, kind)),
+        self.write().err().and_then(|e| match e {
+            files::Error::Io(_, kind) => Some(Event::NotSaved(Kept::VpnSeen, kind)),
             _ => None,
+        })
+    }
+
+    /// Writes what could not be written before. To be called after the crawler has heard, or a disk that fails would hold up
+    /// every look. It was told once, so nothing is told here.
+    pub fn try_again(&mut self) {
+        if self.unsaved {
+            let _ = self.write();
         }
+    }
+
+    fn write(&mut self) -> Result<(), files::Error> {
+        let saved = self.data.save(Kept::VpnSeen, |_| Ok(()));
+        self.unsaved = saved.is_err();
+        saved
     }
 
     /// What there is to tell about it; nothing if it was told, or if it is too much for now. To be asked after every look.

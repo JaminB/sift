@@ -439,9 +439,8 @@ fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
         let mut memory = Memory::new(data.clone());
         let mut signs = signs.iter().copied();
         let every = Duration::from_millis(1);
-        desk.watch_the_way(over, every, &mut memory, &crawler.stopper(), || {
-            signs.next()
-        });
+        let may_leave = |yes| crawler.stopper().may_leave(yes);
+        desk.watch_the_way(over, every, &mut memory, may_leave, || signs.next());
         crawler.told()
     };
     let (done, over) = mpsc::channel();
@@ -479,11 +478,12 @@ fn a_desk_that_is_busy_does_not_stop_the_looks() {
     let (looking, stopper) = (desk.clone(), crawler.stopper());
     let looks = thread::spawn(move || {
         let (mut memory, mut n) = (Memory::new(data), 0);
+        let may_leave = |yes| stopper.may_leave(yes);
         looking.watch_the_way(
             &over,
             Duration::from_millis(1),
             &mut memory,
-            &stopper,
+            may_leave,
             || {
                 n += 1;
                 // Something to tell each time
@@ -506,4 +506,59 @@ fn a_desk_that_is_busy_does_not_stop_the_looks() {
     assert!(words.unwrap() >= 50);
     drop(done);
     looks.join().unwrap();
+}
+
+/// Runs the looks with a VPN on. `before` is called before each, with its number, and says whether there is another. For
+/// each word to the crawler: what it was, and whether the file was there by then.
+fn words_with_a_vpn(dir: &Dir, before: impl Fn(u32) -> bool) -> Vec<(bool, bool)> {
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let desk = desk(&data);
+    let words = std::cell::RefCell::new(Vec::new());
+    let (_done, over) = mpsc::channel();
+    let (mut memory, mut n) = (Memory::new(data), 0);
+    let word = |yes| {
+        let there = dir.0.join("vpn.seen").exists();
+        words.borrow_mut().push((yes, there));
+    };
+    desk.watch_the_way(&over, Duration::from_millis(1), &mut memory, word, || {
+        n += 1;
+        before(n).then_some(Sign::Vpn)
+    });
+    words.into_inner()
+}
+
+/// Sift may end right after the first packet, and the next start has to know.
+#[test]
+fn a_vpn_is_written_down_before_the_first_yes() {
+    let dir = Dir::new("run-first");
+    // The owner says to go on before the second look, so that one is a first time again
+    let take_away = |n| {
+        if n == 2 {
+            fs::remove_file(dir.0.join("vpn.seen")).unwrap();
+        }
+        n <= 3
+    };
+    assert_eq!(words_with_a_vpn(&dir, take_away), [(true, true); 3]);
+}
+
+/// Each look has its word before the disk is tried again.
+#[test]
+fn a_write_that_fails_does_not_hold_up_the_looks() {
+    let dir = Dir::new("run-fails");
+    let way = dir.0.join("vpn.seen.tmp");
+    fs::create_dir(&way).unwrap();
+    let mend = |n| {
+        if n == 4 {
+            fs::remove_dir(&way).unwrap();
+        }
+        n <= 5
+    };
+    // At the fourth the word comes first, and then the write that works
+    let there = [false, false, false, false, true];
+    assert_eq!(
+        words_with_a_vpn(&dir, mend),
+        there.map(|there| (true, there))
+    );
+    let log = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    assert_eq!(log.matches("vpn.seen").count(), 1);
 }

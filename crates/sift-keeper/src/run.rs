@@ -103,7 +103,8 @@ pub(crate) fn with_keys(
         let egress = &config.egress;
         scope.spawn(move || {
             let sign = || Sign::of(egress, || looker.look());
-            looking.watch_the_way(&no_more, LOOKED, &mut memory, &stopper, sign);
+            let may_leave = |yes| stopper.may_leave(yes);
+            looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
         });
         // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
@@ -241,7 +242,7 @@ impl Desk {
         over: &Receiver<()>,
         every: Duration,
         memory: &mut Memory,
-        stopper: &Stopper,
+        may_leave: impl Fn(bool),
         mut sign: impl FnMut() -> Option<Sign>,
     ) {
         let began = Instant::now();
@@ -258,9 +259,12 @@ impl Desk {
                 let _ = tell.send(Event::Way(sign));
                 break;
             }
-            let status = memory.judge(sign);
-            stopper.may_leave(!status.held);
             let failed = memory.remember(sign);
+            let status = memory.judge(sign);
+            may_leave(!status.held);
+            if failed.is_none() {
+                memory.try_again();
+            }
             let news = memory.news(status, began.elapsed());
             failed.into_iter().chain(news).for_each(|event| {
                 let _ = tell.send(event);

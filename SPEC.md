@@ -913,7 +913,7 @@ nothing for it and asks no service what its address is.
   the kernel, which it opens before the crawler starts and before it gives up making sockets (3). Only a yes or a no goes over
   the pipe, "packets may leave", each second. No name of a card and no address goes there, into the log or onto the
   terminal, since a card can be named after its owner or an employer.
-* **The sign.** The terminal and the log say which way out it is, and so will the interface (#35): Sift's own tunnel, the proxy, "a VPN
+* **The sign.** The terminal and the log say which way out it is, and so will the interface (#59): Sift's own tunnel, the proxy, "a VPN
   seems to be on", "no VPN was seen", or "whether a VPN is on is not known". The last two say that nodes and peers see the owner's
   address, or may, and name `wireguard` and `socks5`; the last also says that a VPN Sift cannot tell can go without Sift stopping. Seeing one is a guess [HYP], and no word says what it is worth.
   After 20 changes in an hour a state is told only once it has lasted a minute, but that a VPN is gone is told at once
@@ -939,7 +939,7 @@ nothing for it and asks no service what its address is.
 * **When one was seen and is gone**, or it cannot be told any more, all sending stops and every connection is closed, until it is seen
   again or the owner runs `sift go-on`. That one was seen is kept as an empty file, `vpn.seen`, so it also holds after a restart, or when the machine
   starts before its VPN. `sift go-on` takes the file away, with Sift running or not; the next VPN that is seen brings it
-  back. So the word counts for one loss, and there is no setting that turns the stop off. If the file cannot be written, the stop
+  back. So the word counts for one loss, and there is no setting that turns the stop off. It is written before the first packet may leave, so a slow disk delays the start; if that fails, Sift sends while the VPN is on and tries again after each look. If the file cannot be written, the stop
   holds until it can be and `sift go-on` takes it away, or until Sift ends. Where no VPN was ever seen nothing is held: the owner said that the address is visible.
   That none was seen follows only from a data directory that is there and has no such file. If it is gone or cannot be looked into, the stop holds.
 * **A look that fails** is tried three times, then nothing is known, and what was seen before does not stand. **A keeper that says nothing**

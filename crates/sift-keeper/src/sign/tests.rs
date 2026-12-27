@@ -87,8 +87,9 @@ fn a_vpn_that_is_gone_holds_until_it_is_back_or_the_owner_goes_on() {
     let data = Arc::new(Data::open(&dir.0).unwrap());
     let mut memory = Memory::new(data.clone());
     let mut held = |sign| {
+        assert_eq!(memory.remember(sign), None);
         let status = memory.judge(sign);
-        assert_eq!((status.sign, memory.remember(sign)), (sign, None));
+        assert_eq!(status.sign, sign);
         status.held
     };
     // Never seen
@@ -146,8 +147,11 @@ fn a_vpn_that_could_not_be_written_down_holds_all_the_same() {
     let said = go_on(Some(places(&dir))).unwrap();
     assert!(said.contains("it still holds"));
     assert!(memory.judge(Sign::NoVpn).held);
+    memory.try_again();
+    assert!(memory.judge(Sign::NoVpn).held);
     fs::remove_dir(&way).unwrap();
-    assert_eq!(memory.remember(Sign::NoVpn), None);
+    memory.try_again();
+    assert!(dir.0.join("vpn.seen").exists());
     assert!(memory.judge(Sign::NoVpn).held);
     go_on(Some(places(&dir))).unwrap();
     assert!(!memory.judge(Sign::NoVpn).held);

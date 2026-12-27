@@ -764,7 +764,7 @@ fn nothing_opens_a_way_out_yet() {
         lines,
         [
             "let socks = Socks::open(at, login).await?;",
-            "let direct = Direct::open(understood, settings.dns).await?;",
+            "let direct = Direct::open(understood, settings.dns, leave).await?;",
         ]
     );
 }
@@ -1666,12 +1666,14 @@ const NEVER_DONE: [&str; 17] = [
 ];
 /// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
 /// write, and those words only.
-const ONLY_READ: [(&str, &str); 8] = [
+const ONLY_READ: [(&str, &str); 9] = [
     // To the pipe between keeper and crawler, not to a port
     ("sift-crawler/src/pipe.rs", "listen"),
     ("sift-keeper/src/crawler.rs", "listen"),
     // An IPv6 packet from inside the tunnel is thrown away
     ("sift-net/src/wireguard/noise.rs", "v6"),
+    // A field of what Windows says of a network card
+    ("sift-sys/src/network/windows.rs", "bitfield"),
     // The test that the sandbox does not let the crawler do it
     ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
     // Read in what strangers send

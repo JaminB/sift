@@ -36,10 +36,12 @@ pub enum Kept {
     Endpoint,
     /// DHT nodes and when each may be asked again.
     Nodes,
+    /// That a VPN was seen in `direct` mode. It is empty: that it is there is all it says.
+    VpnSeen,
 }
 
 impl Kept {
-    pub const ALL: [Kept; 7] = [
+    pub const ALL: [Kept; 8] = [
         Kept::Rules,
         Kept::RulesSeen,
         Kept::InstallKey,
@@ -47,6 +49,7 @@ impl Kept {
         Kept::Files,
         Kept::Endpoint,
         Kept::Nodes,
+        Kept::VpnSeen,
     ];
 
     pub fn name(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Kept {
             Kept::Files => "files.bin",
             Kept::Endpoint => "endpoint.json",
             Kept::Nodes => "nodes.bin",
+            Kept::VpnSeen => VPN_SEEN,
         }
     }
 
@@ -78,7 +82,7 @@ impl Kept {
     /// The most that is read into memory: SPEC 4.4, 6.5 and 13.
     fn max(self) -> u64 {
         match self {
-            Kept::InstallKey | Kept::Endpoint | Kept::RulesSeen => 4 << 10,
+            Kept::InstallKey | Kept::Endpoint | Kept::RulesSeen | Kept::VpnSeen => 4 << 10,
             Kept::Rules => rules::MAX_FILE as u64,
             Kept::Nodes => nodes::LONGEST as u64,
             Kept::Deny | Kept::Files => deny::MAX_BYTES as u64,
@@ -100,6 +104,8 @@ pub enum Loaded<T> {
 /// What went wrong, with the name of a file of Sift's own and never a path or what was in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// The environment does not say where this user's files are.
+    NoPlaces,
     /// Another Sift uses this data directory.
     Busy,
     /// Others can open a file that holds a secret, so the secret may be known.
@@ -122,6 +128,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::NoPlaces => {
+                f.write_str("the environment does not say where this user's files are")
+            }
             Error::Busy => f.write_str("Sift is already running with this data directory"),
             Error::Loose(name) => {
                 write!(
@@ -198,6 +207,12 @@ impl Data {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether there is anything under this name, a link to nothing too. None if that cannot be told, as when the whole
+    /// directory is gone.
+    pub fn has(&self, file: Kept) -> Option<bool> {
+        has(&self.dir, file.name()).ok()
     }
 
     /// Reads a file and hands it to `parse`, which says `None` to anything it did not write itself.
@@ -308,6 +323,19 @@ pub fn load_tunnel(path: &Path) -> Result<Wiped, Error> {
     }
 }
 
+const VPN_SEEN: &str = "vpn.seen";
+
+/// Takes away what says that a VPN was seen, also while Sift runs. False if it was not there.
+pub(crate) fn forget_vpn(dir: &Path) -> Result<bool, Error> {
+    let path = dir.join(VPN_SEEN);
+    if !has(dir, VPN_SEEN).map_err(io(VPN_SEEN))? {
+        return Ok(false);
+    }
+    patient(|| remove(&path).map_err(io(VPN_SEEN)))?;
+    sync_folder(dir).map_err(io(VPN_SEEN))?;
+    Ok(true)
+}
+
 const LOGIN: &str = "the file of egress.proxy_login";
 
 /// Reads the user name and password for the proxy, wherever `egress.proxy_login` says they are.
@@ -370,6 +398,14 @@ pub(crate) fn owners_alone(answer: io::Result<bool>, name: &'static str) -> Resu
 /// Whether the name is taken, by a link to nothing too. When that cannot be told, it is.
 pub(crate) fn there(path: &Path) -> bool {
     !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn has(dir: &Path, name: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && dir.is_dir() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug)]

@@ -343,7 +343,8 @@ fn which_files_are_secret_and_which_are_never_set_aside() {
             "rules/seen",
             "install.key",
             "deny.bin",
-            "files.bin"
+            "files.bin",
+            "vpn.seen"
         ]
     );
 }
@@ -586,4 +587,17 @@ fn errors_are_plain_words() {
     );
     let not_read = Error::NotRead("deny.bin").to_string();
     assert_eq!(not_read, "deny.bin was not read, so it is not replaced");
+}
+
+impl Data {
+    /// Of a directory that need not be there, in one of the test's own.
+    pub(crate) fn nowhere(dir: &Path) -> Data {
+        let lock = dir.parent().unwrap().join("no.lock");
+        let file = File::create_new(lock).unwrap();
+        Data {
+            dir: dir.to_owned(),
+            lock: file,
+            known: AtomicU8::new(0),
+        }
+    }
 }

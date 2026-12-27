@@ -229,3 +229,44 @@ fn setup_imports_a_config_and_shows_no_key() {
         }
     }
 }
+
+#[test]
+fn go_on_takes_away_that_a_vpn_was_seen() {
+    let dir = std::env::temp_dir().join(format!("sift-go-on-{}", std::process::id()));
+    let names = [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ];
+    let go_on = |known: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sift"));
+        for name in names {
+            c.env_remove(name);
+            if known {
+                c.env(name, &dir);
+            }
+        }
+        c.arg("go-on").stdin(Stdio::null());
+        c.output().expect("the program starts")
+    };
+    let places = sift_keeper::places::find(sift_keeper::places::System::HERE, |name| {
+        names.contains(&name).then(|| dir.clone().into())
+    });
+    let data = places.unwrap().data;
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("vpn.seen"), "").unwrap();
+    let first = go_on(true);
+    let there = data.join("vpn.seen").exists();
+    let second = go_on(true);
+    fs::remove_dir_all(&dir).unwrap();
+    let nowhere = go_on(false);
+
+    assert!(first.status.success() && second.status.success() && !there);
+    let said = |out: &[u8]| String::from_utf8_lossy(out).into_owned();
+    assert!(said(&first.stdout).contains("your address"));
+    assert!(said(&second.stdout).starts_with("There was nothing"));
+    assert_eq!(nowhere.status.code(), Some(1));
+    assert!(said(&nowhere.stderr).contains("does not say where"));
+}

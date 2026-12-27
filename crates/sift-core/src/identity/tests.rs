@@ -547,6 +547,8 @@ fn plain(path: &str, length: u64) -> File {
         path: path.to_owned(),
         length,
         attributes: Attributes::default(),
+        oddities: crate::text::Oddities::default(),
+        beside: crate::code::Beside::Same,
     }
 }
 
@@ -582,6 +584,17 @@ fn large_files_and_those_that_can_run_code() {
     // One without any hash of its own does not take a place
     let none = choose(&[plain("c.exe", 1)], &[Known::default()], 0);
     assert_eq!(none, []);
+}
+
+/// Some programs write it under the name that is not kept.
+#[test]
+fn a_program_by_its_other_name_keeps_one_too() {
+    let mut other = plain("a.txt", 9);
+    other.beside = crate::code::Beside::Runs(crate::code::Code::Program);
+    let mut files = vec![(plain("data.bin", 9 << 30), 0), (other, 99)];
+    assert_eq!(chosen(&files), [0, 1]);
+    files.extend((1..90).map(|n| (plain("b.py", 9 << 20), n)));
+    assert!(chosen(&files).contains(&1));
 }
 
 #[test]

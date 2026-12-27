@@ -45,7 +45,7 @@ Main decisions:
 | Processes | two: one holds the sockets and cannot write a file, one holds the files and cannot open a connection (3) |
 | Address family | IPv4 only in v1; no IPv6 socket is opened |
 | Filter | Rule set compiled to keyed hashes, signed, built in plus updates; refusal remembered only in a keyed probabilistic set shared by every refusal reason |
-| Malware | Signals from metadata, exact file identity and local hash sets; known-bad matches hidden by default; anything that can run code is labelled; words never say "safe" |
+| Malware | Signals from metadata, exact file identity and local hash sets; known-bad matches hidden by default; anything that can run code is labelled, and shortcuts apart from it; words never say "safe" |
 | Trackers | none: never asked, never asked for; a magnet carries the hash and the name only |
 | Store | redb as the store of record, Tantivy for search, zstd file lists; gated by a benchmark against SQLite + FTS5 |
 | API | `/v1`, loopback, bearer token, `Host` and `Origin` checks, found through an owner-only file, no broadcast |
@@ -543,9 +543,9 @@ two the same. Nor does a contradiction show between a hybrid and a torrent of on
 only if two of its files agree in one half and not in the other; the record then says that its halves differ. That a
 record does not say so proves nothing.
 
-**Which are kept:** those of files of 1 MiB or more and of every file that can run code (5.4), for at most 64 files of
+**Which are kept:** those of files of 1 MiB or more and of every file on the list of 5.4, for at most 64 files of
 a torrent. The file that the record calls the largest comes first, since families and campaigns go by it; then programs
-and installers; then libraries, scripts and documents with macros; then the others. The larger first each time, and
+and installers; then the others on that list; then the rest. The larger first each time, and
 files of one length by their hashes, so names do not change what is kept, and the order of the files does only where
 several are the largest. A symlink has none: what it leads to is another file. Whoever adds 63 programs that are at
 least as large still keeps a smaller one out: lengths are claims and cost nothing. The label of 5.4 does not rest on
@@ -559,15 +559,57 @@ left alone. In a hybrid the two hashes can be those of different files, like the
 
 ### 5.2 Signals from one torrent
 
-| Signal | Kind | Notes |
-| --- | --- | --- |
-| Known file hash in an imported set | exact | the two cases of 5.1 |
-| Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | claim | weak either way |
-| A program or script as the payload of something named as media | heuristic | by extension and share of bytes |
-| Double extension; a shortcut, installer or script beside media | heuristic | |
-| Bidirectional override or control characters in a name | heuristic | hides the true extension |
-| Encrypted-archive pattern with a separate "password" or "readme" file | heuristic | |
-| Size implausible for what the name claims | heuristic | |
+A signal says what was seen and in which file, never what the torrent is. Nothing seen does not mean harmless: a
+program inside an archive with an ordinary name shows nothing, and whoever reads these rules can get around them. They
+find what is done to many torrents without care.
+
+| Signal | Points | Seen when | Left out, because honest torrents have it |
+| --- | --- | --- | --- |
+| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, is a program, installer, shortcut, link, script or document with macros (libraries count for the half only); or it has something to start and no media or archive at all; or a file to start has such a name itself. Where only the largest file has such a name and is media, the half does not count: a program can bring a film about itself | names that are only a title: nothing tells "Glass Road" the film from the program; beside media, scripts that open in an editor, unless a `.js` has such a name itself; `chm`, which is a book as well |
+| Something to start beside media | 25 | such a name, with media in it, and a program, installer, shortcut or script that opens by itself | links to an address; scripts that open in an editor, which courses are full of; `autorun.inf`; documents with macros; the programs of a Blu-ray disc (`BDMV/JAR/00000.jar`, with its index and film where they belong, and not the largest file) |
+| A second ending | 40, macros 15 | `x.mp3.exe`, in the name of something to start or of the largest file: the ending of a film, song, picture or text before the real one, also behind spaces or in letters that only look alike | archives (`x.zip.exe` unpacks itself); packages named by domain (`com.quill.mp3.apk`); libraries and links; `table.html.js`, unless it is the largest file |
+| A long gap in a name | 40, macros 15 | 10 or more characters that show nothing, in the name of something to start or of the largest file, if that can run code | the same in any other file |
+| Text written backwards | 60, else 10 | U+202E, or other marks for direction by which a name with no letter written from right to left is shown with another ending than it has. 60 for a program, installer, script, document with macros, shortcut or link; 10 for a library and in any other name | the other marks where there is such a letter, since Hebrew and Arabic names need them; marks that change no ending, as in a path copied out of a window of Windows |
+| Control characters in a name | 10 | in the name of something to start or of the largest file, if that can run code | any other name: old names in a wrong encoding have them |
+| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 14 languages; 20 too if the torrent has that word in its own name, as a film can | a "readme", which every second archive has; words that have one of those inside ("desenhar") |
+| A shortcut far too large | 45 | a shortcut of any kind over 1 MiB; an ordinary one has a few KiB | |
+| Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone; a packed film with a sample beside it |
+| Two names that disagree | 60, else 10 | a torrent can give a path as `path` and `path.utf-8`, and its own name likewise; by one of the two the file runs code or is a shortcut, by the other not, or it is of another kind. 10 if the worse of the two is a library or a link | names that differ in anything else, as those in old encodings do |
+| Hashes that contradict each other | 40 | the halves of a hybrid differ (5.1); no honest program makes that | |
+| Known file hash in an imported set | the band "known bad" | the two cases of 5.1 | |
+| Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | decided with the import (#52) | a claim, weak either way | |
+
+**A media release's name** has a season with an episode, or three of: a year, lines (`1080p`), a source (`BluRay`), a
+video codec, an audio codec or book format. Two are enough if one is the lines, the source, or a format in brackets. With
+a word of software or a version among them ("Quill 1080p H.264 AAC Capture 2023") it takes four, one of them the source.
+A program whose own name has even those (a ripper, say) is still taken for a release. This is stricter than the guesses
+of 7, and the warning rests on it alone. Letters, digits and brackets that only look like the plain ones count as those.
+The depth of colours (`10bit`) is no source here: encoders are called so.
+
+**Empty and tiny files.** An empty file counts for nothing: it cannot run, and people mark torrents with empty files
+called like web sites. A song, film, book or archive under 16 KiB does not count as media, and archives under 2 MiB do not
+explain a film that is too small. Otherwise one byte would lower the first signal to the second. That only makes it
+dearer to hide: lengths are claims too.
+
+**Gaps that are known.** A folder called like a film with a `setup.exe` in it, in a torrent that is not called so: a rule
+for it would have to tell folders of films from those of games. Two spellings of one name that differ in more than the
+kind of file, such as a second ending in only one of them: the signals read the kept one. A word for a password in other
+languages or spellings than those of the list.
+
+**Held to honest torrents.** The tests have a table of 64 torrents as honest people make them (programs, games, systems,
+films, courses, music, books, other scripts), all invented. 58 get no signal. Three get "unusual" for a program beside a
+film, a course or a film about that program, two for archives with a file beside them that is called after a password. One
+is a false alarm that is left: a program called `Quill.PDF.exe` is suspicious. How often each signal comes on real
+torrents is [UNK] until the first live run (#43).
+
+**Kept and worked out.** The record keeps what the signals are made of: names, lengths, attributes, whether the halves
+differ, and for the torrent's name and each path whether a mark for direction, one that hides the ending, or a control character was taken
+out of it. For each file it also has what kind the other spelling of its name would make it. Only the crawler sees those,
+so it has to say; the keeper checks only that they can go with the cleaned name. Everything
+else the keeper works out from the record, and no signal, score or label comes over the pipe. A torrent's page works
+them out when it is shown. Searching and sorting need them at hand, so the index holds a copy (`risk`, `code`) with the number
+of the rules it was made by (`RULES` in `risk.rs`); when that is an older one, the index's copy is made again from the store. So
+a better rule needs no new crawl. Not kept: which characters that show nothing were left out, and where the marks stood.
 
 Hash sets are local files only: a live lookup would tell a third party what this install saw. MalwareBazaar's
 export page was read on 2026-12-25: every export needs an auth key, the page states no licence, and whether a
@@ -602,17 +644,28 @@ Each also re-marks copies already stored.
 
 ### 5.4 What is shown
 
-**The label.** A torrent with a file that can run code (a program, an installer, a library, a script or shortcut, a
-document with macros) always carries "can run code" and the kind. It is a fact about the file type, shown on a compiler
-and a game alike, searchable as `code:`, and adds nothing to the score by itself.
+**The labels.** Facts about the kinds of files, by their endings; they add nothing to the score and count every file.
+Each is shown with its kinds, how many files there are of each, and is searchable as `code:`.
+
+A file whose two spellings are of two kinds counts for both.
+
+* **"can run code"**: a program, an installer, a script, a document that can hold macros, or a library. On a compiler and a
+  game alike.
+* **"has a shortcut"**: apart from it, since so many torrents carry a link to a web site that "can run code" would stand on
+  most of them and say nothing. It has two kinds. "A shortcut that can start a program" (`lnk`, `scf`, `desktop`,
+  `appref-ms`, `settingcontent-ms`) can start any program with any arguments: it is shown as plainly as "can run code", and
+  counts as something to start in 5.2. "A link to an address" (`url`, `webloc`, `inetloc`, `library-ms`,
+  `searchconnector-ms`) opens a web site or a place on another machine: it is shown quietly.
 
 The endings are in one list, `code.rs` in `sift-core`, which 5.1 uses too. Dots and spaces at the end of a name do not
 count, since Windows drops them, and numbers at the end are a version, no ending: `libquill.so.6` is a library. A file
-without an ending is a program if the torrent marks it executable (BEP 47). Shortcuts are in, `url` and `webloc` too,
-because they can name a program or a place on another machine; many torrents carry one to a website, so many get the
-label for that. Left out are: `doc`, `xls` and `ppt`, which can hold macros but mostly do not; archives and disc
+without an ending is a program if the torrent marks it executable (BEP 47). Left out are: `doc`, `xls` and `ppt`, which can hold macros but mostly do not; archives and disc
 images, whose names do not say what is in them; `html`, `svg` and `pdf`, whose scripts the program that shows them
 keeps in; `bin` and `dat`, which can be anything; and source code that must be built first.
+
+The score is the sum of the points of 5.2, 99 at most, and is never shown without its signals. Each signal is a sentence
+made of fixed words, with the file beside it. The sentence "Sift reads only names, sizes and hashes. What a file really holds
+it cannot see." stands beside every band, and first of all beside "none".
 
 | Band | Reached by | Words shown | In results |
 | --- | --- | --- | --- |
@@ -852,7 +905,7 @@ them must treat them as text.
 | --- | --- | --- | --- |
 | info-hash as sampled (20 bytes) | DHT; must equal the info dict's SHA-1 (v1) or its SHA-256 truncated to 20 bytes (v2) | yes | key; a hybrid found under both hashes is one record |
 | info-hash v2 | SHA-256 of the info dict, computed locally | yes, for v2 and hybrid | whether v2 hashes appear on the DHT is not stated in BEP 52 [UNK] |
-| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path` |
+| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path`. Of the spelling that is not kept, the record says only what kind of file it makes it, if that is another, and whether it had marks for direction (5.2) |
 | `length` or `files[]` (`path`, `path.utf-8`, `length`) | info dict | yes, compressed | |
 | `file tree`, `meta version`, per-file `pieces root` | info dict (v2) | paths, lengths; roots only as file identities | |
 | `piece length`, piece count | info dict | yes | the `pieces` string is not kept |
@@ -867,7 +920,7 @@ them must treat them as text.
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
 | title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API. Seasons only for video. Years from 1900 to 2035, since a later number is mostly part of a title ("Orbit 2077 1080p") |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
-| risk score, signals, "can run code" | derived (5) | yes | |
+| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
 | first seen, last seen, times sampled, distinct sampling nodes | observed | yes | |
 | seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC]. They need a `get_peers` of their own with `scrape=1`, which Sift does not send: #22 measures whether they are worth a second packet, and until then there are none |
@@ -876,7 +929,7 @@ them must treat them as text.
 
 **Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
 and line ends become spaces; characters that turn the direction of text, and invisible ones except the two joiners,
-are left out (fillers, variation selectors and tags among them). Whether there was a direction override or a control character is kept as a flag for 5.2. Where the cleaned text differs from the
+are left out (fillers, variation selectors and tags among them). Whether there was a mark for direction, one that hides the ending (5.2), or a control character is kept for 5.2, for the name and for each path. Where the cleaned text differs from the
 bytes received, the filter reads both (4.1).
 
 **Allowed**, as BEP 47 has it: a symlink without `length`, which counts as 0, and a padding file without `path`, if it is
@@ -1148,7 +1201,7 @@ Bytes per torrent [EST], to be measured at M2:
 | File identities | 110 | 2 per torrent [EST, weak]: 21 bytes each in the record (kind, file, 16 bytes), and about 35 in `identity -> ids` (key 17, id 8, the rest the tree) |
 | Total | about 950 | about 9.5 GB per 10 M |
 
-**The worst torrent for identities** is a hybrid with 64 small files that can run code: 128 identities and 64 hashes of
+**The worst torrent for identities** is a hybrid with 64 small files of the list of 5.4: 128 identities and 64 hashes of
 whole files, 5 KB in the record and, with a key for each, about 7 KB in `identity -> ids`. Anyone can make one. It is
 no cheap way to fill a disk: each identity needs its hash in the info dict, so such a dict has 8 KB or more, which
 someone must serve and Sift must fetch and check first. So identities take at most about twice what was fetched, and
@@ -1252,7 +1305,7 @@ latest result, dated and linked.
 | --- | --- |
 | `GET /v1/about` | name, version, API level, capabilities (`search`, `files`, `risk`, `estimates`, `families`, `watches`, `torznab`), rule-set version, crawler state |
 | `GET /v1/search?q=&limit=&cursor=&sort=` | search |
-| `GET /v1/torrents/{infohash}` | one record, with `risk` (band, score, signals), `runs_code`, `family` and `magnet`, built from the info-hash and name only. For a suspicious or known-bad torrent `magnet` is null and `magnet_gate` names the band |
+| `GET /v1/torrents/{infohash}` | one record, with `risk` (band, score, signals), `code` (the labels of 5.4 with their kinds), `family` and `magnet`, built from the info-hash and name only. For a suspicious or known-bad torrent `magnet` is null and `magnet_gate` names the band |
 | `GET /v1/torrents/{infohash}/magnet?ack=risk` | the magnet of a gated torrent: the one more step of 5.4 |
 | `GET /v1/families/{id}` | the members of a family |
 | `GET`, `PUT`, `DELETE /v1/watches[/{name}]` | saved searches and their counts of new results (8.7) |
@@ -1506,7 +1559,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
-| Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else can run code, then the others, the larger first (5.1); the rest have none |
+| Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
@@ -1543,7 +1596,8 @@ loopback, so an accidental public send fails the build.
   must **not** be marked: a runtime shipped inside 50 programs; one film under five titles; a genuine program
   published again under five film titles (the copies are marked, the original is not); a program torrent with no
   other sign; a program whose title five video torrents copy; four copies with one odd; a smaller copy among larger ones; a torrent sharing a harmless
-  file, a name or a size with a marked one. The label on every code file type; a gated magnet refused without
+  file, a name or a size with a marked one. Each signal of 5.2 firing, and the smallest change after which it does not; the table
+  of honest torrents with every signal they get. The labels on every ending of the list; a gated magnet refused without
   `ack`; the hidden count; no output containing "safe".
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
   Linux and Windows a hostile crawler, started by the real keeper, tries what it gave up and must fail. The same tries

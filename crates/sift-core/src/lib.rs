@@ -16,6 +16,7 @@ pub mod mark;
 pub mod nodes;
 pub mod pipe;
 pub mod record;
+pub mod risk;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 mod text;

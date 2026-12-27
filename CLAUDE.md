@@ -43,6 +43,8 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
   `NotTheSampler`, and only that. A new kind of packet changes 6.2 and the checker in the same PR.
 * A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
   never follows from the order of a `HashMap`.
+* A new parser of bytes from outside gets a fuzz target that asserts what must hold, and seeds in
+  `scripts/fuzz_seeds.py`. A dependency that changes in `Cargo.lock` changes in `fuzz/Cargo.lock` too (a test looks).
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
   test that it can fail.
 * Measured numbers go in the issue. A number in the spec keeps its evidence label.
@@ -58,6 +60,7 @@ cargo run -p sift -- --version
 cargo deny --locked check          # licences, advisories, sources (deny.toml)
 cargo vet --locked                 # every new or updated dependency is audited or exempted with a reason
 python scripts/normaliser_table.py FOLDER --check  # the filter's Unicode table against Unicode's files (see the script)
+scripts/fuzz.sh 60 [TARGET...]     # Linux: the fuzz targets, each so many seconds; what a failure printed is base64 of its input
 scripts/offline.sh <command>       # Linux: run it where only loopback exists, as CI runs the tests
 ```
 
@@ -80,7 +83,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |
 
-`fuzz/` holds the cargo-fuzz targets, a workspace of its own that CI does not run yet (#25).
+`fuzz/` holds the fuzz targets, a workspace of its own. `fuzz.yml` runs each for a minute on a PR and half an hour at night.
 
 To come, each with its issue: `ui/` (the interface), `bench/`.
 
@@ -141,4 +144,10 @@ What was run, where, and what never was. Do not paper over them.
   come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield
   measured there says how two crawlers compare, not what a real one gets.
+* The fuzz targets run without AddressSanitizer in CI. Only `info`, `outside`, `peer` and `tunnel` ever ran with it, once
+  for 15 minutes or less. `outside` and `tunnel` do a handshake for every input, so they get 100 to 300 runs a second
+  where others get up to 700,000. They call what the tunnel's driver calls, but the driver itself, and a socket without
+  room, are not fuzzed. The `direct` way out has no target;
+  `socks` has what a proxy answers, not the code that asks. Nothing notices when a changed format makes a seed useless: after a
+  change to one, look whether its seeds in `scripts/fuzz_seeds.py` still get through.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

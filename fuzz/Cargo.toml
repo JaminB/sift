@@ -1,5 +1,6 @@
-# cargo-fuzz's own workspace: nothing here is built with Sift or ships with it.
-# Run: cargo +nightly fuzz run info (or engine, normaliser, pipe, rules)
+# The fuzz targets (SPEC 15), a workspace of its own: nothing here is built with Sift or ships with it.
+# Run: scripts/fuzz.sh 60 krpc (Linux)
+# The packages Sift is built with have the versions of Sift's own Cargo.lock (a test in workspace.rs looks).
 [package]
 name = "sift-fuzz"
 version = "0.0.0"
@@ -9,13 +10,43 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+[lib]
+test = false
+doctest = false
+
 [dependencies]
+# The other end of the tunnel. With the feature `sim` its clock is the one sift-net sets
+boringtun = { version = "=0.7.1", default-features = false }
 libfuzzer-sys = "0.4"
 sha1 = { version = "0.10.6", default-features = false }
 sha2 = { version = "0.10.8", default-features = false }
 sift-core = { path = "../crates/sift-core" }
 sift-filter = { path = "../crates/sift-filter" }
-sift-wire = { path = "../crates/sift-wire" }
+sift-keeper = { path = "../crates/sift-keeper" }
+sift-net = { path = "../crates/sift-net", features = ["sim"] }
+sift-wire = { path = "../crates/sift-wire", features = ["testkit"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "test-util", "time"] }
+
+[[bin]]
+name = "bencode"
+path = "fuzz_targets/bencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "engine"
@@ -32,8 +63,36 @@ doc = false
 bench = false
 
 [[bin]]
+name = "krpc"
+path = "fuzz_targets/krpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "normaliser"
 path = "fuzz_targets/normaliser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outside"
+path = "fuzz_targets/outside.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer"
+path = "fuzz_targets/peer.rs"
 test = false
 doc = false
 bench = false
@@ -46,13 +105,67 @@ doc = false
 bench = false
 
 [[bin]]
+name = "planted"
+path = "fuzz_targets/planted.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rules"
 path = "fuzz_targets/rules.rs"
 test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "socks"
+path = "fuzz_targets/socks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "start"
+path = "fuzz_targets/start.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tunnel"
+path = "fuzz_targets/tunnel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wireguard"
+path = "fuzz_targets/wireguard.rs"
+test = false
+doc = false
+bench = false
+
+# As the tests have it: what would only be a wrong number in the program is a finding here
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+# But not in the arithmetic of the handshake, which is most of the time of a run of `outside` and `tunnel`
+[profile.release.package.blake2]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.curve25519-dalek]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.x25519-dalek]
+debug-assertions = false
+overflow-checks = false
+
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace]

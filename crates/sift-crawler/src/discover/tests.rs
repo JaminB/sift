@@ -393,6 +393,10 @@ impl Bench {
 
     /// `by`, which is believed, names these.
     fn named(&mut self, by: &str, names: &[Contact]) {
+        self.named_at(by, names, SEC);
+    }
+
+    fn named_at(&mut self, by: &str, names: &[Contact], now: Duration) {
         let asked = Asked {
             to: at(by),
             what: Query::FindNode {
@@ -400,7 +404,7 @@ impl Bench {
             },
             tag: Step::Look,
         };
-        self.answer(&asked, names, SEC);
+        self.answer(&asked, names, now);
     }
 
     /// Drops everybody who waits to be asked.
@@ -447,17 +451,9 @@ fn a_node_that_answered_before_needs_nobodys_word() {
     let mut b = Bench::new();
     let met = other(1);
     b.q.sampled(met, 60, SEC, 0);
-    let asked = |b: &mut Bench, now| {
-        let what = Query::FindNode {
-            target: NodeId([0; 20]),
-        };
-        let tag = Step::Look;
-        let to = at("80.1.1.1:1");
-        b.answer(&Asked { to, what, tag }, &[met], now);
-    };
-    asked(&mut b, 60 * SEC);
+    b.named_at("80.1.1.1:1", &[met], 60 * SEC);
     assert!(b.d.places.is_empty(), "its interval is not over");
-    asked(&mut b, 61 * SEC);
+    b.named_at("80.1.1.1:1", &[met], 61 * SEC);
     assert_eq!(b.waits(BELIEVED), [met]);
 }
 
@@ -484,12 +480,7 @@ fn the_list_is_bounded_and_the_believed_have_a_place_in_it() {
     // One that answered before, for the latest that nobody else named
     let met = names[NAMED + 5];
     b.q.sampled(met, 60, Duration::ZERO, 0);
-    let what = Query::FindNode {
-        target: NodeId([0; 20]),
-    };
-    let tag = Step::Look;
-    let to = at("80.1.1.1:1");
-    b.answer(&Asked { to, what, tag }, &[met], 100 * SEC);
+    b.named_at("80.1.1.1:1", &[met], 100 * SEC);
     assert_eq!(b.waits(BELIEVED), [met]);
     assert_eq!(b.d.places.len(), NAMED);
     assert!(!b.d.places.contains_key(&latest));
@@ -501,7 +492,7 @@ fn the_list_is_bounded_and_the_believed_have_a_place_in_it() {
     assert_eq!(b.d.places.len(), NAMED);
     let more = names[NAMED + 7];
     b.q.sampled(more, 60, Duration::ZERO, 0);
-    b.answer(&Asked { to, what, tag }, &[more], 100 * SEC);
+    b.named_at("80.1.1.1:1", &[more], 100 * SEC);
     assert!(!b.d.places.contains_key(&more));
     let nets: usize = b.d.nets.values().map(|n| usize::from(*n)).sum();
     assert_eq!(nets, NAMED);
@@ -549,6 +540,56 @@ fn others_are_looked_for_while_a_crowded_network_rests() {
     assert!(kinds.iter().any(|a| matches!(a.tag, Step::Look)));
     let asked: Vec<_> = kinds.iter().map(|a| a.to).collect();
     assert!(names.iter().filter(|n| asked.contains(n)).count() >= 3);
+}
+
+/// Half a second for the network, and not the second until the next look.
+#[test]
+fn whoever_rests_is_asked_as_soon_as_it_may_be() {
+    let mut b = Bench::new();
+    b.d.start([at("80.9.9.9:1")]);
+    let mut now = SEC;
+    let first = b.ask(&mut now);
+    b.answer(&first, &[], now);
+    now += 5 * SEC;
+    let look = b.ask(&mut now);
+    assert!(matches!(look.tag, Step::Look));
+    let two = [at("60.1.1.1:1"), at("60.1.1.2:1")];
+    b.answer(&look, &two, now);
+    assert_eq!(b.ask(&mut now).to, two[0]);
+    let then = now;
+    assert_eq!(b.ask(&mut now).to, two[1]);
+    assert!(now >= then + SEC / 2 && now < then + SEC * 9 / 10);
+}
+
+/// SPEC 8.4: six hours after a silence of a node that answered before in this run, and an hour after any other.
+#[test]
+fn the_silence_of_a_node_that_answered_counts_in_full() {
+    let mut b = Bench::new();
+    let node = other(1);
+    b.d.start([node]);
+    let mut now = SEC;
+    let first = b.ask(&mut now);
+    assert!(b.q.rests(node, now + 3599 * SEC) && !b.q.rests(node, now + 3900 * SEC));
+    b.answer(&first, &[], now);
+    now += 25_000 * SEC;
+    b.d.look = Duration::MAX;
+    b.named_at("80.1.1.1:1", &[node], now);
+    let again = b.ask(&mut now);
+    assert!(again.to == node && matches!(again.tag, Step::Sample(_)));
+    assert!(b.q.rests(node, now + 21_599 * SEC));
+}
+
+/// Nothing stays behind of those that were asked, or the memory would grow with every network ever named.
+#[test]
+fn nothing_is_left_of_nodes_that_were_asked() {
+    let mut b = Bench::new();
+    let names: Vec<_> = (0..50).map(other).collect();
+    b.named("80.1.1.1:1", &names);
+    let mut now = SEC;
+    for _ in &names {
+        assert!(matches!(b.ask(&mut now).tag, Step::Sample(_)));
+    }
+    assert!(b.d.places.is_empty() && b.d.nets.is_empty() && b.d.resting.is_empty());
 }
 
 #[test]

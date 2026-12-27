@@ -298,6 +298,16 @@ fn an_interval_goes_on_after_a_restart() {
     assert_eq!(other.wait(a, true, false, SEC), None);
 }
 
+/// The file has whole seconds, and a part of one is not to be taken from anybody.
+#[test]
+fn a_restart_rounds_up() {
+    let a = at("80.1.1.1:1");
+    let mut n = nodes();
+    n.sampled(a, 1000, SEC / 2, 0);
+    let mut n = restart(&n, SEC, WALL, WALL);
+    assert_eq!(n.wait(a, true, false, SEC), Some(1000 * SEC));
+}
+
 /// The clock of a run can stand still while the machine sleeps. That of the day does not.
 #[test]
 fn a_machine_that_slept_does_not_shorten_the_wait() {

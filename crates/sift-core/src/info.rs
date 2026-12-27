@@ -9,9 +9,10 @@
 //! name while somebody else sees another.
 
 use crate::{
+    code::{self, Beside},
     identity,
     record::{Attributes, File, Hashes, Record, V2Hash, describe},
-    text::{Oddities, Readings, clean},
+    text::{Readings, clean, clean_path},
 };
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -152,7 +153,7 @@ pub struct Cleared<'a> {
 struct Parts<'a> {
     size: usize,
     name: &'a [u8],
-    /// `name`, when `name.utf-8` is the one kept. Only the filter reads it.
+    /// `name`, when `name.utf-8` is the one kept. The filter reads it, and of the rest only what [`Beside`] says is kept.
     name_beside: Option<&'a [u8]>,
     single: bool,
     piece_length: u64,
@@ -174,7 +175,7 @@ struct Parts<'a> {
 struct Entry<'a> {
     /// The last part of its path.
     leaf: u32,
-    /// The same of its other spelling: `path`, when `path.utf-8` is the one kept.
+    /// The same of its other spelling: mostly `path`, when `path.utf-8` is the one kept.
     beside: Option<u32>,
     length: u64,
     attributes: Attributes,
@@ -391,34 +392,46 @@ impl<'a> Cleared<'a> {
     /// What is kept of the torrent, with everything that can be told from it.
     pub fn record(&self) -> Record {
         let p = &self.parts;
-        let mut oddities = Oddities::default();
-        let mut keep = |raw: &[u8]| {
+        let keep = |raw: &[u8]| {
             let mut out = String::with_capacity(raw.len());
-            oddities.add(clean(raw, |c| out.push(c)));
+            clean(raw, |c| out.push(c));
             out
         };
-        let name = keep(p.name);
-        let source = p.source.map(&mut keep);
-        let publisher = p.publisher.map(&mut keep);
-        let publisher_url = p.publisher_url.map(&mut keep);
+        let (name, mut oddities) = clean_path([p.name].into_iter());
+        let name_beside = p.name_beside.map(|n| clean_path([n].into_iter()));
+        if let Some((_, other)) = &name_beside {
+            oddities.turned_too(*other);
+        }
+        let source = p.source.map(keep);
+        let publisher = p.publisher.map(keep);
+        let publisher_url = p.publisher_url.map(keep);
         let other_keys = p.other_keys.iter().map(|k| keep(k)).collect();
         let mut parts = Vec::with_capacity(MAX_DEPTH);
+        let mut written = |leaf| {
+            parts.clear();
+            parts.extend(p.paths.up(leaf));
+            clean_path(parts.iter().rev().copied())
+        };
         let mut files = Vec::with_capacity(p.files.len());
         for f in &p.files {
-            parts.clear();
-            parts.extend(p.paths.up(f.leaf));
-            let bytes = parts.iter().map(|part| part.len() + 1).sum();
-            let mut path = String::with_capacity(bytes);
-            for (n, part) in parts.iter().rev().enumerate() {
-                if n > 0 {
-                    path.push('/');
-                }
-                oddities.add(clean(part, |c| path.push(c)));
+            let (path, mut oddities) = written(f.leaf);
+            let code = |path: &str| code::by_name(path, f.attributes.executable);
+            // The one file of a torrent is called as that is
+            let other = match &name_beside {
+                Some(other) if p.single => Some(other.clone()),
+                _ => f.beside.map(&mut written),
+            };
+            let mut beside = Beside::Same;
+            if let Some((other, odd)) = other {
+                beside = Beside::of(code(&path), code(&other));
+                oddities.turned_too(odd);
             }
             files.push(File {
+                beside,
                 path,
                 length: f.length,
                 attributes: f.attributes,
+                oddities,
             });
         }
         let derived = describe(&name, &files);
@@ -605,8 +618,11 @@ impl<'a> Parts<'a> {
         if let Some(tree) = tree {
             let v1 = std::mem::take(&mut parts.files);
             parts.tree(tree)?;
-            if parts.pieces.is_some() && !parts.tree_is(&v1) {
-                return Err(Refusal::TwoLists);
+            if parts.pieces.is_some() {
+                if !parts.tree_is(&v1) {
+                    return Err(Refusal::TwoLists);
+                }
+                parts.keep_spellings(&v1);
             }
         }
         if parts.files.is_empty() {
@@ -767,6 +783,22 @@ impl<'a> Parts<'a> {
                 let agrees = |leaf| self.paths.up(a.leaf).eq(self.paths.up(leaf));
                 a.length == b.length && (agrees(b.leaf) || b.beside.is_some_and(agrees))
             })
+    }
+
+    /// Gives the files of the tree the spellings they have in the v1 list that is the same as it. A program that knows
+    /// only v1 may go by the one that is not in the tree.
+    fn keep_spellings(&mut self, list: &[Entry]) {
+        for (file, listed) in self.files.iter_mut().zip(list) {
+            let (kept, other) = (listed.leaf, listed.beside);
+            let of_tree = file.leaf;
+            let is_kept = self.paths.up(of_tree).eq(self.paths.up(kept));
+            (file.leaf, file.beside) = match other {
+                // The record of a torrent of one file has one name for both
+                _ if self.single => (kept, other),
+                _ if is_kept => (of_tree, other),
+                _ => (of_tree, Some(kept)),
+            };
+        }
     }
 
     fn piece_count(&self) -> u64 {

@@ -114,7 +114,7 @@ const KINDS: [Kind; 6] = [
     Kind::Image,
 ];
 
-fn kind_of(ending: &str) -> Kind {
+pub(crate) fn kind_of(ending: &str) -> Kind {
     match ending {
         "mp4" | "m4v" | "webm" | "mkv" | "mov" | "avi" | "ogv" | "ts" | "m2ts" | "vob" | "wmv"
         | "flv" | "mpg" | "mpeg" | "3gp" | "divx" | "rmvb" => Kind::Video,
@@ -197,15 +197,15 @@ pub(crate) fn guess(name: &str, main: &str, content: &Content) -> Guesses {
     g
 }
 
-struct Word<'a> {
+pub(crate) struct Word<'a> {
     text: &'a str,
-    low: String,
+    pub low: String,
     at: usize,
     /// What stands between the word before and this one.
-    gap: &'a str,
+    pub gap: &'a str,
 }
 
-fn words(name: &str) -> Vec<Word<'_>> {
+pub(crate) fn words(name: &str) -> Vec<Word<'_>> {
     let mut out = Vec::new();
     let mut end = 0;
     let between = |c: char| c.is_whitespace() || "._-[](){},+~".contains(c);
@@ -232,12 +232,12 @@ fn number(s: &str, min: usize, max: usize) -> Option<u16> {
 /// year. Nobody tells this code what year it is, so this has to be raised by hand before it comes.
 const LAST_YEAR: u16 = 2035;
 
-fn year(w: &str) -> Option<u16> {
+pub(crate) fn year(w: &str) -> Option<u16> {
     number(w, 4, 4).filter(|y| (1900..=LAST_YEAR).contains(y))
 }
 
 /// `s02e05`, `s02e05e06`, `2x05`, `s02`: the season, the first episode, the last one.
-fn episode(w: &str) -> Option<(u16, Option<u16>, Option<u16>)> {
+pub(crate) fn episode(w: &str) -> Option<(u16, Option<u16>, Option<u16>)> {
     if let Some((season, first)) = w.split_once('x') {
         return Some((number(season, 1, 2)?, Some(number(first, 2, 3)?), None));
     }
@@ -255,7 +255,7 @@ fn episode(w: &str) -> Option<(u16, Option<u16>, Option<u16>)> {
     Some((season, Some(first), last.filter(|n| *n > first)))
 }
 
-fn resolution(w: &str) -> Option<Resolution> {
+pub(crate) fn resolution(w: &str) -> Option<Resolution> {
     Some(match w {
         "480p" => Resolution::P480,
         "576p" => Resolution::P576,
@@ -267,7 +267,7 @@ fn resolution(w: &str) -> Option<Resolution> {
     })
 }
 
-fn video_codec(w: &str) -> Option<Codec> {
+pub(crate) fn video_codec(w: &str) -> Option<Codec> {
     Some(match w {
         "x264" | "h264" | "avc" => Codec::H264,
         "x265" | "h265" | "hevc" => Codec::H265,
@@ -279,7 +279,7 @@ fn video_codec(w: &str) -> Option<Codec> {
     })
 }
 
-fn audio_codec(w: &str) -> Option<Codec> {
+pub(crate) fn audio_codec(w: &str) -> Option<Codec> {
     Some(match w {
         "flac" => Codec::Flac,
         "alac" => Codec::Alac,
@@ -293,7 +293,7 @@ fn audio_codec(w: &str) -> Option<Codec> {
 }
 
 /// Where a release was taken from. Only words that mean nothing else.
-fn is_source(w: &str) -> bool {
+pub(crate) fn is_source(w: &str) -> bool {
     matches!(
         w,
         "bluray"

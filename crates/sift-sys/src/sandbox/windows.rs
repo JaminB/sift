@@ -19,6 +19,7 @@ use std::{
     path::Path,
     ptr,
 };
+use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
 use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation, WAIT_TIMEOUT},
     Security::{
@@ -58,8 +59,10 @@ use windows_sys::Win32::{
 
 /// Everything else was done by [`start`].
 ///
-/// Asks the system not to report a crash, since a report can hold the memory. No test shows a difference: a token that is
-/// held this tightly does not reach the service that reports.
+/// Asks the system not to report a crash, since a report can hold the memory. The job asks for the same. That holds for a
+/// fault, such as a wild pointer or a full stack: the process is gone at once. It does not hold for an abort (no memory left,
+/// a heap that was found broken), which the kernel itself hands to the service for crash reports: see
+/// [`Child::is_frozen`].
 pub fn enter() -> io::Result<Held> {
     // SAFETY: only numbers. It gives the mode there was.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
@@ -84,6 +87,39 @@ impl Child {
     pub fn is_gone(&mut self) -> bool {
         // SAFETY: an open handle; no waiting.
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) != WAIT_TIMEOUT }
+    }
+
+    /// After an abort the kernel halts every thread and waits, for a minute if need be, until its service has started
+    /// `WerFault.exe` and that has looked. The process is not gone in this time, and its pipes and sockets stay open.
+    ///
+    /// The answer comes from a part of `ntdll` that Microsoft does not describe. A system that does not know the question
+    /// says no, and then only the wait is longer.
+    pub fn is_frozen(&self) -> bool {
+        /// `PROCESS_EXTENDED_BASIC_INFORMATION`: its size, then the six fields of `PROCESS_BASIC_INFORMATION`, each as wide
+        /// as a pointer with what fills it up.
+        #[repr(C)]
+        struct Extended {
+            size: usize,
+            basic: [usize; 6],
+            flags: u32,
+        }
+        const IS_FROZEN: u32 = 1 << 4;
+        let mut about = Extended {
+            size: size_of::<Extended>(),
+            basic: [0; 6],
+            flags: 0,
+        };
+        // SAFETY: an open handle and a valid place of the given size, which says its size itself.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                self.process.as_raw_handle(),
+                ProcessBasicInformation,
+                (&raw mut about).cast(),
+                size_of::<Extended>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        status == 0 && about.flags & IS_FROZEN != 0
     }
 
     pub fn kill(&mut self) {

@@ -469,6 +469,23 @@ fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
     assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
 }
 
+/// A crash that Windows holds on to. A moment in which both processes were halted, as when a computer sleeps, is none.
+#[test]
+fn only_a_crawler_that_stays_frozen_has_crashed() {
+    let begun = Instant::now();
+    let look = |frozen: &mut Frozen, n: u32| frozen.for_long(true, begun + LOOK * n);
+    let mut frozen = Frozen::default();
+    assert!((0..FROZEN).all(|n| !look(&mut frozen, n)));
+    assert!(look(&mut frozen, FROZEN));
+    // It moved in between
+    assert!(!frozen.for_long(false, begun + LOOK * FROZEN));
+    assert!(!look(&mut frozen, FROZEN + 1));
+    // The next look comes after a night, or the looks come faster than they should
+    let mut frozen = Frozen::default();
+    assert!(!look(&mut frozen, 0));
+    assert!((0..100).all(|_| !look(&mut frozen, 100_000)));
+}
+
 fn piece(length: usize) -> ToKeeper {
     ToKeeper::Piece(Unchecked::new(vec![7; length]))
 }
@@ -574,4 +591,111 @@ impl Crawler {
         };
         self.notices.try_iter().filter_map(word).collect()
     }
+}
+
+#[test]
+fn a_crawler_has_crashed_after_two_seconds_without_a_move() {
+    assert_eq!(LOOK * FROZEN, Duration::from_secs(2));
+}
+
+/// A process that notes what happens to it.
+struct Fake {
+    calls: Calls,
+    /// It leaves by itself then.
+    leaves: Option<Instant>,
+    killed: bool,
+    /// How long the call that kills it blocks.
+    blocks: Duration,
+}
+
+impl Process for Fake {
+    fn is_gone(&mut self) -> bool {
+        self.killed || self.leaves.is_some_and(|at| Instant::now() >= at)
+    }
+    fn kill(&mut self) {
+        if self.is_gone() {
+            return self.calls.note("gone");
+        }
+        thread::sleep(self.blocks);
+        self.killed = true;
+        self.calls.note("killed");
+    }
+}
+
+/// What happened up to the commit and with it, and how long that took.
+fn closed(
+    result: Result<(), Fault>,
+    leave: Duration,
+    leaves: Option<Duration>,
+    blocks: Duration,
+) -> (Vec<String>, Duration) {
+    let calls = Calls::default();
+    let begun = Instant::now();
+    let child = Fake {
+        calls: calls.clone(),
+        leaves: leaves.map(|after| begun + after),
+        killed: false,
+        blocks,
+    };
+    let (rest, commit) = (|_| calls.note("rest"), || calls.note("commit"));
+    close(child, Ending::ready().unwrap(), result, leave, rest, commit);
+    let took = begun.elapsed();
+    (std::mem::take(&mut *calls.0.lock().unwrap()), took)
+}
+
+#[test]
+fn the_commit_comes_after_the_crawler() {
+    for (fault, want) in [
+        (Fault::Died, &["killed", "commit"][..]),
+        (Fault::Message(Bad::Kind), &["killed", "commit"]),
+        // It said it was done and stays
+        (Fault::Left, &["killed", "commit"]),
+        // What it wrote before is still read
+        (Fault::NotStopped, &["killed", "rest", "commit"]),
+        (Fault::NotStarted, &["killed", "rest", "commit"]),
+    ] {
+        let leave = if fault == Fault::Left {
+            SHORT * 20
+        } else {
+            LONG
+        };
+        // Longer than a machine takes to start a thread
+        let blocks = if fault == Fault::Left {
+            Duration::ZERO
+        } else {
+            SHORT
+        };
+        let (calls, took) = closed(Err(fault), leave, None, blocks);
+        assert_eq!(calls, want, "{fault:?}");
+        assert!(took < LONG / 2, "{fault:?}: {took:?}");
+    }
+}
+
+#[test]
+fn a_crawler_that_is_done_may_leave_by_itself() {
+    let (calls, _) = closed(Ok(()), LONG, Some(SHORT), Duration::ZERO);
+    assert_eq!(calls, ["gone", "commit"]);
+}
+
+/// Windows can take most of a minute to end a process.
+#[test]
+fn the_commit_does_not_wait_for_ever() {
+    let (calls, took) = closed(Err(Fault::Died), SHORT, None, LONG);
+    assert_eq!(calls, ["commit"]);
+    assert!((SHORT..LONG / 2).contains(&took), "{took:?}");
+}
+
+#[test]
+fn what_is_left_in_the_pipe_has_its_time() {
+    let crawler = Crawler::default();
+    let notify = crawler.notify.clone();
+    let begun = Instant::now();
+    thread::spawn(move || {
+        let _ = notify.send(Notice::Ready);
+        thread::sleep(SHORT);
+        let _ = notify.send(Notice::Over(Ok(())));
+    });
+    crawler.over_within(LONG);
+    assert!((SHORT..LONG / 2).contains(&begun.elapsed()));
+    crawler.over_within(SHORT);
 }

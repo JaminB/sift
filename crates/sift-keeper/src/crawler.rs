@@ -12,9 +12,9 @@
 //! * no more than one message is held, and its length is checked before it is taken in (`sift_core::pipe`);
 //! * a message that makes no sense ends the crawler, as there is no telling where the next one begins;
 //! * time that the [`Sink`] takes is not held against the crawler, but only for so much of what it sends ([`Slack`]);
-//! * only the reader and the writer wait for the crawler without a limit, and nothing waits for those two: a killed process
-//!   can take many seconds to go (Windows, measured: up to 25), and one that was taken over may have handed its end of the
-//!   pipe to another, so this thread also looks whether the process is still there;
+//! * only the reader, the writer and what kills it wait for the crawler without a limit, and nothing waits for those: a
+//!   killed process can take many seconds to go (Windows, measured: up to 38), and one that was taken over may have handed
+//!   its end of the pipe to another, so this thread also looks whether the process is still there;
 //! * bytes from a web server are taken only while a file is asked for, up to its longest length, and come out as
 //!   [`Unchecked`];
 //! * its standard error goes nowhere: a panic message can quote what a stranger sent;
@@ -92,6 +92,9 @@ const LEAVE_NOW: Duration = Duration::from_millis(300);
 const COMMIT_NOW: Duration = Duration::from_secs(1);
 /// How often the keeper looks whether the process is still there.
 const LOOK: Duration = Duration::from_millis(250);
+/// So many looks in a row that found the crawler halted by the system mean that it crashed: 2 s. Not fewer, since a
+/// computer that goes to sleep may halt both, and need not wake the crawler first.
+const FROZEN: u32 = 8;
 /// How long a request to stop may come after the death it explains: Ctrl+C reaches both at the same moment.
 const TOGETHER: Duration = Duration::from_millis(500);
 
@@ -100,7 +103,8 @@ const TOGETHER: Duration = Duration::from_millis(500);
 pub enum Fault {
     /// It ended by itself, in order.
     Left,
-    /// It was gone from one moment to the next: a crash, or something killed it.
+    /// It was gone from one moment to the next: a crash, or something killed it. Or it crashed and the system still
+    /// holds on to it.
     Died,
     /// It sent something that is no message, and was killed.
     Message(Bad),
@@ -354,6 +358,7 @@ impl Crawler {
     ) -> Result<Result<(), Fault>, NotRun> {
         // Looked at before there is a process to clean up after
         drop(start.frames().map_err(|_| NotRun::StartTooLong)?);
+        let ending = Ending::ready()?;
         let (mut child, to, from) = sandbox::start(program, argument)?;
 
         let (ask, asked) = mpsc::channel();
@@ -373,31 +378,18 @@ impl Crawler {
             limits,
             now: false,
         };
+        let mut frozen = Frozen::default();
         let result = watch.run(|halt| {
             if halt {
                 halt_both(&mut child);
             }
-            child.is_gone()
+            // Its last words are in the pipe already. Should it be let go after all, it is ended all the same
+            child.is_gone() || frozen.for_long(child.is_frozen(), Instant::now())
         });
         let leave = watch.leave();
         let commit = if watch.now { COMMIT_NOW } else { limits.stop };
-        match result {
-            // It said it was done: let it leave by itself. One that stays still holds its sockets, and the commit may
-            // take long
-            Ok(()) | Err(Fault::Left) => {
-                if !gone_within(&mut child, leave) {
-                    child.kill();
-                }
-            }
-            Err(fault) => {
-                child.kill();
-                if matches!(fault, Fault::NotStarted | Fault::NotStopped) {
-                    self.over_within(leave);
-                }
-            }
-        }
-        desk.finish(commit);
-        // Dropping the child kills what is left of it
+        let rest = |limit| self.over_within(limit);
+        close(child, ending, result, leave, rest, || desk.finish(commit));
         Ok(result)
     }
 
@@ -609,6 +601,95 @@ impl Excused {
     }
 }
 
+/// Counts the looks that found the crawler halted. Looks and not time: that also passes while this process is halted itself.
+#[derive(Default)]
+struct Frozen {
+    looks: u32,
+    last: Option<Instant>,
+}
+
+impl Frozen {
+    fn for_long(&mut self, frozen: bool, now: Instant) -> bool {
+        if !frozen {
+            *self = Self::default();
+        } else if self.last.is_none_or(|last| now >= last + LOOK) {
+            self.looks += 1;
+            self.last = Some(now);
+        }
+        self.looks > FROZEN
+    }
+}
+
+/// What is asked of the crawler's process at the end.
+trait Process: Send + 'static {
+    fn is_gone(&mut self) -> bool;
+    fn kill(&mut self);
+}
+
+impl Process for Child {
+    fn is_gone(&mut self) -> bool {
+        Child::is_gone(self)
+    }
+    fn kill(&mut self) {
+        Child::kill(self);
+    }
+}
+
+/// The thread that ends the crawler. It is there before the crawler is: when that crashes because no memory is left, there
+/// may be none for a thread either.
+struct Ending<P> {
+    take: Sender<P>,
+    gone: Receiver<()>,
+}
+
+impl<P: Process> Ending<P> {
+    fn ready() -> io::Result<Self> {
+        let (take, taken) = mpsc::channel::<P>();
+        let (tell, gone) = mpsc::channel();
+        thread::Builder::new()
+            .name("ending".to_owned())
+            .spawn(move || {
+                let _tell = tell;
+                if let Ok(mut child) = taken.recv() {
+                    child.kill();
+                    gone_within(&mut child, LEAVE);
+                }
+            })?;
+        Ok(Self { take, gone })
+    }
+
+    /// Returns when the child is gone, or after `limit`.
+    fn end(self, child: P, limit: Duration) {
+        let _ = self.take.send(child);
+        let _ = self.gone.recv_timeout(limit);
+    }
+}
+
+/// Ends the crawler, reads the `rest` of the pipe where there may be one, and commits. One that is there still holds its
+/// sockets, and the commit may take long, so the crawler goes first.
+///
+/// It is killed in a thread of its own, and waited for no longer than `leave`: on a disk that stands still the call that
+/// kills blocked for 18 s when it was timed, and by the length of whole runs for 40 (issue 118). Then the commit comes
+/// while the process is still there.
+fn close<P: Process>(
+    mut child: P,
+    ending: Ending<P>,
+    result: Result<(), Fault>,
+    leave: Duration,
+    rest: impl FnOnce(Duration),
+    commit: impl FnOnce(),
+) {
+    if matches!(result, Ok(()) | Err(Fault::Left)) {
+        // It said it was done: let it leave by itself
+        gone_within(&mut child, leave);
+    }
+    ending.end(child, leave);
+    if matches!(result, Err(Fault::NotStarted | Fault::NotStopped)) {
+        rest(leave);
+    }
+    commit();
+}
+
 #[cfg(target_os = "linux")]
 fn halt_both(child: &mut Child) {
     child.halt_both();
@@ -618,7 +699,7 @@ fn halt_both(child: &mut Child) {
 #[cfg(not(target_os = "linux"))]
 fn halt_both(_: &mut Child) {}
 
-fn gone_within(child: &mut Child, limit: Duration) -> bool {
+fn gone_within(child: &mut impl Process, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
         if child.is_gone() {

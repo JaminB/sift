@@ -68,7 +68,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Crate | Holds | May not |
 | --- | --- | --- |
-| `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
+| `sift-wire` | bencode, KRPC, peer messages, DNS, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
 | `sift-core` | the messages between the two processes, records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
@@ -93,7 +93,7 @@ What was run, where, and what never was. Do not paper over them.
 * The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker
   container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. No whole
   crawl ran in it, since there is none yet: a system call that one needs and the list lacks fails with `EPERM`.
-  `no_more_sockets` has a test and no caller.
+  `no_more_sockets` is called in tests only, one of them with the tunnel; the crawler is to call it (#24).
 * On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
   and outlive its keeper.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
@@ -105,6 +105,9 @@ What was run, where, and what never was. Do not paper over them.
 * After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
+* The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
+  memory: never another implementation, a provider or a real network. A change of this machine's address was run on Linux
+  only, between two network namespaces and without the sandbox, which forbids what helped there; never on Windows or macOS, and never a real sleep.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.
@@ -116,7 +119,7 @@ What was run, where, and what never was. Do not paper over them.
   with instructions for SHA-256; without them, or on a small machine, the worst torrent takes longer than SPEC 4.2 says.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
-* The emission check sees only what goes through the simulator. No way out exists yet; the packets of a tunnel, a proxy,
+* The emission check sees only what goes through the simulator. The tunnel has tests of its own for what leaves it; a proxy,
   the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.

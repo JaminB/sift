@@ -150,7 +150,7 @@ pub fn run(
 }
 
 fn summary(t: &Tunnel) -> String {
-    let dns: Vec<_> = t.dns.iter().map(|a| a.to_string()).collect();
+    let dns: Vec<_> = t.dns.iter().map(|r| r.addr().ip().to_string()).collect();
     let or_none = |s: String| if s.is_empty() { "none".into() } else { s };
     format!(
         "Endpoint        {}\n\
@@ -159,7 +159,7 @@ fn summary(t: &Tunnel) -> String {
          MTU             {}\n\
          Keepalive       {}\n\
          Preshared key   {}\n\n",
-        t.endpoint,
+        t.endpoint.addr(),
         t.address,
         or_none(dns.join(", ")),
         t.mtu,

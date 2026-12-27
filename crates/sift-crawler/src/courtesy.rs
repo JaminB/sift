@@ -20,7 +20,10 @@
 //! **Full tables** refuse. An entry leaves when its time is over and never sooner, so nobody can make Sift forget whom
 //! to leave alone by naming many others.
 
-use sift_core::mark::InstallKey;
+use sift_core::{
+    mark::InstallKey,
+    nodes::{self, Interval},
+};
 use sift_wire::addr::Contact;
 use std::{collections::HashMap, hash::Hash, time::Duration};
 
@@ -44,6 +47,7 @@ const RECENT: usize = 8192;
 /// Nodes whose interval is running. When there are this many, no further node is asked for samples until some are over. It
 /// is what a table of 2^21 places holds before it doubles.
 const INTERVALS: usize = 1_835_008;
+const _: () = assert!(INTERVALS == nodes::MAX_INTERVALS);
 
 /// Going through a table to clear it takes time (some milliseconds for the largest), so it is done this seldom.
 const SWEEP: Duration = Duration::from_secs(10);
@@ -56,14 +60,37 @@ pub struct Nodes {
     /// By a keyed hash of the place, as `nodes.bin` has it (SPEC 6.5): no address of a sampled node is written to disk.
     sampled: Table<u64, Sampled>,
     key: InstallKey,
+    /// The time of the day's clock at the start of the crawler, since 1970.
+    wall: Duration,
 }
 
-/// Whom an entry of the interval table is about. An entry has 16 bytes; those of `guess` have 15 bits to spare, for when a
-/// node was first heard.
+/// Whom an entry of the interval table is about. With its place and time an entry has 16 bytes.
+#[derive(Clone, Copy)]
 struct Sampled {
+    /// 0 in an entry from `nodes.bin`, which does not say.
     port: u16,
-    /// It holds the place by its silence only, and never answered anything.
-    guess: bool,
+    heard: Heard,
+}
+
+/// The day on which the node first answered, counted from 1970 and 0 when it never did, in 15 bits (until 2059). The
+/// highest bit says that the place is held by a silence only, of a port that never answered in this run.
+#[derive(Clone, Copy)]
+struct Heard(u16);
+
+impl Heard {
+    const GUESS: u16 = 1 << 15;
+
+    fn new(day: u16, guess: bool) -> Self {
+        Self(day | if guess { Self::GUESS } else { 0 })
+    }
+
+    fn day(self) -> u16 {
+        self.0 & !Self::GUESS
+    }
+
+    fn guess(self) -> bool {
+        self.0 & Self::GUESS != 0
+    }
 }
 
 impl Nodes {
@@ -73,7 +100,60 @@ impl Nodes {
             nets: Table::new(RECENT),
             sampled: Table::new(INTERVALS),
             key: key.clone(),
+            wall: Duration::ZERO,
         }
+    }
+
+    /// Takes over the times from before a restart. Call it once, first of all. `wall` is the time of the day's clock at
+    /// the start of the crawler, since 1970. No wait gets longer than the longest interval, or a clock that was wrong
+    /// once would shut a node out for years. One that was turned forward since makes waits shorter: nothing here can tell.
+    pub fn resume(&mut self, before: impl Iterator<Item = Interval>, wall: Duration) {
+        self.wall = wall;
+        for i in before.take(INTERVALS) {
+            let left = Duration::from_secs(i.until.into()).saturating_sub(wall);
+            let sampled = Sampled {
+                port: 0,
+                heard: Heard::new(i.heard & !Heard::GUESS, false),
+            };
+            let until = left.min(MAX_INTERVAL + MAX_INTERVAL / 16);
+            self.sampled.keep(i.place, until, sampled);
+        }
+    }
+
+    /// The times to keep over a restart, also those that are over: they say when a node was first heard. `wall` is what the
+    /// day's clock says now. The time of the start would not do: a machine that slept since is hours ahead of `now`, and
+    /// the waits would seem over that much too early.
+    pub fn intervals(
+        &self,
+        now: Duration,
+        wall: Duration,
+    ) -> impl ExactSizeIterator<Item = Interval> {
+        self.sampled.until.iter().map(move |(place, (tenths, s))| {
+            let until = wall.saturating_add(Duration::from_millis(100) * *tenths);
+            let seconds = until.saturating_sub(now).as_nanos().div_ceil(1_000_000_000);
+            Interval {
+                place: *place,
+                until: seconds.try_into().unwrap_or(u32::MAX),
+                heard: s.heard.day(),
+            }
+        })
+    }
+
+    /// Whether this address has answered a request for samples from this port in this run, as far as it is still known.
+    pub fn knows(&self, c: Contact) -> bool {
+        let held = self.sampled.get(&self.entry(c));
+        held.is_some_and(|s| !s.heard.guess() && s.port == c.addr().port())
+    }
+
+    /// Whether it ever has, also before a restart, where another port of the same place may be meant.
+    pub fn met(&self, c: Contact) -> bool {
+        let held = self.sampled.get(&self.entry(c));
+        held.is_some_and(|s| s.heard.day() > 0 && [0, c.addr().port()].contains(&s.port))
+    }
+
+    /// Whether this node's interval is running, or that of whoever has its place.
+    pub fn rests(&self, c: Contact, now: Duration) -> bool {
+        self.sampled.holds(&self.entry(c), now)
     }
 
     /// When this node may be asked, if it may not be asked now. `sample` is for `sample_infohashes`. `known` says that this
@@ -93,10 +173,15 @@ impl Nodes {
         waits.into_iter().flatten().max()
     }
 
+    /// Whether nobody new may be asked for samples, since the table is full.
+    pub fn full(&self, to: Contact) -> bool {
+        self.sampled.until.len() >= self.sampled.most && self.sampled.get(&self.entry(to)).is_none()
+    }
+
     fn interval(&mut self, to: Contact, known: bool, now: Duration) -> Option<Duration> {
         let key = self.entry(to);
         let held = self.sampled.get(&key);
-        if known && held.is_some_and(|s| s.guess && s.port != to.addr().port()) {
+        if known && held.is_some_and(|s| s.heard.guess() && s.port != to.addr().port()) {
             return None;
         }
         self.sampled.wait(&key, now)
@@ -125,9 +210,21 @@ impl Nodes {
 
     fn keep(&mut self, c: Contact, guess: bool, wait: Duration, now: Duration, random: u32) {
         let until = now.saturating_add(wait + share(wait / 16, random));
-        let port = c.addr().port();
-        self.sampled
-            .keep(self.entry(c), until, Sampled { port, guess });
+        let (key, port) = (self.entry(c), c.addr().port());
+        // An entry from before the restart may be another port's. The day is for a count of ages only
+        let before = self.sampled.get(&key);
+        let before = before.filter(|s| [0, port].contains(&s.port));
+        let day = match before.map_or(0, |s| s.heard.day()) {
+            0 if !guess => self.today(now),
+            day => day,
+        };
+        let heard = Heard::new(day, guess);
+        self.sampled.keep(key, until, Sampled { port, heard });
+    }
+
+    fn today(&self, now: Duration) -> u16 {
+        let days = self.wall.saturating_add(now).as_secs() / (24 * 3600);
+        days.clamp(1, (Heard::GUESS - 1).into()) as u16
     }
 
     /// 64 bits, so two of the table's nodes are taken for one about once in ten million tables.
@@ -202,6 +299,11 @@ impl<K: Hash + Eq, V> Table<K, V> {
         self.until
             .retain(|_, (until, _)| now < Duration::from_millis(100) * *until);
         (self.until.len() >= self.most).then(|| now.saturating_add(SWEEP))
+    }
+
+    pub fn holds(&self, key: &K, now: Duration) -> bool {
+        let held = self.until.get(key);
+        held.is_some_and(|(until, _)| now < Duration::from_millis(100) * *until)
     }
 
     /// Whoever sets one asked [`wait`](Self::wait) first, so there is room.

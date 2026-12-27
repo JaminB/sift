@@ -13,6 +13,7 @@ pub mod guess;
 pub mod identity;
 pub mod info;
 pub mod mark;
+pub mod nodes;
 pub mod pipe;
 pub mod record;
 #[cfg(any(test, feature = "testkit"))]

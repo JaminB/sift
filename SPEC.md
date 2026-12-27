@@ -606,7 +606,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and the node cache is empty, or for 8 and 9 | egress address; the name |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known: the node cache is empty, or nobody in it answers any more (6.5); or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, and walking past nodes without BEP 51 | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26) | as 2, plus interest in that info-hash |
@@ -699,8 +699,14 @@ Facts and unknowns:
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
   names are refused.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
-  DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
+  DNS at all. Only when the cache is empty, or every node in it was silent twice in a row, is the bootstrap list used, or a
+  machine that was off for a year could never start again. The nodes in the cache answered themselves, are one per /24, and
+  were not merely named by one other node (8.2); once there are 2,000, one is exchanged every 5 s at most.
+* The same file holds the interval table: a keyed 64-bit hash of each sampled node's address, its
+  next-allowed time and the day it was first heard, up to 1,835,008 entries. The time is reckoned from the day's clock when the
+  file is written, since the clock of a run can stand still while a machine sleeps. The file is sealed with `install.key`: one
+  that was changed, cut off or made under another key is refused whole. A day's clock that is turned forward between two runs shortens
+  the waits that are left by as much; one that is turned back lengthens them, to 6 hours and 23 minutes at most. The same hash is its key in memory. An address
   has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
@@ -866,6 +872,24 @@ the store, then the index, then writes the node cache; exit. On loss of egress, 
 F and G drain. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 
+**The walk of stage A.** A node waits to be asked in one of two lists. In the first are those that two others named, from
+different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
+node named. The first list goes first. A chain in which each node was named only by the one before it ends after two steps,
+once 500 nodes are known to answer: naming costs nothing, so a host can invent nodes, or have many that name
+each other. The two lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first takes the place of the latest of the second,
+and others are left out. When both are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
+second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still
+running. Within a list, whoever came first goes first (H10).
+
+Measured in the simulator (4,000 nodes of every kind, 63% of which give samples; 200 queries a second, 10 minutes) against the formula of
+8.1:
+
+| Hashes | Formula | Found |
+| --- | --- | --- |
+| 23,013 | 88.6% | 88.3% |
+| 46,030 | 65.7% | 64.9% |
+| 92,010 | 42.6% | 41.9% |
+
 ### 8.3 Scheduling hypotheses
 
 Each is [HYP] with its deciding experiment. None is claimed as new; bitmagnet may already do H1. The first
@@ -892,7 +916,7 @@ Considered and rejected:
   holders each returning a quarter of its store, a spaced quarter of the nodes sees 1 - 0.75^2 = 43.8% of
   hashes and a random quarter 1 - (1 - 0.0625)^8 = 40.3%; over a full sweep, 90.0% against 86.5% for random visits with repeats [EST]. The
   gain is a few points and falls to nothing as stores grow, and the interval table already stops a node being
-  asked twice. H10's ordering gets the useful part.
+  asked twice. H10's ordering would get the useful part, which is about 1% in the simulator.
 * **Splitting a dict's pieces across peers:** dicts are a few pieces; a second connection shows the address
   to one more party for no gain.
 * **uTP and hole punching** to reach peers behind NAT: both need Sift to take part in ways 6.3 forbids.
@@ -1351,6 +1375,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Limit | Value | Over it |
 | --- | --- | --- |
 | UDP packet accepted | 2,048 bytes | dropped |
+| DHT nodes waiting to be asked | 65,536, and 4 of one /24 (8.2) | the latest that one other named makes room for one that is believed; anyone else is left out |
+| DHT nodes kept to start from | 2,000, one of each /24 | one is exchanged every 5 s at most |
+| `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |

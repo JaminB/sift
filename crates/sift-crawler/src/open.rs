@@ -1,0 +1,130 @@
+//! The questions that wait for their answer. Whatever a stranger sends counts for nothing unless it answers one of these:
+//! it came from the address asked, with the transaction id sent there, and in time (SPEC 12).
+
+use crate::pace::{Pace, TIMEOUT, Ticket};
+use sift_wire::{
+    addr::{Contact, Filter},
+    id::{InfoHash, NodeId},
+    krpc::{self, Message, Query, Response, Tx},
+};
+use std::{
+    collections::{HashMap, VecDeque, hash_map::Entry},
+    net::SocketAddrV4,
+    time::Duration,
+};
+
+/// All questions of one run, whoever asks them: a run has one node id (SPEC 6.6). `T` is what the asker wants back with
+/// the answer. The send rate bounds them: at most 800 leave in [`TIMEOUT`].
+pub struct Open<T> {
+    own: NodeId,
+    waiting: HashMap<Tx, Waiting<T>>,
+    /// The first sent is over first. Some of these were answered since.
+    order: VecDeque<(Duration, Tx)>,
+}
+
+struct Waiting<T> {
+    asked: Asked<T>,
+    ticket: Ticket,
+}
+
+/// A question that was sent.
+#[derive(Debug)]
+pub struct Asked<T> {
+    pub to: Contact,
+    pub what: Query,
+    pub tag: T,
+}
+
+/// What came of a packet.
+#[derive(Debug)]
+pub enum Heard<T> {
+    /// The answer to this question, or none when the node said that it refuses.
+    Answer(Asked<T>, Option<Response>),
+    /// Somebody asked Sift about this torrent. There is no way to answer (SPEC 6.8).
+    Question(InfoHash),
+    /// Nothing that may be used.
+    Nothing,
+}
+
+impl<T> Open<T> {
+    /// `own` is random, made for this run, and never changes in it.
+    pub fn new(own: NodeId) -> Self {
+        Self {
+            own,
+            waiting: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Counts a question that [`Queries::ask`](crate::queries::Queries::ask) allowed, and gives the packet, which has to be
+    /// sent at once. `random` is from the system's generator, new each time.
+    pub fn ask(
+        &mut self,
+        asked: Asked<T>,
+        ticket: Ticket,
+        now: Duration,
+        mut random: impl FnMut() -> u64,
+    ) -> Vec<u8> {
+        loop {
+            let tx = Tx((random() as u32).to_le_bytes());
+            if let Entry::Vacant(free) = self.waiting.entry(tx) {
+                let packet = asked.what.encode(&self.own, tx);
+                free.insert(Waiting { asked, ticket });
+                self.order.push_back((now.saturating_add(TIMEOUT), tx));
+                return packet;
+            }
+        }
+    }
+
+    /// Reads a packet. `from` is where it says it comes from. Call [`late`](Self::late) first, so that no answer comes too
+    /// late.
+    pub fn hear(
+        &mut self,
+        from: SocketAddrV4,
+        packet: &[u8],
+        filter: &Filter,
+        pace: &mut Pace,
+    ) -> Heard<T> {
+        let (tx, answer) = match krpc::parse(packet, filter).message {
+            Ok(Message::Response(tx, r)) => (tx, Some(r)),
+            Ok(Message::Error(tx, _)) => (tx, None),
+            Ok(Message::Query(Some(hash))) => return Heard::Question(hash),
+            Ok(Message::Query(None)) | Err(_) => return Heard::Nothing,
+        };
+        let Entry::Occupied(w) = self.waiting.entry(tx) else {
+            return Heard::Nothing;
+        };
+        // From anywhere else it leaves the question open, or a stranger could end it
+        if w.get().asked.to.addr() != from {
+            return Heard::Nothing;
+        }
+        let Waiting { asked, ticket } = w.remove();
+        pace.answered(ticket);
+        Heard::Answer(asked, answer)
+    }
+
+    /// A question whose time is over, one with each call.
+    pub fn late(&mut self, now: Duration) -> Option<Asked<T>> {
+        while self.order.front().is_some_and(|(until, _)| *until <= now) {
+            let (_, tx) = self.order.pop_front()?;
+            if let Some(w) = self.waiting.remove(&tx) {
+                return Some(w.asked);
+            }
+        }
+        None
+    }
+
+    /// When the next one is over.
+    pub fn next(&self) -> Option<Duration> {
+        self.order.front().map(|(until, _)| *until)
+    }
+
+    /// The way out was lost: no answer comes any more, and that says nothing about the nodes.
+    pub fn clear(&mut self) {
+        self.waiting.clear();
+        self.order.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests;

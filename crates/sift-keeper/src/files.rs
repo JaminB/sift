@@ -1,6 +1,7 @@
 //! The files of the data directory (SPEC 4.9, 11): one instance, whole writes, and what happens to a file that cannot be
 //! read.
 
+use sift_core::nodes;
 use sift_store::deny;
 use sift_sys::owner_only;
 use sift_wire::wiped::Wiped;
@@ -66,12 +67,12 @@ impl Kept {
         1 << self as u8
     }
 
-    /// The most that is read into memory: SPEC 4.4 and 13, and room over the sizes in 6.5.
+    /// The most that is read into memory: SPEC 4.4, 6.5 and 13.
     fn max(self) -> u64 {
         match self {
             Kept::InstallKey | Kept::Endpoint => 4 << 10,
             Kept::Rules => 4 << 20,
-            Kept::Nodes => 64 << 20,
+            Kept::Nodes => nodes::LONGEST as u64,
             Kept::Deny | Kept::Files => deny::MAX_BYTES as u64,
         }
     }

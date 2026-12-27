@@ -171,6 +171,22 @@ impl Names {
         longest
     }
 
+    /// For values of 20 bytes or more, which the system's generator draws, so that a run cannot be repeated to look at it: a
+    /// name of 6 bytes counts at once, and a shorter one, which chance can write, when it comes a third time.
+    pub fn anywhere(&mut self, bytes: &[u8]) -> bool {
+        let parts = bytes
+            .windows(20)
+            .map(|part| part.try_into().expect("20 bytes"));
+        match parts.map(|part| self.find(part)).max() {
+            None | Some(0) => false,
+            Some(1..6) => {
+                self.short += 1;
+                self.short > 2
+            }
+            Some(_) => true,
+        }
+    }
+
     /// For what is sent once in a run. An address is looked for at its end, by [`Names::located`].
     pub fn inside(&self, id: &[u8; 20]) -> bool {
         self.find(id) > 0

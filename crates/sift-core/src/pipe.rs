@@ -19,6 +19,9 @@
 //! use sift_core::pipe::ToKeeper;
 //! let _ = ToKeeper::Event("a name");
 //! ```
+//!
+//! The keeper cannot open a connection, so it asks the crawler for the files of SPEC 6.2 that come by HTTPS. It names one of
+//! a closed list and no address. What comes back is [`Unchecked`].
 
 pub mod frame;
 
@@ -30,10 +33,11 @@ use crate::{
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
     egress::{Prefix4, Resolver, Understood},
+    http::Day,
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
-use std::net::SocketAddrV4;
+use std::{fmt, net::SocketAddrV4};
 
 /// The longest record on the pipe. One that is longer counts as over a cap (SPEC 13): refused whole.
 pub const MAX_RECORD: usize = 16 << 20;
@@ -46,7 +50,7 @@ const INFO_DICT_BYTES: u64 = 4 << 20;
 pub const MAX_TUNNEL: usize = 64 << 10;
 /// What `egress.forbid` may hold.
 pub const MAX_FORBID: usize = 32;
-/// Long parts of the start message go in pieces of this size.
+/// What is long goes in pieces of this size.
 const PIECE: usize = 1 << 20;
 
 /// An enum without fields, its code on the pipe, and a list of all of it. It can hold nothing but which one it is.
@@ -114,6 +118,94 @@ closed! {
     }
 }
 
+closed! {
+    /// A file the keeper can ask for. Where it is, the crawler knows (SPEC 6.2, row 8).
+    Wanted {
+        /// The rule set, with its signature behind it.
+        Rules = 1,
+    }
+}
+
+impl Wanted {
+    /// The longest it may be (SPEC 13).
+    pub const fn cap(self) -> usize {
+        match self {
+            // And a signature of Ed25519
+            Self::Rules => MAX_RULES + 64,
+        }
+    }
+}
+
+closed! {
+    /// How asking for a file ended. Nothing in it is of what a host said.
+    Fetched {
+        /// All of it came. That says nothing about who made it.
+        Whole = 1,
+        /// It is no newer than the day asked with.
+        NotNewer = 2,
+        /// None was chosen, so nothing was sent (SPEC 6.4).
+        NoWayOut = 3,
+        /// The way out was not there, or was lost meanwhile.
+        Lost = 4,
+        NoAddress = 5,
+        Unreachable = 6,
+        Slow = 7,
+        Certificate = 8,
+        Tls = 9,
+        Nonsense = 10,
+        TooLarge = 11,
+        /// The host does not give it.
+        Refused = 12,
+        Cut = 13,
+        /// It was sent on to a host that is not on the list.
+        Elsewhere = 14,
+        TooOften = 15,
+    }
+}
+
+/// Bytes from a web server, or from whoever took the crawler over. They count for nothing until the signature on them was
+/// checked, so they come out in one way only, and a scan in `workspace.rs` holds where that is called.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct Unchecked(Vec<u8>);
+
+impl Unchecked {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Puts the next piece behind it.
+    pub fn push(&mut self, piece: &Self) {
+        self.0.extend(&piece.0);
+    }
+
+    /// For the check of the signature, and nothing else.
+    pub fn to_be_checked(self) -> Vec<u8> {
+        self.0
+    }
+
+    /// The messages that hand it over: its pieces, and that it is whole.
+    pub fn frames(&self) -> impl Iterator<Item = Frame> + '_ {
+        let pieces = self.0.chunks(PIECE);
+        let pieces = pieces.map(|p| ToKeeper::Piece(Self(p.to_vec())));
+        let all = pieces.chain([ToKeeper::Fetched(Fetched::Whole)]);
+        all.map(|message| message.frame().expect("a piece fits"))
+    }
+}
+
+impl fmt::Debug for Unchecked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
 // Nothing but the 32 keyed bytes.
 const _: () = assert!(size_of::<Mark>() == 32);
 
@@ -136,6 +228,10 @@ pub enum ToKeeper {
     Done,
     /// The system refused a part of the sandbox. Comes alone: there is no crawl.
     NoSandbox,
+    /// Of the file that was asked for. More follows.
+    Piece(Unchecked),
+    /// What came of it. The file is the pieces before this.
+    Fetched(Fetched),
 }
 
 impl ToKeeper {
@@ -148,6 +244,8 @@ impl ToKeeper {
             Self::Event(_) => 5,
             Self::Done => 6,
             Self::NoSandbox => 7,
+            Self::Piece(_) => 8,
+            Self::Fetched(_) => 9,
         };
         Frame::new::<Self>(kind, |w| {
             match self {
@@ -159,6 +257,9 @@ impl ToKeeper {
                     w.u32(*n);
                 }
                 Self::Event(e) => w.u8(*e as u8),
+                Self::Piece(p) if p.len() > PIECE => return Err(TooLong),
+                Self::Piece(p) => w.raw(&p.0),
+                Self::Fetched(f) => w.u8(*f as u8),
             }
             Ok(())
         })
@@ -172,7 +273,8 @@ impl Message for ToKeeper {
             2 => MAX_RECORD,
             3 => 32,
             4 => 5,
-            5 => 1,
+            5 | 9 => 1,
+            8 => PIECE,
             _ => return None,
         })
     }
@@ -186,6 +288,8 @@ impl Message for ToKeeper {
             5 => Self::Event(Event::read(r.u8()?)?),
             6 => Self::Done,
             7 => Self::NoSandbox,
+            8 => Self::Piece(Unchecked(r.rest().to_vec())),
+            9 => Self::Fetched(Fetched::read(r.u8()?)?),
             _ => return None,
         })
     }
@@ -368,12 +472,15 @@ closed! {
     }
 }
 
+/// The longest rule set, without its signature (SPEC 13).
+const MAX_RULES: usize = 4 << 20;
+
 impl Part {
     /// The longest this part may be. Rule set: SPEC 13. The node cache: what [`nodes`] can make. The stored-hash filter:
     /// over a hundred million entries. The do-not-fetch set: what `sift-store` can make (SPEC 4.4).
     pub fn cap(self) -> usize {
         match self {
-            Self::Rules => 4 << 20,
+            Self::Rules => MAX_RULES,
             Self::Nodes => nodes::LONGEST,
             Self::Stored => 1 << 30,
             Self::Denied => 64 << 20,
@@ -441,6 +548,17 @@ pub fn stop() -> Frame {
     empty(STOP)
 }
 
+/// Asks for a file: always, or only if it is newer than the beginning of a day.
+pub fn fetch(what: Wanted, newer_than: Option<Day>) -> Frame {
+    made(FETCH, |w| {
+        w.u8(what as u8);
+        w.u8(newer_than.is_some().into());
+        if let Some(day) = newer_than {
+            w.u32(day.number());
+        }
+    })
+}
+
 fn empty(kind: u8) -> Frame {
     made(kind, |_| {})
 }
@@ -460,6 +578,7 @@ const PART: u8 = 0x82;
 const GO: u8 = 0x83;
 const STOP: u8 = 0x84;
 const PIECES: u8 = 0x85;
+const FETCH: u8 = 0x86;
 
 /// From the keeper.
 #[derive(Debug, PartialEq, Eq)]
@@ -471,6 +590,8 @@ pub enum ToCrawler {
     /// The start message is whole.
     Go,
     Stop,
+    /// See [`fetch`].
+    Fetch(Wanted, Option<Day>),
 }
 
 impl Message for ToCrawler {
@@ -481,6 +602,7 @@ impl Message for ToCrawler {
             PART => 1 + 4,
             PIECES => PIECE,
             GO | STOP => 0,
+            FETCH => 1 + 1 + 4,
             _ => return None,
         })
     }
@@ -492,6 +614,15 @@ impl Message for ToCrawler {
             PIECES => Self::Piece(r.rest().to_vec().into()),
             GO => Self::Go,
             STOP => Self::Stop,
+            FETCH => {
+                let what = Wanted::read(r.u8()?)?;
+                let day = match r.u8()? {
+                    0 => None,
+                    1 => Some(Day::new(r.u32()?)?),
+                    _ => return None,
+                };
+                Self::Fetch(what, day)
+            }
             _ => return None,
         })
     }
@@ -504,6 +635,7 @@ pub struct Gather {
     start: Start,
     /// The part whose pieces come now, and how many bytes of it are still to come.
     coming: Option<(Part, usize)>,
+    started: bool,
 }
 
 /// What a message from the keeper came to.
@@ -515,12 +647,15 @@ pub enum Heard {
     More,
     Start(Start),
     Stop,
+    Fetch(Wanted, Option<Day>),
 }
 
 impl Gather {
     pub fn take(&mut self, message: ToCrawler) -> Result<Heard, Bad> {
         match message {
             ToCrawler::Stop => return Ok(Heard::Stop),
+            // Before, nothing is known of a way out
+            ToCrawler::Fetch(what, day) if self.started => return Ok(Heard::Fetch(what, day)),
             ToCrawler::Settings(s) if self.settings.is_none() => self.settings = Some(s),
             ToCrawler::Part(part, len) if self.settings.is_some() && self.whole() => {
                 let len = len as usize;
@@ -544,9 +679,10 @@ impl Gather {
             ToCrawler::Go if self.whole() => {
                 let settings = self.settings.take().ok_or(Bad::Order)?;
                 let start = std::mem::take(&mut self.start);
+                self.started = true;
                 return Ok(Heard::Start(Start { settings, ..start }));
             }
-            ToCrawler::Settings(_) | ToCrawler::Part(..) | ToCrawler::Go => {
+            ToCrawler::Settings(_) | ToCrawler::Part(..) | ToCrawler::Go | ToCrawler::Fetch(..) => {
                 return Err(Bad::Order);
             }
         }

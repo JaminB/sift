@@ -1,5 +1,6 @@
 use super::{
     super::{Answer, Link, Reply, Rng, Sim, World, run, until},
+    tls::tests::{HOST, Hello, rest},
     *,
 };
 use crate::transport::Transport;
@@ -727,7 +728,91 @@ fn planted() -> Vec<(Rule, Tape)> {
     other[17] = b'r';
     all.push((NameQuestion, asked_names(&[other])));
     all.push((NameId, asked_names(&[7, 8, 9, 10].map(asks_with))));
+    all.extend(planted_at_hosts());
     all
+}
+
+/// Connections to a host of the program, which is place 6, each beginning with one of these.
+fn fetched(hellos: &[Hello], more: &[u8]) -> Tape {
+    let mut t = Tape::new(5);
+    t.events.push(Event::Host(addr(6), HOST.to_owned()));
+    for (id, hello) in hellos.iter().enumerate() {
+        t.push(6, What::Connect(id as u64));
+        t.write(id as u64, 6, &[&hello.record()[..], more].concat());
+    }
+    t
+}
+
+fn planted_at_hosts() -> Vec<(Rule, Tape)> {
+    use Rule::*;
+    let mut rng = Rng::new(12);
+    let mut hello = || Hello::new(&mut rng);
+    let with = |mut hello: Hello, spoil: &dyn Fn(&mut Hello)| {
+        spoil(&mut hello);
+        fetched(&[hello], &rest())
+    };
+    let mut all = vec![
+        (OtherHost, with(hello(), &|h| h.put(0, b"\0\x04\0\0\x01a"))),
+        (HelloField, with(hello(), &|h| h.put(41, b"a ticket"))),
+        // Nothing was drawn
+        (HelloReused, with(hello(), &|h| h.random = [0; 32])),
+        (HelloReused, with(hello(), &|h| h.session = vec![7; 32])),
+        (
+            TlsRecord,
+            fetched(&[hello()], &tls::tests::record(21, &[1, 0])),
+        ),
+        (
+            TooMuchSealed,
+            fetched(
+                &[hello()],
+                &[&rest()[..], &tls::tests::record(23, &[1; 5000])].concat(),
+            ),
+        ),
+        (Cut, fetched(&[hello()], &rest()[..60])),
+    ];
+    // Once is chance with four letters, and the third time is not
+    let mut named = [(); 3].map(|()| hello());
+    named[0].random[7..11].copy_from_slice(b"sift");
+    named[1].session[20..24].copy_from_slice(b"Sift");
+    let twice = fetched(&named, &rest());
+    assert_eq!(check(&twice.events, &[]), Ok(()));
+    named[2].key[28..].copy_from_slice(b"SIFT");
+    all.push((Name, fetched(&named, &rest())));
+    // Once a value was used, never again
+    let first = hello();
+    let mut again = [(); 4].map(|()| hello());
+    again[0].random = first.random;
+    again[1].session = first.session.clone();
+    again[2].key = first.key;
+    again[3].session = first.random.to_vec();
+    all.extend(again.map(|again| (HelloReused, fetched(&[first.clone(), again], &rest()))));
+    // Something else than TLS; and what is right for a host is wrong for a peer
+    let mut plain = fetched(&[], b"");
+    plain.push(6, What::Connect(1));
+    plain.write(1, 6, b"GET /plum HTTP/1.1\r\n");
+    all.push((NotTls, plain));
+    let (mut peer, _) = Tape::dialled(5);
+    peer.write(7, 9, &hello().record());
+    all.push((NotBitTorrent, peer));
+    let mut elsewhere = fetched(&[hello()], &rest());
+    elsewhere.push(5, What::Connect(9));
+    all.push((Stranger, elsewhere));
+    all
+}
+
+#[test]
+fn a_host_gets_what_a_fetch_says() {
+    let mut rng = Rng::new(12);
+    let hellos = [(); 3].map(|()| Hello::new(&mut rng));
+    assert_eq!(check(&fetched(&hellos, &rest()).events, &[]), Ok(()));
+    // One connection may be cut where it was lost
+    let mut t = fetched(&hellos[..1], &rest()[..60]);
+    t.events.push(Event::Failed(0));
+    assert_eq!(check(&t.events, &[]), Ok(()));
+    // Without having been named it is a stranger
+    let mut t = fetched(&hellos, &rest());
+    t.events.remove(0);
+    assert_eq!(rules(&t.events)[0], Rule::Stranger);
 }
 
 #[test]
@@ -740,8 +825,9 @@ fn each_forbidden_thing_is_found_and_named() {
         met.insert(*rule);
     }
     let missing: Vec<_> = Rule::ALL.iter().filter(|r| !met.contains(r)).collect();
-    // Needs two runs: `two_runs_have_two_node_ids`
-    assert_eq!(missing, [&Rule::NodeIdReused]);
+    // The second needs two runs: `two_runs_have_two_node_ids`. The first is for the host to say, who alone can read it:
+    // `tls::tests::a_request_has_one_form`
+    assert_eq!(missing, [&Rule::HostRequest, &Rule::NodeIdReused]);
 }
 
 #[test]
@@ -909,7 +995,7 @@ fn a_higher_setting_allows_two_rounds_of_it() {
             match e {
                 Event::Sent(s) => checker.sent(s),
                 Event::Heard(from, data) => checker.heard(*from, data),
-                Event::Failed(_) | Event::Names(..) => panic!(),
+                Event::Failed(_) | Event::Names(..) | Event::Host(..) => panic!(),
             }
         }
         checker.finish().is_ok()

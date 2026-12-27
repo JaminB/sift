@@ -1,4 +1,5 @@
 use super::*;
+use sift_core::pipe::{Fetched, ToKeeper, Wanted};
 use sift_filter::rules::{Draft, Then};
 use std::{
     pin::pin,
@@ -27,11 +28,18 @@ fn without_a_rule_set_there_is_no_crawl() {
         (with(b"plum"), false),
         (with(&rule_set()), true),
     ] {
-        let (out, _frames) = Outbox::new(1, 10);
+        let (out, mut frames) = Outbox::new(1, 10);
         let (stop, stopping) = Stopping::when_told();
-        let mut work = pin!(work(start, out, stopping));
+        let (ask, wishes) = Wishes::to_ask();
+        let mut work = pin!(work(start, out, stopping, wishes));
         assert_eq!(work.as_mut().poll(&mut cx).is_pending(), goes_on);
         if goes_on {
+            // It has no way out, and says so
+            ask.try_send((Wanted::Rules, None)).unwrap();
+            assert!(work.as_mut().poll(&mut cx).is_pending());
+            let said = frames.try_recv().unwrap().0;
+            let none = ToKeeper::Fetched(Fetched::NoWayOut);
+            assert_eq!(said.bytes(), none.frame().unwrap().bytes());
             stop.send(true).unwrap();
             assert_eq!(work.as_mut().poll(&mut cx), Poll::Ready(()));
         }

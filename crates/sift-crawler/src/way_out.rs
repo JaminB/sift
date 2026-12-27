@@ -1,18 +1,24 @@
 //! The way out that the owner chose, and what the keeper hears of it (SPEC 6.4).
 
-use crate::pipe::{NotSent, Outbox};
-use sift_core::pipe::{Event, ProxyWay, Settings};
+use crate::{
+    fetch,
+    pipe::{NotSent, Outbox},
+};
+use sift_core::pipe::{Event, Fetched, ProxyWay, Settings, Unchecked, Wanted};
 use sift_net::{
     direct::Direct,
     gate::State,
     guard::Guarded,
+    https::Tls,
     socks::{Socks, Trouble},
     transport::Transport,
 };
+use sift_wire::{addr::Filter, http::Day};
 use std::{
     future::{Future, poll_fn},
     io,
     pin::pin,
+    time::SystemTime,
 };
 use tokio::sync::watch;
 
@@ -46,6 +52,25 @@ impl Way {
                 report(way, nothing, out).await
             }
             Way::Socks(way) => report(way, way.way().trouble(), out).await,
+        }
+    }
+
+    /// Gets a file by HTTPS. Its certificate has to hold at the time `now`.
+    pub async fn fetch(
+        &self,
+        what: Wanted,
+        newer_than: Option<Day>,
+        now: SystemTime,
+    ) -> Result<Unchecked, Fetched> {
+        let tls = Tls::new(now);
+        match self {
+            Way::Direct(way) => {
+                let own = *way.way().own().borrow();
+                let filter = Filter::new(own.into_iter().collect());
+                fetch::get(way, &tls, what, newer_than, &filter).await
+            }
+            // The proxy looks the names up, and no address comes back
+            Way::Socks(way) => fetch::get(way, &tls, what, newer_than, &Filter::new(vec![])).await,
         }
     }
 }

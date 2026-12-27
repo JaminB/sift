@@ -31,6 +31,10 @@ impl Sink for Calls {
     fn events_lost(&mut self, number: u64) {
         self.note(format!("lost {number}"));
     }
+    fn fetched(&mut self, what: Wanted, file: Result<Unchecked, Fetched>) {
+        assert_eq!(what, Wanted::Rules);
+        self.note(format!("{file:?}"));
+    }
     fn finish(&mut self, _: Duration) {
         self.note("finish");
     }
@@ -38,13 +42,17 @@ impl Sink for Calls {
 
 /// What comes of a crawler that sent these and then went away.
 fn heard(messages: &[ToKeeper]) -> (Result<(), Fault>, Vec<String>) {
+    heard_with(messages, Open::default())
+}
+
+fn heard_with(messages: &[ToKeeper], open: Open) -> (Result<(), Fault>, Vec<String>) {
     let bytes: Vec<u8> = messages
         .iter()
         .flat_map(|m| m.frame().unwrap().bytes().to_vec())
         .collect();
     let calls = Calls::default();
     let (notify, notices) = mpsc::channel();
-    let desk = Desk::new(calls.clone());
+    let desk = Desk::new(calls.clone(), open);
     read(&bytes[..], &desk, Over(notify, Err(Fault::Died)));
     desk.finish(Duration::ZERO);
     let over = notices.iter().find_map(|n| match n {
@@ -130,7 +138,7 @@ fn a_sink_that_panics_still_ends_the_reader() {
         .flat_map(|m| m.frame().unwrap().bytes().to_vec())
         .collect::<Vec<_>>();
     let over = Over(notify, Err(Fault::Died));
-    let desk = Desk::new(Calls::default());
+    let desk = Desk::new(Calls::default(), Open::default());
     let at = desk.clone();
     let reader = thread::spawn(move || read(&bytes[..], &at, over));
     assert!(reader.join().is_err());
@@ -158,11 +166,11 @@ fn every_end_has_words_and_none_quotes_the_crawler() {
 #[test]
 fn a_finished_sink_gets_nothing_more() {
     let calls = Calls::default();
-    let desk = Desk::new(calls.clone());
-    assert!(desk.take(COUNT, 1, Duration::ZERO));
+    let desk = Desk::new(calls.clone(), Open::default());
+    assert_eq!(desk.take(COUNT, 1, Duration::ZERO), Ok(()));
     desk.finish(Duration::ZERO);
     desk.finish(Duration::ZERO);
-    assert!(!desk.take(COUNT, 1, Duration::ZERO));
+    assert_eq!(desk.take(COUNT, 1, Duration::ZERO), Err(Fault::Died));
     assert_eq!(*calls.0.lock().unwrap(), ["count", "finish"]);
 }
 
@@ -389,4 +397,100 @@ fn time_that_was_halted_while_the_sink_was_busy_counts_once() {
     let took: Vec<_> = (0..3).map(|_| took()).collect();
     assert!(took.iter().all(|t| *t >= SHORT * 21 / 2), "{took:?}");
     assert!(took.iter().any(|t| *t < SHORT * 16), "{took:?}");
+}
+
+fn piece(length: usize) -> ToKeeper {
+    ToKeeper::Piece(Unchecked::new(vec![7; length]))
+}
+
+/// The crawler may be taken over. Nothing it sends is held that was not asked for, or beyond its longest length.
+#[test]
+fn a_file_is_taken_only_when_it_was_asked_for() {
+    use ToKeeper::{Done, Fetched as Came, Ready};
+    let asked = |dated: bool, messages: &[ToKeeper]| {
+        let open = Open::default();
+        assert!(open.begin(Wanted::Rules, dated));
+        // One at a time
+        assert!(!open.begin(Wanted::Rules, dated));
+        heard_with(messages, open)
+    };
+    let mib = 1 << 20;
+    let longest = [
+        Ready,
+        piece(mib),
+        piece(mib),
+        piece(mib),
+        piece(mib),
+        piece(64),
+    ];
+    let whole = [&longest[..], &[Came(Fetched::Whole), Done]].concat();
+    let (result, calls) = asked(false, &whole);
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, ["ready", "Ok(4194368 bytes)", "finish"]);
+    let (result, calls) = asked(false, &[&longest[..], &[piece(1)]].concat());
+    assert_eq!(result, Err(Fault::Message(Bad::Long)));
+    assert_eq!(calls, ["ready", "finish"]);
+
+    // What came of one that failed is not handed on
+    let (_, calls) = asked(true, &[Ready, piece(9), Came(Fetched::Cut), Done]);
+    assert_eq!(calls, ["ready", "Err(Cut)", "finish"]);
+    let (_, calls) = asked(true, &[Ready, Came(Fetched::NotNewer), Done]);
+    assert_eq!(calls, ["ready", "Err(NotNewer)", "finish"]);
+    let (result, _) = asked(false, &[Ready, Came(Fetched::NotNewer), Done]);
+    assert_eq!(result, ORDER);
+    let whole = [piece(1), Came(Fetched::Whole)];
+    // Not asked for, twice, and before it has started
+    for message in &whole {
+        assert_eq!(heard(&[Ready, message.clone()]).0, ORDER);
+        assert_eq!(asked(false, std::slice::from_ref(message)).0, ORDER);
+        let twice = [Ready, Came(Fetched::Whole), message.clone()];
+        assert_eq!(asked(false, &twice).0, ORDER);
+    }
+}
+
+#[test]
+fn a_wish_for_a_file_waits_for_the_start_message_and_not_for_the_end() {
+    let crawler = Crawler::default();
+    let fetcher = crawler.fetcher();
+    assert!(fetcher.fetch(Wanted::Rules, Day::new(9)));
+    assert!(!fetcher.fetch(Wanted::Rules, None));
+    let sent = |asks: Vec<Ask>| {
+        let (ask, asked) = mpsc::channel();
+        asks.into_iter().for_each(|a| ask.send(a).unwrap());
+        drop(ask);
+        let mut bytes = Vec::new();
+        write(&mut bytes, Start::default(), &asked);
+        bytes
+    };
+    let start: Vec<_> = sent(vec![]);
+    let wish = pipe::fetch(Wanted::Rules, Day::new(9));
+    let fetch = || Ask::Fetch(Wanted::Rules, Day::new(9));
+    assert_eq!(sent(vec![fetch()]), [&start[..], wish.bytes()].concat());
+    // Told to stop within the start message, it is not asked any more
+    let cut = sent(vec![fetch(), Ask::Stop]);
+    assert!(cut.ends_with(pipe::stop().bytes()));
+    assert!(cut.len() < start.len() + wish.bytes().len());
+
+    // One that is ending is not asked
+    let (ask, asked) = mpsc::channel();
+    let (notify, heard) = mpsc::channel();
+    for notice in [
+        Notice::Fetch(Wanted::Rules, None),
+        Notice::Ready,
+        Notice::Stop,
+        Notice::Fetch(Wanted::Rules, None),
+        Notice::Over(Ok(())),
+    ] {
+        notify.send(notice).unwrap();
+    }
+    let mut watch = Watch {
+        notices: &heard,
+        ask: &ask,
+        slack: &Slack::default(),
+        limits: ALL_LONG,
+        now: false,
+    };
+    assert_eq!(watch.run(|_| false), Ok(()));
+    let asks: Vec<_> = asked.try_iter().collect();
+    assert!(matches!(asks[..], [Ask::Fetch(..), Ask::Stop]));
 }

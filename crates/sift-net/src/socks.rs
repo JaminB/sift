@@ -610,4 +610,4 @@ impl Drop for Socks {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

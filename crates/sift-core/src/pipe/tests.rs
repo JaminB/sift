@@ -33,6 +33,10 @@ fn holds(m: &ToKeeper) -> &'static str {
             "one of a list"
         }
         ToKeeper::Event(Event::ProxyNonsense) => "one of a list",
+        // Any bytes at all. No torrent is told of in them: the keeper takes them only when it asked for a file, and a file
+        // without a good signature goes nowhere
+        ToKeeper::Piece(_) => "a file that is still to be checked",
+        ToKeeper::Fetched(_) => "one of a list",
     }
 }
 
@@ -43,7 +47,9 @@ fn every_kind() -> Vec<ToKeeper> {
         ToKeeper::Refused(mark()),
         ToKeeper::Done,
         ToKeeper::NoSandbox,
+        ToKeeper::Piece(Unchecked::new(vec![7; PIECE])),
     ];
+    all.extend(Fetched::ALL.iter().map(|f| ToKeeper::Fetched(*f)));
     all.extend(Counter::ALL.iter().map(|c| ToKeeper::Count(*c, u32::MAX)));
     all.extend(Event::ALL.iter().map(|e| ToKeeper::Event(*e)));
     all
@@ -57,6 +63,7 @@ fn what_is_no_record_can_hold_no_text() {
     plain::<Event>();
     plain::<Counter>();
     plain::<Mark>();
+    plain::<Fetched>();
 }
 
 #[test]
@@ -106,7 +113,10 @@ fn what_no_crawler_of_ours_would_send_is_refused() {
         (vec![1, 0, 0, 0, 5, 0], Bad::Body),
         (vec![1, 0, 0, 0, 5, 99], Bad::Body),
         (vec![5, 0, 0, 0, 4, 99, 0, 0, 0, 0], Bad::Body),
-        (vec![0, 0, 0, 0, 8], Bad::Kind),
+        (vec![1, 0, 0, 0, 9, 0], Bad::Body),
+        (vec![2, 0, 0, 0, 9], Bad::Long),
+        (vec![1, 0, 16, 0, 8], Bad::Long),
+        (vec![0, 0, 0, 0, 10], Bad::Kind),
         // The other direction, and text that was printed into the pipe
         (stop().bytes().to_vec(), Bad::Kind),
         (b"thread 'main' panicked".to_vec(), Bad::Kind),
@@ -437,4 +447,59 @@ fn a_crawler_of_another_version_does_not_start() {
 #[should_panic = "a rule set has a way of its own"]
 fn a_rule_set_is_no_part_like_the_others() {
     Start::default().set(Part::Rules, Wiped::default());
+}
+
+#[test]
+fn a_file_is_asked_for_after_the_start_and_by_its_place_in_a_list() {
+    let days = [None, Day::new(20_814), Day::new(0), Some(Day::LAST)];
+    for day in days {
+        let start = Start::default();
+        let frames = start.frames().unwrap().chain([fetch(Wanted::Rules, day)]);
+        assert_eq!(gather(frames), Ok(Heard::Fetch(Wanted::Rules, day)));
+    }
+    let early = gather([fetch(Wanted::Rules, None)]);
+    assert_eq!(early, Err(Bad::Order));
+    let settings = Start::default().frames().unwrap().next().unwrap();
+    let early = gather([settings, fetch(Wanted::Rules, None)]);
+    assert_eq!(early, Err(Bad::Order));
+
+    let read = |bytes: &[u8]| {
+        let mut d = Decoder::<ToCrawler>::default();
+        d.feed(bytes);
+        d.next()
+    };
+    for bytes in [
+        &[2, 0, 0, 0, FETCH, 0, 0][..],
+        &[2, 0, 0, 0, FETCH, 2, 0],
+        &[2, 0, 0, 0, FETCH, 1, 2],
+        &[2, 0, 0, 0, FETCH, 1, 1],
+        // A day that no calendar here has
+        &[6, 0, 0, 0, FETCH, 1, 1, 255, 255, 255, 255],
+    ] {
+        assert_eq!(read(bytes), Err(Bad::Body), "{bytes:?}");
+    }
+}
+
+#[test]
+fn a_file_goes_over_in_pieces_and_shows_nothing_of_itself() {
+    for length in [0, 1, PIECE, PIECE + 1, Wanted::Rules.cap()] {
+        let file: Vec<_> = (0..length).map(|n| (n % 251) as u8).collect();
+        let file = Unchecked::new(file);
+        let mut d = Decoder::<ToKeeper>::default();
+        let mut back = Unchecked::default();
+        let mut whole = false;
+        for frame in file.frames() {
+            d.feed(frame.bytes());
+            match d.next().unwrap().unwrap() {
+                ToKeeper::Piece(piece) => back.push(&piece),
+                end => whole = end == ToKeeper::Fetched(Fetched::Whole),
+            }
+        }
+        assert!(whole && back == file);
+        assert_eq!(format!("{back:?}"), format!("{length} bytes"));
+        assert_eq!(back.is_empty(), length == 0);
+        assert!(back.to_be_checked() == file.to_be_checked());
+    }
+    let long = ToKeeper::Piece(Unchecked::new(vec![0; PIECE + 1]));
+    assert!(long.frame().is_err());
 }

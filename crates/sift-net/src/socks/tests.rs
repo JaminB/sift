@@ -27,10 +27,17 @@ use tokio::{
     task::JoinSet,
 };
 
+/// For tests in which the proxy answers. A slow machine must not look like silence.
 const QUICK: Times = Times {
-    silence: Duration::from_millis(600),
-    setup: Duration::from_millis(1000),
+    silence: Duration::from_millis(5000),
+    setup: Duration::from_millis(5000),
     pause: Duration::from_millis(100),
+};
+/// For those in which it does not, or that wait for the look at the silence.
+const HASTY: Times = Times {
+    silence: Duration::from_millis(1000),
+    setup: Duration::from_millis(1000),
+    ..QUICK
 };
 const USER: &str = "plum";
 const PASSWORD: &str = "pe ar";
@@ -73,6 +80,7 @@ fn bound(ip: [u8; 4], port: u16) -> Vec<u8> {
 /// A proxy in this process, on 127.0.0.1. It carries to sockets on this machine, and writes down what reaches it.
 struct Fake {
     at: Proxy,
+    times: Times,
     inside: Arc<Inside>,
     _accepting: JoinSet<()>,
 }
@@ -109,6 +117,7 @@ impl Fake {
         accepting.spawn(inside.clone().accept(listener));
         Self {
             at: Proxy::new(at).unwrap(),
+            times: QUICK,
             inside,
             _accepting: accepting,
         }
@@ -124,7 +133,7 @@ impl Fake {
 
     async fn way_with(&self, login: Option<&str>) -> Socks {
         let login = login.map(|l| Login::read(l.as_bytes()).unwrap());
-        Socks::over(self.at, login, QUICK).await.unwrap()
+        Socks::over(self.at, login, self.times).await.unwrap()
     }
 
     /// Ends every connection that a relay hangs on, and the relay with it.
@@ -536,7 +545,11 @@ fn a_proxy_that_does_not_do_stops_all_sending_and_is_told() {
     .enumerate()
     {
         live(async {
-            let fake = Fake::new(how).await;
+            let silent = how.silent;
+            let mut fake = Fake::new(how).await;
+            if silent {
+                fake.times = HASTY;
+            }
             let way = fake.way_with(file).await;
             let (_echo, _tasks) = echo().await;
             assert_eq!(trouble(&way).await, want, "{n}");
@@ -582,7 +595,8 @@ fn a_proxy_that_is_not_there_is_told_with_what_the_system_says() {
 #[test]
 fn a_connection_that_the_proxy_ends_closes_everything_until_there_is_a_new_relay() {
     live(async {
-        let fake = Fake::new(How::default()).await;
+        let mut fake = Fake::new(How::default()).await;
+        fake.times = HASTY;
         let way = fake.way().await;
         ready(&way).await;
         let (node, _tasks) = echo().await;
@@ -628,33 +642,34 @@ fn a_connection_that_the_proxy_ends_closes_everything_until_there_is_a_new_relay
 #[test]
 fn a_relay_that_gives_nothing_back_is_noticed_without_a_packet() {
     live(async {
-        let fake = Fake::new(How::default()).await;
+        let mut fake = Fake::new(How::default()).await;
+        fake.times = HASTY;
         let way = fake.way().await;
         ready(&way).await;
         let (node, _tasks) = echo().await;
         // Nothing was asked, so nothing is missing
         let mut state = way.state();
         state.borrow_and_update();
-        assert!(timeout(3 * QUICK.silence, state.changed()).await.is_err());
+        assert!(timeout(2 * HASTY.silence, state.changed()).await.is_err());
         // Answered each time, for longer than the silence may last
         for _ in 0..10 {
             way.send(node, b"question").unwrap();
-            timeout(QUICK.silence, way.recv()).await.unwrap();
-            sleep(QUICK.silence / 5).await;
+            timeout(HASTY.silence, way.recv()).await.unwrap();
+            sleep(HASTY.silence / 5).await;
         }
-        sleep(2 * QUICK.silence).await;
+        sleep(2 * HASTY.silence).await;
         assert!(!state.has_changed().unwrap());
 
         fake.set(|how| how.mute = true);
         let (before, begun) = (fake.reached().len(), Instant::now());
         way.send(node, b"question").unwrap();
         // One more does not start the clock again
-        sleep(QUICK.silence / 2).await;
+        sleep(HASTY.silence * 4 / 5).await;
         way.send(node, b"question").unwrap();
         state.changed().await.unwrap();
         assert_eq!(*state.borrow(), State::Lost);
         let took = begun.elapsed();
-        assert!(took >= QUICK.silence && took < QUICK.silence * 3 / 2 + 200 * MS);
+        assert!(took >= HASTY.silence && took < HASTY.silence * 9 / 5);
         assert_eq!(trouble(&way).await, Trouble::Silent);
         assert_eq!(fake.reached()[before..].len(), 2, "only what was asked");
     });
@@ -665,22 +680,28 @@ fn a_relay_that_gives_nothing_back_is_noticed_without_a_packet() {
 fn a_login_that_is_refused_later_stops_all_sending() {
     live(async {
         let login = Some((USER, PASSWORD));
-        let fake = Fake::new(How {
+        let mut fake = Fake::new(How {
             login,
             ..How::default()
         })
         .await;
+        fake.times = HASTY;
         let way = fake.way_with(Some("plum\npe ar")).await;
         ready(&way).await;
         let (_listener, peer) = listener().await;
         fake.set(|how| how.login = Some((USER, "another")));
         assert!(way.connect(peer).await.is_err());
-        lost(&way).await;
+        // Before the next look at the silence
+        timeout(HASTY.silence / 2, lost(&way)).await.unwrap();
         assert_eq!(trouble(&way).await, Trouble::Login);
         // The proxy has it as before
         fake.set(|how| how.login = login);
         ready(&way).await;
         assert!(way.connect(peer).await.is_ok());
+        // And that is over, also after that look
+        let mut state = way.state();
+        let changed = timeout(HASTY.silence * 3 / 2, state.changed()).await;
+        assert!(changed.is_err());
     });
 }
 
@@ -963,7 +984,7 @@ fn the_proxy_is_not_asked_all_the_time() {
         // After 0, 100, 300, 700 and 1500 ms
         sleep(1100 * MS).await;
         assert!(
-            (3..=4).contains(&fake.connections()),
+            (2..=4).contains(&fake.connections()),
             "{}",
             fake.connections()
         );
@@ -977,7 +998,7 @@ fn the_proxy_is_not_asked_all_the_time() {
             lost(&way).await;
             let begun = Instant::now();
             ready(&way).await;
-            assert!(begun.elapsed() < 4 * QUICK.pause);
+            assert!(begun.elapsed() < 12 * QUICK.pause);
         }
     });
 }

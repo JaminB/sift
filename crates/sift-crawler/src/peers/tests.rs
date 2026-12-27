@@ -159,7 +159,7 @@ impl Crawl {
                     Tag::Peers(who) => self.p.silent(&asked.tagged(|_| who), now),
                 }
             }
-            while let Some(t) = self.p.best() {
+            while let Some(t) = self.p.best(now) {
                 self.found.push((t.hash, t.peers.clone(), t.seen));
                 // Nobody is asked about it again
                 t.claim.end(End::Kept);
@@ -500,7 +500,7 @@ fn whoever_sampled_a_hash_is_asked_first_and_then_eight_others_at_most() {
         assert!(asked[1..].iter().all(|a| a.1 == Who::Other));
         assert_eq!(asked.len(), 1 + lookups as usize);
         assert_eq!(b.p.tally().nobody, 1);
-        assert!(b.p.best().is_none() && b.p.rounds.is_empty());
+        assert!(b.p.best(b.now).is_none() && b.p.rounds.is_empty());
     }
 }
 
@@ -640,7 +640,7 @@ fn a_hash_goes_to_the_sampler_who_had_less() {
     assert_eq!((about(&a), a.to), (hash(9), node(16)));
     assert_eq!(b.p.nets[&net(node(0))], 9);
     let r = &b.p.rounds[&hash(9)];
-    assert_eq!((r.sampler, r.samplers), (Some(node(0)), 2));
+    assert_eq!((r.sampler, r.sampled), (Some(node(0)), 2));
     // One that samples it while it is asked about is asked as well
     b.p.rounds.get_mut(&hash(9)).unwrap().sampler = None;
     b.found(node(32), [9]);
@@ -659,6 +659,24 @@ fn a_network_has_128_places_among_the_hashes_that_wait() {
     b.all(&[], &[]);
     assert!(b.p.nets.is_empty() && b.p.waiting.is_empty());
     assert_eq!(b.p.line.len(), 0);
+}
+
+/// By the way of a hash that waits in the name of another node.
+#[test]
+fn a_network_gets_no_more_places_by_naming_what_others_named() {
+    let mut b = Bench::new(0);
+    b.sampled(node(16), false, 1000..1003);
+    b.found(node(0), 0..100);
+    b.found(at("20.0.0.9:1"), 100..127);
+    // Its hashes are late, so whoever has them early takes them over: one, and then there is no place left
+    for n in 1000..1003 {
+        b.found(at("20.0.0.17:1"), [n]);
+        assert_eq!(b.p.nets[&net(node(0))], 128);
+    }
+    assert_eq!(b.p.nets[&net(node(16))], 2);
+    assert_eq!(b.p.lengths()[0], 130);
+    b.all(&[], &[]);
+    assert!(b.p.nets.is_empty());
 }
 
 /// Nothing waits: whoever is last goes, and it goes on.
@@ -715,7 +733,7 @@ fn give(b: &mut Bench, n: u32, late: bool, peers: u32) {
         until: 0,
         open: true,
         sampler: Some(from),
-        samplers: 1,
+        sampled: 1,
         left: Lookup::none(),
         names: Names::default(),
         others: n == 0,
@@ -732,7 +750,9 @@ fn more_peers_go_first_but_no_more_than_eight_count() {
         give(&mut b, n, false, peers);
     }
     give(&mut b, 7, true, 50);
-    let order: Vec<_> = std::iter::from_fn(|| b.p.best()).map(|t| t.hash).collect();
+    let order: Vec<_> = std::iter::from_fn(|| b.p.best(b.now))
+        .map(|t| t.hash)
+        .collect();
     // Of those with enough the newest
     assert_eq!(order, [6, 4, 2, 5, 1, 3, 7].map(hash));
 }
@@ -762,8 +782,8 @@ fn of_an_address_at_most_four_ports_are_kept_and_of_a_torrent_32_peers() {
     let others = (0..40).map(|n| node(900 + n));
     let peers: Vec<_> = same.chain(others).collect();
     b.p.answered(&a, Some(answer(&peers, &[])), b.now);
-    let t = b.p.best().unwrap();
-    assert_eq!((t.peers.len(), t.seen, t.samplers), (32, 41, 1));
+    let t = b.p.best(b.now).unwrap();
+    assert_eq!((t.peers.len(), t.seen, t.sampled), (32, 41, 1));
     let one = |c: &&Contact| ip(**c) == ip(peers[0]);
     assert_eq!(t.peers.iter().filter(one).count(), 4);
     assert_eq!(t.peers[4], node(900));
@@ -852,7 +872,7 @@ fn what_was_asked_when_the_way_out_was_lost_is_let_go() {
     // An answer from before finds nothing
     b.p.answered(&a, Some(answer(&names(), &[])), b.now);
     b.p.silent(&c, b.now);
-    assert!(b.p.best().is_none());
+    assert!(b.p.best(b.now).is_none());
     assert_eq!(b.p.past.look(&about(&a), b.now), Look::New);
 }
 
@@ -860,7 +880,7 @@ fn taken(b: &mut Bench, from: u32) -> Torrent {
     b.found(node(from), [1]);
     let a = b.ask().unwrap();
     b.p.answered(&a, Some(answer(&names(), &[])), b.now);
-    b.p.best().unwrap()
+    b.p.best(b.now).unwrap()
 }
 
 #[test]
@@ -891,6 +911,29 @@ fn a_task_that_only_ends_leaves_a_failed_round() {
     taken(&mut b, 5).claim.end(End::Refused(marks));
     assert_eq!(b.found(node(6), [1, 2]), []);
     assert_eq!(b.p.lengths(), [0; 3]);
+}
+
+/// SPEC 4.4: a hybrid has two hashes, and when it is refused under one of them the other may wait anywhere.
+#[test]
+fn what_is_refused_while_it_waits_is_neither_asked_about_nor_fetched() {
+    let mut b = Bench::new(8);
+    let marks = |a, c| End::Refused([a, c].map(|n| Mark::of(&key(), &hash(n))));
+    // One to fetch, one in the line of lookups, and one that waits for its node
+    let t = taken(&mut b, 0);
+    for (n, answer) in [(2, answer(&names(), &[])), (3, answer(&[], &names()))] {
+        b.found(node(16 * n), [n]);
+        let a = b.ask().unwrap();
+        b.p.answered(&a, Some(answer), b.now);
+    }
+    b.found(node(64), [4]);
+    assert_eq!(b.p.lengths(), [1, 1, 1]);
+    t.claim.end(marks(1, 2));
+    assert!(b.p.best(b.now).is_none());
+    b.p.past.learn(&Mark::of(&key(), &hash(3)));
+    b.p.past.learn(&Mark::of(&key(), &hash(4)));
+    assert!(b.ask().is_none());
+    assert_eq!(b.p.lengths(), [0; 3]);
+    assert!(b.p.rounds.is_empty() && b.p.known.is_empty() && b.p.nets.is_empty());
 }
 
 /// SPEC 6.8. Anybody can send one, under any address.
@@ -983,7 +1026,7 @@ fn a_node_that_samples_a_hash_twice_counts_once() {
         b.found(node(n), [1]);
     }
     let a = b.ask().unwrap();
-    assert_eq!(b.p.rounds[&hash(1)].samplers, 2);
+    assert_eq!(b.p.rounds[&hash(1)].sampled, 2);
     // Nor is another node of a network asked that was asked
     b.p.rounds.get_mut(&hash(1)).unwrap().sampler = None;
     b.found(node(1), [1]);
@@ -1039,7 +1082,7 @@ fn a_question_has_one_answer() {
     let a = b.ask().unwrap();
     b.p.answered(&a, Some(answer(&[], &names())), b.now);
     b.p.answered(&a, Some(answer(&names(), &[])), b.now);
-    assert!(b.p.best().is_none());
+    assert!(b.p.best(b.now).is_none());
     assert_eq!(b.p.lengths(), [0, 1, 0]);
 }
 
@@ -1332,7 +1375,7 @@ mod crowd {
                 }
                 while fetch <= self.now {
                     fetch += SEC / fetches;
-                    if let Some(t) = self.w.p.best() {
+                    if let Some(t) = self.w.p.best(self.now) {
                         self.fetched.push((self.now, is_real(&t.hash)));
                     }
                 }

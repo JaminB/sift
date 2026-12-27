@@ -119,7 +119,7 @@ struct Waiting {
     other: Option<Contact>,
     rank: Rank,
     until: u32,
-    samplers: u8,
+    sampled: u8,
 }
 
 /// A hash about which somebody was asked, or that nobody sampled.
@@ -130,7 +130,7 @@ struct Round {
     open: bool,
     /// Still to be asked before all others.
     sampler: Option<Contact>,
-    samplers: u8,
+    sampled: u8,
     left: Lookup,
     names: Names,
     /// Whether others than samplers were asked.
@@ -142,7 +142,7 @@ struct Round {
 struct Known {
     peers: Vec<Contact>,
     seen: u16,
-    samplers: u8,
+    sampled: u8,
     others: bool,
 }
 
@@ -153,8 +153,8 @@ pub struct Torrent {
     pub peers: Vec<Contact>,
     /// How many different addresses were named. A claim of one node.
     pub seen: u16,
-    /// How many nodes sampled it since it was first heard, up to 255. Claims too.
-    pub samplers: u8,
+    /// How often it was sampled since it was first heard, up to 255. A claim too: one node can be in it more than once.
+    pub sampled: u8,
     pub claim: Claim,
 }
 
@@ -317,10 +317,12 @@ impl<S: Stored> Peers<S> {
             if w.from == by || w.other == Some(by) {
                 return true;
             }
-            w.samplers = w.samplers.saturating_add(1);
+            w.sampled = w.sampled.saturating_add(1);
             // Two of one network can be one person
             let another = net16(w.from) != net16(by);
-            if rank.is_better(w.rank) {
+            // Nor may a /24 get more places this way than it has
+            let crowd = self.nets.get(&net(by)).copied().unwrap_or(0);
+            if rank.is_better(w.rank) && crowd < CANDIDATES_NET {
                 // It is the turn of the one who has had less, and the other may be asked after it
                 let (first, old) = (w.from, w.rank);
                 (w.from, w.rank) = (by, rank);
@@ -337,14 +339,14 @@ impl<S: Stored> Peers<S> {
             return true;
         }
         if let Some(r) = self.rounds.get_mut(hash) {
-            r.samplers = r.samplers.saturating_add(1);
+            r.sampled = r.sampled.saturating_add(1);
             if self.sampler_first && r.sampler.is_none() && !r.names.knows(by) {
                 r.sampler = Some(by);
             }
             return true;
         }
         if let Some(k) = self.known.get_mut(hash) {
-            k.samplers = k.samplers.saturating_add(1);
+            k.sampled = k.sampled.saturating_add(1);
             return true;
         }
         self.taken.contains_key(hash)
@@ -372,7 +374,7 @@ impl<S: Stored> Peers<S> {
                 other: None,
                 rank,
                 until: 0,
-                samplers: 1,
+                sampled: 1,
             },
         );
     }
@@ -460,6 +462,10 @@ impl<S: Stored> Peers<S> {
                 self.line.take(rank, 0);
                 continue;
             };
+            if self.past.look(&hash, now) != Look::New {
+                self.leave(&hash);
+                continue;
+            }
             let what = Query::GetPeers { info_hash: hash };
             let may = match self.crowded(to) {
                 Some(until) => Err(Wait::Node(until)),
@@ -475,7 +481,7 @@ impl<S: Stored> Peers<S> {
                             until: 0,
                             open: true,
                             sampler: w.other,
-                            samplers: w.samplers,
+                            sampled: w.sampled,
                             left: self.lookup(&hash, now),
                             names,
                             others: false,
@@ -511,6 +517,10 @@ impl<S: Stored> Peers<S> {
 
     fn look_up(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Go {
         while let Some((rank, hash)) = self.lookups.first() {
+            if self.rounds.contains_key(&hash) && self.past.look(&hash, now) != Look::New {
+                self.over(&hash, End::GivenUp, now);
+                continue;
+            }
             let Some(r) = self.rounds.get(&hash) else {
                 self.lookups.take(rank, 0);
                 continue;
@@ -582,7 +592,7 @@ impl<S: Stored> Peers<S> {
             until: 0,
             open: false,
             sampler: None,
-            samplers: u8::from(!heard),
+            sampled: u8::from(!heard),
             left: match heard {
                 true => self.budgets.lookup(),
                 false => self.lookup(&hash, now),
@@ -722,7 +732,7 @@ impl<S: Stored> Peers<S> {
         let known = Known {
             peers,
             seen: seen.try_into().unwrap_or(u16::MAX),
-            samplers: r.samplers,
+            sampled: r.sampled,
             others: r.others,
         };
         self.known.insert(hash, known);
@@ -736,15 +746,24 @@ impl<S: Stored> Peers<S> {
     }
 
     /// The torrent to fetch next. Whoever takes it holds its claim until it is decided.
-    pub fn best(&mut self) -> Option<Torrent> {
-        let (_, hash) = self.ranked.pop_first()?;
-        let k = self.known.remove(&hash)?;
+    ///
+    /// A hash can be refused while it waits here or for a question: with the other hash of a hybrid, or by a report. So
+    /// each is looked at again when its turn comes (SPEC 4.4).
+    pub fn best(&mut self, now: Duration) -> Option<Torrent> {
+        self.settle(now);
+        let (hash, k) = loop {
+            let (_, hash) = self.ranked.pop_first()?;
+            let k = self.known.remove(&hash)?;
+            if self.past.look(&hash, now) == Look::New {
+                break (hash, k);
+            }
+        };
         self.taken.insert(hash, k.others);
         Some(Torrent {
             hash,
             peers: k.peers,
             seen: k.seen,
-            samplers: k.samplers,
+            sampled: k.sampled,
             claim: Claim {
                 hash,
                 end: End::Failed,

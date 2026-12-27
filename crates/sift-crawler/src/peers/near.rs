@@ -144,8 +144,10 @@ impl Names {
     /// One of them, or a sampler, was asked.
     pub fn asked(&mut self, to: Contact) {
         self.nets.push(net16(to));
-        if let Some(c) = self.close.iter().find(|c| c.to == to) {
-            self.asked[c.by] += 1;
+        // Two answers can name it. It is the first of those that may still have one asked, as in `left`
+        let mut by = self.close.iter().filter(|c| c.to == to).map(|c| c.by);
+        if let Some(by) = by.find(|by| self.asked[*by] < ASKED) {
+            self.asked[by] += 1;
         }
     }
 }

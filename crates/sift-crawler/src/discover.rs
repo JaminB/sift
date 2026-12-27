@@ -574,7 +574,8 @@ impl<O: Order> Discover<O> {
     /// Whether what this node names counts.
     fn counts(&mut self, by: Contact, interval: u32, now: Duration) -> bool {
         if Duration::from_secs(interval.into()) >= HEED {
-            return true;
+            // Unless it wanted to be asked soon before: it may say another time in each answer
+            return !self.heeded.holds(&place(by), now);
         }
         let free = self.heeded.wait(&place(by), now).is_none();
         if free {

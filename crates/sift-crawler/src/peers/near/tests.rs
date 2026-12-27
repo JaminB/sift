@@ -94,6 +94,24 @@ fn one_answer_does_not_decide_about_a_whole_lookup() {
     assert_eq!(asked[3..], [100, 101, 102].map(|n| host(n, 1)));
 }
 
+/// Else the second could have five: three that the first one named too, at whose cost, and two of its own.
+#[test]
+fn whoever_names_the_same_nodes_pays_for_those_that_are_asked_on_his_word() {
+    let mut names = Names::default();
+    let first: Vec<_> = (1..=6).map(|n| node(n, host(n as u8, 1))).collect();
+    let second = [4, 5, 6, 7, 8, 9].map(|n| node(16 + n, host(n as u8, 1)));
+    names.add(&HASH, &first);
+    names.add(&HASH, &second);
+    let mut asked = vec![];
+    loop {
+        let next = names.left().next();
+        let Some(to) = next else { break };
+        names.asked(to);
+        asked.push(to);
+    }
+    assert_eq!(asked, [1, 2, 3, 4, 5, 6].map(|n| host(n, 1)));
+}
+
 #[test]
 fn no_two_of_one_network_are_asked_in_a_lookup() {
     let mut names = Names::default();

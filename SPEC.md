@@ -1329,7 +1329,8 @@ Measured in the simulator (4,000 nodes of every kind, 63% of which give samples;
 
 **Stage B.** A hash that waits, is being asked about or is being fetched is not taken twice; another node that samples it is
 counted, and one of another /16 is asked second. The do-not-fetch set comes before the stored-hash filter: of a refused hash nothing is said, not even
-that it was met. One that is stored was met once more (7: last seen, times sampled), and that goes to the keeper.
+that it was met. A hash can be refused while it waits, with the other hash of a hybrid for one, so each is looked at again before a question
+about it and before it is fetched. One that is stored was met once more (7: last seen, times sampled), and that goes to the keeper.
 
 **Stage C: who is asked, and in which order.** Hashes, nodes and peers can all be invented at no cost, and each invented one costs Sift
 questions and connections. So, as in the walk, nothing goes by how much somebody says:
@@ -1391,12 +1392,12 @@ torrent of which a peer was found that has it. One torrent in eight has no peers
 
 | Nodes, hashes | Lost each way | H1, no lookup | H1, lookup of 8 | Lookup only |
 | --- | --- | --- | --- | --- |
-| 4,000, 8,000 | 0 | 1.41 | 2.09 | 2.53 |
-| 4,000, 8,000 | 5% | 1.42 | 1.87 | 2.69 |
-| 60,000, 120,000 | 0 | 1.32 | 1.53 | 4.03 |
-| 60,000, 120,000 | 5% | 1.36 | 1.51 | 4.18 |
+| 4,000, 8,000 | 0 | 1.41 | 2.05 | 2.52 |
+| 4,000, 8,000 | 5% | 1.42 | 1.62 | 2.65 |
+| 60,000, 120,000 | 0 | 1.32 | 1.53 | 3.98 |
+| 60,000, 120,000 | 5% | 1.36 | 1.52 | 4.20 |
 
-So H1 holds here. The lookup after it does not pay here: among 60,000 nodes it finds 2% to 3% of the torrents, and in the same time 2% (nothing lost) to 9% (5% lost) fewer were
+So H1 holds here. The lookup after it does not pay here: among 60,000 nodes it finds 2% to 3% of the torrents, and in the same time 2% (nothing lost) to 8% (5% lost) fewer were
 found with it, since its questions are missing elsewhere and a hash that waits for one is not asked about anew. In the small network, which was asked empty, it made
 little difference. It stays, with one question in 16, for hashes whose node is gone and for those of 6.8; `lookups = 0` turns it off, and the first live run decides (#44).
 What these numbers cannot tell: the shares of node kinds are made up, sampled hashes never go stale, and every node that samples a hash has its peers unless there are none. If real nodes

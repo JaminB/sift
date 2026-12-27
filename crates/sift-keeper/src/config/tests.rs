@@ -60,7 +60,7 @@ fn every_key_is_read() {
         c.egress,
         Egress::Interface {
             name: "tun0".into(),
-            dns: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            dns: Resolver::new(Ipv4Addr::new(10, 0, 0, 1)),
         }
     );
     assert_eq!(c.forbid.len(), 2);

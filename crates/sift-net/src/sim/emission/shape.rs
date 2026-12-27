@@ -122,6 +122,22 @@ fn wrong_datagram(data: &[u8]) -> Rule {
     Rule::Field
 }
 
+/// The id of a question for the IPv4 address of one of these names (RFC 1035, 4.1), if that is all it is.
+pub(super) fn name_question(data: &[u8], names: &[String]) -> Option<u16> {
+    let (id, rest) = data.split_first_chunk()?;
+    let asked = names.iter().any(|name| {
+        // One question, the server is to do the rest, and nothing more
+        let mut form = b"\x01\0\0\x01\0\0\0\0\0\0".to_vec();
+        for label in name.split('.') {
+            form.push(label.len() as u8);
+            form.extend(label.bytes());
+        }
+        form.extend(b"\0\0\x01\0\x01");
+        form == rest
+    });
+    asked.then(|| u16::from_be_bytes(*id))
+}
+
 /// What Sift says first on a connection.
 pub(super) struct Hello {
     pub hash: [u8; 20],

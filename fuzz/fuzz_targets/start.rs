@@ -92,6 +92,10 @@ fuzz_target!(|data: &[u8]| {
             ];
             assert!(ways.iter().filter(|w| **w).count() <= 1);
             assert!(settings.forbid.len() <= MAX_FORBID);
+            if let Some(server) = settings.dns.map(|d| d.addr()) {
+                assert!((1..224).contains(&server.ip().octets()[0]) && server.port() == 53);
+                assert!(!server.ip().is_loopback(), "a name server on this machine");
+            }
             let again: Vec<_> = start.frames().unwrap().collect();
             let again: Vec<_> = again.iter().flat_map(|f| f.bytes()).copied().collect();
             let (mut all, bad) = hear(&again, again.len());

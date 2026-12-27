@@ -7,10 +7,15 @@
 
 use crate::{
     gate::{Lost, Outage, State},
+    names::{Names, Question},
     system::{Look, Stream, System, look},
     transport::{Inspect, Transport},
 };
-use sift_wire::{addr::Contact, egress::Understood};
+use sift_wire::{
+    addr::{Contact, Filter},
+    dns::{Answer, Name},
+    egress::{Resolver, Understood},
+};
 use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
@@ -31,18 +36,22 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// Dropping it ends everything.
 pub struct Direct {
     system: Arc<System>,
+    names: Names,
     own: watch::Receiver<Option<Ipv4Addr>>,
     looking: JoinHandle<()>,
 }
 
 impl Direct {
     /// Opens the socket for datagrams and sends nothing. Ready if the system has a way to the network, else as soon as it
-    /// has one.
-    pub async fn open(_: Understood) -> io::Result<Self> {
-        Self::over(look).await
+    /// has one. Without `dns` no name can be looked up.
+    pub async fn open(_: Understood, dns: Option<Resolver>) -> io::Result<Self> {
+        Self::over(look, dns.into_iter().collect()).await
     }
 
-    async fn over(mut look: impl FnMut() -> Look + Send + 'static) -> io::Result<Self> {
+    async fn over(
+        mut look: impl FnMut() -> Look + Send + 'static,
+        dns: Vec<Resolver>,
+    ) -> io::Result<Self> {
         let system = Arc::new(System::open().await?);
         let (tell, own) = watch::channel(None);
         follow(&system, &tell, look());
@@ -59,6 +68,7 @@ impl Direct {
         });
         Ok(Self {
             system,
+            names: Names::new(dns),
             own,
             looking,
         })
@@ -69,6 +79,25 @@ impl Direct {
     /// could name Sift itself.
     pub fn own(&self) -> watch::Receiver<Option<Ipv4Addr>> {
         self.own.clone()
+    }
+
+    /// Asks the owner's name server, and nobody else, for the IPv4 addresses of a name: it has 2 s, twice. Each question
+    /// has a socket of its own, never that of the DHT, and a loss closes it at once. The addresses are a stranger's claim:
+    /// only those that `filter` lets through come back, with this port.
+    pub async fn resolve(
+        &self,
+        name: &Name,
+        port: u16,
+        filter: &Filter,
+    ) -> io::Result<Vec<Contact>> {
+        let ask = |question| self.ask(question);
+        self.names.look_up(name, port, filter, ask).await
+    }
+
+    async fn ask(&self, question: Question) -> io::Result<Answer> {
+        let answer = |from, data: &[u8]| question.answer(from, data);
+        let (server, packet) = (question.server(), question.packet());
+        self.system.ask(server, &packet, answer).await
     }
 
     /// How long this way out has been lost, and what the system says of it. `None` while it is there.

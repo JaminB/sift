@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     guard::Guarded,
+    names::tests::{From, Script, Seen, Way, reply},
     sim::{
         Rng, Sent, What,
         emission::{self, Event, Rule},
@@ -51,7 +52,8 @@ pub fn contact(at: SocketAddr) -> Contact {
 async fn on(first: Look) -> (Direct, Arc<Mutex<Look>>) {
     let look = Arc::new(Mutex::new(first));
     let seen = look.clone();
-    let direct = Direct::over(move || *seen.lock().unwrap()).await.unwrap();
+    let direct = Direct::over(move || *seen.lock().unwrap(), vec![]);
+    let direct = direct.await.unwrap();
     (direct, look)
 }
 
@@ -75,7 +77,7 @@ fn a_look_decides_where_packets_leave_from() {
 fn it_is_ready_when_the_system_has_a_way_and_says_each_change() {
     live(async {
         let understood = Understood::read(Understood::WORDS).unwrap();
-        let real = Direct::open(understood).await.unwrap();
+        let real = Direct::open(understood, None).await.unwrap();
         assert_eq!(*real.state().borrow(), State::Ready);
 
         let (direct, look) = on(GONE).await;
@@ -179,10 +181,11 @@ fn trouble_is_looked_at_sooner_and_not_without_end() {
     live(async {
         let looks = Arc::new(AtomicU32::new(0));
         let count = looks.clone();
-        let direct = Direct::over(move || {
+        let look = move || {
             count.fetch_add(1, SeqCst);
             ONE
-        });
+        };
+        let direct = Direct::over(look, vec![]);
         let direct = direct.await.unwrap();
         assert_eq!(looks.load(SeqCst), 1);
         let nobody = contact(NOBODY.into());
@@ -497,5 +500,179 @@ fn an_address_that_must_not_be_seen_ends_all_sending() {
         assert!(way.connect(there).await.is_err());
         sleep(200 * MS).await;
         assert_eq!(far.recording.len(), before);
+    });
+}
+
+/// A way out with name servers that the test plays, each a socket on this machine.
+struct Named {
+    direct: Direct,
+    look: Arc<Mutex<Look>>,
+    script: Arc<Mutex<Script>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+pub(crate) async fn with_names(servers: bool) -> impl Way {
+    self::servers(if servers { 2 } else { 0 }).await
+}
+
+async fn servers(servers: usize) -> Named {
+    let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(|_, _| vec![])));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut dns = Vec::new();
+    for server in 0..servers {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = contact(socket.local_addr().unwrap()).addr();
+        dns.push(Resolver::only_here(at));
+        tokio::spawn(name_server(server, socket, script.clone(), seen.clone()));
+    }
+    let look = Arc::new(Mutex::new(ONE));
+    let now = look.clone();
+    let direct = Direct::over(move || *now.lock().unwrap(), dns);
+    Named {
+        direct: direct.await.unwrap(),
+        look,
+        script,
+        seen,
+    }
+}
+
+async fn name_server(
+    server: usize,
+    socket: UdpSocket,
+    script: Arc<Mutex<Script>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+) {
+    let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut buffer = [0; 2048];
+    loop {
+        // Windows says here that somebody no longer waits for an answer
+        let Ok((n, from)) = socket.recv_from(&mut buffer).await else {
+            continue;
+        };
+        let packet = buffer[..n].to_vec();
+        let answers = script.lock().unwrap()(server, &packet);
+        seen.lock().unwrap().push(Seen {
+            server,
+            port: from.port(),
+            packet,
+        });
+        for (by, answer) in answers {
+            let socket = match by {
+                From::Asked => &socket,
+                From::Elsewhere => &elsewhere,
+            };
+            let _ = socket.send_to(&answer, from).await;
+        }
+    }
+}
+
+impl Way for Named {
+    fn script(&self, script: Script) {
+        *self.script.lock().unwrap() = script;
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn node_port(&self) -> u16 {
+        self.direct.system.port()
+    }
+
+    fn blink(&self) {
+        self.direct.system.lose(None);
+        self.direct.system.ready();
+    }
+
+    async fn lose(&self) {
+        *self.look.lock().unwrap() = GONE;
+        let mut state = self.direct.state();
+        state.wait_for(|s| *s == State::Lost).await.unwrap();
+    }
+
+    async fn resolve(&self, name: &Name, filter: &Filter) -> io::Result<Vec<Contact>> {
+        self.direct.resolve(name, 6881, filter).await
+    }
+}
+
+const START: &str = "start.example";
+
+/// What reached the name server, as the check wants it, and what the check says.
+fn judge_names(seen: &[Seen], events: &[Event]) -> Result<(), emission::Broken> {
+    let server = SocketAddrV4::new(NAMED, 53);
+    let names = vec![START.to_owned()];
+    let asked = seen.iter().map(|s| {
+        Event::Sent(Sent {
+            at: Duration::ZERO,
+            to: server,
+            what: What::Datagram(s.packet.clone()),
+        })
+    });
+    let all = [Event::Names(server, names)].into_iter().chain(asked);
+    let all: Vec<_> = all.chain(events.iter().cloned()).collect();
+    emission::check(&all, &[])
+}
+
+/// SPEC 6.2, row 1, beside all the others.
+#[test]
+fn what_the_name_server_gets_is_in_the_table() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let way = servers(1).await;
+        let name = Name::new(START).unwrap();
+        let filter = Filter::new(vec![]);
+        // Every byte that reached it, of a failed lookup and of ones that worked
+        let e = way.resolve(&name, &filter).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        way.script(Box::new(|_, q| {
+            vec![(From::Asked, reply(q, &[[185, 0, 0, 1]]))]
+        }));
+        for _ in 0..3 {
+            way.resolve(&name, &filter).await.unwrap();
+        }
+        crawl(&way.direct, far.node).await;
+        sleep(200 * MS).await;
+        let seen = way.seen();
+        assert_eq!(seen.len(), 5);
+        let events = far.recording.0.lock().unwrap().clone();
+        judge_names(&seen, &events).unwrap();
+
+        // Whatever else would reach it is found
+        let other = Name::new("other.example").unwrap();
+        way.resolve(&other, &filter).await.unwrap();
+        let seen = way.seen();
+        assert_eq!(seen.len(), 6);
+        let broken = judge_names(&seen, &events).unwrap_err();
+        assert_eq!((broken.all, broken.faults[0].rule), (1, Rule::NameQuestion));
+    });
+}
+
+/// The guard takes only what nodes are asked, so a question about a name goes past it, and never after a hit.
+#[test]
+fn names_are_looked_up_behind_the_guard_until_it_stops_all() {
+    live(async {
+        let far = far([192, 0, 2, 7]).await;
+        let named = servers(1).await;
+        named.script(Box::new(|_, q| {
+            vec![(From::Asked, reply(q, &[[185, 0, 0, 1]]))]
+        }));
+        let way = Guarded::new(named.direct, vec![Prefix4::parse("192.0.2.7").unwrap()]);
+        let (name, filter) = (Name::new(START).unwrap(), Filter::new(vec![]));
+        way.way().resolve(&name, 1, &filter).await.unwrap();
+        *named.script.lock().unwrap() = Box::new(|_, _| vec![]);
+        let mut rng = Rng::new(5);
+        let target = NodeId(random(&mut rng));
+        let query = Query::FindNode { target };
+        let query = query.encode(&NodeId(random(&mut rng)), Tx(random(&mut rng)));
+        let begun = Instant::now();
+        let mut open = Box::pin(way.way().resolve(&name, 1, &filter));
+        assert!(timeout(200 * MS, &mut open).await.is_err());
+        way.send(far.node, &query).unwrap();
+        timeout(500 * MS, way.recv()).await.unwrap_err();
+        assert_eq!(open.await.unwrap_err().kind(), io::ErrorKind::NetworkDown);
+        assert!(begun.elapsed() < 1500 * MS);
+        let after = way.way().resolve(&name, 1, &filter).await;
+        assert_eq!(after.unwrap_err().kind(), io::ErrorKind::NetworkDown);
+        assert_eq!(named.seen.lock().unwrap().len(), 2);
     });
 }

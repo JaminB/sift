@@ -28,7 +28,7 @@ use crate::{
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
-    egress::{Prefix4, Understood},
+    egress::{Prefix4, Resolver, Understood},
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
@@ -231,6 +231,8 @@ pub struct Settings {
     pub direct: Option<Understood>,
     /// The way out is this proxy. Never beside another.
     pub proxy: Option<ProxyWay>,
+    /// Who is asked for the address of a name in `direct` mode. A tunnel's config names its own.
+    pub dns: Option<Resolver>,
     /// Where Sift must never be seen, at most [`MAX_FORBID`] of them.
     pub forbid: Vec<Prefix4>,
     pub budget: Budget,
@@ -258,6 +260,10 @@ impl Settings {
             w.raw(&at.ip().octets());
             w.raw(&at.port().to_be_bytes());
             w.bytes(login.as_ref().map_or(&[], Login::message), MAX_LOGIN)?;
+        }
+        w.u8(self.dns.is_some().into());
+        if let Some(dns) = self.dns {
+            w.raw(&dns.addr().ip().octets());
         }
         if self.forbid.len() > MAX_FORBID {
             return Err(TooLong);
@@ -313,6 +319,11 @@ impl Settings {
         if ways.iter().filter(|chosen| **chosen).count() > 1 {
             return None;
         }
+        let dns = match r.u8()? {
+            0 => None,
+            1 => Some(Resolver::new(r.array::<4>()?.into())?),
+            _ => return None,
+        };
         let count = usize::from(r.u8()?);
         if count > MAX_FORBID {
             return None;
@@ -331,6 +342,7 @@ impl Settings {
             tunnel,
             direct,
             proxy,
+            dns,
             forbid,
             budget,
         })

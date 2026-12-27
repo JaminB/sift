@@ -33,7 +33,7 @@ pub async fn open(settings: &mut Settings) -> io::Result<Option<Way>> {
     let Some(understood) = settings.direct else {
         return Ok(None);
     };
-    let direct = Direct::open(understood).await?;
+    let direct = Direct::open(understood, settings.dns).await?;
     Ok(Some(Way::Direct(Guarded::new(direct, forbid))))
 }
 

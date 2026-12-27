@@ -524,8 +524,8 @@ fn an_address_that_must_not_be_seen_ends_all_sending() {
 }
 
 /// A way out with name servers that the test plays, each a socket on this machine.
-struct Named {
-    direct: Direct,
+pub(crate) struct Named {
+    pub direct: Direct,
     look: Arc<Mutex<Look>>,
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -535,7 +535,11 @@ pub(crate) async fn with_names(servers: bool) -> impl Way {
     self::servers(if servers { 2 } else { 0 }).await
 }
 
-async fn servers(servers: usize) -> Named {
+pub(crate) async fn servers(servers: usize) -> Named {
+    servers_with(servers, always()).await
+}
+
+pub(crate) async fn servers_with(servers: usize, leave: Leave) -> Named {
     let script: Arc<Mutex<Script>> = Arc::new(Mutex::new(Box::new(|_, _| vec![])));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut dns = Vec::new();
@@ -547,7 +551,7 @@ async fn servers(servers: usize) -> Named {
     }
     let look = Arc::new(Mutex::new(ONE));
     let now = look.clone();
-    let direct = Direct::over(move || *now.lock().unwrap(), dns, always());
+    let direct = Direct::over(move || *now.lock().unwrap(), dns, leave);
     Named {
         direct: direct.await.unwrap(),
         look,

@@ -14,7 +14,7 @@ use crate::{
 use sift_core::{
     caught,
     mark::{InstallKey, Mark},
-    pipe::{self, Counter, Part, ProxyWay, Settings, Start},
+    pipe::{self, Counter, Fetched, Part, ProxyWay, Settings, Start, Unchecked, Wanted},
     record::Record,
 };
 use sift_store::deny::marks_an_hour;
@@ -402,6 +402,8 @@ impl Sink for Desk {
     fn events_lost(&mut self, number: u64) {
         self.write(Event::CrawlerCutShort(number));
     }
+    /// Nothing asks for a file yet: that comes with the daily look for a new rule set (issue #66).
+    fn fetched(&mut self, _: Wanted, _: Result<Unchecked, Fetched>) {}
     fn finish(&mut self, limit: Duration) {
         self.save_all(limit, Instant::now());
     }

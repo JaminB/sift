@@ -13,13 +13,14 @@ use sift_core::{
     caught,
     mark::Mark,
     pipe::{
-        Counter, Event, Gather, Heard, MAX_RECORD, Start, ToKeeper,
+        Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Start, ToKeeper, Unchecked, Wanted,
         frame::{Bad, Decoder, Frame, TooLong},
     },
     record::Record,
 };
 use sift_net::direct::Leave;
 use sift_sys::sandbox::Held;
+use sift_wire::http::Day;
 use std::{
     fmt,
     future::Future,
@@ -102,6 +103,19 @@ impl Outbox {
         self.send(ToKeeper::Event(event)).await
     }
 
+    /// The file that was asked for, or why there is none.
+    pub async fn fetched(&self, file: Result<Unchecked, Fetched>) -> Result<(), NotSent> {
+        match file {
+            Ok(file) => {
+                for frame in file.frames() {
+                    self.put(frame).await?;
+                }
+                Ok(())
+            }
+            Err(why) => self.send(ToKeeper::Fetched(why)).await,
+        }
+    }
+
     async fn send(&self, message: ToKeeper) -> Result<(), NotSent> {
         self.put(message.frame()?).await
     }
@@ -129,6 +143,18 @@ impl Stopping {
     /// For [`way_out::open`](crate::way_out::open).
     pub fn leave(&self) -> Leave {
         self.1.clone()
+    }
+}
+
+/// The files the keeper asks for. It waits for the answer to one before it asks for another.
+pub struct Wishes(mpsc::Receiver<Wish>);
+
+type Wish = (Wanted, Option<Day>);
+
+impl Wishes {
+    /// None once the keeper is gone.
+    pub async fn next(&mut self) -> Option<Wish> {
+        self.0.recv().await
     }
 }
 
@@ -160,7 +186,7 @@ impl std::error::Error for End {}
 /// `sandbox` is what [`sift_sys::sandbox::enter`] said. Without one nothing is read, and the keeper is told why.
 pub fn process<F: Future<Output = ()>>(
     sandbox: io::Result<Held>,
-    crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
+    crawl: impl FnOnce(Start, Outbox, Stopping, Wishes) -> F,
 ) -> ExitCode {
     // A panic message can hold what a stranger sent, and an abort can leave a memory dump with all of it on the disk
     // (SPEC 4.1). So a panic, in any thread, only ends the process, and the keeper sees that it is gone. One in the filter
@@ -176,12 +202,12 @@ pub fn process<F: Future<Output = ()>>(
         let _ = put(&mut io::stdout(), &none);
         return ExitCode::FAILURE;
     };
-    let crawl = async |start, out: Outbox, stopping| {
+    let crawl = async |start, out: Outbox, stopping, wishes| {
         if held == Held::WithoutLandlock {
             // A keeper that is gone is noticed elsewhere
             let _ = out.event(Event::NoLandlock).await;
         }
-        crawl(start, out, stopping).await;
+        crawl(start, out, stopping, wishes).await;
     };
     let leave = || process::exit(1);
     // The reason has nowhere to go: the keeper is gone, or knows
@@ -199,15 +225,16 @@ fn run<F: Future<Output = ()>>(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     leave: impl FnOnce() + Send + 'static,
-    crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
+    crawl: impl FnOnce(Start, Outbox, Stopping, Wishes) -> F,
 ) -> Result<(), End> {
     let (started, start) = oneshot::channel();
     let (stop, stopping) = watch::channel(false);
+    let (wish, wishes) = mpsc::channel(1);
     let (may, allowed) = watch::channel(None);
     thread::Builder::new()
         .name("listener".to_owned())
         .spawn(move || {
-            listen(input, started, &stop, &may);
+            listen(input, started, &stop, &may, &wish);
             thread::sleep(GRACE);
             leave();
         })
@@ -233,7 +260,8 @@ fn run<F: Future<Output = ()>>(
         runtime.block_on(async {
             // A keeper that is gone already is noticed below
             let _ = out.send(ToKeeper::Ready).await;
-            crawl(*start, out.clone(), Stopping(stopping, allowed)).await;
+            let stopping = Stopping(stopping, allowed);
+            crawl(*start, out.clone(), stopping, Wishes(wishes)).await;
         });
         // Dropping it ends the tasks that were left, and with them their outboxes
     }
@@ -254,6 +282,7 @@ fn listen(
     started: Started,
     stop: &watch::Sender<bool>,
     may: &watch::Sender<Option<Instant>>,
+    wish: &mpsc::Sender<Wish>,
 ) {
     let mut started = Some(started);
     let mut decoder = Decoder::default();
@@ -280,6 +309,11 @@ fn listen(
                     may.send_replace((!left.is_zero()).then(|| Instant::now() + left));
                     continue;
                 }
+                Ok(Heard::Fetch(what, day)) => match wish.try_send((what, day)) {
+                    Err(mpsc::error::TrySendError::Full(_)) => break 'gone Some(Bad::Order),
+                    // Also when the crawl is over and takes none
+                    _ => continue,
+                },
                 Ok(Heard::Stop) => {
                     stop.send_replace(true);
                     None

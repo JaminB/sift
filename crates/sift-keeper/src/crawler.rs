@@ -15,18 +15,21 @@
 //! * only the reader, the writer and what kills it wait for the crawler without a limit, and nothing waits for those: a
 //!   killed process can take many seconds to go (Windows, measured: up to 38), and one that was taken over may have handed
 //!   its end of the pipe to another, so this thread also looks whether the process is still there;
+//! * bytes from a web server are taken only while a file is asked for, up to its longest length, and come out as
+//!   [`Unchecked`];
 //! * its standard error goes nowhere: a panic message can quote what a stranger sent;
 //! * it runs in a sandbox (`sift_sys::sandbox`), and without one it does not run.
 
 use sift_core::{
     mark::Mark,
     pipe::{
-        self, Counter, Event, Start, ToKeeper,
+        self, Counter, Event, Fetched, Start, ToKeeper, Unchecked, Wanted,
         frame::{Bad, Decoder, Frame},
     },
     record::Record,
 };
 use sift_sys::sandbox::{self, Child};
+use sift_wire::http::Day;
 use std::{
     fmt,
     io::{self, Read, Write},
@@ -51,6 +54,8 @@ pub trait Sink: Send + 'static {
     fn event(&mut self, event: Event);
     /// So many events were left out, because they came too fast.
     fn events_lost(&mut self, number: u64);
+    /// What came of a file that a [`Fetcher`] asked for. Whoever sent it is unknown until its signature was checked.
+    fn fetched(&mut self, what: Wanted, file: Result<Unchecked, Fetched>);
     /// Nothing more will come, however the crawler ended: commit, and take no longer than `limit` to try again what
     /// fails. Called once.
     fn finish(&mut self, limit: Duration);
@@ -157,6 +162,7 @@ enum Notice {
     StopNow,
     /// Ctrl+Z.
     Halt,
+    Fetch(Wanted, Option<Day>),
     /// See [`Stopper::may_leave`].
     MayLeave(Option<Instant>),
     /// The pipe from the crawler has ended, or is not worth reading any further.
@@ -168,6 +174,41 @@ enum Notice {
 enum Ask {
     Stop,
     MayLeave(Option<Instant>),
+    Fetch(Wanted, Option<Day>),
+}
+
+/// What is still to be said to the crawler. While it does not read more comes, and of whether packets may leave only the last
+/// word is about now.
+#[derive(Default)]
+struct Waiting {
+    stop: bool,
+    leave: Option<Option<Instant>>,
+    fetch: Option<(Wanted, Option<Day>)>,
+}
+
+impl Waiting {
+    fn add(&mut self, ask: Ask) {
+        match ask {
+            Ask::Stop => self.stop = true,
+            Ask::MayLeave(until) => self.leave = Some(until),
+            // One is open at a time
+            Ask::Fetch(what, day) => self.fetch = Some((what, day)),
+        }
+    }
+
+    /// A stop goes before everything else and ends it, and no wish for a file is before the word on the way out.
+    fn next(&mut self) -> Option<Frame> {
+        if self.stop {
+            *self = Self::default();
+            return Some(pipe::stop());
+        }
+        if let Some(until) = self.leave.take() {
+            // What is used up while it waited here does not begin anew
+            let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+            return Some(pipe::may_leave(left.unwrap_or_default()));
+        }
+        self.fetch.take().map(|(what, day)| pipe::fetch(what, day))
+    }
 }
 
 /// Asks the crawler to stop, from any thread. Asking twice changes nothing.
@@ -197,21 +238,104 @@ impl Stopper {
     }
 }
 
+/// Asks the crawler for a file, from any thread.
+#[derive(Clone)]
+pub struct Fetcher {
+    notify: Sender<Notice>,
+    open: Open,
+}
+
+impl Fetcher {
+    /// Whether it was asked: one file at a time. The answer goes to [`Sink::fetched`]. None comes from a crawler that ends
+    /// before, or is ending already.
+    pub fn fetch(&self, what: Wanted, newer_than: Option<Day>) -> bool {
+        self.open.begin(what, newer_than.is_some())
+            && self.notify.send(Notice::Fetch(what, newer_than)).is_ok()
+    }
+}
+
+/// The file that is asked for now, and what has come of it.
+#[derive(Clone, Default)]
+struct Open(Arc<Mutex<Option<Coming>>>);
+
+struct Coming {
+    what: Wanted,
+    /// It may be said to be no newer than a day.
+    dated: bool,
+    so_far: Unchecked,
+}
+
+impl Open {
+    fn with<T>(&self, then: impl FnOnce(&mut Option<Coming>) -> T) -> T {
+        // Bytes that nobody believes: a thread that panicked cannot have made them worse
+        then(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn begin(&self, what: Wanted, dated: bool) -> bool {
+        self.with(|open| {
+            let free = open.is_none();
+            if free {
+                let so_far = Unchecked::default();
+                *open = Some(Coming {
+                    what,
+                    dated,
+                    so_far,
+                });
+            }
+            free
+        })
+    }
+
+    fn piece(&self, piece: &Unchecked) -> Result<(), Bad> {
+        self.with(|open| {
+            let coming = open.as_mut().ok_or(Bad::Order)?;
+            if coming.so_far.len() + piece.len() > coming.what.cap() {
+                return Err(Bad::Long);
+            }
+            coming.so_far.push(piece);
+            Ok(())
+        })
+    }
+
+    fn end(&self, how: Fetched) -> Result<(Wanted, Result<Unchecked, Fetched>), Bad> {
+        let coming = self.with(Option::take).ok_or(Bad::Order)?;
+        let file = match how {
+            Fetched::Whole => Ok(coming.so_far),
+            Fetched::NotNewer if !coming.dated => return Err(Bad::Order),
+            other => Err(other),
+        };
+        Ok((coming.what, file))
+    }
+}
+
 pub struct Crawler {
     notices: Receiver<Notice>,
     notify: Sender<Notice>,
+    open: Open,
 }
 
 impl Default for Crawler {
     fn default() -> Self {
         let (notify, notices) = mpsc::channel();
-        Self { notices, notify }
+        let open = Open::default();
+        Self {
+            notices,
+            notify,
+            open,
+        }
     }
 }
 
 impl Crawler {
     pub fn stopper(&self) -> Stopper {
         Stopper(self.notify.clone())
+    }
+
+    pub fn fetcher(&self) -> Fetcher {
+        Fetcher {
+            notify: self.notify.clone(),
+            open: self.open.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -240,7 +364,7 @@ impl Crawler {
         thread::Builder::new()
             .name("to crawler".to_owned())
             .spawn(move || write(to, start, &asked))?;
-        let desk = Desk::new(sink);
+        let desk = Desk::new(sink, self.open.clone());
         let (over, at) = (Over(self.notify.clone(), Err(Fault::Died)), desk.clone());
         thread::Builder::new()
             .name("from crawler".to_owned())
@@ -345,6 +469,11 @@ impl Watch<'_> {
                     let more = begun.elapsed().saturating_sub(twice);
                     until = until.map(|(at, fault)| (at + more, fault));
                 }
+                // Later than that it would not answer
+                Ok(Notice::Fetch(what, day)) if !stopping => {
+                    let _ = self.ask.send(Ask::Fetch(what, day));
+                }
+                Ok(Notice::Fetch(..)) => {}
                 Ok(Notice::Over(result)) => break result,
                 Err(_) => {}
             }
@@ -566,7 +695,7 @@ fn gone_within(child: &mut impl Process, limit: Duration) -> bool {
 fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
     let mut put = |frame: &Frame| to.write_all(frame.bytes()).and_then(|()| to.flush());
     let Ok(frames) = start.frames() else { return };
-    let mut waiting = None;
+    let mut waiting = Waiting::default();
     for frame in frames {
         if put(&frame).is_err() {
             return;
@@ -577,22 +706,22 @@ fn write(mut to: impl Write, start: Start, asked: &Receiver<Ask>) {
                 while asked.recv().is_ok() {}
                 return;
             }
-            Ok(word) => waiting = Some(word),
+            // It takes a wish only behind the whole start message
+            Ok(ask) => waiting.add(ask),
             Err(_) => {}
         }
     }
     // The keys and filters are not needed here any longer
     drop(start);
-    while let Some(first) = waiting.take().or_else(|| asked.recv().ok()) {
-        // While the crawler did not read, more came, and only the last word is about now
-        let all: Vec<_> = std::iter::once(first).chain(asked.try_iter()).collect();
-        let frame = match all.last() {
-            Some(Ask::MayLeave(until)) if !all.contains(&Ask::Stop) => {
-                // What is used up while it waited here does not begin anew
-                let left = until.map(|until| until.saturating_duration_since(Instant::now()));
-                pipe::may_leave(left.unwrap_or_default())
+    loop {
+        // Before each frame, so that a newer word overtakes what has not been said yet
+        asked.try_iter().for_each(|ask| waiting.add(ask));
+        let Some(frame) = waiting.next() else {
+            match asked.recv() {
+                Ok(ask) => waiting.add(ask),
+                Err(_) => return,
             }
-            _ => pipe::stop(),
+            continue;
         };
         if put(&frame).is_err() {
             return;
@@ -614,6 +743,7 @@ impl Drop for Over {
 struct Desk<S> {
     sink: Arc<Mutex<Option<(S, Meter)>>>,
     slack: Slack,
+    open: Open,
 }
 
 impl<S> Clone for Desk<S> {
@@ -621,44 +751,40 @@ impl<S> Clone for Desk<S> {
         Self {
             sink: self.sink.clone(),
             slack: self.slack.clone(),
+            open: self.open.clone(),
         }
     }
 }
 
 impl<S: Sink> Desk<S> {
-    fn new(sink: S) -> Self {
+    fn new(sink: S, open: Open) -> Self {
         Self {
             sink: Arc::new(Mutex::new(Some((sink, Meter::default())))),
             slack: Slack::default(),
+            open,
         }
     }
 
-    /// Hands on a message that came in so many bytes. False once the sink is finished.
-    fn take(&self, message: ToKeeper, bytes: usize, now: Duration) -> bool {
-        let Ok(mut desk) = self.sink.lock() else {
-            return false;
-        };
-        let Some((sink, meter)) = desk.as_mut() else {
-            return false;
-        };
-        self.slack.busy(bytes);
+    /// Hands on a message that came in so many bytes.
+    fn take(&self, message: ToKeeper, bytes: usize, now: Duration) -> Result<(), Fault> {
         match message {
-            ToKeeper::Record(r) => sink.record(r),
-            ToKeeper::Refused(m) => sink.refused(m),
-            ToKeeper::Count(c, more) => sink.count(c, more),
-            ToKeeper::Event(e) => {
-                if let Some(lost) = meter.take(now) {
-                    if lost > 0 {
-                        sink.events_lost(lost);
-                    }
-                    sink.event(e);
-                }
+            ToKeeper::Piece(piece) => self.open.piece(&piece).map_err(Fault::Message),
+            ToKeeper::Fetched(how) => {
+                let (what, file) = self.open.end(how).map_err(Fault::Message)?;
+                self.hand(bytes, |sink, _| sink.fetched(what, file))
             }
-            ToKeeper::Ready => sink.ready(),
-            ToKeeper::Done | ToKeeper::NoSandbox => {}
+            message => self.hand(bytes, |sink, meter| tell(sink, meter, message, now)),
         }
+    }
+
+    /// [`Fault::Died`] once the sink is finished.
+    fn hand(&self, bytes: usize, tell: impl FnOnce(&mut S, &mut Meter)) -> Result<(), Fault> {
+        let mut desk = self.sink.lock().map_err(|_| Fault::Died)?;
+        let (sink, meter) = desk.as_mut().ok_or(Fault::Died)?;
+        self.slack.busy(bytes);
+        tell(sink, meter);
         self.slack.idle();
-        true
+        Ok(())
     }
 
     /// Waits for a message that the sink is still busy with.
@@ -673,6 +799,24 @@ impl<S: Sink> Desk<S> {
             }
             sink.finish(limit);
         }
+    }
+}
+
+fn tell(sink: &mut impl Sink, meter: &mut Meter, message: ToKeeper, now: Duration) {
+    match message {
+        ToKeeper::Record(r) => sink.record(r),
+        ToKeeper::Refused(m) => sink.refused(m),
+        ToKeeper::Count(c, more) => sink.count(c, more),
+        ToKeeper::Event(e) => {
+            if let Some(lost) = meter.take(now) {
+                if lost > 0 {
+                    sink.events_lost(lost);
+                }
+                sink.event(e);
+            }
+        }
+        ToKeeper::Ready => sink.ready(),
+        ToKeeper::Done | ToKeeper::NoSandbox | ToKeeper::Piece(_) | ToKeeper::Fetched(_) => {}
     }
 }
 
@@ -705,9 +849,7 @@ fn listen(from: &mut impl Read, desk: &Desk<impl Sink>, ready: impl Fn()) -> Res
                 ToKeeper::Ready if !is_ready => {
                     is_ready = true;
                     ready();
-                    if !desk.take(message, 0, begun.elapsed()) {
-                        return Err(Fault::Died);
-                    }
+                    desk.take(message, 0, begun.elapsed())?;
                 }
                 ToKeeper::NoSandbox if !is_ready => return Err(Fault::NoSandbox),
                 // Also from one that was asked to stop before it had started
@@ -715,9 +857,7 @@ fn listen(from: &mut impl Read, desk: &Desk<impl Sink>, ready: impl Fn()) -> Res
                 message
                     if is_ready && !matches!(message, ToKeeper::Ready | ToKeeper::NoSandbox) =>
                 {
-                    if !desk.take(message, std::mem::take(&mut bytes), begun.elapsed()) {
-                        return Err(Fault::Died);
-                    }
+                    desk.take(message, std::mem::take(&mut bytes), begun.elapsed())?;
                 }
                 _ => return Err(Fault::Message(Bad::Order)),
             }

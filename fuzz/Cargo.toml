@@ -63,6 +63,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "info"
 path = "fuzz_targets/info.rs"
 test = false

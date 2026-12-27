@@ -11,17 +11,19 @@ pub mod dht;
 pub mod emission;
 mod pipe;
 mod rng;
+pub mod web;
 
 pub use pipe::SimStream;
 pub use rng::Rng;
 
 use crate::{
     gate::{Gate, Lost, State},
+    https::{self, Failed, Host, Named},
     transport::{Inspect, MAX_DATAGRAM, MAX_SENT, Transport},
 };
 use emission::{Checker, Rule};
 use pipe::{Pipe, Wrote};
-use sift_wire::addr::Contact;
+use sift_wire::addr::{Contact, Filter};
 use std::{
     cell::RefCell,
     cmp::Reverse,
@@ -149,6 +151,7 @@ struct Inner {
     over: bool,
     moving: BinaryHeap<Reverse<Moving>>,
     streams: Vec<Weak<Pipe>>,
+    hosts: Vec<(String, SocketAddrV4)>,
     /// How often the way out was lost. Nothing that began before a loss goes on after it.
     losses: u64,
     /// Counts datagrams and connections, for a fixed order.
@@ -242,6 +245,7 @@ impl Sim {
                 over: false,
                 moving: BinaryHeap::new(),
                 streams: Vec::new(),
+                hosts: Vec::new(),
                 losses: 0,
                 count: 0,
                 window: (0, 0),
@@ -268,6 +272,14 @@ impl Sim {
     /// One more thing that may never be sent, such as a name the test gave this machine. 4 bytes or more.
     pub fn never_sends(&self, name: &[u8]) {
         self.inner().emission.never(name);
+    }
+
+    /// The program names a host, and this is where it is: whoever looks the name up here is told so, and Sift may fetch
+    /// from it. Lookups themselves are no part of the simulator.
+    pub fn host(&self, name: &str, at: SocketAddrV4) {
+        let mut inner = self.inner();
+        inner.emission.may_fetch(at, name);
+        inner.hosts.push((name.to_owned(), at));
     }
 
     /// Takes the way out away or gives it back. Taking it away breaks every open stream. One that Sift stopped does not
@@ -519,6 +531,18 @@ impl Transport for Sim {
 
     fn inspect(&self, by: Inspect) {
         assert!(self.0.inspect.set(by).is_ok(), "there is one already");
+    }
+}
+
+impl Named for Sim {
+    async fn open(&self, host: &Host, filter: &Filter) -> Result<SimStream, Failed> {
+        let name = host.name.text();
+        let all = self.inner().hosts.clone();
+        let mine = all
+            .iter()
+            .filter(|(n, at)| *n == name && at.port() == host.port);
+        let found = mine.filter_map(|(_, at)| filter.allow(*at)).collect();
+        https::first(self, Ok(found)).await
     }
 }
 

@@ -16,13 +16,15 @@ use crate::{
     log::Event,
 };
 use ring::signature::{ED25519, UnparsedPublicKey};
-use sift_core::pipe::Start;
+use sift_core::pipe::{Start, Unchecked, Wanted};
 use sift_filter::rules::{self, RuleSet, Unusable};
 use std::{fmt, io::Write, sync::Arc, time::SystemTime};
 
 const SIGNATURE: usize = 64;
 /// The file with its signature (SPEC 13).
 pub const MAX_FILE: usize = rules::MAX_FILE + SIGNATURE;
+// What the crawler may fetch is what fits here
+const _: () = assert!(Wanted::Rules.cap() == MAX_FILE);
 
 /// The rule set that comes with the program, signed as any other. There is none until the first one is made (issue #40).
 const BUILT_IN: Option<&[u8]> = None;
@@ -198,6 +200,17 @@ impl fmt::Debug for Signed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.rules.fmt(f)
     }
+}
+
+/// A rule set that came by HTTPS. Its signature is looked at before anything else in it, and before it is written anywhere.
+/// The host it came from and the certificate of that host do not count (SPEC 6.7). Whether it is newer than the one in use is
+/// for the caller, and [`Signed`] is what may be written.
+pub fn fetched(file: Unchecked) -> Result<Signed, Refused> {
+    fetched_with(file, &Keys::built_in())
+}
+
+fn fetched_with(file: Unchecked, keys: &Keys) -> Result<Signed, Refused> {
+    check(file.to_be_checked(), keys)
 }
 
 /// The signature over the bytes as they are comes first. Only then is anything of them read.

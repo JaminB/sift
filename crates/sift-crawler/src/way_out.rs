@@ -1,18 +1,25 @@
 //! The way out that the owner chose, and what the keeper hears of it (SPEC 6.4).
 
-use crate::pipe::{NotSent, Outbox};
-use sift_core::pipe::{Event, ProxyWay, Settings};
+use crate::{
+    fetch,
+    pipe::{NotSent, Outbox},
+};
+use sift_core::pipe::{Event, Fetched, ProxyWay, Settings, Unchecked, Wanted};
 use sift_net::{
     direct::{Direct, Leave},
     gate::State,
     guard::Guarded,
+    https::Tls,
     socks::{Socks, Trouble},
     transport::Transport,
 };
+use sift_wire::{addr::Filter, http::Day};
 use std::{
     future::{Future, poll_fn},
     io,
+    net::Ipv4Addr,
     pin::pin,
+    time::SystemTime,
 };
 use tokio::sync::watch;
 
@@ -49,6 +56,29 @@ impl Way {
             Way::Socks(way) => report(way, way.way().trouble(), out).await,
         }
     }
+
+    /// Gets a file by HTTPS. Its certificate has to hold at the time `now`.
+    pub async fn fetch(
+        &self,
+        what: Wanted,
+        newer_than: Option<Day>,
+        now: SystemTime,
+    ) -> Result<Unchecked, Fetched> {
+        let tls = Tls::new(now);
+        match self {
+            Way::Direct(way) => {
+                let filter = without_own(&way.way().own());
+                fetch::get(way, &tls, what, newer_than, &filter).await
+            }
+            // The proxy looks the names up, and no address comes back
+            Way::Socks(way) => fetch::get(way, &tls, what, newer_than, &Filter::new(vec![])).await,
+        }
+    }
+}
+
+/// The filter of SPEC 12 with the address that packets leave from.
+fn without_own(own: &watch::Receiver<Option<Ipv4Addr>>) -> Filter {
+    Filter::new(own.borrow().into_iter().collect())
 }
 
 fn why(trouble: Trouble) -> Event {

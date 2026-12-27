@@ -113,8 +113,14 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
-and the keeper writes the log from enum values, so no string from the network reaches it. Update bytes are
-fetched by the crawler and verified by the keeper.
+and the keeper writes the log from enum values, so no string from the network reaches it.
+
+**Files by HTTPS** (rows 8 and 9 of 6.2) are fetched by the crawler and verified by the keeper. The keeper asks for one of
+a closed list, always or "if newer than this day", and names no address: where the file is, is written in the crawler. The
+file comes back in pieces of at most 1 MiB, then a code that says how it ended. This is the one message that can hold any
+bytes at all, so the keeper takes it only while a file is asked for and only up to that file's longest length; anything
+else ends the crawler. What it has then is of a type that only the check of the signature opens, and a scan holds that. One file is asked for at a
+time. The list has the rule set; the files of an update come with #65.
 
 The pipe is the crawler's standard input and output. A message is a length, a kind and a body, and each kind has its
 own longest body, checked before any of it is taken in; a record is at most 16 MiB. No torrent
@@ -136,7 +142,7 @@ only a filtered torrent becomes a record is certain in the crawler alone. The ke
 store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
 
 Still to be added to the pipe, each with its issue: the node
-cache on its way back at shutdown (8.2), and update bytes.
+cache on its way back at shutdown (8.2), and the files of an update (#65).
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
 Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
@@ -889,8 +895,8 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | 5 | TCP connection set-up and close | a peer | BEP 9 runs over a peer connection | egress address |
 | 6 | BitTorrent handshake | that peer | required first message | the info-hash (it already serves it); a random 20-byte peer id made for this connection; only the extension bit set |
 | 7 | BEP 10 extended handshake holding only `m: {ut_metadata}`, then `ut_metadata` requests | that peer | BEP 9 | that Sift wants metadata; nothing else: no `v`, `p`, `yourip`, `reqq`, `metadata_size` |
-| 8 | HTTPS GET of the signed rule set from one fixed host | through the egress | goal 1 (6.7); can be turned off | egress address, time, a generic User-Agent |
-| 9 | HTTPS GET of the release manifest and build, only when the owner runs `sift update` | through the egress | none; it is asked for | as 8 |
+| 8 | HTTPS GET of the signed rule set: a TCP connection to `github.com`, and one to `release-assets.githubusercontent.com` or `objects.githubusercontent.com` when it is sent on there. On each a TLS handshake and one request | those hosts, through the egress | goal 1 (6.7); can be turned off | the host: egress address, time, which file, a day (6.7), `User-Agent: client`, and the build of TLS by its first message. Who watches the way: below |
+| 9 | HTTPS GET of the release manifest and build, only when the owner runs `sift update` (#65) | the same hosts, through the egress | none; it is asked for | as 8 |
 | 10 | SOCKS5: a TCP connection for the relay and one for each of row 5, 8 and 9, on each the greeting, the login if the proxy asks for it, and one request; and datagrams to the relay with the SOCKS5 header in front. Or WireGuard handshake, data and keepalive packets | the configured proxy, or the tunnel's endpoint | only in `socks5` or `wireguard` mode; these are then the only packets on the machine's own network, and rows 2 to 9 travel inside them, in `wireguard` mode row 1 too | whatever the owner arranged with it. The proxy, and whoever is on the way to it, read all of it: nothing of SOCKS5 is encrypted, the login included |
 | 11 | HTTP answers | loopback clients | the API | nothing leaves the machine |
 
@@ -898,6 +904,13 @@ The operating system may emit ICMP errors or TCP resets for packets arriving at 
 stop that and opens no listening port that would invite traffic. In `direct` and `socks5` mode a connection that Sift is done with ends
 with a reset, which is part of row 5: a regular end would let the system go on sending what the peer has not confirmed, for
 minutes and also after the way out was lost.
+
+**Who watches rows 8 and 9** sees the addresses, the time, how many bytes went each way, and in the first message of TLS the
+name of the host in the clear: without it (SNI) these hosts do not know which certificate to show. That message also looks like that of
+`rustls` with these settings, which other programs send as well, but few of them from a machine that is also on the DHT. In TLS 1.2 the
+certificate is in the clear too. The path is not, but the size of the answer can tell which file it was. So whoever sees the way between
+the egress and GitHub can guess that a Sift is there. In `wireguard` mode the owner's own network sees none of it; in `socks5` mode it sees
+all of this, since nothing of SOCKS5 is encrypted, and in `direct` mode as well.
 
 ### 6.3 What Sift never sends
 
@@ -1177,6 +1190,8 @@ Facts and unknowns:
   marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
   a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
   passes the address filter like any other; when none is left, the name counts as one without an address.
+* The hosts of rows 8 and 9 are looked up in the same ways, once for each connection and never kept. In `socks5` mode the proxy gets the
+  name, and with it the port 443, and which address it chose is its word alone: that the host is the right one shows by its certificate.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The bootstrap list is used only when no node is known, or when for 60 s nobody answered anything, or a
   machine that was off for a year could never start again (with 2,000 dead nodes in the cache it takes more than 10 minutes to come to full speed); and when 10 minutes after the start or later the known nodes are of fewer than 256 /16
@@ -1220,10 +1235,37 @@ Facts and unknowns:
 ### 6.7 Unasked requests
 
 One kind: the rule-set check, once a day (plus up to an hour of jitter), a conditional GET of a fixed URL on
-the project's release host, every redirect checked against that host, size and time capped, signature
+the project's release host, every redirect checked against a fixed list of hosts, size and time capped, signature
 verified before use, through the egress only and never before one is chosen. Reason: a stale rule set harms
 goal 1, and goal 1 outranks goal 2. `rules.auto = false` turns it off; `sift rules update` and
 `sift rules import <file>` do it by hand. Program updates are never automatic.
+
+What is there of it is the fetch itself, for this and for updates. The schedule, the switch, the commands, the comparison of versions and the writing are #66,
+and until the crawler opens a way out it answers every wish with "no way out" and sends nothing.
+
+* **Where to:** HTTPS only, to a host and path written in the program. A redirect can choose one of the three hosts of row 8 and
+  nothing else: another host, another port, an address, `http` or a form that programs read differently ends the fetch, and
+  so does a fourth redirect.
+* **TLS** 1.2 or 1.3, by `rustls`. The certificate has to be for that host, valid now, and from an authority on Mozilla's list as it
+  was when Sift was built: the crawler can read no file, so the system's list is out of reach, and one that the owner or his company added
+  there does not count. Nobody is asked whether a certificate was taken back, since that would be a packet to one more party.
+  TLS hides which file is asked for and keeps others from handing out an old or a wrong one unnoticed. That a file may be
+  used, only its signature says.
+  * *A wrong clock* breaks it. On a machine whose clock is far off no certificate is valid, and every fetch fails with "certificate"; one
+    that is turned back takes a certificate that has expired since. Sift asks nobody for the time.
+  * *Any authority on the list* can make a certificate for these hosts. Sift does not look whether it is in the public logs (Certificate
+    Transparency), nor does it hold the hosts to authorities of their own. Whoever has such a certificate and stands on the way learns which
+    file is asked for, and can withhold it or hand out an older one that was signed. He cannot change what is in it: that is under
+    the signature, and an older version is refused (4.9).
+* **No link between two fetches.** Each connection serves one request, and all that TLS draws is drawn anew: no ticket or session is kept or
+  asked for. No cookie, no referrer, nothing from the environment (a proxy named there is not used).
+  Sift sends back no mark the host gave: an `ETag`, or the second in a `Last-Modified`, could be made for one install and
+  recognised from another address. It asks with a day of its own choice instead, "if newer than midnight of that
+  day". The host learns that day. It should be the same for all who look daily, so #66 has to take it from the date of the last look and not from an
+  answer, two days earlier for clocks that differ, and ask without one now and then.
+* **A lost way out** ends the fetch at once, also when it is back a moment later, and between two redirects. Nothing is
+  tried again by another way.
+* **The log** gets one of a closed list of reasons. No header, path or byte of an answer has a place in it.
 
 ### 6.8 Passive listening: decided
 
@@ -1981,6 +2023,11 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 * **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
   holds follows the bytes that arrived. The budget for metadata in flight (8.4) does count what was promised, or many
   fetches could begin and none have room to end; it keeps half for dicts of ordinary size.
+* **A web server** (6.7) is believed in nothing but where its answer ends. TLS is `rustls`; of HTTP Sift reads
+  one answer to one GET with a small parser of its own, which takes a length, chunks or the end of the connection, refuses what
+  programs read differently (both a length and chunks, two lengths, lines that end in a bare line feed, folded headers),
+  unpacks nothing, and takes a connection that ends without TLS saying so as cut. The addresses of its name pass
+  the filter as those of nodes do.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.
@@ -2031,6 +2078,10 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB, and 64 bytes for its signature / 64 MiB | refused |
+| HTTPS: all that stands around a file, headers and trailers together / the line before a chunk | 32 KiB / 256 bytes | the fetch fails |
+| HTTPS: redirects / addresses tried of one name / a path | 3 / 3 / 4,096 bytes | the fetch fails |
+| HTTPS: nothing happens, in either direction or while connecting / a rule set in all, redirects included | 10 s / 120 s | the fetch fails |
+| Files asked for at once (3) | 1 | the keeper does not ask; the crawler lets one more wait and ends at the next |
 | Rule set: texts and chains / bytes of a text / tokens of a sequence / bytes of a window / count of window lengths (4.3) | 120,000 / 128 / 8 / 64 / 48 | the rule compiler fails, and Sift refuses the file |
 | Rule set: windows that say nothing alone / beginnings of chains (4.3) | 4,096 / 1,024 | the rule compiler fails, and Sift refuses the file |
 | All rule-source entries together, compiled | 240,000 alternatives, the same ones counted each time | the rule build fails |
@@ -2130,8 +2181,19 @@ loopback, so an accidental public send fails the build.
     a datagram, and takes them off. What is left has to be exactly what the node and the peer got, and that is judged by
     `emission::check` with no rule left out. Each fault it knows is planted by a test. A scan lists each line where the sockets
     of this mode are used. As in `direct` mode it shows what arrived, not packets to somebody else.
-  * *Not covered:* what goes around these: the tunnel's own packets and HTTPS (rows 8 and 9
-    of 6.2), the tunnel's DNS questions, which its own tests compare, and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
+  * *HTTPS* (rows 8 and 9): a web server in the test process, with an authority and certificates made anew by each test, so that no key is in
+    the repository. It is reached through the simulator, and through each real way out: `direct` and `socks5` on `127.0.0.1`, `wireguard` to an
+    endpoint there and to a web server behind it. The check knows a host only when the run names it, with its address, and then
+    allows there TLS alone: a first message in which each field has its one value, with the name of that host, no ticket, no early data
+    and no list of protocols; random values, session ids and keys (also the one a host asks for in a second message, and that of TLS 1.2) that never come
+    twice, are not constant and hold no name of this machine; the
+    records in their order; no alert in the clear; and no more sealed bytes than one request has. What is sealed only the server
+    can read. It holds the request against the one form it may have, reads on to the end of the connection, and the test fails when the request differs or
+    anything follows it, a goodbye included. A name of 4 or 5 letters is a fault only the second time in a run, since chance can write it once: most tests open
+    too few connections to see one that leaks now and then. The check is written from the
+    RFCs and not from `rustls` or Sift's own encoder. Each fault it knows is planted by a test. Not checked: lengths and moments as a
+    way to tell Sift from other programs.
+  * *Not covered:* what goes around these: the tunnel's own packets, the tunnel's DNS questions, which its own tests compare, and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
     the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, a `forbid` hit:
@@ -2142,7 +2204,7 @@ loopback, so an accidental public send fails the build.
   factor of it; with invented hashes injected it rises, and the test records by how much.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, rule
-  sources, query parser, config, manifest, the answers of a name server and of a proxy, the WireGuard config, datagrams from outside to the tunnel's
+  sources, query parser, config, manifest, the answers of a name server, of a proxy and of a web server, the WireGuard config, datagrams from outside to the tunnel's
   socket, IP packets into the tunnel stack, and `nodes.bin`. A target asserts what has to hold, not only that nothing panics: what has
   one written form is the same when written again, what is taken is bounded by what came, no address the filter of
   section 12 refuses comes out, and what is read of a connection is what was sent on it. The seeds are written
@@ -2197,6 +2259,9 @@ Built and signed in the private rules repository with a separate Ed25519 key (`r
 signature are described in 4.3), published as a release asset on the public repository. A rules signer cannot ship a
 binary and the release key cannot ship rules.
 
+Sift asks for it at one address (6.7): the file `rules.bin` of the release with the tag `rules`, which is replaced for a new version. So the address
+never changes, and asking for it does not say which version is there.
+
 `sift-rules` (4.3) does both in one step, so that no unsigned set lies about: `sift-rules key FILE` makes the key and prints
 the line for `rules-keys.txt`; `sift-rules build` compiles, signs and writes a new file, which is what `rules/rules.bin`
 holds; `sift-rules check` compiles and writes nothing, and needs no key. The key is read from a file that only its owner
@@ -2218,7 +2283,7 @@ the packet table or the filter's order says so in its description.
 
 ## 17. Dependencies (intended; each confirmed by the licence check)
 
-tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand, hyper with rustls over the `Transport` (rule
+tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand, rustls over the `Transport` with webpki-roots (rule
 and program updates only, so they too go through the tunnel), boringtun and smoltcp (6.4; boringtun brings ring, whose C
 and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mote: ring is there already, and aws-lc-rs
 would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
@@ -2226,6 +2291,20 @@ exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No cod
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
 licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would
 bring a Unicode version of its own.
+
+**HTTPS without hyper.** What is needed is one GET with one answer per connection. rustls with webpki-roots adds five crates (rustls,
+rustls-webpki, rustls-pki-types, webpki-roots, once_cell). hyper with what joins it to rustls and to a stream that is not
+tokio's would add about twelve more to vet, some with `unsafe`, and put a client for all of HTTP/1.1 within reach of a hostile
+server: pooling, upgrades, informational answers handed on, trailers. The parser in `sift_wire::http` has no `unsafe`, does only
+this, and is fuzzed. It is a parser more to keep right, and its bytes come only from a host that proved its name.
+
+rustls is used with its provider for ring, which was in the tree already, with its random numbers. rustls marks that provider as deprecated since 0.23.48, since it has no key exchange
+that withstands a quantum computer. What is fetched is public and signed, so what could be read one day is which file
+was asked for. The other provider, aws-lc-rs, would be a second library of cryptography in C. When rustls drops this one, that has to be decided anew.
+
+webpki-roots is Mozilla's list as data, under CDLA-Permissive-2.0: no copyleft, but its text has to go along, so it is
+in `NOTICE`. The list ages with the program. If the hosts of 6.2 move to an authority that is not on it, fetching fails with "certificate", and
+`sift rules import` and a download by hand remain.
 
 **getrandom 0.2, a copy.** boringtun and ring need this version, the last of its line, which links `bcrypt.dll` on
 Windows and so keeps the crawler from starting (3). `third-party/getrandom` is 0.2.17 (MIT or Apache-2.0) with one file
@@ -2288,6 +2367,8 @@ a minute.
 * `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
 * That bitmagnet's glob entries all compile. The compiler takes its whole syntax but `+`, and refuses what it cannot say
   exactly (4.3); whether an entry of the real list needs that shows only in the private repository.
+* That Sift's HTTPS works with the hosts it names. Their redirects, headers and answers to "if newer" were looked at with curl on 2026-12-27; no Sift has asked
+  them, and nothing is published there yet.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
 * Whether MalwareBazaar offers a hash-only export and under what terms.
 * redb's and Tantivy's performance with more than 1 M torrents and with real ones; the bytes per torrent of real ones; the

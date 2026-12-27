@@ -63,7 +63,7 @@ fn an_answer_counts_once_from_the_right_place_with_the_right_id() {
     }
     assert!(matches!(b.hear(A, &answer(2)), Heard::Nothing));
     assert!(matches!(b.hear(A, b"no answer"), Heard::Nothing));
-    let Heard::Answer(asked, Some(r)) = b.hear(A, &answer(1)) else {
+    let Heard::Answer(asked, Some(r), None) = b.hear(A, &answer(1)) else {
         panic!("the right one was not taken");
     };
     assert_eq!(
@@ -81,7 +81,40 @@ fn a_refusal_is_an_answer_without_content() {
     b.ask(A, 5, SEC);
     let error = b"d1:eli204e2:Noe1:t4:\x01\0\0\x001:y1:ee";
     assert!(matches!(b.hear(B, error), Heard::Nothing));
-    assert!(matches!(b.hear(A, error), Heard::Answer(a, None) if a.tag == 5));
+    assert!(matches!(b.hear(A, error), Heard::Answer(a, None, _) if a.tag == 5));
+}
+
+/// SPEC 6.4: the guard that stops Sift when a node sees it at an address it must never be seen at.
+#[test]
+fn only_a_node_that_was_asked_is_believed_about_our_address() {
+    let mut b = Bench::new();
+    b.ask(A, 5, SEC);
+    b.ask(B, 6, 2 * SEC);
+    let ours = Some(Seen([198, 51, 100, 7].into()));
+    let error = |tx: u8| {
+        let mut e = b"d1:eli204e2:Noe2:ip4:\xc6\x33\x64\x071:t4:....1:y1:ee".to_vec();
+        let at = e.len() - 11;
+        e[at..at + 4].copy_from_slice(&[tx, 0, 0, 0]);
+        e
+    };
+    assert!(matches!(b.hear(B, &error(1)), Heard::Nothing));
+    assert!(matches!(b.hear(A, &error(9)), Heard::Nothing));
+    assert!(matches!(b.hear(A, &error(1)), Heard::Answer(_, None, seen) if seen == ours));
+    let mut whole = answer(2);
+    whole.splice(1..1, *b"2:ip4:\xc6\x33\x64\x07");
+    assert!(matches!(b.hear(B, &whole), Heard::Answer(_, Some(_), seen) if seen == ours));
+}
+
+/// The time of the first question with an id says nothing about the second.
+#[test]
+fn an_id_that_is_used_again_gets_its_whole_time() {
+    let mut b = Bench::new();
+    b.ask(A, 1, SEC);
+    assert!(matches!(b.hear(A, &answer(1)), Heard::Answer(..)));
+    b.count = 0;
+    b.ask(B, 2, 2 * SEC);
+    assert!(b.open.late(3 * SEC).is_none());
+    assert_eq!(b.open.late(4 * SEC).unwrap().tag, 2);
 }
 
 /// SPEC 6.8. There is nothing that could answer.
@@ -133,8 +166,8 @@ fn no_two_open_questions_have_one_id() {
     b.count = 0;
     let second = b.ask(B, 2, 2 * SEC);
     assert_ne!(first, second);
-    assert!(matches!(b.hear(B, &answer(2)), Heard::Answer(a, _) if a.tag == 2));
-    assert!(matches!(b.hear(A, &answer(1)), Heard::Answer(a, _) if a.tag == 1));
+    assert!(matches!(b.hear(B, &answer(2)), Heard::Answer(a, ..) if a.tag == 2));
+    assert!(matches!(b.hear(A, &answer(1)), Heard::Answer(a, ..) if a.tag == 1));
 }
 
 #[test]

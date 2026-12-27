@@ -82,7 +82,7 @@ impl<O: Order> Walk<O> {
     fn bootstrap(mut self, dht: &Dht) -> Self {
         let nodes = dht.bootstrap(3);
         self.d
-            .start(nodes.into_iter().map(|a| filter().allow(a).unwrap()));
+            .bootstrap(nodes.into_iter().map(|a| filter().allow(a).unwrap()));
         self
     }
 
@@ -119,7 +119,7 @@ impl<O: Order> Walk<O> {
             let heard = timeout(until.saturating_sub(now), sim.recv()).await;
             let Ok((from, data)) = heard else { continue };
             match self.open.hear(from, &data, &filter, &mut self.q.pace) {
-                Heard::Answer(asked, answer) => {
+                Heard::Answer(asked, answer, _) => {
                     self.log.answers += 1;
                     let now = sim.now();
                     let found = self
@@ -328,7 +328,7 @@ fn a_run_repeats_exactly_from_its_seed() {
 #[test]
 fn the_limits_are_those_of_the_spec() {
     assert_eq!((NAMED, NAMED_NET), (65_536, 4));
-    assert_eq!((usize::from(FAR), GROWN), (2, 500));
+    assert_eq!((FAR, GROWN, EARLY), (2, 500, 5000));
     assert_eq!((KNOWN, TURN), (2000, 5 * SEC));
     assert_eq!((LOOK, SILENT), (SEC, 2));
     assert_eq!(nodes::LONGEST, 25_702_154);
@@ -501,11 +501,12 @@ fn the_list_is_bounded_and_the_believed_have_a_place_in_it() {
 /// Each names the next and nobody else does.
 #[test]
 fn a_chain_of_strangers_ends() {
-    let steps = |known: u32| {
+    let steps = |known: u32, asked| {
         let mut b = Bench::new();
         for n in 0..known {
             b.d.keep(other(1000 + n), SEC);
         }
+        b.d.asked = asked;
         b.named("80.1.1.1:1", &[other(0)]);
         let mut now = SEC;
         let mut steps = 0;
@@ -521,16 +522,19 @@ fn a_chain_of_strangers_ends() {
         steps
     };
     // The one that named the first is known too
-    assert_eq!(steps(GROWN as u32 - 1), FAR.into());
-    // In the first seconds there is nobody else
-    assert_eq!(steps(GROWN as u32 - 2), 10);
+    assert_eq!(steps(GROWN as u32 - 1, 0), FAR.into());
+    // In the first minute there may be nobody else
+    assert_eq!(steps(GROWN as u32 - 2, 0), 10);
+    // It ends all the same. Four steps had begun when that was so
+    assert_eq!(steps(0, EARLY - 4), 4);
+    assert_eq!(steps(0, EARLY), FAR.into());
 }
 
 /// 1,000 addresses of a /24 that name only each other could be asked for 500 s, one after the other.
 #[test]
 fn others_are_looked_for_while_a_crowded_network_rests() {
     let mut b = Bench::new();
-    b.d.start([at("80.9.9.9:1")]);
+    b.d.bootstrap([at("80.9.9.9:1")]);
     let mut now = SEC;
     let first = b.ask(&mut now);
     b.answer(&first, &[], now);
@@ -546,7 +550,7 @@ fn others_are_looked_for_while_a_crowded_network_rests() {
 #[test]
 fn whoever_rests_is_asked_as_soon_as_it_may_be() {
     let mut b = Bench::new();
-    b.d.start([at("80.9.9.9:1")]);
+    b.d.bootstrap([at("80.9.9.9:1")]);
     let mut now = SEC;
     let first = b.ask(&mut now);
     b.answer(&first, &[], now);
@@ -597,7 +601,7 @@ fn dns_may_be_asked_only_when_nobody_is_known() {
     let mut b = Bench::new();
     assert!(matches!(b.next(SEC), Next::Lost));
     let node = at("80.1.1.1:1");
-    b.d.start([node, node]);
+    b.d.bootstrap([node, node]);
     assert_eq!(b.d.known.len(), 1);
     let mut now = SEC;
     let first = b.ask(&mut now);
@@ -685,6 +689,100 @@ fn who_is_only_named_once_is_not_kept_for_the_next_start() {
     assert_eq!(known, [at("80.1.1.1:1")]);
 }
 
+/// A bootstrap list says that they answer, and nothing more.
+#[test]
+fn only_nodes_that_answered_are_kept_for_the_next_start() {
+    let mut b = Bench::new();
+    let kept = |b: &Bench| {
+        let file = b.d.cache(&b.q, SEC, WALL, &key());
+        cached(&Cache::read(&file, &key()).unwrap(), &filter())
+    };
+    let [one, near, far] = ["80.1.1.1:1", "80.1.1.2:1", "80.1.2.1:1"].map(at);
+    b.d.bootstrap([one, near, far]);
+    assert_eq!(b.d.known.len(), 3);
+    assert_eq!(kept(&b), []);
+    let mut now = SEC;
+    let first = b.ask(&mut now);
+    b.answer(&first, &[], now);
+    assert_eq!(kept(&b), [one]);
+    b.named_at("80.1.1.2:1", &[], now);
+    b.named_at("80.1.2.1:1", &[], now);
+    assert_eq!(kept(&b), [one, far], "one of each /24");
+    // Those of the last start stay, though they did not answer yet: it may end before they can
+    let mut b = Bench::new();
+    b.d.start([one, near, far]);
+    assert_eq!(kept(&b), [one, far]);
+}
+
+/// Somebody may name it once, when it is no longer one that is believed.
+#[test]
+fn any_answer_ends_the_silence_of_a_known_node() {
+    let mut b = Bench::new();
+    let node = other(1);
+    b.d.bootstrap([node]);
+    let mut now = SEC;
+    let first = b.ask(&mut now);
+    b.d.silent(&first, now);
+    now += 4000 * SEC;
+    b.d.look = Duration::MAX;
+    b.named_at("80.1.1.1:1", &[node], now);
+    let asked = b.ask(&mut now);
+    assert!(matches!(asked.tag, Step::Sample(n) if n.far == 1));
+    b.answer(&asked, &[], now);
+    b.d.silent(&asked, now);
+    assert!(b.d.known.iter().any(|k| k.at == node));
+}
+
+/// No interval was noted for them, and the node would be asked for peers as if it had been.
+#[test]
+fn samples_that_nobody_asked_for_are_left_alone() {
+    let r = || Response {
+        id: NodeId([1; 20]),
+        nodes: vec![],
+        samples: Some(Samples {
+            hashes: vec![InfoHash([2; 20])],
+            total: None,
+        }),
+        peers: vec![],
+        seeds: None,
+        downloaders: None,
+        interval: 21_600,
+        client: None,
+    };
+    let mut b = Bench::new();
+    b.d.bootstrap([other(1)]);
+    let mut now = SEC;
+    let sample = b.ask(&mut now);
+    let found = b.d.answered(&sample, Some(r()), &mut b.q, now, &mut || 0);
+    assert!(found.is_some_and(|f| f.from == other(1) && f.samples.hashes.len() == 1));
+    let look = b.ask(&mut now);
+    assert!(matches!(look.tag, Step::Look));
+    let found = b.d.answered(&look, Some(r()), &mut b.q, now, &mut || 0);
+    assert!(found.is_none());
+}
+
+/// It keeps its time, and is believed after that.
+#[test]
+fn a_second_network_counts_also_for_a_node_that_rests() {
+    let mut b = Bench::new();
+    let [first, rests] = ["60.1.1.1:1", "60.1.1.2:1"].map(at);
+    b.named("80.1.1.1:1", &[first, rests]);
+    b.d.look = Duration::MAX;
+    let mut now = SEC;
+    assert_eq!(b.ask(&mut now).to, first);
+    let Next::Wait(until) = b.next(now + SEC / 10) else {
+        panic!("its network was asked just now");
+    };
+    b.named("80.1.9.9:1", &[rests]);
+    assert!(b.d.resting.values().all(|n| n.by.is_some()));
+    b.named("80.2.1.1:1", &[rests, other(1)]);
+    assert!(matches!(b.next(until - SEC / 1000), Next::Ask(a, _) if a.to == other(1)));
+    now = until;
+    let asked = b.ask(&mut now);
+    assert!(asked.to == rests && now >= until);
+    assert!(matches!(asked.tag, Step::Sample(n) if n.by.is_none() && n.far == 0));
+}
+
 /// What may be contacted can have changed since the file was written.
 #[test]
 fn the_cache_brings_back_nodes_that_may_be_contacted() {
@@ -698,7 +796,7 @@ fn the_cache_brings_back_nodes_that_may_be_contacted() {
     assert_eq!(cached(&cache, &own), nodes[1..]);
 }
 
-/// SPEC 6.5: nobody is dropped from the table, so nobody new can be asked. Everything else goes on.
+/// SPEC 6.5: nobody is dropped from the table, so nobody new can be asked. What needs no place in it goes on.
 #[test]
 fn a_full_table_of_intervals_stops_the_sampling_until_there_is_room() {
     let until = WALL.as_secs() as u32 + 1000;

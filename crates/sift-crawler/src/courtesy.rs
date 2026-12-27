@@ -60,8 +60,8 @@ pub struct Nodes {
     /// By a keyed hash of the place, as `nodes.bin` has it (SPEC 6.5): no address of a sampled node is written to disk.
     sampled: Table<u64, Sampled>,
     key: InstallKey,
-    /// The time of the day's clock at the start of the crawler, since 1970.
-    wall: Duration,
+    /// How far the day's clock is ahead of the clock of this run. It grows while the machine sleeps.
+    ahead: Duration,
 }
 
 /// Whom an entry of the interval table is about. With its place and time an entry has 16 bytes.
@@ -100,7 +100,7 @@ impl Nodes {
             nets: Table::new(RECENT),
             sampled: Table::new(INTERVALS),
             key: key.clone(),
-            wall: Duration::ZERO,
+            ahead: Duration::ZERO,
         }
     }
 
@@ -108,7 +108,7 @@ impl Nodes {
     /// the start of the crawler, since 1970. No wait gets longer than the longest interval, or a clock that was wrong
     /// once would shut a node out for years. One that was turned forward since makes waits shorter: nothing here can tell.
     pub fn resume(&mut self, before: impl Iterator<Item = Interval>, wall: Duration) {
-        self.wall = wall;
+        self.clock(Duration::ZERO, wall);
         for i in before.take(INTERVALS) {
             let left = Duration::from_secs(i.until.into()).saturating_sub(wall);
             let sampled = Sampled {
@@ -118,6 +118,12 @@ impl Nodes {
             let until = left.min(MAX_INTERVAL + MAX_INTERVAL / 16);
             self.sampled.keep(i.place, until, sampled);
         }
+    }
+
+    /// Says what the day's clock says now, for the day on which a node is first heard. Call it every few minutes, or
+    /// those days fall behind by as long as the machine slept.
+    pub fn clock(&mut self, now: Duration, wall: Duration) {
+        self.ahead = wall.saturating_sub(now);
     }
 
     /// The times to keep over a restart, also those that are over: they say when a node was first heard. `wall` is what the
@@ -223,7 +229,7 @@ impl Nodes {
     }
 
     fn today(&self, now: Duration) -> u16 {
-        let days = self.wall.saturating_add(now).as_secs() / (24 * 3600);
+        let days = self.ahead.saturating_add(now).as_secs() / (24 * 3600);
         days.clamp(1, (Heard::GUESS - 1).into()) as u16
     }
 

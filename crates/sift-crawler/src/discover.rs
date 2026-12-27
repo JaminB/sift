@@ -41,8 +41,10 @@ const NAMED_NET: u8 = 4;
 /// `find_node`. A host that invents nodes, all of which answer, can name 16 and so waste 272 queries. With three steps
 /// it would be 4,368, and little gained: 1% more hashes in a simulated DHT of 200,000 nodes.
 const FAR: u8 = 2;
-/// With fewer known nodes than this no chain is ended: in the first seconds everybody was named once.
+/// No chain is ended before so many nodes are known, or so many were asked: in the first minute nearly everybody was named
+/// once. Without the second number a few hostile nodes to start from could keep it so for ever.
 const GROWN: usize = 500;
+const EARLY: u32 = 5000;
 
 /// Nodes that answered, to go on from and for `nodes.bin`. One of each /24.
 const KNOWN: usize = nodes::MAX_NODES;
@@ -125,12 +127,14 @@ pub struct Discover<O = Arrival> {
     waiting: [BTreeMap<u64, Named>; 2],
     /// Those whose address or network was asked a moment ago, by when they may be.
     resting: BTreeMap<(Duration, u64), Named>,
-    /// Where each of these is.
+    /// Where each of them is.
     places: HashMap<Contact, Place>,
     /// How many of them a /24 has.
     nets: HashMap<u32, u8>,
     known: VecDeque<Known>,
     count: u64,
+    /// Requests for samples so far.
+    asked: u32,
     /// When the oldest known one may make room again.
     turn: Duration,
     /// When the next `find_node` may leave, and the pause after it.
@@ -141,11 +145,13 @@ pub struct Discover<O = Arrival> {
 #[derive(Clone, Copy)]
 enum Place {
     Waiting(usize, u64),
-    Resting,
+    Resting(Duration, u64),
 }
 
 struct Known {
     at: Contact,
+    /// Whether it did, in this run or before. The bootstrap list only says so, and it is not for `nodes.bin`.
+    answered: bool,
     /// Questions in a row that it left unanswered.
     silent: u8,
 }
@@ -172,24 +178,45 @@ impl<O: Order> Discover<O> {
             nets: HashMap::new(),
             known: VecDeque::new(),
             count: 0,
+            asked: 0,
             turn: Duration::ZERO,
             look: Duration::ZERO,
             pause: LOOK,
         }
     }
 
-    /// Nodes to start from: those of [`cached`], or of the bootstrap list after [`Next::Lost`].
+    /// The nodes of [`cached`], to start from.
     pub fn start(&mut self, nodes: impl IntoIterator<Item = Contact>) {
         for at in nodes {
-            if self.known.len() < KNOWN && self.known.iter().all(|k| k.at != at) {
-                self.known.push_back(Known { at, silent: 0 });
-                self.add(Named {
-                    to: at,
-                    prefix: 0,
-                    by: None,
-                    far: 0,
-                });
+            if self.known.iter().all(|k| net(k.at) != net(at)) {
+                self.begin(at, true);
             }
+        }
+    }
+
+    /// The bootstrap list, after [`Next::Lost`].
+    pub fn bootstrap(&mut self, nodes: impl IntoIterator<Item = Contact>) {
+        for at in nodes {
+            if self.known.iter().all(|k| k.at != at) {
+                self.begin(at, false);
+            }
+        }
+    }
+
+    fn begin(&mut self, at: Contact, answered: bool) {
+        if self.known.len() < KNOWN {
+            let silent = 0;
+            self.known.push_back(Known {
+                at,
+                answered,
+                silent,
+            });
+            self.add(Named {
+                to: at,
+                prefix: 0,
+                by: None,
+                far: 0,
+            });
         }
     }
 
@@ -200,7 +227,8 @@ impl<O: Order> Discover<O> {
             let [e, f] = k.at.addr().port().to_be_bytes();
             [a, b, c, d, e, f]
         };
-        let nodes: Vec<_> = self.known.iter().map(compact).collect();
+        let known = self.known.iter().filter(|k| k.answered);
+        let nodes: Vec<_> = known.map(compact).collect();
         nodes::write(&nodes, q.intervals(now, wall), key)
     }
 
@@ -225,6 +253,7 @@ impl<O: Order> Discover<O> {
             match q.ask(named.to, &what, q.knows(named.to), now, random()) {
                 Ok(ticket) => {
                     self.take(list, n);
+                    self.asked = self.asked.saturating_add(1);
                     let tag = Step::Sample(named);
                     let to = named.to;
                     return Next::Ask(Asked { to, what, tag }, ticket);
@@ -233,7 +262,7 @@ impl<O: Order> Discover<O> {
                 Err(Wait::Node(until)) => {
                     self.take(list, n);
                     if until <= now.saturating_add(SOON) {
-                        self.enter(named, Place::Resting);
+                        self.enter(named, Place::Resting(until, n));
                         self.resting.insert((until, n), named);
                     }
                 }
@@ -292,6 +321,7 @@ impl<O: Order> Discover<O> {
                 named.far
             }
         };
+        self.heard(by);
         if far == 0 {
             self.keep(by, now);
         }
@@ -302,11 +332,13 @@ impl<O: Order> Discover<O> {
         if matches!(asked.tag, Step::Look) {
             self.helped(new >= HELPED, now);
         }
+        // Samples that come with the answer to `find_node` were not asked for, and no interval was noted for them
+        let Step::Sample(named) = &asked.tag else {
+            return None;
+        };
         let r = answer?;
         let samples = r.samples?;
-        if let Step::Sample(named) = &asked.tag {
-            self.order.sampled(named, &samples.hashes);
-        }
+        self.order.sampled(named, &samples.hashes);
         Some(Found {
             from: by,
             id: r.id,
@@ -353,7 +385,15 @@ impl<O: Order> Discover<O> {
                 }
                 false
             }
-            Some(_) => false,
+            Some(Place::Resting(until, n)) => {
+                // It is believed from now on, and waits as long as before
+                if let Some(n) = self.resting.get_mut(&(until, n)) {
+                    n.by = n.by.filter(|first| *first == by);
+                    n.far = if n.by.is_some() { n.far } else { 0 };
+                }
+                false
+            }
+            Some(Place::Waiting(..)) => false,
             None if q.rests(to, now) => false,
             None if q.met(to) => self.add(believed),
             None => self.add(Named {
@@ -365,7 +405,7 @@ impl<O: Order> Discover<O> {
     }
 
     fn too_far(&self, n: &Named) -> bool {
-        n.far > FAR && self.known.len() >= GROWN
+        n.far > FAR && (self.known.len() >= GROWN || self.asked >= EARLY)
     }
 
     fn add(&mut self, n: Named) -> bool {
@@ -425,12 +465,20 @@ impl<O: Order> Discover<O> {
         Some((list, self.order.choose(&self.waiting[list], random)))
     }
 
-    /// Notes one that answered.
+    /// A known node answered, whoever named it this time.
+    fn heard(&mut self, at: Contact) {
+        let another = |k: &Known| k.answered && k.at != at && net(k.at) == net(at);
+        // The bootstrap list can have two of one /24
+        let first = !self.known.iter().any(another);
+        if let Some(k) = self.known.iter_mut().find(|k| k.at == at) {
+            k.silent = 0;
+            k.answered |= first;
+        }
+    }
+
+    /// Notes one that answered and is believed.
     fn keep(&mut self, at: Contact, now: Duration) {
-        if let Some(k) = self.known.iter_mut().find(|k| net(k.at) == net(at)) {
-            if k.at == at {
-                k.silent = 0;
-            }
+        if self.known.iter().any(|k| net(k.at) == net(at)) {
             return;
         }
         if self.known.len() >= KNOWN {
@@ -440,7 +488,11 @@ impl<O: Order> Discover<O> {
             self.turn = now.saturating_add(TURN);
             self.known.pop_front();
         }
-        self.known.push_back(Known { at, silent: 0 });
+        self.known.push_back(Known {
+            at,
+            answered: true,
+            silent: 0,
+        });
     }
 }
 

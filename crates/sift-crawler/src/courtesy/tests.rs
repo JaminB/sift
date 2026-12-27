@@ -333,6 +333,16 @@ fn no_wait_after_a_restart_is_longer_than_the_longest() {
 }
 
 #[test]
+fn a_night_of_sleep_counts_for_the_day_a_node_is_first_heard() {
+    let mut n = nodes();
+    n.resume([].into_iter(), WALL);
+    n.clock(SEC, WALL + 24 * 3600 * SEC);
+    n.sampled(at("80.1.1.1:1"), 60, 2 * SEC, 0);
+    let heard: Vec<_> = n.intervals(SEC, WALL).map(|i| i.heard).collect();
+    assert_eq!(heard, [20_834]);
+}
+
+#[test]
 fn the_day_a_node_first_answered_stays() {
     let (a, b) = (at("80.1.1.1:1"), at("80.1.2.1:1"));
     let day = 24 * 3600 * SEC;

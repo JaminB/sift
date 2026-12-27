@@ -5,7 +5,7 @@ use crate::pace::{Pace, TIMEOUT, Ticket};
 use sift_wire::{
     addr::{Contact, Filter},
     id::{InfoHash, NodeId},
-    krpc::{self, Message, Query, Response, Tx},
+    krpc::{self, Message, Query, Response, Seen, Tx},
 };
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
@@ -23,6 +23,7 @@ pub struct Open<T> {
 }
 
 struct Waiting<T> {
+    until: Duration,
     asked: Asked<T>,
     ticket: Ticket,
 }
@@ -38,8 +39,10 @@ pub struct Asked<T> {
 /// What came of a packet.
 #[derive(Debug)]
 pub enum Heard<T> {
-    /// The answer to this question, or none when the node said that it refuses.
-    Answer(Asked<T>, Option<Response>),
+    /// The answer to this question, or none when the node said that it refuses. With either it can say from which address it
+    /// was asked: when that is one of `egress.forbid`, stop sending at once (SPEC 6.4). Nobody else is believed about
+    /// that, or a stranger could stop Sift.
+    Answer(Asked<T>, Option<Response>, Option<Seen>),
     /// Somebody asked Sift about this torrent. There is no way to answer (SPEC 6.8).
     Question(InfoHash),
     /// Nothing that may be used.
@@ -69,8 +72,13 @@ impl<T> Open<T> {
             let tx = Tx((random() as u32).to_le_bytes());
             if let Entry::Vacant(free) = self.waiting.entry(tx) {
                 let packet = asked.what.encode(&self.own, tx);
-                free.insert(Waiting { asked, ticket });
-                self.order.push_back((now.saturating_add(TIMEOUT), tx));
+                let until = now.saturating_add(TIMEOUT);
+                free.insert(Waiting {
+                    until,
+                    asked,
+                    ticket,
+                });
+                self.order.push_back((until, tx));
                 return packet;
             }
         }
@@ -85,7 +93,8 @@ impl<T> Open<T> {
         filter: &Filter,
         pace: &mut Pace,
     ) -> Heard<T> {
-        let (tx, answer) = match krpc::parse(packet, filter).message {
+        let packet = krpc::parse(packet, filter);
+        let (tx, answer) = match packet.message {
             Ok(Message::Response(tx, r)) => (tx, Some(r)),
             Ok(Message::Error(tx, _)) => (tx, None),
             Ok(Message::Query(Some(hash))) => return Heard::Question(hash),
@@ -98,17 +107,20 @@ impl<T> Open<T> {
         if w.get().asked.to.addr() != from {
             return Heard::Nothing;
         }
-        let Waiting { asked, ticket } = w.remove();
+        let Waiting { asked, ticket, .. } = w.remove();
         pace.answered(ticket);
-        Heard::Answer(asked, answer)
+        Heard::Answer(asked, answer, packet.seen_as)
     }
 
     /// A question whose time is over, one with each call.
     pub fn late(&mut self, now: Duration) -> Option<Asked<T>> {
         while self.order.front().is_some_and(|(until, _)| *until <= now) {
             let (_, tx) = self.order.pop_front()?;
-            if let Some(w) = self.waiting.remove(&tx) {
-                return Some(w.asked);
+            // The id can have been given to a later question since this one was answered
+            if let Entry::Occupied(w) = self.waiting.entry(tx)
+                && w.get().until <= now
+            {
+                return Some(w.remove().asked);
             }
         }
         None

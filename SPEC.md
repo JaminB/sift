@@ -974,7 +974,7 @@ F and G drain. A hard kill loses at most the last group commit and never leaves 
 **The walk of stage A.** A node waits to be asked in one of two lists. In the first are those that two others named, from
 different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
 node named. The first list goes first. A chain in which each node was named only by the one before it ends after two steps,
-once 500 nodes are known to answer: naming costs nothing, so a host can invent nodes, or have many that name
+once 500 nodes are known to answer or 5,000 were asked, whichever is first: naming costs nothing, so a host can invent nodes, or have many that name
 each other. The two lists hold 65,536 nodes together and 4 of one /24; when they are full, one of the first takes the place of the latest of the second,
 and others are left out. When both are empty, a known node is asked with `find_node` for a random target: once a second, and up to 60 times a
 second while that brings new nodes. That is also how a run goes on after a restart, when every known node has its interval still

@@ -45,7 +45,12 @@ impl Queries {
         self.nodes.resume(before, wall);
     }
 
-    /// The same for the next `nodes.bin`. `wall` is what the day's clock says now.
+    /// Says what the day's clock says now: every few minutes, since that of a run can stand still while the machine sleeps.
+    pub fn clock(&mut self, now: Duration, wall: Duration) {
+        self.nodes.clock(now, wall);
+    }
+
+    /// When each node may be asked for samples again, for the next `nodes.bin`. `wall` is what the day's clock says now.
     pub fn intervals(
         &self,
         now: Duration,

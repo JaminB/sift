@@ -399,8 +399,6 @@ impl Bench {
             nodes: names.iter().map(node).collect(),
             samples: None,
             peers: vec![],
-            seeds: None,
-            downloaders: None,
             interval: 21_600,
             client: None,
         };
@@ -959,8 +957,6 @@ fn a_node_is_listened_to_once_in_six_hours() {
                 total: None,
             }),
             peers: vec![],
-            seeds: None,
-            downloaders: None,
             interval,
             client: None,
         };
@@ -986,6 +982,7 @@ fn a_node_is_listened_to_once_in_six_hours() {
     assert!(!answer(&mut b, "80.1.1.1:1", 0, 2, 100 * SEC));
     assert!(!answer(&mut b, "80.1.1.1:1", 21_599, 3, 21_600 * SEC));
     assert!(answer(&mut b, "80.1.1.1:1", 0, 4, 21_601 * SEC));
+    assert!(!answer(&mut b, "80.1.1.1:1", 21_600, 10, 21_701 * SEC));
     // Who waits that long is listened to each time
     assert!(answer(&mut b, "80.2.1.1:1", 21_600, 5, SEC));
     assert!(answer(&mut b, "80.2.1.1:1", 21_600, 6, SEC));
@@ -1353,8 +1350,6 @@ fn samples_that_nobody_asked_for_are_left_alone() {
             total: None,
         }),
         peers: vec![],
-        seeds: None,
-        downloaders: None,
         interval: 21_600,
         client: None,
     };
@@ -1708,8 +1703,6 @@ mod crowd {
                 nodes: names.iter().map(|c| Node { id, contact: *c }).collect(),
                 samples: None,
                 peers: vec![],
-                seeds: None,
-                downloaders: None,
                 interval: if patient || !Gang::is_in(asked.to) {
                     21_600
                 } else {

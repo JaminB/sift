@@ -483,3 +483,15 @@ fn any_sequence_gives_what_a_slow_and_simple_model_gives() {
         assert!(yes > 300 && no > 300, "{yes} {no}");
     }
 }
+
+/// Two seconds are two seconds, also when the last question went out between two milliseconds.
+#[test]
+fn a_time_is_rounded_up_from_its_nanoseconds() {
+    let mut t = Table::new(8);
+    let until = 2 * SEC + Duration::from_nanos(1);
+    t.keep(1, until, ());
+    assert_eq!(t.wait(&1, 2 * SEC), Some(2100 * MS));
+    assert!(t.holds(&1, until) && !t.holds(&1, 2100 * MS));
+    t.keep(2, 2 * SEC, ());
+    assert_eq!(t.wait(&2, 2 * SEC), None);
+}

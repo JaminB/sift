@@ -114,12 +114,13 @@ fn reads_an_answer_to_sample_infohashes() {
     let s = r.samples.unwrap();
     assert_eq!(s.hashes, [0, 1, 2].map(|x| InfoHash([x; 20])));
     assert_eq!((r.interval, s.total), (300, Some(4000)));
-    assert!(r.peers.is_empty() && r.seeds.is_none() && r.downloaders.is_none());
+    assert!(r.peers.is_empty());
 }
 
 #[test]
 fn reads_an_answer_to_get_peers() {
     let r = [
+        // Filters of BEP 33, which Sift does not ask for, are in nobody's way
         &field("BFpe", &[2; 256])[..],
         &field("BFsd", &[1; 256]),
         b"5:token2:xy6:valuesl6:\xb9\x01\x02\x03\x1a\xe16:\xc0\xa8\x01\x01\x1a\xe118:0123456789abcdefgh",
@@ -130,8 +131,6 @@ fn reads_an_answer_to_get_peers() {
     // The home address, the IPv6 entry, port 0 and the number are passed over
     let peers: Vec<_> = r.peers.iter().map(|p| addr(*p).to_string()).collect();
     assert_eq!(peers, ["185.1.2.3:6881", "185.1.2.5:1"]);
-    assert_eq!(r.seeds.unwrap().0[0], 1);
-    assert_eq!(r.downloaders.unwrap().0[0], 2);
     assert!(r.samples.is_none());
 }
 
@@ -234,12 +233,6 @@ fn an_interval_only_ever_slows_sift_down() {
 fn a_count_below_zero_is_none() {
     let r = read(&[&b"3:numi-5e"[..], &field("samples", b"")].concat()).unwrap();
     assert_eq!(r.samples.unwrap().total, None);
-}
-
-#[test]
-fn blooms_of_another_size_are_ignored() {
-    let r = read(&[field("BFpe", &[0; 255]), field("BFsd", &[0; 257])].concat()).unwrap();
-    assert!(r.seeds.is_none() && r.downloaders.is_none());
 }
 
 #[test]
@@ -347,20 +340,14 @@ fn what_is_no_message_is_dropped() {
 #[test]
 fn debug_shows_no_address_and_no_hash() {
     let r = [
-        field("BFsd", &[0x42; 256]),
         field("nodes", &node_bytes(1)),
         field("samples", &[0x41; 20]),
     ]
     .concat();
     let packet = answer(&r, &field("ip", &[185, 9, 9, 9]));
     let text = format!("{:?}", parse(&packet, &filter()));
-    assert!(
-        text.contains("Bloom")
-            && text.contains("Contact")
-            && text.contains("InfoHash")
-            && text.contains("Seen")
-    );
-    for leak in ["185", "65, 65", "66, 66", "AAAA"] {
+    assert!(text.contains("Contact") && text.contains("InfoHash") && text.contains("Seen"));
+    for leak in ["185", "65, 65", "AAAA"] {
         assert!(!text.contains(leak), "{text}");
     }
 }

@@ -371,7 +371,7 @@ impl<K: Hash + Eq, V> Table<K, V> {
 
     /// Whoever sets one asked [`wait`](Self::wait) first, so there is room.
     pub fn keep(&mut self, key: K, until: Duration, what: V) {
-        let tenths = until.as_millis().div_ceil(100);
+        let tenths = until.as_nanos().div_ceil(100_000_000);
         self.until
             .insert(key, (tenths.try_into().unwrap_or(u32::MAX), what));
     }

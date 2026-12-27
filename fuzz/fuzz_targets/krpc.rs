@@ -45,9 +45,6 @@ fn answer(data: &[u8]) {
                 assert!(samples.hashes.len() <= MAX_SAMPLES);
                 assert!(samples.hashes.iter().all(|h| holds(data, &h.0)));
             }
-            for bloom in [&r.seeds, &r.downloaders].into_iter().flatten() {
-                assert!(holds(data, &bloom.0));
-            }
             assert!(
                 r.client
                     .is_none_or(|c| c.iter().all(u8::is_ascii_alphabetic))

@@ -657,6 +657,7 @@ dependencies = [
  "sift-core",
  "sift-filter",
  "sift-net",
+ "sift-store",
  "sift-sys",
  "sift-wire",
  "tokio",

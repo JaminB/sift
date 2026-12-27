@@ -1954,7 +1954,13 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 43] = [
+const WAIVERS: [(&str, &str); 45] = [
+    // The one exception for Sift itself: the measurement of H1 (SPEC 8.3) with H1 off
+    ("sift-crawler/src/peers/tests.rs", "emission::Rule,"),
+    (
+        "sift-crawler/src/peers/tests.rs",
+        "sim.waive(&[Rule::NotTheSampler]);",
+    ),
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",

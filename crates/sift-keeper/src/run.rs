@@ -112,7 +112,8 @@ pub(crate) fn with_keys(
         // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
         let ended = crawler.run(program, argument, start, desk.clone(), Limits::default());
-        // Before the wait for these threads: when Windows shuts down, little of its 5 s is left
+        // Before the wait for these threads: when Windows shuts down, little of its 5 s is left. So what they still have to
+        // say of the way out can come behind it
         desk.write(match ended {
             Ok(Err(fault)) => Event::CrawlerEnded(fault),
             _ => Event::Stopped,

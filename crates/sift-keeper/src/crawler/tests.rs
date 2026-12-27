@@ -638,7 +638,7 @@ fn closed(
         blocks,
     };
     let (rest, commit) = (|_| calls.note("rest"), || calls.note("commit"));
-    close(child, result, leave, rest, commit);
+    close(child, Ending::ready().unwrap(), result, leave, rest, commit);
     let took = begun.elapsed();
     (std::mem::take(&mut *calls.0.lock().unwrap()), took)
 }
@@ -689,12 +689,12 @@ fn the_commit_does_not_wait_for_ever() {
 fn what_is_left_in_the_pipe_has_its_time() {
     let crawler = Crawler::default();
     let notify = crawler.notify.clone();
+    let begun = Instant::now();
     thread::spawn(move || {
         let _ = notify.send(Notice::Ready);
         thread::sleep(SHORT);
         let _ = notify.send(Notice::Over(Ok(())));
     });
-    let begun = Instant::now();
     crawler.over_within(LONG);
     assert!((SHORT..LONG / 2).contains(&begun.elapsed()));
     crawler.over_within(SHORT);

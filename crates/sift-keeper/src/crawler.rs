@@ -358,6 +358,7 @@ impl Crawler {
     ) -> Result<Result<(), Fault>, NotRun> {
         // Looked at before there is a process to clean up after
         drop(start.frames().map_err(|_| NotRun::StartTooLong)?);
+        let ending = Ending::ready()?;
         let (mut child, to, from) = sandbox::start(program, argument)?;
 
         let (ask, asked) = mpsc::channel();
@@ -388,7 +389,7 @@ impl Crawler {
         let leave = watch.leave();
         let commit = if watch.now { COMMIT_NOW } else { limits.stop };
         let rest = |limit| self.over_within(limit);
-        close(child, result, leave, rest, || desk.finish(commit));
+        close(child, ending, result, leave, rest, || desk.finish(commit));
         Ok(result)
     }
 
@@ -634,14 +635,45 @@ impl Process for Child {
     }
 }
 
+/// The thread that ends the crawler. It is there before the crawler is: when that crashes because no memory is left, there
+/// may be none for a thread either.
+struct Ending<P> {
+    take: Sender<P>,
+    gone: Receiver<()>,
+}
+
+impl<P: Process> Ending<P> {
+    fn ready() -> io::Result<Self> {
+        let (take, taken) = mpsc::channel::<P>();
+        let (tell, gone) = mpsc::channel();
+        thread::Builder::new()
+            .name("ending".to_owned())
+            .spawn(move || {
+                let _tell = tell;
+                if let Ok(mut child) = taken.recv() {
+                    child.kill();
+                    gone_within(&mut child, LEAVE);
+                }
+            })?;
+        Ok(Self { take, gone })
+    }
+
+    /// Returns when the child is gone, or after `limit`.
+    fn end(self, child: P, limit: Duration) {
+        let _ = self.take.send(child);
+        let _ = self.gone.recv_timeout(limit);
+    }
+}
+
 /// Ends the crawler, reads the `rest` of the pipe where there may be one, and commits. One that is there still holds its
 /// sockets, and the commit may take long, so the crawler goes first.
 ///
 /// It is killed in a thread of its own, and waited for no longer than `leave`: on a disk that stands still the call that
 /// kills blocked for 18 s when it was timed, and by the length of whole runs for 40 (issue 118). Then the commit comes
 /// while the process is still there.
-fn close(
-    mut child: impl Process,
+fn close<P: Process>(
+    mut child: P,
+    ending: Ending<P>,
     result: Result<(), Fault>,
     leave: Duration,
     rest: impl FnOnce(Duration),
@@ -651,16 +683,7 @@ fn close(
         // It said it was done: let it leave by itself
         gone_within(&mut child, leave);
     }
-    let (tell, gone) = mpsc::channel::<()>();
-    // Without a thread it is dropped right here, and that kills it too
-    let _ = thread::Builder::new()
-        .name("ending".to_owned())
-        .spawn(move || {
-            let _tell = tell;
-            child.kill();
-            gone_within(&mut child, LEAVE);
-        });
-    let _ = gone.recv_timeout(leave);
+    ending.end(child, leave);
     if matches!(result, Err(Fault::NotStarted | Fault::NotStopped)) {
         rest(leave);
     }

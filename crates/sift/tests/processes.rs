@@ -474,13 +474,15 @@ fn play(role: &str) {
             }
         }),
         "stays" => {
-            let _alive = connect(address);
+            let mut alive = connect(address);
+            alive.read_exact(&mut [0]).unwrap();
             raw(frame(ToKeeper::Ready).bytes());
             raw(frame(ToKeeper::Done).bytes());
             sleep();
         }
         "babbles" => {
-            let _alive = connect(address);
+            let mut alive = connect(address);
+            alive.read_exact(&mut [0]).unwrap();
             raw(INVENTED.as_bytes());
             sleep();
         }
@@ -1054,9 +1056,14 @@ fn stays() {
         ("babbles", Fault::Message(Bad::Kind), Duration::ZERO),
     ] {
         let (listener, address) = listener();
-        // It connects before it says anything
-        let crawler = thread::spawn(move || (listener.accept().unwrap().0, Instant::now()));
-        let mut crawler = Some(crawler);
+        // It says nothing to the keeper before it was let go on from here
+        let mut crawler = Some(thread::spawn(move || {
+            let (mut crawler, _) = listener.accept().unwrap();
+            let begun = Instant::now();
+            crawler.write_all(b"x").unwrap();
+            (crawler, begun)
+        }));
+        let (tell, told) = std::sync::mpsc::channel();
         let (result, _) = keep(
             &format!("{role}@{address}"),
             Start::default(),
@@ -1078,10 +1085,15 @@ fn stays() {
                         closed || waited,
                         "{role}: there at the commit after {took:?}"
                     );
+                    tell.send((!closed).then_some(crawler)).unwrap();
                 }
             },
         );
         assert_eq!(result, Err(want), "{role}");
+        // One that the commit did not wait for is gone in the end too
+        if let Some(mut crawler) = told.recv().unwrap() {
+            assert!(is_gone(&mut crawler), "{role}: still there");
+        }
     }
 }
 

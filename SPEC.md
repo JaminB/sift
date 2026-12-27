@@ -41,11 +41,11 @@ Main decisions:
 | --- | --- |
 | Protocol code | Sift's own minimal KRPC, BEP 10 and BEP 9 client. No BitTorrent library: a full client announces, answers and exchanges peers, and Sift must be able to prove it does not |
 | DHT role | One node, one socket, read-only (BEP 43), a random node id per run, never rotated within a run |
-| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `interface`, `socks5` or `direct`, chosen explicitly; unset means no network; loss of the egress stops all sending |
+| Egress | `wireguard` (Sift is its own tunnel client and opens one UDP socket, to the tunnel's endpoint), `socks5` or `direct`, chosen explicitly; `interface` comes later; unset means no network; loss of the egress stops all sending |
 | Processes | two: one holds the sockets and cannot write a file, one holds the files and cannot open a connection (3) |
 | Address family | IPv4 only in v1; no IPv6 socket is opened |
 | Filter | Rule set compiled to keyed hashes, signed, built in plus updates; refusal remembered only in a keyed probabilistic set shared by every refusal reason |
-| Malware | Signals from metadata, exact file identity and local hash sets; known-bad matches hidden by default; anything that can run code is labelled; words never say "safe" |
+| Malware | Signals from metadata, exact file identity and local hash sets; known-bad matches hidden by default; anything that can run code is labelled, and shortcuts apart from it; words never say "safe" |
 | Trackers | none: never asked, never asked for; a magnet carries the hash and the name only |
 | Store | redb as the store of record, Tantivy for search, zstd file lists; gated by a benchmark against SQLite + FTS5 |
 | API | `/v1`, loopback, bearer token, `Host` and `Origin` checks, found through an owner-only file, no broadcast |
@@ -130,40 +130,81 @@ only `SystemRoot`, which its sockets need) and does not start in its directory.
 A record is held to everything a real one keeps to: the limits of 13, checked before memory is taken; text that is
 already clean; paths, sums, piece numbers and the number of padding files that go together; nothing left over. What
 follows from the names and lengths (7) is not sent: the keeper works it out itself, so a crawler that was taken over
-cannot lie about it. It can lie about the rest, and send a record that no filter has read: that only a filtered
-torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the store before it
-shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
+cannot lie about it. File identities are sent, since the keeper never sees the piece hashes; it checks that the files
+can have them, not that they are true (5.1). It can lie about the rest, and send a record that no filter has read: that
+only a filtered torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the
+store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
 
 Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
 
-If either process ends, so does the other. A keeper that is gone, however it went, closes the pipe, and the crawler
-then has 5 s to end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to
-stop has 10 s and is then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
+If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
+Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
+end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is
+then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
 to 1,024 messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it
 ends the keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays is
 killed before the last commit, so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
 error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
-abort that could leave a memory dump. A crash of another kind can still leave one, if the system is set to keep them
-(for the sandbox to rule out).
+abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the crawler does not hear the terminal, the keeper
+halts it and lets it go on.
 
-What the split does not do until there is a sandbox (the next list):
+What the split does not do:
 
-* A crawler that was taken over can still write to the terminal Sift was started from: it can attach to its parent's
-  console on Windows and open `/dev/tty` elsewhere. Sift gives it neither.
 * Not everything is wiped (4.1, rule 4). Wiped are the frames both sides write, the parts of the start message, and a
   record that proves too long for the pipe. Not wiped are what each side has just read from the pipe, the `install.key` in
   use, a record that was sent, and copies on the stack. Out of reach are pages the system moves to its swap file, and a
-  memory dump that someone asks for (`SIGQUIT`, a debugger).
+  memory dump that a debugger or the system's administrator takes.
 
-What the OS enforces is per system and shown in `sift status`:
+**The sandbox.** The crawler is treated as if a stranger already ran it. It keeps its two pipes, sockets, memory, threads, a
+clock and random numbers. What the OS enforces is per system. The keeper says it in one line when the crawler has started, and
+`sift status` will. All of it is in place before the crawler reads the start message, so before the first byte from
+the network. None of it needs administrator rights, and none of it changes anything outside of the two processes.
 
-* Linux: after start-up each process sets `no_new_privs`, a seccomp filter, and Landlock where the kernel has
-  it. The crawler loses file creation and writing; the keeper loses `socket` and `connect`. In `wireguard` mode
-  the crawler also loses `socket`, `connect` and any send that names an address, so its one connected socket is
-  the only way out [HYP: at M1 a test tries each call and must fail].
-* macOS and Windows: a sandbox profile, and a restricted token with a job object, are candidates [UNK, never
-  run]. Until proven there, the split is by code only, and status says "not enforced by the OS".
+| | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Open, make, change or list a file | refused twice: Landlock with no exception, and a filter that knows only the system calls the crawler needs | refused for this account's files, and writing to nearly everything: a restricted token at low integrity (exceptions below) | not enforced by the OS |
+| Start a program or a process | refused | refused: a job of one process, and a policy | not enforced |
+| The terminal | refused; a session of its own | refused: no console, and none to be had | not enforced |
+| The keeper: its memory, handles, a signal | refused | refused | not enforced |
+| Outlive the keeper | killed with it, as is one that is halted | the job ends with its last handle, which only the keeper has | not enforced; one that behaves ends after 5 s |
+| Files the keeper was started with | closed | not handed on | not closed |
+| Memory dump of a crash | none | asked not to report it; a machine set up to keep dumps was not tried | none |
+| Sockets | IPv4, UDP and TCP, to any address; no listening, no broadcast, no joining of multicast groups, no sockets of the Unix kind | not limited | not limited |
+| Memory that runs as code | refused | refused | not enforced |
+| Windows, clipboard, input | none | refused in the kernel | not enforced |
+
+* **`wireguard` mode, Linux:** once its one socket is open the crawler also gives up `socket`, `connect`, `bind` and any
+  send that names an address, so that socket is the only way out. Tested, and to be called by whoever opens the tunnel in
+  the crawler.
+* **To whom, Linux:** a filter cannot see an address. In every other mode a crawler that was taken over can connect to a
+  program that listens on this machine, Sift's own interface included, and send datagrams to a multicast address where
+  the machine has a route for it.
+* **The keeper, Linux:** when the crawler has started, the keeper gives up `socket`, `connect`, `bind`, `sendmsg`,
+  `sendmmsg`, `sendto` with an address, and `io_uring`, and on x86-64 every call by the numbers of x32, a second
+  way to make the same calls that a filter by number would miss. A listener it holds goes on accepting. So the order is fixed:
+  every socket of the keeper is bound and listening before the crawler starts. On the other systems the keeper is not
+  held, but the same order goes for them, and the split forbids it to connect there too: whatever Sift fetches,
+  rules and updates included (6.7), goes through the crawler's way out.
+* **A part that is missing.** Without Landlock (an old kernel, a container that refuses it) Sift starts and says so on
+  the terminal and in the log: the filter refuses the same calls. Every other part is needed: when the system refuses one,
+  or on Windows does not confirm the ones it can be asked about, there is no crawler and Sift ends with a word. A warning
+  would be read once and left at that.
+* **What the filter does not know fails** with `EPERM` and does not end the process, so that a missing call is found. The
+  one exception is a call made the way programs for 32 bits make it: that ends the process.
+  Memory use, processor time and holes in the kernel itself are not held.
+* **Not held on Windows:** reading what every account may read, which is much of `C:\Windows` and often whole drives beside
+  `C:`; reading and writing on a volume without permissions (FAT, exFAT), by reasoning and not tried;
+  writing to what is itself marked as of low integrity and open to all users, since low integrity protects only what is
+  above it, by reasoning and not tried; listening, and
+  connecting to this machine; making named pipes and listing them. It cannot open another program's pipe that has the
+  access Windows gives by itself; one that its program opened to all users it can read, by reasoning and not tried. An
+  AppContainer would close more of the files, but it cuts off `127.0.0.1`, so that no test could show that its sockets
+  work without a packet leaving the machine.
+* **A keeper that something halts** without its notice (`SIGSTOP`, a debugger) keeps its pipe open, and the crawler goes on.
+* There is no limit on the number of processes on Linux (`RLIMIT_NPROC`): it counts all that the account runs. The filter
+  lets a thread be made and never a process.
+* macOS: a sandbox profile is a candidate [UNK, never run] (issue 71). Until then status says "not enforced by the OS".
 
 The cost is one more process. It is taken because what it protects are the first two goals. A third process
 for parsing was rejected: Sift's own crates forbid `unsafe` (16.1), so it would add copying for little.
@@ -451,6 +492,9 @@ Proposal: when either filter refuses a torrent, the crawler marks each of its fi
   Sift indexes for up to a year, gains nothing else, and cannot see whether it worked.
 * **Reach:** only where an identity exists [UNK how often].
 
+What the code has today works out identities only for a torrent that passed the filter; this section would need them for a
+refused one, only as keyed marks.
+
 Decision: built only if M3 shows at least 5% of resolved torrents have an identity for their largest file (a
 count, no names). Otherwise this section is removed.
 
@@ -461,34 +505,111 @@ says "safe", "clean" or "verified".
 
 ### 5.1 File identity
 
-Two torrents hold the same file, whatever it is called, when:
+Two torrents claim the same file, whatever it is called, when they give it the same identity:
 
-* **v2:** the files have the same `pieces root` [SPEC, BEP 52].
-* **v1:** the file starts on a piece boundary and is the last file or is followed by padding to the next
-  boundary (BEP 47); every single-file torrent qualifies. Its identity is SHA-256 over the piece length, the
-  file's length and the piece hashes that cover it. The same bytes cut at the same piece length give the same
-  identity; different bytes give a different one [HYP, follows from BEP 3; tested with generated torrents].
-  The same file cut at another piece length is a missed match, never a false one.
+* **v2:** SHA-256 over a tag for this kind, the file's length and its `pieces root` [SPEC, BEP 52]. The root does not
+  depend on the piece length.
+* **v1:** SHA-256 over a tag of its own, the piece length, the file's length and the piece hashes that cover it. Only
+  for a file that starts on a piece boundary, and that ends on one, or is the last, or is followed by nothing but
+  padding up to the next one (BEP 47); every torrent of one file qualifies. Padding is what the record leaves out, and
+  also what it keeps and flags (7). The same file cut at another piece length is a missed match, never a false one.
 
-Kept per torrent: a 128-bit digest of each identity, for files of 1 MiB or more and for every file that can
-run code, at most 64. v1 and v2 identities are never compared with each other. How many DHT torrents have an
-identity for their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act.
+The first 128 bits are kept. v1 and v2 identities are never compared with each other; a hybrid has both.
 
-A known file hash is available in two narrow cases only: a single-file v1 torrent no longer than one piece
-(`pieces[0]` is the file's SHA-1) and a v2 file of at most 16 KiB (its root is the file's SHA-256) [HYP,
-follows from BEP 3 and BEP 52; same test].
+**The last piece.** Padding is zeros, and they are in the hash of the piece. So in v1 a file whose end nothing follows
+and the same file with padding behind it have different identities, unless it ends on a boundary: one hash cannot be
+worked out from the other. A missed match again. Leaving the last piece out would find both, but call files the same
+that differ at the end.
+
+**What equality proves**, and for whom. Two torrents with the same v1 identity for a file give the same bytes to every
+client that checks the v1 hashes; two with the same v2 identity, to every client that checks the v2 hashes. One kind
+says nothing about the other: a hybrid can have the root of a genuine installer and the piece hashes of another file of
+that length. It shares the v2 identity of the genuine one, and a client that knows only v1 gets the other file. Beyond
+that, somebody who makes both files can make two different ones with one identity, since v1 rests on SHA-1, for which
+two files with one hash can be made, and 128 bits can be met after about 2^64 tries. To imitate a file that somebody
+else made in the same kind of hash is not known to be possible.
+
+**What it does not prove:** that there is such a file. Hashes are claims like the rest, and copying those of a
+well-known file into a torrent costs nothing. So the number of torrents with one identity is a number of claims (8.7).
+The keeper gets identities from the crawler and never sees what they were made of, so of a crawler that was taken over
+it can check only that the files could have them (3).
+
+**Hybrids that contradict each other.** Two hybrids with the same v2 identity, the same piece length and the same
+padding behind the file, but different v1 identities, cannot both be honest. They are not one family, and neither lends
+the other a mark or takes one from it by that v2 identity. The padding is the same where the file ends on a piece
+boundary or is not the last file of either torrent. Which of the two lies cannot be told. For the same reason a hybrid
+never joins two others: that a v1 torrent shares its v1 identity and a v2 torrent its v2 identity does not make those
+two the same. Nor does a contradiction show between a hybrid and a torrent of one kind. Within one torrent it shows
+only if two of its files agree in one half and not in the other; the record then says that its halves differ. That a
+record does not say so proves nothing.
+
+**Which are kept:** those of files of 1 MiB or more and of every file on the list of 5.4, for at most 64 files of
+a torrent. The file that the record calls the largest comes first, since families and campaigns go by it; then programs
+and installers; then the others on that list; then the rest. The larger first each time, and
+files of one length by their hashes, so names do not change what is kept, and the order of the files does only where
+several are the largest. A symlink has none: what it leads to is another file. Whoever adds 63 programs that are at
+least as large still keeps a smaller one out: lengths are claims and cost nothing. The label of 5.4 does not rest on
+identities and counts every file. A torrent the filter refused has none. How many DHT torrents have an identity for
+their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act.
+
+The hash of a whole file, as hash sets have it (5.2), is used in two cases, and kept whole beside the identity: a v1
+torrent of one file no longer than one piece, with no padding (`pieces[0]` is the file's SHA-1), and a v2 file of at
+most 16 KiB (its root is the file's SHA-256). There are more, such as a last file that fits in one piece, which are
+left alone. In a hybrid the two hashes can be those of different files, like the identities.
 
 ### 5.2 Signals from one torrent
 
-| Signal | Kind | Notes |
-| --- | --- | --- |
-| Known file hash in an imported set | exact | the two narrow cases of 5.1 |
-| Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | claim | weak either way |
-| A program or script as the payload of something named as media | heuristic | by extension and share of bytes |
-| Double extension; a shortcut, installer or script beside media | heuristic | |
-| Bidirectional override or control characters in a name | heuristic | hides the true extension |
-| Encrypted-archive pattern with a separate "password" or "readme" file | heuristic | |
-| Size implausible for what the name claims | heuristic | |
+A signal says what was seen and in which file, never what the torrent is. Nothing seen does not mean harmless: a
+program inside an archive with an ordinary name shows nothing, and whoever reads these rules can get around them. They
+find what is done to many torrents without care.
+
+| Signal | Points | Seen when | Left out, because honest torrents have it |
+| --- | --- | --- | --- |
+| Named as media, but something else | 60 | the name is a media release's and the largest file, or half the bytes, is a program, installer, shortcut, link, script or document with macros (libraries count for the half only); or it has something to start and no media or archive at all; or a file to start has such a name itself. Where only the largest file has such a name and is media, the half does not count: a program can bring a film about itself | names that are only a title: nothing tells "Glass Road" the film from the program; beside media, scripts that open in an editor, unless a `.js` has such a name itself; `chm`, which is a book as well |
+| Something to start beside media | 25 | such a name, with media in it, and a program, installer, shortcut or script that opens by itself | links to an address; scripts that open in an editor, which courses are full of; `autorun.inf`; documents with macros; the programs of a Blu-ray disc (`BDMV/JAR/00000.jar`, with its index and film where they belong, and not the largest file) |
+| A second ending | 40, macros 15 | `x.mp3.exe`, in the name of something to start or of the largest file: the ending of a film, song, picture or text before the real one, also behind spaces or in letters that only look alike | archives (`x.zip.exe` unpacks itself); packages named by domain (`com.quill.mp3.apk`); libraries and links; `table.html.js`, unless it is the largest file |
+| A long gap in a name | 40, macros 15 | 10 or more characters that show nothing, in the name of something to start or of the largest file, if that can run code | the same in any other file |
+| Text written backwards | 60, else 10 | U+202E, or other marks for direction by which a name with no letter written from right to left is shown with another ending than it has. 60 for a program, installer, script, document with macros, shortcut or link; 10 for a library and in any other name | the other marks where there is such a letter, since Hebrew and Arabic names need them; marks that change no ending, as in a path copied out of a window of Windows |
+| Control characters in a name | 10 | in the name of something to start or of the largest file, if that can run code | any other name: old names in a wrong encoding have them |
+| Archives with a password file | 45 under a media name, else 20 | `rar`, `zip` or `7z` with half of the bytes, and a text, link or picture of at most 1 MiB called "password" in one of 14 languages; 20 too if the torrent has that word in its own name, as a film can | a "readme", which every second archive has; words that have one of those inside ("desenhar") |
+| A shortcut far too large | 45 | a shortcut of any kind over 1 MiB; an ordinary one has a few KiB | |
+| Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone; a packed film with a sample beside it |
+| Two names that disagree | 60, else 10 | a torrent can give a path as `path` and `path.utf-8`, and its own name likewise; by one of the two the file runs code or is a shortcut, by the other not, or it is of another kind. 10 if the worse of the two is a library or a link | names that differ in anything else, as those in old encodings do |
+| Hashes that contradict each other | 40 | the halves of a hybrid differ (5.1); no honest program makes that | |
+| Known file hash in an imported set | the band "known bad" | the two cases of 5.1 | |
+| Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | decided with the import (#52) | a claim, weak either way | |
+
+**A media release's name** has a season with an episode, or three of: a year, lines (`1080p`), a source (`BluRay`), a
+video codec, an audio codec or book format. Two are enough if one is the lines, the source, or a format in brackets. With
+a word of software or a version among them ("Quill 1080p H.264 AAC Capture 2023") it takes four, one of them the source.
+A program whose own name has even those (a ripper, say) is still taken for a release. This is stricter than the guesses
+of 7, and the warning rests on it alone. Letters, digits and brackets that only look like the plain ones count as those.
+The depth of colours (`10bit`) is no source here: encoders are called so.
+
+**Empty and tiny files.** An empty file counts for nothing: it cannot run, and people mark torrents with empty files
+called like web sites. A song, film, book or archive under 16 KiB does not count as media, and archives under 2 MiB do not
+explain a film that is too small. Otherwise one byte would lower the first signal to the second. That only makes it
+dearer to hide: lengths are claims too.
+
+**Gaps that are known.** A folder called like a film with a `setup.exe` in it, in a torrent that is not called so: a rule
+for it would have to tell folders of films from those of games. Two spellings of one name that differ in more than the
+kind of file, such as a second ending in only one of them: the signals read the kept one. A word for a password in other
+languages or spellings than those of the list.
+
+**Held to honest torrents.** The tests have a table of 64 torrents as honest people make them (programs, games, systems,
+films, courses, music, books, other scripts), all invented. 58 get no signal. Three get "unusual" for a program beside a
+film, a course or a film about that program, two for archives with a file beside them that is called after a password. One
+is a false alarm that is left: a program called `Quill.PDF.exe` is suspicious. How often each signal comes on real
+torrents is [UNK] until the first live run (#43).
+
+**Kept and worked out.** The record keeps what the signals are made of: names, lengths, attributes, whether the halves
+differ, and for the torrent's name and each path whether a mark for direction, one that hides the ending, or a control character was taken
+out of it. For each file it also has what kind the other spelling of its name would make it. Only the crawler sees those,
+so it has to say; the keeper checks only that they can go with the cleaned name. Everything
+else the keeper works out from the record, and no signal, score or label comes over the pipe. A torrent's page works
+them out when it is shown. Searching and sorting need them at hand, so the index holds a copy (`risk`, `code`) with the number
+of the rules it was made by (`RULES` in `risk.rs`); when that is an older one, the index's copy is made again from the store. So
+a better rule needs no new crawl. Not kept: which characters that show nothing were left out, and where the marks stood.
 
 Hash sets are local files only: a live lookup would tell a third party what this install saw. MalwareBazaar's
 export page was read on 2026-12-25: every export needs an auth key, the page states no licence, and whether a
@@ -510,7 +631,7 @@ Each also re-marks copies already stored.
    genuine program by publishing it again as five films. The cost: one bad program spread under many software
    titles is pointed out, not marked suspicious.
 2. **A warning spreads only by the flagged file itself.** A torrent takes a campaign or known-bad mark only
-   by containing that exact file (identity, or a known hash). Never by a similar name, a similar size, a
+   by claiming that exact file (identity, or a known hash), and not by a v2 identity alone where 5.1 finds a contradiction. Never by a similar name, a similar size, a
    shared title, or by sharing some other file with a marked torrent. So adding a harmless file to a flagged
    torrent marks nothing else, and a fake built around a flagged file marks only the fake. **Common files:**
    an identity found in more than 20 stored torrents where it is not the main payload (a runtime shipped with
@@ -523,9 +644,28 @@ Each also re-marks copies already stored.
 
 ### 5.4 What is shown
 
-**The label.** A torrent with a file that can run code (a program, an installer, a script, a document with
-macros) always carries "can run code" and the kind. It is a fact about the file type, shown on a compiler
-and a game alike, searchable as `code:`, and adds nothing to the score by itself.
+**The labels.** Facts about the kinds of files, by their endings; they add nothing to the score and count every file.
+Each is shown with its kinds, how many files there are of each, and is searchable as `code:`.
+
+A file whose two spellings are of two kinds counts for both.
+
+* **"can run code"**: a program, an installer, a script, a document that can hold macros, or a library. On a compiler and a
+  game alike.
+* **"has a shortcut"**: apart from it, since so many torrents carry a link to a web site that "can run code" would stand on
+  most of them and say nothing. It has two kinds. "A shortcut that can start a program" (`lnk`, `scf`, `desktop`,
+  `appref-ms`, `settingcontent-ms`) can start any program with any arguments: it is shown as plainly as "can run code", and
+  counts as something to start in 5.2. "A link to an address" (`url`, `webloc`, `inetloc`, `library-ms`,
+  `searchconnector-ms`) opens a web site or a place on another machine: it is shown quietly.
+
+The endings are in one list, `code.rs` in `sift-core`, which 5.1 uses too. Dots and spaces at the end of a name do not
+count, since Windows drops them, and numbers at the end are a version, no ending: `libquill.so.6` is a library. A file
+without an ending is a program if the torrent marks it executable (BEP 47). Left out are: `doc`, `xls` and `ppt`, which can hold macros but mostly do not; archives and disc
+images, whose names do not say what is in them; `html`, `svg` and `pdf`, whose scripts the program that shows them
+keeps in; `bin` and `dat`, which can be anything; and source code that must be built first.
+
+The score is the sum of the points of 5.2, 99 at most, and is never shown without its signals. Each signal is a sentence
+made of fixed words, with the file beside it. The sentence "Sift reads only names, sizes and hashes. What a file really holds
+it cannot see." stands beside every band, and first of all beside "none".
 
 | Band | Reached by | Words shown | In results |
 | --- | --- | --- | --- |
@@ -583,8 +723,11 @@ broadcast; UPnP or NAT-PMP; `interested`, `request`, `piece`, `have`, `bitfield`
 reject) to a peer's own `ut_metadata` request; a listening TCP port; uTP; any IPv6 packet; telemetry, crash
 reports or usage counts; a DNS query through the system resolver.
 
-Each line is enforced by test: the simulator records every byte emitted and a checker parses it back against
-the table in 6.2 (section 15).
+Each line is enforced by test: the simulator records every byte emitted and a checker reads it back against
+the table in 6.2 (section 15, which also says what that check does not cover).
+
+"Random target" in 6.2 means drawn anew for each question: none is used twice in a run. A target is never an info-hash Sift
+heard of, or near one, which would tell a node what Sift is interested in, and never near its own id.
 
 ### 6.4 Egress
 
@@ -594,9 +737,25 @@ the table in 6.2 (section 15).
 | --- | --- | --- |
 | unset | No socket is opened except the loopback API. `sift setup` and `sift doctor` list interfaces without sending anything | by definition |
 | `wireguard` | Sift is the tunnel client. `sift setup` imports a WireGuard config the owner got from a provider or their own server (Sift ships no tunnel and no account). The crawler opens one UDP socket, connected to the endpoint's address, and runs a WireGuard implementation and a TCP/IP stack in its own memory. Needs no admin rights and no system VPN | By construction: every packet of 6.2 is built inside the tunnel, and with no handshake nothing can be encrypted, so nothing is sent. No route, firewall or interface state is involved. On Linux the kernel also refuses the crawler any other socket (3). The endpoint must be an address. A config that names a host is refused, with the words to look the address up by hand: Sift never uses the system resolver (6.5) |
-| `interface` | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
-| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket |
-| `direct` | The default route, the owner's own address | Requires `egress.i_understand = "my address is visible"` |
+| `interface` (not in v1) | Every socket is bound to the named interface and its IPv4 address | At start and every 2 s Sift checks the interface exists, is up and holds that address; if not, all sending stops within one check, in-flight connections are closed, and nothing resumes until it returns and stays for 30 s |
+| `socks5` | TCP by CONNECT; UDP by UDP ASSOCIATE through the same proxy | If the proxy refuses UDP ASSOCIATE or the control connection ends (the association ends with it [SPEC, RFC 1928]), all sending stops. Sift never falls back to a direct socket. That rests on the code and its tests: the system does not refuse other sockets here (3) |
+| `direct` | The default route: the owner's own address, or that of a VPN the system runs | Requires `egress.i_understand = "my address is visible"`. It does not fail closed: when the system's VPN drops, the system may send from the owner's own address before Sift sees it ("A VPN of the system", below) |
+
+Decided by the owner on 2026-12-27: v1 ships `wireguard`, `socks5` and `direct`. `interface` waits until someone needs it.
+
+**A VPN of the system.** In `direct` mode Sift looks at the machine's own interfaces and routes for signs of a VPN. It sends
+nothing for it and asks no service what its address is.
+
+* The interface shows a sign for `wireguard`, `socks5` and a VPN that was seen, with words that say which. If none was
+  seen in `direct` mode, it says that the owner's address is visible, and names `wireguard` and `socks5`.
+* Seeing one is a guess [HYP]: a VPN can look like any network card, and a tunnel can carry something other than the default
+  route. So the words are "a VPN seems to be on", never that the owner is hidden, anonymous or protected.
+* If a VPN was seen and is gone, Sift stops sending and says so, until it is back or the owner says to go on. This lowers the
+  risk and does not remove it, since packets can leave between two looks.
+
+**A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
+contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
+Mote measures: how many of them relay UDP, without which nothing can be crawled.
 
 Facts and unknowns:
 
@@ -608,9 +767,49 @@ Facts and unknowns:
   against relying on it for now) and smoltcp for
   TCP/IP (0BSD). onetun (MIT) joins the same two without root, so the combination exists; it calls its UDP
   side experimental and gives no throughput figure. Sift's load is light [EST]: 200 datagrams a second and,
-  at 5 torrents a second of about 50 KB each, 250 KB/s. [HYP] until M1: smoltcp holds 512 short connections
-  at once; a capture on the machine's own interface shows only packets to the endpoint; the tunnel's MTU
-  (1,420) never needs fragmenting.
+  at 5 torrents a second of about 50 KB each, 250 KB/s. Shown in tests and by a measurement on one machine (issue 18): the two
+  hold 512 connections at once and carry many times that load. [HYP] until M1: a capture on the machine's own
+  interface shows only packets to the endpoint.
+* **When the tunnel counts as there.** Ready: the endpoint answered a handshake that Sift began. Lost: nothing was
+  heard for 25 s after something that calls for an answer, in which two handshakes, at 15 s and 20 s, went unanswered
+  too; or for 8 s after the socket reported an error (one error
+  alone proves nothing, since an ICMP packet can be made up); or the session is 3 minutes old and was not renewed.
+  Sift renews it every 2 minutes, also when it has nothing to send. While the tunnel is lost, only a new handshake
+  leaves, at most every 5 s and without end; no sign of life that the config asks for (`PersistentKeepalive`) does. The
+  5 s hold for what leaves: a socket that took nothing for a while gets the last handshake only.
+* **Only Sift begins a handshake.** One that the endpoint begins is dropped unread: whoever recorded it could send it
+  later, and it would set back the age of Sift's own session, which would then end without having been renewed. The
+  cost: an endpoint that was started again knows no session and cannot say so, and Sift finds out when nothing has
+  answered for 15 s. What it sends in that time is lost, but it is no loss of the tunnel, and connections go on if the
+  other side is still there. Measured in the simulator: answers again after 15 to 17 s under steady traffic, and at
+  once after a quiet time. Copies of other old messages change nothing either, however many come.
+* **After a sleep** of the machine the session is too old, and nothing is sealed with it, whoever asks first. The tunnel
+  is lost and comes back with the first handshake that is answered.
+* **After a change of network** the system may keep the socket tied to an address this machine no longer has: Linux does,
+  for good. What brings the tunnel back depends on the sandbox (3).
+  * *Windows and macOS:* while the tunnel is lost Sift connects the same socket to the same endpoint again, every 20 s
+    with a handshake, which takes the address the machine has then. The source port seen outside may change with it.
+  * *Linux:* the sandbox refuses `connect` once the socket is open. It has to: a filter cannot see the address, so a
+    crawler that was taken over could otherwise aim the one socket at anybody and show the owner's address. Sift asks
+    once, hears no, goes on with handshakes over the old socket, and says in the state of the tunnel that a new address
+    needs a new crawler. When the tunnel has been lost for about a minute in that state, the crawler ends with a reason
+    of its own and the keeper starts another at once, with growing pauses. That is no crash and does not count as one.
+    An endpoint that was only silent costs such a start too: nothing tells the two apart.
+  * Run by hand: on Linux without the sandbox, between two network namespaces, connecting again was enough. The tunnel was
+    lost 8 s after the address was gone and back 10 s after a new one was there, or 15 s after when there had been none
+    for 35 s. On Windows only the choice of the new address was tried, on one machine. On macOS it follows from the
+    system's source and was not tried, nor was the new crawler on Linux.
+* **A loss is final for what was under way.** Every connection breaks, waiting packets and unread datagrams are thrown
+  away, and name lookups fail. The tunnel says how long it has been lost and whether the system complains (no network) or
+  the endpoint is silent, for the keeper to show and log.
+* **Nothing inside answers a stranger.** Only a datagram to Sift's one UDP port, a name server's answer and a segment of
+  a connection Sift began are looked at. A ping, a connection from outside, any other protocol and IPv6 are dropped
+  without a word.
+* **No fragments.** Sift sends none: a packet longer than the tunnel's MTU is dropped, and TCP keeps below it. One that
+  comes in is dropped and counted, since putting them together needs memory a stranger can fill. The cost is an answer
+  longer than the tunnel carries [UNK how many nodes send one; the count will say].
+* Packets are filled up with zeros to 16 bytes, as WireGuard says. The UDP port nodes see is chosen at random for each run, that
+  of each TCP connection and each DNS question for each one.
 * **What `sift setup <file>` takes.** A text file in UTF-8, or in UTF-16 with its mark, with one `[Interface]` with `PrivateKey`, `Address`, `DNS` and `MTU`, and one `[Peer]` with
   `PublicKey`, `PresharedKey`, `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. Refused: `PreUp`, `PostUp`, `PreDown` and
   `PostDown` (Sift runs nothing), a second peer, an `Endpoint` that is a name or IPv6, `AllowedIPs` that together leave
@@ -647,10 +846,14 @@ Facts and unknowns:
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
   through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
-  names are refused.
+  names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
+  marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
+  a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
+  passes the address filter like any other.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
-  next-allowed time and when it was first heard, up to 1,000,000 entries. When it is full, sampling waits for entries to expire; none is
+  next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
+  has at most four places in it (8.4). When it is full, sampling waits for entries to expire; none is
   evicted early, or an interval would be broken.
 * No `AF_INET6` socket is created, so nothing can leak over IPv6. The API binds `127.0.0.1` only.
 * The default bootstrap list holds the well-known public bootstrap names; a resolver asked for them learns
@@ -665,8 +868,8 @@ Facts and unknowns:
 * **Read-only flag (BEP 43)** on every query: nodes should not add Sift to their routing tables [SPEC], so
   few strangers are sent to it.
 * **No evasion.** One id and one socket per run: no sybils, no id placement, no rotation to get around a
-  node's limits. Limits are kept by Sift per node address, not per id, and the BEP 51 `interval` survives a
-  restart through the node cache.
+  node's limits. Limits are kept by Sift per address, not per id and not per port (8.4), and the BEP 51 `interval`
+  survives a restart through the node cache.
 * **Source port:** chosen by the OS per run.
 * **Peer id:** 20 random bytes per connection, no client prefix.
 
@@ -696,11 +899,11 @@ them must treat them as text.
 | --- | --- | --- | --- |
 | info-hash as sampled (20 bytes) | DHT; must equal the info dict's SHA-1 (v1) or its SHA-256 truncated to 20 bytes (v2) | yes | key; a hybrid found under both hashes is one record |
 | info-hash v2 | SHA-256 of the info dict, computed locally | yes, for v2 and hybrid | whether v2 hashes appear on the DHT is not stated in BEP 52 [UNK] |
-| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path` |
+| `name`, `name.utf-8` | info dict | cleaned; raw bytes not kept | `name.utf-8` where there is one, else `name`. The filter reads both, and the same for `path`. Of the spelling that is not kept, the record says only what kind of file it makes it, if that is another, and whether it had marks for direction (5.2) |
 | `length` or `files[]` (`path`, `path.utf-8`, `length`) | info dict | yes, compressed | |
 | `file tree`, `meta version`, per-file `pieces root` | info dict (v2) | paths, lengths; roots only as file identities | |
 | `piece length`, piece count | info dict | yes | the `pieces` string is not kept |
-| file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, at most 64 | for families, campaigns and 4.11 |
+| file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, for at most 64 files; the hash of a whole file in two cases; whether the halves of a hybrid were seen to differ | for families, campaigns and 4.11 |
 | `private` | info dict | yes | a private torrent met on the DHT is stored and marked |
 | `source`, `publisher`, `publisher-url` when inside the info dict | info dict | cleaned strings, capped | |
 | per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of the list and the counts: only what fills a gap (shorter than a piece and up to the end of one) **and** has a name that programs give to padding, `.pad/<number>`, BiglyBT's `.pad/<number>_<size>`, `.____padding_file/<number>` of older libtorrent, or BitComet's `_____padding_file_<number>_…` without a file type at its end. Any other file marked or named so is kept and flagged, since clients that ignore the mark download it as an ordinary file |
@@ -711,7 +914,7 @@ them must treat them as text.
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
 | title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API. Seasons only for video. Years from 1900 to 2035, since a later number is mostly part of a title ("Orbit 2077 1080p") |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
-| risk score, signals, "can run code" | derived (5) | yes | |
+| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
 | first seen, last seen, times sampled, distinct sampling nodes | observed | yes | |
 | seeder and leecher estimates | observed (BEP 33 blooms) | yes, with time | estimates, forgeable [SPEC]. They need a `get_peers` of their own with `scrape=1`, which Sift does not send: #22 measures whether they are worth a second packet, and until then there are none |
@@ -720,7 +923,7 @@ them must treat them as text.
 
 **Cleaned** means: bytes that are not UTF-8, control characters, and a `/` inside a part of a path become U+FFFD; tabs
 and line ends become spaces; characters that turn the direction of text, and invisible ones except the two joiners,
-are left out (fillers, variation selectors and tags among them). Whether there was a direction override or a control character is kept as a flag for 5.2. Where the cleaned text differs from the
+are left out (fillers, variation selectors and tags among them). Whether there was a mark for direction, one that hides the ending (5.2), or a control character is kept for 5.2, for the name and for each path. Where the cleaned text differs from the
 bytes received, the filter reads both (4.1).
 
 **Allowed**, as BEP 47 has it: a symlink without `length`, which counts as 0, and a padding file without `path`, if it is
@@ -754,19 +957,32 @@ so a hash is missed by all its holders with probability about `exp(-20 x Ns / D)
 (holders are `r x Ns / N`, mean `num` is `D x r / N`). `D` = 20 million, `Ns` = 2 million: 86% in six hours,
 98% in twelve. `D` = 40 million: 63%, then 86%. `D` is [UNK].
 
+**The interval table bounds that sweep.** Of 2,000,000 nodes it holds 1,835,008, so at most those are asked in six hours: 84% instead
+of 86% for `D` = 20 million (a table of 1,000,000 would show 63%). Addresses that never answer take places too, for an hour each.
+
 **Peers are the bottleneck.** One author found about 83% of TCP connects never completed and 15% failed at
 the handshake, and more BEP 51 workers raised queries 44% and metadata not at all [SELF]. Another got 840
 successes against 7,942 failures [SELF]. Model: attempts a second = slots / mean time a slot is held. With
 128 slots, a 2 s connect timeout and 1 s for anything that connects: 128 / (0.83 x 2 + 0.17 x 1) = 70
 attempts a second. At the first author's 2% success that is 1.4 torrents a second; at the second's 9.6%,
-6.7. So 5 a second needs 7% of connects to succeed (5 / 70), and the choice of peer matters more than
+6.7. So the 4.7 a second below need 6.7% of connects to succeed (4.7 / 70), and the choice of peer matters more than
 anything else in this section.
 
-**The UDP budget binds first at defaults.** 200 queries a second at 40 per torrent is exactly 5 a second. Per
-resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a share of a sample query per
-candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of 2.75% with no fallback
-lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the one most likely
-to be missed.
+**The UDP budget binds first at defaults.** A budget of 200 queries a second gives about 190 in the mean, since the send rate
+has slower rounds (H4, 8.4; simulated). Per resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a
+share of a sample query per candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of
+2.75% with no fallback lookups at all. Published runs imply 0.8% to about 10% [SELF, ratio EST]. This target is the
+one most likely to be missed. The ceilings at the defaults [EST]:
+
+| What | At most | From |
+| --- | --- | --- |
+| Queries a second | about 190 | the budget and its slower rounds |
+| New hashes asked about a second | about 170 | 190 / 1.1 |
+| Connections tried a second | about 70 | the slot model above |
+| Info dicts a second | about 4.7 | 190 / 40, which is 2.75% of 170 |
+
+They do not all hold at once. To ask 1,835,008 nodes in six hours takes 85 of the 190 queries, which leaves 105 for
+`get_peers`: with the widest sweep it is about 105 hashes and 2.9 dicts a second.
 
 **A fetch needs three round trips, not more.** Connect; both handshakes sent in one flight and both answers
 back; up to 32 pieces asked for at once (the count follows from `metadata_size`), which is all of a dict up to
@@ -848,11 +1064,57 @@ Budgets are the owner's to lower. Courtesy limits protect others and cannot be l
 | Courtesy limit | Value |
 | --- | --- |
 | BEP 51 `interval` | honoured, never under 60 s, kept across restarts |
-| Queries to one node | one every 2 s, and per BEP 51 interval at most one sample request plus one `get_peers` for each hash it returned |
-| Connections to one peer address | 1 at a time; after a failed connect none for 10 minutes; after a failed handshake none for that hash |
+| Queries to one address | one every 2 s, plus up to 1 s at random; and per BEP 51 interval at most one sample request to a node plus one `get_peers` for each hash it returned |
+| Queries to one /24 | one every 0.5 s, plus up to 0.25 s at random |
+| Connections to one address | 1 at a time, and 1 s after each; after one that never came about (refused, too slow, or given up before it connected) none for 10 minutes; after one that did and brought no info dict none for 1 minute, and none for that hash again |
+| Connections to one /24 | 8 at a time, and a place is free 1 s after its connection ended: so at most 8 a second to a network that refuses at once |
+| New connections per second | twice the budget of connections, 300 at most |
 | Attempts per hash | 2 rounds, then the retry filter (4.4): 24 hours, then 7 days |
 
-H1 depends on the per-node limit: a node that returns 20 samples is asked about them over at least 40 s, never in
+A budget over its hard maximum is an error in the config, and the crawler refuses it once more. No key, message or
+environment variable exists for a courtesy limit, and a source scan keeps it so.
+
+**Who learns of a hash in a day.** The attempts above and the budget for lookups together bound it: the nodes that sampled the
+hash, and at most two rounds of `lookups` others in 24 hours. That is 16 by default and 32 at the highest setting. The emission
+check counts them (15).
+
+**Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
+a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
+rest after a failure, the hash that is not tried again) give an address four places, by port modulo 4: two nodes behind one router are mostly told apart,
+and an address with every port is worth four.
+
+**Per /24.** 250 hostile nodes in one would each be asked every 2 s, 125 queries a second. With the limit they get two, 1%
+of the default budget. An honest /24 with a hundred nodes needs a tenth of one a second. Someone with many /24s still
+gets that much for each.
+
+**No answer to a sample request.** From an address and port that answered before in this run it counts as the longest
+interval, 6 hours: the node may have answered, and the answer been lost. From any other it counts as 1 hour. Most of those are no nodes, and four
+packets to made-up ports would otherwise shut out the good node of that address for 6 hours. A node known to answer may
+also be asked while its place is held by nothing but such a silence of another port. What this gives up: a node whose
+very first answer is lost may be asked again after an hour, though it wanted six. An interval that is missing, negative or enormous is
+read as 6 hours, and one under 60 s as 60 s. Up to a sixteenth is added at random.
+
+**A full table refuses** and never drops an entry whose time is not over. Only the list of (place, hash) that brought no
+dict forgets by itself: it holds the last million at least, a day at 12 a second [EST]. It passes over up to 1 in 200 others.
+
+**The send rate (H4).** The share of nodes that answer says nothing by itself, since most never do. It is compared with the share
+at 0.7 times the rate, which a slower round measures, 5 to 11 rounds after the last one, drawn at random each time. A round has at least 300 queries and 200 answers, or 2,000 queries,
+or 30 s. Clearly fewer answers than expected in two rounds in a row: 0.7 times the rate. If that brings no better share, the nodes have
+changed and not the path, and the new share is the one expected. Otherwise 5 a second more. Under 1 answer in 50 it falls to 5 a
+second and waits there for answers. A lost way out starts over at 25. The pause between two queries is random, from
+none to twice the mean. From second to second the rate shows no period either: in simulation the number sent is never more like itself 15 s to
+2 minutes later than an autocorrelation of 0.1 (with a slower round at every eighth place it was 0.9 after 40 s). A machine that slept catches up on 50 ms at most.
+
+**What the second round costs.** With one bad round as the sign, a way out that fails for 2 s in every 30 held Sift at about 60
+queries a second of 200; with two it is 190. In return more is lost at a real limit before Sift gives way: about 10% of the queries instead of 6% at a
+limit of 100 a second, 5.5% instead of 3% at 300, and 29% instead of 19% at 15, where one step of 5 is a third of the limit. A router that cuts Sift off
+for 20 s at every excess loses 48% instead of 31% [simulated, all of them].
+
+**Metadata in flight** is counted from the promised size, before the first piece is asked for, until the dict is parsed. Dicts
+over 512 KiB get half of the budget at most (one alone may have more), so 16 peers that promise 4 MiB and send nothing
+cannot hold up the others.
+
+H1 depends on the per-address limit: a node that returns 20 samples is asked about them over at least 40 s, never in
 a burst. A flat few-a-minute limit would push most hashes to the lookup fallback, which costs more packets and
 tells more nodes.
 
@@ -885,7 +1147,7 @@ withdrawn: it needed 25% success where the best published figure is 9.6%.
 | Time to searchable | half within 2 minutes, 95% within 30 |
 | UDP packets sent per torrent resolved | at most 40 |
 | TCP connects per torrent resolved | at most 10; at most 4 if H2, H3 and H9 hold |
-| Torrents resolved per second, steady, at default budgets (reported, not the goal) | at least 5 |
+| Torrents resolved per second, steady, at default budgets (reported, not the goal) | about 4.7 if 2.75% of candidates resolve, which is the ceiling of 8.1 [EST] |
 | Resident memory after 24 h, both processes together | at most 256 MiB |
 | Search, selective query, 10 M torrents | p50 under 20 ms |
 | Search, a term with 1 M hits, first page | under 100 ms (one author reports about 280 ms with FTS5 [SELF]) |
@@ -900,7 +1162,7 @@ benchmark compares the candidates on this workload, so the choice is gated: at M
 torrents go into redb + Tantivy and into SQLite + FTS5, and SQLite wins if it is within 20% on ingest and
 query time and smaller on disk, because one engine is simpler than two.
 
-Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `meta`. File lists are
+Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `identity -> ids`, `meta`. File lists are
 zstd blobs with a trained dictionary. One document per torrent in the index: the name with positions (phrase
 queries), path tokens without positions, and fast fields for size, counts, dates, type, risk and estimates.
 The store commits first; the index is derived and can be rebuilt (`sift reindex`).
@@ -912,18 +1174,25 @@ Bytes per torrent [EST], to be measured at M2:
 | Record | 150 | hash, cleaned name, numbers, flags |
 | File list | 450 | 33 files per torrent on average (950,660,089 files in 28,606,694 torrents [PAPER]) x about 50 bytes, compressed about 3.5x |
 | Index | 250 | name and path postings, fast fields |
-| File identities | 50 | about 3 per torrent x 16 bytes [EST, weak] |
-| Total | about 900 | about 9 GB per 10 M |
+| File identities | 110 | 2 per torrent [EST, weak]: 21 bytes each in the record (kind, file, 16 bytes), and about 35 in `identity -> ids` (key 17, id 8, the rest the tree) |
+| Total | about 950 | about 9.5 GB per 10 M |
+
+**The worst torrent for identities** is a hybrid with 64 small files of the list of 5.4: 128 identities and 64 hashes of
+whole files, 5 KB in the record and, with a key for each, about 7 KB in `identity -> ids`. Anyone can make one. It is
+no cheap way to fill a disk: each identity needs its hash in the info dict, so such a dict has 8 KB or more, which
+someone must serve and Sift must fetch and check first. So identities take at most about twice what was fetched, and
+never more than 12 KB of a torrent, where a file list may be megabytes. All of it counts toward `store.max_gb`, at 90%
+of which fetching stops (8.8), and how fast it fills is limited by the budgets of 8.4.
 
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,000,000 x 16 B = 16 MB; candidates 10 MB; peer reputation 500,000 x 24 B
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates 10 MB; peer reputation 500,000 x 24 B
 = 12 MB; stored-hash filter 12.5 MB per 10 M torrents, in each process; in-flight metadata 64 MiB; index writer 64 MiB; retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
-why there is none. With 10 M torrents and a full set that is about 340 MB, over the 256 MiB target; with 10 M torrents and 10 M
-refusals about 280 MB [EST]. So the target holds for a set that is not near its limit.
+why there is none. With 10 M torrents and a full set that is about 365 MB, over the 256 MiB target; with 10 M torrents and 10 M
+refusals about 305 MB [EST]. So the target holds for a set that is not near its limit.
 
 Other known tricks adopted: SHA-1 with CPU instructions; a zero-copy bencode reader with depth and size caps;
 one UDP socket; group commit.
@@ -936,12 +1205,14 @@ a poor match over a good one. A suspicious torrent is never raised by its counts
 that is not. The weights are constants in one file with a table of test queries; nothing is learned from what the
 owner searches.
 
-* **Families.** Torrents whose main file has the same identity (5.1) are one family, exactly. Torrents with
-  the same title key and a size within 1% are a likely family, and are called that. A family is folded into
-  its best member with a count and a way to open the rest.
-* **What makes a result worth trusting** is shown as facts, never as one score: how many independent torrents
-  carry the byte-identical main file; how many different nodes held the hash; first and last seen; the
-  estimates with their time; the risk words and the label of 5.4.
+* **Families.** Torrents whose main file has the same identity (5.1) are one family: they claim the same main file. Two
+  hybrids that contradict each other (5.1) are not one. Torrents with the same title key and a size within 1% are a
+  likely family, and are called that. A family is folded into its best member with a count and a way to open the rest.
+* **What helps to judge a result** is shown as facts, never as one score: how many torrents claim the same main file;
+  how many different nodes held the hash; first and last seen; the estimates with their time; the risk words and the
+  label of 5.4. The first is a number of claims and says so: copied hashes cost nothing (5.1), and one person can
+  publish any number of torrents. It never raises a result, never chooses the best member of a family, and never makes
+  a torrent look less risky.
 * **Typos.** A word with fewer than 5 hits is tried again within one edit (two for words of 8 letters or
   more) through Tantivy's fuzzy term query, and the answer says which word was changed.
 * **Other scripts.** Words are split by Unicode rules and folded (case, marks). Runs in scripts written
@@ -1010,7 +1281,7 @@ latest result, dated and linked.
 | --- | --- |
 | `GET /v1/about` | name, version, API level, capabilities (`search`, `files`, `risk`, `estimates`, `families`, `watches`, `torznab`), rule-set version, crawler state |
 | `GET /v1/search?q=&limit=&cursor=&sort=` | search |
-| `GET /v1/torrents/{infohash}` | one record, with `risk` (band, score, signals), `runs_code`, `family` and `magnet`, built from the info-hash and name only. For a suspicious or known-bad torrent `magnet` is null and `magnet_gate` names the band |
+| `GET /v1/torrents/{infohash}` | one record, with `risk` (band, score, signals), `code` (the labels of 5.4 with their kinds), `family` and `magnet`, built from the info-hash and name only. For a suspicious or known-bad torrent `magnet` is null and `magnet_gate` names the band |
 | `GET /v1/torrents/{infohash}/magnet?ack=risk` | the magnet of a gated torrent: the one more step of 5.4 |
 | `GET /v1/families/{id}` | the members of a family |
 | `GET`, `PUT`, `DELETE /v1/watches[/{name}]` | saved searches and their counts of new results (8.7) |
@@ -1027,7 +1298,7 @@ Search syntax, close to Mote's (`js/query.js`): words (all must match), `"a phra
 ranges `size:>1g`, `files:2..10`, `seen:<7d`. Fields: `type`, `ext`, `size`, `files`, `year`, `res`, `seen`,
 `first`, `seeders`, `risk`, `v`, `private`. `sort`: `relevance`, `seen`,
 `first`, `size`, `seeders`. `limit` 1 to 100, default 25. Paging by an opaque `cursor`; at most 10,000 results
-deep. Further fields: `code` and `agree` (independent torrents with the same main file). Known-bad matches are
+deep. Further fields: `code` and `agree` (how many torrents claim the same main file). Known-bad matches are
 left out of every search answer, which carries `hidden: {"known_bad": n}`; `show=known_bad` includes them. An
 answer that used a corrected word says so in `corrected`.
 
@@ -1210,6 +1481,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
   special-purpose registry (private, loopback, carrier-grade NAT, link-local and the rest), multicast or reserved
   space, port 0, or one of this machine's own addresses are dropped. `samples` not a multiple of 20 bytes drops the response. A node that lies about
   `interval` only slows Sift toward itself.
+* **Nodes that answer only in the slower rounds** of the send rate (8.4) make every other round look like a loss. An attacker
+  whose nodes get a large part of the queries, and who can tell the rounds apart, can hold Sift at about a third of its budget (56 of 200 a second
+  in simulation, where 900 of 1,000 answered in slower rounds and 300 in others). It costs speed only; no limit gets looser.
 * **Peers:** addresses from `get_peers` are filtered the same way, so a DHT node cannot aim Sift at a LAN or
   loopback address. Slow senders hit a stall timer and a total timer. `metadata_size` is checked before any
   request; data past it ends the connection. The hash (SHA-1, or truncated SHA-256) must match before anything is parsed.
@@ -1218,7 +1492,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 * **Poisoning:** anyone can publish a torrent with any name. Sift treats names as claims, shows estimates as
   estimates, and cannot be made to fetch content.
 * **Claims before proof:** a peer that names a large `metadata_size` is given no memory for it: what a connection
-  holds follows the bytes that arrived. The budget for metadata in flight (8.4) counts bytes held, not sizes claimed.
+  holds follows the bytes that arrived. The budget for metadata in flight (8.4) does count what was promised, or many
+  fetches could begin and none have room to end; it keeps half for dicts of ordinary size.
 * **Resource attacks:** every table in memory is bounded with eviction; no allocation is sized by a remote
   number without a cap.
 * **The API:** query length, clause and depth caps; a linear-time parser; no regular expressions from clients.
@@ -1248,9 +1523,16 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Results per page / depth | 100 / 10,000 | `400` |
 | Searches at once / time | 8 / 2 s | `429` / `503` |
 | Report body | 256 bytes | `400` |
+| Tunnel: connections, those still closing included | 512 | one that is closing makes way, otherwise the attempt fails |
+| Tunnel: packets waiting for the socket / datagrams waiting to be read | 256, of which TCP fills 128 / 1,024 | dropped and counted; TCP waits |
+| Tunnel: memory per connection, received / to send | 128 KiB / 4 KiB | the other side, or Sift, waits |
+| Tunnel: a closed connection whose other side does not close | 2 s | reset |
+| Tunnel: asked of the system for what arrived and was not read yet | 2 MiB; the system may give less | packets lost, which TCP makes up for slowly |
+| Tunnel: a name server's answer | 2,048 bytes | not read; the next server is asked |
+| Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
-| File identities kept per torrent | 64 | the largest files first; the rest have none |
+| Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
@@ -1281,14 +1563,22 @@ loopback, so an accidental public send fails the build.
   in the private repository. The glob compiler is tested here on invented entries: each kind of wildcard, the
   same answers as a reference matcher, and a failed build for each entry it cannot express.
 * **Malware:** file identity from generated v1 and v2 torrents (same file, another name: equal; another piece
-  length: different). Each rule of 5.3 at and below its threshold, and re-marking of stored copies. Cases that
+  length: different in v1; the last piece with padding and without; names and orders by chance; the 64 that are kept; a
+  hybrid with the root of one file and the pieces of another).
+  Each rule of 5.3 at and below its threshold, and re-marking of stored copies. Cases that
   must **not** be marked: a runtime shipped inside 50 programs; one film under five titles; a genuine program
   published again under five film titles (the copies are marked, the original is not); a program torrent with no
   other sign; a program whose title five video torrents copy; four copies with one odd; a smaller copy among larger ones; a torrent sharing a harmless
-  file, a name or a size with a marked one. The label on every code file type; a gated magnet refused without
+  file, a name or a size with a marked one. Each signal of 5.2 firing, and the smallest change after which it does not; the table
+  of honest torrents with every signal they get. The labels on every ending of the list; a gated magnet refused without
   `ack`; the hidden count; no output containing "safe".
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
-  Linux each process tries the calls it gave up and must fail.
+  Linux and Windows a hostile crawler, started by the real keeper, tries what it gave up and must fail. The same tries
+  without a sandbox must succeed, or a try that is wrong would pass. The terminal, IPv6, `io_uring`, `pidfd_open` and the
+  clipboard are not there on every machine: where one fails without a sandbox too, the test says "not shown here", and its
+  refusal in the sandbox proves nothing there. So the two filters are also run in the test itself, over the calls they have
+  to refuse and to let through, whatever the kernel at hand allows. The crawl's own needs (sockets, timers, threads,
+  memory) are exercised in the same sandbox, and kernels that lack Landlock or the filter are imitated.
 * **Simulated DHT, in process:** the `Transport` simulator, no sockets, paused tokio time, seeded. Node
   behaviours: honest, as the program it claims to be (one gives only filters for `scrape`, one never looks at it), without
   BEP 51 in three ways (nodes, an error, silence), silent, slow, wrong transaction id, wrong source, giant or malformed answers, private
@@ -1298,14 +1588,34 @@ loopback, so an accidental public send fails the build.
   send them. The world knows which hashes and info dicts can be found, so coverage and yield are measured against the
   truth; hashes from answers a careful crawler must not believe exist nowhere else in it,
   and the nodes in answers it must drop are at addresses nothing else names.
-* **Emission proofs:** every simulated run records each byte Sift emits; a checker parses it and fails on
-  anything not in 6.2: a query type outside the three, a missing `ro=1`, a `v` key, any response, any
-  extended-handshake key but `m`, any peer message but the two handshakes and `ut_metadata` requests. A
-  source scan fails on the strings of forbidden messages and on any socket opened outside `Transport`.
+* **Emission proofs:** every simulated run records each byte Sift emits, and `run` fails at its end when any of it is not
+  in 6.2. No test has to ask for it, and a simulator cannot be made outside `run`. The checker shares no code with Sift's
+  encoders and parsers. It checks:
+  * *Form.* Each of the three questions, both handshakes and a request has one form, compared byte by byte. A stream is read
+    over its whole length, however it was cut into writes; it may end inside a message only when the way out was lost,
+    the peer reset the connection or a later write on it failed. What does not fit is named: a query outside the three, a missing `ro=1`, `v`, `scrape`, any response or
+    error, any extended-handshake key but `m`, each other peer message, a piece asked for twice.
+  * *Who learns of a hash.* `get_peers` only for a hash that an answer or a stranger's question named, first to a node that
+    sampled it, then to at most two rounds of others in 24 hours (8.4): 16, or more for a run that names a higher `lookups`. A connection only to a peer that was named, and a handshake
+    only for a hash it was named for. Answers count only from the address asked and with its transaction id.
+  * *What must say nothing.* One node id in a run, and another in the next. Transaction ids, targets and peer ids show no
+    constant, counter, fixed part or small set of values. No target and no peer id comes twice, no target is near a known
+    hash or the node id, and no peer id holds a part of its hash or of the node id. Node ids, targets and peer ids do not hold
+    the program's name or version, or the machine's name, user or address. In a transaction id four letters come up by chance,
+    so there only a repeated part is found.
+
+  A fault names the packet's number, time, destination and rule, never its bytes. A test of the simulator that sends
+  something else on purpose waives rules by name, and a scan lists every such line, and every one that names a higher
+  `lookups`. A run of Sift itself waives nothing, with one exception: the measurement of H1 (8.3) may waive "the sampler is
+  asked first", and only that, since with H1 off the sampler is not. Source scans fail on the words of
+  forbidden messages in the program, on any other word in the two encoders, and on any socket opened outside `Transport`.
+  * *Not covered:* what goes around the simulator: the tunnel's own packets and its DNS questions, the system's sockets in
+    `direct` mode, SOCKS5 and HTTPS (rows 1, 5 and 8 to 10 of 6.2). Each needs its own recording; `emission::check` judges
+    the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
+    how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:
   sending stops within the stated time in the simulator. In `wireguard` mode the outer socket's bytes are
-  recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, none after the first
-  attempts. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
+  recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
 * **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
   factor of it; with invented hashes injected it rises, and the test records by how much.
 * **Fuzz** (cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes, `ut_metadata` message,
@@ -1362,7 +1672,7 @@ the packet table or the filter's order says so in its description.
 
 tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, blake3, socket2, rand,
 hyper with rustls over the `Transport` (rule and program updates only, so they too go through the tunnel), an Ed25519 verifier (aws-lc-rs, as Mote), boringtun and
-smoltcp (6.4), and on Linux the seccompiler and landlock crates. No BitTorrent
+smoltcp (6.4; boringtun brings ring, whose C and assembly seal the packets), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
 or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
 The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
 `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
@@ -1378,9 +1688,9 @@ of its own.
 | M3 | First live run, by the owner, through a tunnel, with the real rule set in place | 24 h run; every measure in 8.5 published and the coverage targets set; `Ns`, the share of torrents with a file identity and H1 to H6 and H9 to H12 decided; plate counts recorded from the first hour, so their history starts there |
 | M4 | API, malware signals and marks, families, saved searches, hash import, stats | API and malware tests, the must-not-mark cases included; a second program finds and queries Sift through `endpoint.json` |
 | M5 | Interface: search, results with portraits, first start, status, and the first seven plates | the rules of 10.1 tested; each plate compared by hand with the raw counts behind it; the tide kept or dropped on evidence |
-| M6 | Release pipeline, `sift update`, rule updates, docs | a signed release installed and updated by hand on Windows and Linux |
+| M6 | Release pipeline, `sift update`, rule updates, docs, the `socks5` egress | a signed release installed and updated by hand on Windows and Linux |
 | M7 | The benchmark (8.10) | run twice, published with its scripts, whatever it shows |
-| Later | Mote hook, Torznab, IPv6, encrypted peers, other egress modes as 21.14 decides, OS sandbox on macOS and Windows | each by its own decision |
+| Later | Mote hook, Torznab, IPv6, encrypted peers, the `interface` egress, a finder for free proxies (6.4), OS sandbox on macOS | each by its own decision |
 
 ## 19. Risks
 
@@ -1390,8 +1700,8 @@ of its own.
 | Legal exposure of the owner or users | open questions listed in 4.10; no conclusions here |
 | The rule set leaks or is reversed | accepted and stated (4.3) |
 | The tunnel stack fails under load or has a flaw a hostile peer can reach | M1 load test; fuzzing; it runs in the crawler, which cannot write a file; `forbid` guard; namespace advice |
-| boringtun is being restructured upstream | pinned release; GotaTun as the alternative (21.13) |
-| The sandbox is unproven outside Linux | status says what is enforced; the split holds by code meanwhile |
+| boringtun is being restructured upstream | pinned release; GotaTun as the alternative (21.13). A second one is defguard_boringtun 0.7.3 (BSD-3-Clause), a fork that takes x25519-dalek 3 and with it the repaired curve25519-dalek, so it would end the exception for RUSTSEC-2026-0620 in `deny.toml`. Against it now: that release was 11 days old when it was looked at, it follows upstream by its own rules, nearly every cryptographic crate below it is another major version that would have to be vetted anew, and nobody here has read what it changed |
+| There is no sandbox on macOS, and the one on Windows leaves files that every account may read | Sift says what is enforced; the split holds by code meanwhile |
 | A malware mark is wrong, or is used to smear a good torrent | marks move only with the exact file; a program under its own title is never "suspicious" for the company it keeps; must-not-mark tests; words say "signs", never a verdict |
 | The always-on list is small | said plainly (4.8); adult drop; report route; 4.11 if it proves worth building |
 | "Fastest" is claimed without evidence | 8.10 is the only source of a comparison |
@@ -1405,11 +1715,11 @@ of its own.
 
 ## 20. Claims not verified
 
-* That `pieces[0]` or a v2 `pieces root` equals a file hash in the narrow cases of section 5 (derived from
-  the BEPs; not tested).
-* Per-OS interface binding. That boringtun and smoltcp carry Sift's load, and every [HYP] of 6.4.
-* The seccomp and Landlock arrangement of section 3, and any sandbox on macOS or Windows.
-* The v1 file identity of 5.1; how many torrents have one.
+* Per-OS interface binding, and every [HYP] of 6.4. That boringtun and smoltcp carry Sift's load over a real network:
+  they were measured on `127.0.0.1` only.
+* Any sandbox on macOS; the one on Windows with a socket to another machine, and the one on Linux with a whole crawl (3).
+* How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
+  from bytes, by the BEPs; none was compared with a torrent that another program made.
 * `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
 * That bitmagnet's glob entries all compile to the five rule kinds.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
@@ -1436,8 +1746,8 @@ code" label); and that trackers stay out entirely.
 
 Still open (13 to 16 are new in draft 4):
 
-5. **Offer `direct` egress?** Recommendation: yes, behind the typed acknowledgement, because a VPN-only
-   machine or namespace needs it.
+5. **Offer `direct` egress?** Decided 2026-12-27: yes, behind the typed acknowledgement, with a sign that says whether a
+   VPN of the system was seen (6.4).
 6. **Torznab?** Recommendation: after v1, off by default.
 7. **Use the MagnetDB dataset (CC BY 4.0) for benchmarks?** It holds real names of the kind Sift filters.
    Recommendation: synthetic data for CI; MagnetDB only locally, only through the ingest filter, never
@@ -1452,8 +1762,8 @@ Still open (13 to 16 are new in draft 4):
     crawler hides, how much it has not found.
 13. **WireGuard code:** boringtun (BSD-3-Clause, upstream in flux) or GotaTun (audited, MPL-2.0, needing an
     exception to the permissive-only rule)? Recommendation: boringtun pinned for M1; decide on M1's evidence.
-14. **Keep `interface` and `socks5` for v1?** Recommendation: ship `wireguard` and `direct`; add the others
-    when someone needs them and they are proven.
+14. **Which egress modes ship in v1?** Decided 2026-12-27: `wireguard`, `socks5` and `direct`. `interface` comes when someone
+    needs it and it is proven.
 15. **Refusal by file identity (4.11):** build it if M3's count passes 5%? Recommendation: yes.
 16. **The benchmark's candidates and where it is published.** Recommendation: as in 8.10, in this repository.
 

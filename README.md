@@ -11,7 +11,7 @@ metadata and lets you search it on your own machine.
 * **Metadata only.** It reads names, file lists and sizes. It never downloads or uploads a torrent's content.
 * **Quiet.** It never announces itself, never answers other nodes and has no telemetry.
 * **One way out.** Give it the WireGuard file from your VPN and it builds the tunnel itself, so its traffic has no
-  other route. It sends nothing until you choose a connection, and stops if that connection drops. It is not
+  other route. A SOCKS5 proxy, or the VPN your system runs, are to work too, with weaker guarantees. It sends nothing until you choose a connection, and stops if that connection drops. It is not
   invisible: the nodes and peers it contacts see the address you chose. Sift does not include a VPN.
 * **Two halves.** The part that talks to strangers cannot write files, and the part that writes files cannot open a
   connection. On Linux the system is to enforce this; elsewhere it rests

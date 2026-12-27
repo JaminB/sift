@@ -36,6 +36,9 @@ wrong: fix it in the same PR. This file holds only what an agent must not get wr
 * Decisions go in small pure functions. Time, randomness and addresses are passed in. Sockets and files are thin shells.
 * Unit tests of `foo.rs` go in `foo/tests.rs` (`#[cfg(test)] mod tests;`): coverage would count test code inside a
   source file as covered code.
+* Every run in the simulator ends with the emission check (`sim/emission.rs`), which fails on any byte SPEC 6.2 does not
+  list. Do not waive a rule in a test of Sift. One exception: the measurement of H1 (#22) may waive
+  `NotTheSampler`, and only that. A new kind of packet changes 6.2 and the checker in the same PR.
 * A run in the simulator repeats exactly from its seed. So `tokio::select!` says `biased;` (a scan looks), and what is sent
   never follows from the order of a `HashMap`.
 * A rule that a later change could quietly break gets a source scan (`crates/sift/tests/workspace.rs`), and the scan gets a
@@ -65,7 +68,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 
 | Crate | Holds | May not |
 | --- | --- | --- |
-| `sift-wire` | bencode, KRPC, peer messages, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
+| `sift-wire` | bencode, KRPC, peer messages, DNS, the WireGuard config: bytes in, values out | touch sockets, files or the clock |
 | `sift-core` | the messages between the two processes, records, derived fields, file identity, malware signals, families | the same |
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
@@ -87,8 +90,12 @@ What was run, where, and what never was. Do not paper over them.
   stored yet.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
-* Until there is a sandbox (issue #16), a crawler that was taken over can write to the terminal Sift was started from: it
-  can attach to the keeper's console on Windows and open `/dev/tty` elsewhere.
+* The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker
+  container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. No whole
+  crawl ran in it, since there is none yet: a system call that one needs and the list lacks fails with `EPERM`.
+  `no_more_sockets` is called in tests only, one of them with the tunnel; the crawler is to call it (#24).
+* On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
+  and outlive its keeper.
 * `sift setup` was only given invented configs, in the forms providers are known to write, never one from a provider.
 * Owner-only files: the check does not see the extended access lists of macOS, which can let another account in while the
   mode says 0600. A volume without permissions (FAT, some shares) is refused by design and was never tried.
@@ -98,6 +105,9 @@ What was run, where, and what never was. Do not paper over them.
 * After a power cut on Windows a file just written can be the old one again (whole). Never tried with a real one.
 * An info dict near 16 MiB, which the settings allow, cannot come from Transmission within the 15 s of SPEC 13 (reasoning
   at `WINDOW` in `peer.rs`). At the default of 4 MiB it can, by its source; no real peer was ever asked.
+* The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
+  memory: never another implementation, a provider or a real network. A change of this machine's address was run on Linux
+  only, between two network namespaces and without the sandbox, which forbids what helped there; never on Windows or macOS, and never a real sleep.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.
@@ -106,6 +116,10 @@ What was run, where, and what never was. Do not paper over them.
   ever run to see what it shows.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
+* The emission check sees only what goes through the simulator. The tunnel has tests of its own for what leaves it; a proxy,
+  the system's sockets, DNS and HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+  signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
+  4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never
   come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield

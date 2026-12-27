@@ -3,6 +3,7 @@ use crate::{
     guess::Kind,
     mark::{InstallKey, Mark},
     record::{Derived, Extension, tests::passes as goes_through_the_pipe},
+    text::Oddities,
 };
 use sift_wire::{
     encode::Out,
@@ -16,17 +17,17 @@ use std::{
 const PIECE: u64 = 16_384;
 const MAX: usize = 4 << 20;
 
-type Dict = BTreeMap<Cow<'static, [u8]>, Out<'static>>;
+pub(crate) type Dict = BTreeMap<Cow<'static, [u8]>, Out<'static>>;
 
-fn text(s: impl AsRef<[u8]>) -> Out<'static> {
+pub(crate) fn text(s: impl AsRef<[u8]>) -> Out<'static> {
     Out::Bytes(Cow::Owned(s.as_ref().to_vec()))
 }
 
-fn list(parts: impl IntoIterator<Item = Out<'static>>) -> Out<'static> {
+pub(crate) fn list(parts: impl IntoIterator<Item = Out<'static>>) -> Out<'static> {
     Out::List(parts.into_iter().collect())
 }
 
-fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
+pub(crate) fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
     entries
         .into_iter()
         .map(|(k, v)| (Cow::Borrowed(k.as_bytes()), v))
@@ -34,7 +35,7 @@ fn dict<const N: usize>(entries: [(&'static str, Out<'static>); N]) -> Dict {
 }
 
 /// The same dict with one key set to something else.
-fn with(mut d: Dict, key: &'static str, value: Out<'static>) -> Dict {
+pub(crate) fn with(mut d: Dict, key: &'static str, value: Out<'static>) -> Dict {
     d.insert(Cow::Borrowed(key.as_bytes()), value);
     d
 }
@@ -48,7 +49,7 @@ fn hashes(length: u64) -> Out<'static> {
     text(vec![7; length.div_ceil(PIECE) as usize * 20])
 }
 
-fn path(p: &str) -> Out<'static> {
+pub(crate) fn path(p: &str) -> Out<'static> {
     list(p.split('/').map(text))
 }
 
@@ -203,7 +204,7 @@ fn parse(bytes: &[u8]) -> Result<Unfiltered<'_>, Refusal> {
 }
 
 /// As if it had been found by the hash that its kind has.
-fn parse_within(bytes: &[u8], max: usize) -> Result<Unfiltered<'_>, Refusal> {
+pub(crate) fn parse_within(bytes: &[u8], max: usize) -> Result<Unfiltered<'_>, Refusal> {
     let found_by = match bencode::parse(bytes, &Limits::info(MAX_DICT)) {
         Ok(doc) if doc.root().get(b"pieces").is_none() => HashKind::V2,
         _ => HashKind::V1,
@@ -248,7 +249,7 @@ fn accepted(d: Dict) {
 
 /// The record, and what the filter saw. Every record of these tests is checked for strings the filter did not see, and
 /// has to be one the keeper takes.
-fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
+pub(crate) fn both_of(bytes: &[u8]) -> (Record, HashSet<(Place, Vec<u8>)>) {
     let mut seen = Seen(Vec::new(), true);
     let info = parse(bytes).unwrap_or_else(|e| panic!("{e}"));
     let record = info.filter(&mut seen).expect("passed").record();
@@ -292,6 +293,9 @@ fn kept(r: &Record) -> Vec<(Place, String)> {
                 extensions,
                 guesses,
             },
+        // Hashes only
+        identities: _,
+        halves_differ: _,
     } = r;
     let all: String = files
         .iter()
@@ -528,7 +532,9 @@ fn the_filter_reads_every_spelling() {
     assert_eq!(r.publisher.as_deref(), Some("mara"));
     assert_eq!(r.publisher_url.as_deref(), Some("harbor"));
     assert_eq!(r.other_keys, ["x-key"]);
-    assert!(r.oddities.direction && r.oddities.control);
+    // Of the file; the name of the torrent had none, and the other texts are not looked at
+    assert!(r.files[0].oddities.control);
+    assert_eq!(r.oddities, Oddities::default());
 }
 
 #[test]
@@ -541,6 +547,53 @@ fn one_name_for_the_file_and_the_torrent_is_read_in_both_spellings() {
             assert!(seen.contains(&(place, s.into())));
         }
     }
+}
+
+/// Some programs know only the plain key. What the file is by that name must not be lost, and the filter reads it.
+#[test]
+fn what_the_other_spelling_says_of_a_file_is_kept() {
+    use crate::code::Code;
+    let kept = |d: Dict| {
+        let (r, seen) = both_of(&Out::Dict(d).encode());
+        assert!(goes_through_the_pipe(&r));
+        for name in ["Tide.exe", "Tide.mkv"] {
+            assert!(seen.iter().any(|s| s.1 == name.as_bytes()), "{name}");
+        }
+        r
+    };
+    let program = Beside::Runs(Code::Program);
+    let two = |a, b| with(v1_file(a, 9), "path.utf-8", path(b));
+    let named = |a, b| with(single(a, 9), "name.utf-8", text(b));
+    let (exe, mkv) = ("Tide.exe", "Tide.mkv");
+    let tree = |name, d: Dict| hybrid(d, &[(name, 9)]);
+    let alone = with(v2(&[(mkv, 9)]), "name", text(exe));
+    for (d, path, beside) in [
+        (v1_of(vec![two(exe, mkv)]), mkv, program),
+        (v1_of(vec![two(mkv, exe)]), exe, Beside::Nothing),
+        (named(exe, mkv), mkv, program),
+        (named(mkv, exe), exe, Beside::Nothing),
+        // The tree has one spelling and the list another
+        (tree(mkv, v1_of(vec![two(exe, mkv)])), mkv, program),
+        (tree(exe, v1_of(vec![two(exe, mkv)])), exe, Beside::Nothing),
+        (tree(mkv, named(exe, mkv)), mkv, program),
+        (tree(exe, named(exe, mkv)), mkv, program),
+        (with(alone, "name.utf-8", text(mkv)), mkv, program),
+    ] {
+        let r = kept(d);
+        assert_eq!(
+            (r.files[0].path.as_str(), r.files[0].beside),
+            (path, beside)
+        );
+    }
+    // An old encoding beside UTF-8 says the same
+    let old = with(v1_file("?", 9), "path", list([text(b"\x96\xe9.exe")]));
+    let r = record(v1_of(vec![with(old, "path.utf-8", path("夜.exe"))]));
+    assert_eq!(r.files[0].beside, Beside::Same);
+    // Marks in either count
+    let turned = two("Tide \u{202e}3pm.exe", "Tide.exe");
+    assert!(record(v1_of(vec![turned])).files[0].oddities.backwards);
+    let r = record(named("Tide \u{202e}3pm.exe", "Tide.exe"));
+    assert!(r.oddities.backwards && goes_through_the_pipe(&r));
 }
 
 /// Asked too early, this filter would say yes: the word stands in the string shown last.
@@ -1036,7 +1089,7 @@ fn a_hostile_path_stays_a_piece_of_text() {
         r.files[0].path,
         "../../C:\\harbor/a\u{fffd}b\u{fffd}/<i>/\u{fffd}[2J/"
     );
-    assert!(r.oddities.control);
+    assert!(r.files[0].oddities.control && !r.oddities.control);
     // An empty first part leaves its separator
     let file = with(v1_file("", 1), "path", list(["", "a"].map(text)));
     assert_eq!(record(v1_of(vec![file])).files[0].path, "/a");
@@ -1367,7 +1420,7 @@ fn measure() {
 }
 
 /// Reads and keeps nothing.
-struct Pass(usize);
+pub(crate) struct Pass(pub(crate) usize);
 
 impl Filter for Pass {
     fn read(&mut self, _: Place, ways: [&[u8]; 5]) {
@@ -1381,4 +1434,30 @@ impl Filter for Pass {
 
 fn list_of_empty(n: usize) -> Out<'static> {
     list((0..n).map(|_| Out::Dict(Dict::new())))
+}
+
+/// By hand: `cargo test --release -p sift-core -- --ignored --nocapture time_of_marks`
+#[test]
+#[ignore = "prints times, checks nothing"]
+fn time_of_marks_for_direction() {
+    let deep = "\u{202b}\u{202a}".repeat(60) + &"a1 ".repeat(200);
+    let wide = "\u{2067}a.\u{2069}1".repeat(100);
+    for (what, part) in [("deep", deep), ("wide", wide)] {
+        let bytes = Out::Dict(v1_of(
+            (0..4_000)
+                .map(|n| v1_file(&format!("{part}/{n}.exe"), 1))
+                .collect(),
+        ))
+        .encode();
+        let start = std::time::Instant::now();
+        let info = parse(&bytes).unwrap().filter(&mut Joined::of("")).unwrap();
+        let read = start.elapsed();
+        let start = std::time::Instant::now();
+        std::hint::black_box(info.record());
+        let all = bytes.len();
+        println!(
+            "{what}: {:?} for the record of {all} bytes, {read:?} for reading",
+            start.elapsed()
+        );
+    }
 }

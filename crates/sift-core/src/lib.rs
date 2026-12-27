@@ -8,11 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod code;
 pub mod guess;
+pub mod identity;
 pub mod info;
 pub mod mark;
 pub mod pipe;
 pub mod record;
+pub mod risk;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 mod text;

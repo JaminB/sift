@@ -1,10 +1,13 @@
 use super::*;
+use crate::{code::Code, identity::Print};
 
 fn file(path: &str, length: u64) -> File {
     File {
         path: path.into(),
         length,
         attributes: Attributes::default(),
+        oddities: Oddities::default(),
+        beside: crate::code::Beside::Same,
     }
 }
 
@@ -74,7 +77,7 @@ fn hashes_a_torrent_is_known_by() {
 fn full() -> Record {
     let mut odd = file("a \u{fffd}/Glass.Harbour.2019.1080p-Quill.mkv", 40_000);
     odd.attributes.symlink = true;
-    let mut all = file("read me.txt", 3);
+    let mut all = file("read me.bat", 3);
     all.attributes = Attributes {
         executable: true,
         hidden: true,
@@ -99,9 +102,18 @@ fn full() -> Record {
         dict_size: 700,
         oddities: Oddities {
             direction: true,
+            backwards: false,
             control: false,
         },
         derived: describe(&name, &files),
+        identities: [
+            Print::V1([5; 16]),
+            Print::V2([6; 16]),
+            Print::Sha256([7; 32]),
+        ]
+        .map(|id| Identity { file: 1, id })
+        .to_vec(),
+        halves_differ: true,
         name,
         files,
     }
@@ -182,6 +194,8 @@ fn a_record_comes_back_as_it_was() {
             private: false,
             source: None,
             other_keys: Vec::new(),
+            identities: Vec::new(),
+            halves_differ: false,
             ..full()
         };
         assert!(passes(&r));
@@ -199,10 +213,15 @@ fn the_bytes_of_a_record_are_these() {
     r.other_keys = vec!["k".to_owned()];
     (r.similar, r.collections) = (8, 9);
     r.files[0].attributes.hidden = true;
+    r.oddities.direction = true;
+    r.oddities.backwards = true;
+    r.files[0].oddities.direction = true;
+    r.files[0].beside = Beside::Runs(Code::Installer);
     let want = [
         &[1][..],
         &[1; 20],
-        &[0b10_0010],
+        &[0b1010],
+        &[0b011],
         &[0; 4],
         &[0, 0, 0, 0, 1, 0, 0, 0],
         &[1, 0, 0, 0, 0, 0, 0, 0],
@@ -211,7 +230,8 @@ fn the_bytes_of_a_record_are_these() {
         &[1, 0, 0, 0, b'p'],
         &[1, 1, 0, 0, 0, b'k'],
         &[1, 0, 0, 0],
-        &[7, 0, 0, 0, 0, 0, 0, 0, 0b10, 2, 0, 0, 0, b'a', b'b'],
+        &[7, 0, 0, 0, 0, 0, 0, 0, 0b1_0010, 3, 2, 0, 0, 0, b'a', b'b'],
+        &[0],
     ];
     assert_eq!(bytes_of(&r), want.concat());
 }
@@ -277,6 +297,8 @@ fn a_record_that_no_info_dict_gives_is_refused() {
     let v1 = |f: fn(&mut Record)| {
         let mut r = full();
         r.hashes = Hashes::V1(InfoHash([1; 20]));
+        r.identities.clear();
+        r.halves_differ = false;
         r.piece_length = 10_000;
         r.piece_count = 5;
         f(&mut r);
@@ -285,6 +307,8 @@ fn a_record_that_no_info_dict_gives_is_refused() {
     let v2 = |f: fn(&mut Record)| {
         let mut r = full();
         r.hashes = Hashes::V2(V2Hash([1; 32]));
+        r.identities.remove(0);
+        r.halves_differ = false;
         r.padding = 0;
         f(&mut r);
         r
@@ -328,6 +352,40 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         ),
         (with(&|r| r.other_keys[1] = long(MAX_EXTRA + 1)), false),
         (with(&|r| r.other_keys[1] = "\u{feff}".to_owned()), false),
+        // What was taken out of them. A control character leaves a mark, and what writes backwards turns the direction
+        (with(&|r| r.oddities.backwards = true), true),
+        (with(&|r| r.files[0].oddities.control = true), true),
+        (with(&|r| r.files[1].oddities.control = true), false),
+        (with(&|r| r.files[1].oddities.backwards = true), false),
+        (with(&|r| r.oddities.control = true), false),
+        (one(|r| r.oddities.direction = true), false),
+        (
+            one(|r| {
+                r.oddities.direction = true;
+                r.files[0].oddities.direction = true;
+            }),
+            true,
+        ),
+        // What the other name says must be something else
+        (with(&|r| r.files[0].beside = Beside::Nothing), false),
+        (
+            with(&|r| r.files[0].beside = Beside::Runs(Code::Link)),
+            true,
+        ),
+        (
+            with(&|r| {
+                r.files[0].path = "a.exe".to_owned();
+                r.files[0].beside = Beside::Nothing;
+            }),
+            true,
+        ),
+        (
+            with(&|r| {
+                r.files[0].path = "a.exe".to_owned();
+                r.files[0].beside = Beside::Runs(Code::Program);
+            }),
+            false,
+        ),
         // Paths
         (path(long(MAX_COMPONENT)), true),
         (path(long(MAX_COMPONENT + 1)), false),
@@ -398,6 +456,27 @@ fn a_record_that_no_info_dict_gives_is_refused() {
         (with(&|r| r.similar = 700), true),
         (with(&|r| r.similar = 701), false),
         (with(&|r| r.collections = 701), false),
+        // Its identities, which are looked at in `identity/tests.rs`
+        (with(&|r| r.identities.clear()), true),
+        (with(&|r| r.identities[0].file = 0), false),
+        // Only the halves of a hybrid can differ, and only between two files
+        (v1(|r| r.halves_differ = true), false),
+        (v2(|r| r.halves_differ = true), false),
+        (
+            one(|r| {
+                r.hashes = Hashes::Hybrid(InfoHash([1; 20]), V2Hash([1; 32]));
+                r.piece_length = 16_384;
+            }),
+            true,
+        ),
+        (
+            one(|r| {
+                r.hashes = Hashes::Hybrid(InfoHash([1; 20]), V2Hash([1; 32]));
+                r.piece_length = 16_384;
+                r.halves_differ = true;
+            }),
+            false,
+        ),
         // One file that is the torrent
         (one(|_| {}), true),
         (one(|r| r.files[0].path = "Road".to_owned()), false),
@@ -472,6 +551,18 @@ fn the_longest_record_is_as_long_as_reckoned() {
         *s = Some(grown(MAX_EXTRA));
     }
     r.other_keys = vec![grown(MAX_EXTRA); MAX_OTHER_KEYS];
+    let prints = [
+        Print::V1([0; 16]),
+        Print::V2([0; 16]),
+        Print::Sha256([0; 32]),
+    ];
+    r.identities = (0..identity::MAX_FILES_KNOWN as u32)
+        .flat_map(|file| prints.map(|id| Identity { file, id }))
+        .collect();
+    r.identities.push(Identity {
+        file: 0,
+        id: Print::Sha1([0; 20]),
+    });
     let paths: usize = r.files.iter().map(|f| FILE_BYTES + f.path.len()).sum();
     let head = bytes_of(&r).len() - paths;
     assert!((HEAD_BYTES - 256..=HEAD_BYTES).contains(&head), "{head}");
@@ -491,10 +582,10 @@ fn every_text_of_a_record_is_wiped() {
         "x-one",
         "x-two",
         "a \u{fffd}/Glass.Harbour.2019.1080p-Quill.mkv",
-        "read me.txt",
+        "read me.bat",
         "",
         "mkv",
-        "txt",
+        "bat",
     ];
     want.sort_unstable();
     let mut texts: Vec<_> = r.texts().collect();

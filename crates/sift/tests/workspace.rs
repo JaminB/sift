@@ -316,7 +316,7 @@ fn bytes_to_mark(source: &str) -> Vec<String> {
 }
 
 /// Names that open a socket, ask the system resolver, start a program that could, or bring in source no scan reads.
-const SOCKETS: [&str; 13] = [
+const SOCKETS: [&str; 15] = [
     "UdpSocket",
     "TcpStream",
     "TcpListener",
@@ -329,15 +329,26 @@ const SOCKETS: [&str; 13] = [
     "lookup_host",
     "socket2",
     "Command",
+    "CreateProcessW",
+    "CreateProcessAsUserW",
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 6] = [
-    // Starts the crawler, which is `sift` itself
-    "sift-keeper/src/crawler.rs",
+const MAY_OPEN_SOCKETS: [&str; 11] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
+    // The one socket of the tunnel, connected to the endpoint of the owner's config
+    "sift-net/src/wireguard/outer.rs",
+    // Its tests, on 127.0.0.1
+    "sift-net/src/wireguard/outer/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
+    // Starts the crawler, which is `sift` itself
+    "sift-sys/src/sandbox/child.rs",
+    "sift-sys/src/sandbox/windows.rs",
+    // Tries what the sandbox has to refuse. For tests only
+    "sift-sys/src/testkit.rs",
+    // On 127.0.0.1
+    "sift-sys/src/udp/tests.rs",
     // Starts `sift` itself
     "sift/tests/binary.rs",
     // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
@@ -426,8 +437,81 @@ fn a_contact_is_made_only_by_the_filter() {
     assert_eq!(makers.concat(), ["ok.then_some(Contact(to))"]);
 }
 
-/// The lines that make a `Contact`, or promise to.
+/// The endpoint is where every packet of the tunnel goes, and a resolver is asked for names: only the owner's config may
+/// name either.
+#[test]
+fn only_the_config_names_the_endpoint_and_the_resolvers() {
+    let mut files = Vec::new();
+    sources(&crates()["sift-wire"].join("src"), &mut files);
+    files.retain(|f| !f.ends_with("tests.rs"));
+    let all = |kind| -> Vec<_> {
+        files
+            .iter()
+            .flat_map(|f| wrappers(&read(f), kind))
+            .collect()
+    };
+    assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
+    assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
+}
+
+/// The tunnel's socket is only ever told the endpoint's address, which a config named.
+#[test]
+fn the_tunnel_has_one_socket_and_one_address() {
+    let source = read(&crates()["sift-net"].join("src/wireguard/outer.rs"));
+    assert_eq!(
+        addressed(&source),
+        [
+            "socket.connect()?;",
+            "fn connect(&self) -> io::Result<()> {",
+            "let done = SockRef::from(&self.socket).connect(&self.endpoint.addr().into());",
+            "sift_sys::udp::disconnect(std::os::fd::AsFd::as_fd(&self.socket))?;",
+            "self.connect()",
+        ]
+    );
+    assert_eq!(source.matches("::bind(").count(), 1);
+}
+
+/// The lines that tell a socket where to send.
+fn addressed(source: &str) -> Vec<&str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            ["connect(", "send_to", "SocketAddr"]
+                .iter()
+                .any(|w| l.contains(w))
+        })
+        .collect()
+}
+
+/// Whether the code, comments left out, names this crate, however it is imported.
+fn uses(source: &str, name: &'static str) -> bool {
+    let code = source.lines().map(|l| l.split("//").next().unwrap_or(l));
+    names(&code.collect::<Vec<_>>().join("\n"), &[name]).is_some()
+}
+
+/// So that another implementation of WireGuard can take its place (SPEC 13).
+#[test]
+fn one_file_knows_boringtun() {
+    let mut files = Vec::new();
+    for dir in crates().values() {
+        sources(&dir.join("src"), &mut files);
+    }
+    files.retain(|f| uses(&read(f), "boringtun"));
+    let own = crates()["sift-net"].join("src/wireguard");
+    files.sort();
+    assert_eq!(
+        files,
+        [own.join("noise.rs"), own.join("tests").join("far.rs")]
+    );
+}
+
 fn contact_makers(source: &str) -> Vec<String> {
+    wrappers(source, "Contact")
+}
+
+/// The lines that make a `kind`, a type around one private value, or promise to.
+fn wrappers(source: &str, kind: &str) -> Vec<String> {
     let mut derive = "";
     let mut out = Vec::new();
     for l in source
@@ -435,9 +519,14 @@ fn contact_makers(source: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| !l.starts_with("//"))
     {
-        let built = l.contains("Contact(") && !l.starts_with("pub struct Contact(");
-        let promised = l.contains("for Contact") && !l.contains("fmt::Debug for");
-        let derived = l.starts_with("pub struct Contact(")
+        let declared = l.starts_with(&format!("pub struct {kind}("));
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let built = !declared
+            && (l.contains(&format!("({kind})"))
+                || l.match_indices(&format!("{kind}("))
+                    .any(|(at, _)| !l[..at].ends_with(word)));
+        let promised = l.contains(&format!("for {kind}")) && !l.contains("fmt::Debug for");
+        let derived = declared
             && ["Default", "Deserialize", "From"]
                 .iter()
                 .any(|d| derive.contains(d));
@@ -599,6 +688,408 @@ fn only_a_question_is_ever_written() {
     }
 }
 
+/// What the two encoders write in letters. The names of SPEC 6.2 and no other.
+const WRITTEN: [&[&str]; 2] = [
+    &[
+        "id",
+        "find_node",
+        "target",
+        "sample_infohashes",
+        "target",
+        "get_peers",
+        "info_hash",
+        "a",
+        "q",
+        "ro",
+        "t",
+        "y",
+        "q",
+    ],
+    &["ut_metadata", "m", "msg_type", "piece"],
+];
+
+#[test]
+fn the_encoders_write_these_words_only() {
+    let src = crates()["sift-wire"].join("src");
+    for ((file, encoder), words) in ENCODERS.into_iter().zip(WRITTEN) {
+        assert_eq!(written(&read(&src.join(file)), encoder), words, "{file}");
+    }
+    let first = "fn encode() {";
+    let more = format!("{first}\n(b\"id\", b\"v\") // \"no\"\n    }}\n}}\n\"after\"");
+    assert_eq!(written(&more, first), ["id", "v"]);
+}
+
+/// The strings in the encoder that starts with this line.
+fn written(source: &str, encoder: &str) -> Vec<String> {
+    let (_, rest) = source.split_once(encoder).expect("the encoder");
+    let (body, _) = rest.split_once("\n    }\n}\n").expect("its end");
+    split(body).1
+}
+
+/// Words of messages Sift never sends (SPEC 6.3), as they stand in a string: alone, or behind bencode's length.
+const NEVER_SAID: [&str; 19] = [
+    "announce_peer",
+    "announce",
+    "ping",
+    "put",
+    "vote",
+    "scrape",
+    "token",
+    "values",
+    "info_hash=",
+    "udp://",
+    "ut_pex",
+    "lt_tex",
+    "ut_holepunch",
+    "BT-SEARCH",
+    "M-SEARCH",
+    "1:y1:r",
+    "1:y1:e",
+    // A query or a version put together outside the encoder
+    "1:q",
+    "1:v",
+];
+/// Parts of the names of functions, types and variables that would do what Sift never does.
+const NEVER_DONE: [&str; 17] = [
+    "announce",
+    "ping",
+    "pong",
+    "scrape",
+    "tracker",
+    "pex",
+    "utp",
+    "upnp",
+    "natpmp",
+    "igd",
+    "multicast",
+    "broadcast",
+    "unchoke",
+    "bitfield",
+    "listen",
+    "v6",
+    "ipv6",
+];
+/// Where they stand all the same, and why. None is on its way out: the scans above see to it that only the two encoders
+/// write, and those words only.
+const ONLY_READ: [(&str, &str); 8] = [
+    // To the pipe between keeper and crawler, not to a port
+    ("sift-crawler/src/pipe.rs", "listen"),
+    ("sift-keeper/src/crawler.rs", "listen"),
+    // An IPv6 packet from inside the tunnel is thrown away
+    ("sift-net/src/wireguard/noise.rs", "v6"),
+    // The test that the sandbox does not let the crawler do it
+    ("sift-sys/src/sandbox/linux/tests.rs", "listen"),
+    // Read in what strangers send
+    ("sift-wire/src/krpc.rs", "announce_peer"),
+    ("sift-wire/src/krpc.rs", "values"),
+    // A tunnel config may hold IPv6 addresses. They are recognised to be left out
+    ("sift-wire/src/tunnel.rs", "ipv6"),
+    ("sift-wire/src/tunnel.rs", "v6"),
+];
+
+/// The simulator checks what was sent in a test. This looks for what no test may have reached.
+#[test]
+fn nothing_in_the_program_names_a_forbidden_message() {
+    let found = forbidden_in(&root().join("crates"));
+    let found: Vec<_> = found.iter().map(|(f, w)| (f.as_str(), *w)).collect();
+    assert_eq!(found, ONLY_READ);
+}
+
+/// Every forbidden word in the source of the program, once for each file. Tests and the simulator are no part of it.
+fn forbidden_in(dir: &Path) -> Vec<(String, &'static str)> {
+    let mut files = Vec::new();
+    sources(dir, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for f in files {
+        let name = f.strip_prefix(dir).unwrap().to_str().unwrap();
+        let name = name.replace('\\', "/");
+        let simulator = name.starts_with("sift-net/src/sim/") || name == "sift-net/src/sim.rs";
+        if !simulator && !tests_only(dir, &f) {
+            let words = BTreeSet::from_iter(forbidden(&read(&f)));
+            found.extend(words.into_iter().map(|w| (name.clone(), w)));
+        }
+    }
+    found
+}
+
+/// Whether the program is built without this file: a crate's own `tests` directory, or a `mod tests` behind
+/// `#[cfg(test)]` and what lies in it. `dir` holds the crates.
+fn tests_only(dir: &Path, file: &Path) -> bool {
+    let inside = file.strip_prefix(dir).unwrap();
+    if inside.iter().nth(1).is_some_and(|d| d == "tests") {
+        return true;
+    }
+    let depth = inside.iter().count();
+    let above = file.ancestors().take(depth - 1).skip(1);
+    let unit = above.filter(|d| d.ends_with("tests"));
+    let mut unit = unit
+        .map(|d| d.with_extension("rs"))
+        .chain([file.to_owned()]);
+    unit.any(|f| f.ends_with("tests.rs") && is_only_for_tests(&f))
+}
+
+/// Words of ordinary text too, so only as a whole string or behind bencode's length.
+const ALSO_PROSE: [&str; 4] = ["put", "vote", "token", "values"];
+
+fn forbidden(source: &str) -> Vec<&'static str> {
+    let (code, strings) = split(source);
+    let said = strings.iter().flat_map(|s| {
+        NEVER_SAID.into_iter().filter(move |w| {
+            let coded = format!("{}:{w}", w.len());
+            let bencode = w.contains(':') && s.contains(w);
+            let word = match ALSO_PROSE.contains(w) {
+                true => s == w,
+                false => names(s, &[w]).is_some(),
+            };
+            word || s.contains(&coded) || bencode
+        })
+    });
+    let done = code
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .flat_map(|name| {
+            let parts = parts(name);
+            NEVER_DONE
+                .into_iter()
+                .filter(move |w| parts.iter().any(|p| p == w))
+        });
+    said.chain(done).collect()
+}
+
+/// `join_multicast_v4` and `JoinMulticastV4` are join, multicast, v4.
+fn parts(name: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut small = false;
+    for c in name.chars() {
+        if c == '_' || (c.is_uppercase() && small) {
+            out.push(String::new());
+        }
+        small = !c.is_uppercase();
+        if c != '_' {
+            out.last_mut().unwrap().extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Source without its comments and strings, and the strings.
+fn split(source: &str) -> (String, Vec<String>) {
+    let (mut code, mut strings) = (String::new(), Vec::new());
+    let mut rest = source;
+    while let Some(c) = rest.chars().next() {
+        let hashes = rest.strip_prefix('r').map(|r| {
+            let n = r.len() - r.trim_start_matches('#').len();
+            (n, &r[n..])
+        });
+        let own = !code.ends_with(|c: char| c.is_alphanumeric() || c == '_') || code.ends_with('b');
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = &comment[comment.find('\n').unwrap_or(comment.len())..];
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else if let Some((n, raw)) = hashes
+            && own
+            && let Some(raw) = raw.strip_prefix('"')
+        {
+            let (inside, after) = raw
+                .split_once(&format!("\"{}", "#".repeat(n)))
+                .expect("its end");
+            strings.push(inside.to_owned());
+            rest = after;
+        } else if let Some(string) = rest.strip_prefix('"') {
+            let mut escaped = false;
+            let end = string.find(|c| {
+                let end = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                end
+            });
+            let end = end.expect("its end");
+            strings.push(string[..end].to_owned());
+            rest = &string[end + 1..];
+        } else if rest.starts_with("'\"'") || rest.starts_with("'\\\"'") {
+            // A quotation mark as a character starts no string
+            rest = rest[1..].split_once('\'').expect("its end").1;
+        } else {
+            code.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    (code, strings)
+}
+
+#[test]
+fn a_planted_message_is_found() {
+    for (planted, word) in [
+        ("(b\"q\", Out::bytes(b\"ping\"))", "ping"),
+        ("send(b\"d1:ad2:id20:\")\nlet x = b\"e4:ping1:t\";", "ping"),
+        ("br\"13:announce_peer\"", "announce_peer"),
+        ("r##\"GET /announce?x\"##", "announce"),
+        ("\"x?info_hash=%01\"", "info_hash="),
+        ("\"udp://a.example:80\"", "udp://"),
+        ("(b\"values\", list)", "values"),
+        ("b\"d1:rde1:t4:aaaa1:y1:re\"", "1:y1:r"),
+        ("(b\"ut_pex\", Out::Int(2))", "ut_pex"),
+        ("c == '\"' || s == \"token\"", "token"),
+        ("b\"put\"", "put"),
+        ("b\"3:put\"", "put"),
+        ("b\"e1:q9:find_node\"", "1:q"),
+        ("b\"1:v4:SI01\"", "1:v"),
+        ("fn answer_ping() {}", "ping"),
+        ("struct UtpSocket;", "utp"),
+        ("socket.join_multicast_v4(a, b)", "multicast"),
+        ("socket.set_broadcast(true)", "broadcast"),
+        ("Domain::IPV6", "ipv6"),
+        ("use std::net::SocketAddrV6;", "v6"),
+        ("socket.listen(5)", "listen"),
+    ] {
+        assert_eq!(forbidden(planted), [word], "{planted}");
+    }
+    for fine in [
+        "// \"ping\" and ping",
+        "/* announce */",
+        "let output = \"shopping\"; // utp",
+        "\"with \\\" in it\" // ping",
+        "let r = mapping(\"computed\");",
+        "Out::bytes(b\"get_peers\")",
+        "\"put the token beside the values, then vote\"",
+    ] {
+        assert_eq!(forbidden(fine), [""; 0], "{fine}");
+    }
+    let dir = std::env::temp_dir().join(format!("sift-message-{}", std::process::id()));
+    for file in [
+        "sift-net/src/sim/dht.rs",
+        "sift-net/src/sim.rs",
+        "sift-net/src/simple.rs",
+        "a/src/deep/er.rs",
+        "a/src/b/tests.rs",
+        "a/src/b/tests/more.rs",
+        "a/src/c/tests.rs",
+        "a/src/c/tests/more.rs",
+        "a/src/tests/alone.rs",
+        "a/tests/whole.rs",
+    ] {
+        let file = dir.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "fn ping() {}").unwrap();
+    }
+    fs::write(dir.join("a/src/b.rs"), "#[cfg(test)]\nmod tests;").unwrap();
+    // Program code that only has the name
+    fs::write(dir.join("a/src/c.rs"), "mod tests;").unwrap();
+    let found = forbidden_in(&dir);
+    fs::remove_dir_all(&dir).unwrap();
+    let expected = [
+        "a/src/c/tests/more.rs",
+        "a/src/c/tests.rs",
+        "a/src/deep/er.rs",
+        "a/src/tests/alone.rs",
+        "sift-net/src/simple.rs",
+    ];
+    assert_eq!(found, expected.map(|f| (f.to_owned(), "ping")));
+}
+
+/// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
+/// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
+/// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
+const WAIVERS: [(&str, &str); 20] = [
+    (
+        "sift-net/src/sim/dht/tests.rs",
+        "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
+    ),
+    // Known hashes and fixed ids: the form of each message is still checked
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Unheard,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::NotTheSampler,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Budget,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Stranger,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::HashAsTarget,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Target,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::Transaction,"),
+    ("sift-net/src/sim/dht/tests.rs", "Rule::PeerId,"),
+    ("sift-net/src/sim/dht/tests.rs", "sim.waive(KNOWN);"),
+    // A crawler that asks everyone
+    (
+        "sift-net/src/sim/dht/tests.rs",
+        "const CARELESS: &[Rule] = &[Rule::Budget, Rule::HashAsTarget, Rule::Target];",
+    ),
+    ("sift-net/src/sim/dht/tests.rs", "sim.waive(CARELESS);"),
+    // Nonsense and old questions, to see how nodes and peers take them
+    ("sift-net/src/sim/dht/tests.rs", "sim.waive(Rule::ALL);"),
+    // Bytes that only have to travel
+    ("sift-net/src/sim/tests.rs", "sim.waive(Rule::ALL);"),
+    // The ways to waive and to widen
+    ("sift-net/src/sim.rs", "use emission::{Checker, Rule};"),
+    (
+        "sift-net/src/sim.rs",
+        "assert!(ids.len() == count, \"Sift sent {}\", Rule::NodeIdReused);",
+    ),
+    (
+        "sift-net/src/sim.rs",
+        "pub fn waive(&self, rules: &[Rule]) {",
+    ),
+    ("sift-net/src/sim.rs", "self.inner().emission.waive(rules);"),
+    (
+        "sift-net/src/sim.rs",
+        "pub fn allow_lookups(&self, lookups: u8) {",
+    ),
+    (
+        "sift-net/src/sim.rs",
+        "self.inner().emission.allow_lookups(lookups);",
+    ),
+];
+
+#[test]
+fn the_emission_check_is_left_out_only_here() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for f in files {
+        let name = f.strip_prefix(&dir).unwrap().to_str().unwrap();
+        let name = name.replace('\\', "/");
+        // What makes the check, and its own tests; and this file, which holds the words
+        let own =
+            name.starts_with("sift-net/src/sim/emission") || name == "sift/tests/workspace.rs";
+        if !own {
+            let lines = waivers(&read(&f));
+            found.extend(lines.into_iter().map(|l| (name.clone(), l)));
+        }
+    }
+    let found: Vec<_> = found
+        .iter()
+        .map(|(f, l)| (f.as_str(), l.as_str()))
+        .collect();
+    assert_eq!(found, WAIVERS);
+}
+
+/// The lines that waive or widen, or name anything of the check, which `check` can be told to leave out too. Rules in a
+/// constant count as well.
+fn waivers(source: &str) -> Vec<String> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//"))
+        .filter(|l| {
+            let ways = ["waive", "waived", "allow_lookups"];
+            names(l, &ways).is_some() || l.contains("emission::") || l.contains("Rule::")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_planted_waiver_is_found() {
+    for bad in [
+        "sim.waive(&[Rule::Ping]);",
+        "sift_net::sim::emission::check(&events, &[Rule::Ping]).unwrap();",
+        "Sim::waive(&s, Rule::ALL)",
+        ".waive(",
+        "Rule::Unheard,",
+        "const A: Rule = Rule::Ping;",
+        "sim.allow_lookups(16);",
+    ] {
+        assert_eq!(waivers(bad), [bad]);
+    }
+    assert!(waivers("/// Nobody may waive( this").is_empty());
+}
+
 /// How often something is written, as bencode or byte by byte, outside the encoder that starts with this line.
 fn outside_encode(source: &str, encoder: &str) -> usize {
     let (before, rest) = source.split_once(encoder).expect("the encoder");
@@ -694,6 +1185,66 @@ fn copies(source: &str) -> Option<&str> {
         .lines()
         .filter(|l| !l.trim().starts_with("//"))
         .find(|l| MAKERS.iter().any(|m| l.contains(m)))
+}
+
+/// The files with the courtesy limits, how many of their functions take the budgets, and all that is read from them.
+/// `queries.rs` only hands them on: it is here because it decides which limit a question is held against.
+const COURTESY: [(&str, usize, &str); 3] = [
+    ("courtesy.rs", 0, "nothing"),
+    ("dial.rs", 1, "connections()"),
+    ("queries.rs", 1, "nothing"),
+];
+
+/// Courtesy limits protect other people's machines, so nothing may loosen them (SPEC 8.4). They are private constants, and
+/// what makes the limiters takes no number. Their values are held by a test beside each file.
+#[test]
+fn nothing_loosens_a_courtesy_limit() {
+    let src = crates()["sift-crawler"].join("src");
+    for (file, budgets, reads) in COURTESY {
+        let source = read(&src.join(file));
+        assert_eq!(loosened(&source, budgets, reads), None, "{file}");
+    }
+}
+
+/// The first line that could let a limit come from outside. `budgets` functions may take the budgets, and of them only
+/// `reads` is read.
+fn loosened<'a>(source: &'a str, budgets: usize, reads: &str) -> Option<&'a str> {
+    const OUT: [&str; 17] = [
+        "env",
+        "option_env",
+        "include_str",
+        "include_bytes",
+        "fs",
+        "process",
+        "io",
+        "static",
+        "feature",
+        "cfg",
+        "config",
+        "Config",
+        "OnceLock",
+        "LazyLock",
+        "AtomicU32",
+        "AtomicU64",
+        "unwrap_or_default",
+    ];
+    let mut taken = 0;
+    source
+        .lines()
+        .filter(|l| {
+            let l = l.trim();
+            !l.starts_with("//") && l != "#[cfg(test)]"
+        })
+        .find(|l| {
+            taken += l.matches("&Budgets").count();
+            let read = l.matches("b.").count() > l.matches(&format!("b.{reads}")).count();
+            let setter = l.contains("pub fn set") || l.contains("pub fn with");
+            names(l, &OUT).is_some()
+                || l.trim_start().starts_with("pub const")
+                || setter
+                || taken > budgets
+                || budgets > 0 && read
+        })
 }
 
 /// Coverage leaves files named `tests.rs` out but counts test code inside a source file as covered code, which would
@@ -803,6 +1354,42 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(contact("impl From<SocketAddrV4> for Contact {"), 1);
     assert_eq!(contact("let c = Contact(addr);"), 1);
 
+    assert_eq!(contact("let c = one.map(Contact);"), 1);
+    assert_eq!(wrappers("Note::LocalEndpoint(1)", "Endpoint").len(), 0);
+    assert_eq!(addressed("s.send_to(b, a)\n// send_to").len(), 1);
+    for bad in [
+        "use boringtun::noise::Tunn;",
+        "use boringtun::{noise::Tunn, x25519};",
+        "use {std::io, boringtun as b};",
+        "let t = boringtun::noise::Tunn::new();",
+        "extern crate boringtun;",
+    ] {
+        assert!(uses(bad, "boringtun"), "{bad}");
+    }
+    assert!(!uses(
+        "a(); // as boringtun::noise does\nknows_boringtun();",
+        "boringtun"
+    ));
+    let free = |s| loosened(s, 1, "connections()").is_some();
+    assert!(!free("const REST: Duration = Duration::from_secs(600);"));
+    assert!(!free(
+        "pub fn new(b: &Budgets) -> Self {\n most: b.connections() as usize"
+    ));
+    for bad in [
+        "let gap = std::env::var(\"GAP\");",
+        "use std::env::var;",
+        "use std::{\n    env,\n    time::Duration,\n};",
+        "let sample = sample && !std::fs::exists(\"rude\");",
+        "pub const REST: Duration = Duration::from_secs(600);",
+        "static GAP: AtomicU32 = AtomicU32::new(2);",
+        "#[cfg(feature = \"fast\")]",
+        "pub fn set_gap(&mut self, gap: Duration) {",
+        "let rest = b.queries();",
+        "fn a(b: &Budgets)\nfn c(b: &Budgets)",
+    ] {
+        assert!(free(bad), "{bad}");
+    }
+    assert!(loosened("let most = b.connections();", 1, "nothing").is_some());
     for bad in [
         "impl info::Filter for Nothing {",
         "    impl<T> Filter for T {",

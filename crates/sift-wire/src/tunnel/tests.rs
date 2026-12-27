@@ -62,8 +62,13 @@ fn a_whole_file_is_read() {
     assert_eq!(t.public_key.bytes(), &raw(2));
     assert_eq!(t.preshared_key.unwrap().bytes(), &raw(3));
     assert_eq!(t.address, Ipv4Addr::new(10, 64, 1, 2));
-    assert_eq!(t.endpoint, "192.0.2.7:51820".parse().unwrap());
-    assert_eq!(t.dns, [Ipv4Addr::new(10, 64, 0, 1)]);
+    assert_eq!(t.endpoint.addr(), "192.0.2.7:51820".parse().unwrap());
+    let dns: Vec<_> = t.dns.iter().map(|r| r.addr().to_string()).collect();
+    assert_eq!(dns, ["10.64.0.1:53"]);
+    assert_eq!(
+        format!("{:?} {:?}", t.endpoint, t.dns),
+        "Endpoint [Resolver]"
+    );
     assert_eq!((t.mtu, t.keepalive), (1380, Some(25)));
     assert_eq!(notes, []);
 }
@@ -187,7 +192,7 @@ fn a_relay_on_this_machine_is_said() {
         INTERFACE,
         "Endpoint = 127.0.0.1:51820\nAllowedIPs = 0.0.0.0/0",
     ));
-    assert!(t.endpoint.ip().is_loopback());
+    assert!(t.endpoint.addr().ip().is_loopback());
     assert_eq!(notes, [Note::LocalEndpoint]);
 }
 
@@ -274,7 +279,7 @@ fn what_sift_does_not_use_is_said() {
     }
     let (t, _) = fine(&file("Address = 10.64.1.2\nDNS = 10.64.0.1, 9.9.9.9", PEER));
     assert_eq!(
-        t.dns,
+        t.dns.iter().map(|r| *r.addr().ip()).collect::<Vec<_>>(),
         ["10.64.0.1", "9.9.9.9"].map(|a| a.parse::<Ipv4Addr>().unwrap())
     );
 }

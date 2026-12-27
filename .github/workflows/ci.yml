@@ -87,7 +87,7 @@ jobs:
       # It fails if the engines answer differently, if a killed one lost a commit or if a file is damaged. The times of
       # such a machine say nothing, so none is judged.
       - run: cargo run --release --locked -- all --torrents 20000 --rounds 1 --kills 3 --floor 1 --seconds 1
-      - run: cargo run --release --locked -- variants --torrents 10000 --floor 1 --seconds 0
+      - run: cargo run --release --locked -- variants --torrents 10000 --floor 1 --seconds 0 --data ../variants
 
   dependencies:
     name: Licences, advisories and vetting

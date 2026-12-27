@@ -4,6 +4,7 @@
 
 pub mod addr;
 pub mod bencode;
+pub mod egress;
 #[cfg(not(feature = "testkit"))]
 mod encode;
 #[cfg(feature = "testkit")]

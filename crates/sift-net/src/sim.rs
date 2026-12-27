@@ -142,6 +142,8 @@ struct Inner {
     rng: Rng,
     sent: Vec<Sent>,
     emission: Checker,
+    /// Lost for good.
+    stopped: bool,
     /// The run is over and what it sent was judged.
     over: bool,
     moving: BinaryHeap<Reverse<Moving>>,
@@ -234,6 +236,7 @@ impl Sim {
                 rng: Rng::new(seed),
                 sent: Vec::new(),
                 emission: Checker::new(),
+                stopped: false,
                 over: false,
                 moving: BinaryHeap::new(),
                 streams: Vec::new(),
@@ -265,9 +268,16 @@ impl Sim {
         self.inner().emission.never(name);
     }
 
-    /// Takes the way out away or gives it back. Taking it away breaks every open stream.
+    /// Takes the way out away or gives it back. Taking it away breaks every open stream. One that Sift stopped does not
+    /// come back.
     pub fn set(&self, state: State) {
-        let mut inner = self.inner();
+        self.change(self.inner(), state);
+    }
+
+    fn change(&self, mut inner: MutexGuard<'_, Inner>, state: State) {
+        if inner.stopped && state == State::Ready {
+            return;
+        }
         // With the lock held: whoever sees the loss finds nothing sent after it
         self.0.gate.set(state);
         if state == State::Lost {
@@ -490,6 +500,12 @@ impl Transport for Sim {
 
     fn state(&self) -> watch::Receiver<State> {
         self.0.gate.watch()
+    }
+
+    fn stop(&self) {
+        let mut inner = self.inner();
+        inner.stopped = true;
+        self.change(inner, State::Lost);
     }
 }
 

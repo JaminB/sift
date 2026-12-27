@@ -6,18 +6,26 @@
 use sift_core::{
     mark::{InstallKey, Mark},
     pipe::{
-        Budget, Counter, Event, Part, Settings, Start, ToKeeper,
+        Counter, Event, Part, Settings, Start, ToKeeper,
         frame::{Bad, Frame},
     },
     record::Record,
 };
-use sift_crawler::pipe::{Outbox, Stopping};
+use sift_crawler::{
+    pipe::{Outbox, Stopping},
+    way_out,
+};
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
+use sift_net::transport::Transport;
 use sift_sys::{
     sandbox::{self, Held},
     testkit::{self, Ground, Try},
 };
-use sift_wire::id::InfoHash;
+use sift_wire::{
+    addr::Filter,
+    egress::{Prefix4, Understood},
+    id::InfoHash,
+};
 use std::{
     env,
     io::{self, Read, Write},
@@ -104,6 +112,11 @@ const TESTS: &[(&str, fn())] = &[
     #[cfg(any(target_os = "linux", windows))]
     ("only_the_pipes_are_handed_on", strays),
     ("a_crawler_can_still_do_its_work", works),
+    (
+        "direct_works_in_the_sandbox_until_a_node_sees_a_forbidden_address",
+        direct,
+    ),
+    ("without_the_owners_words_the_crawler_opens_nothing", unset),
     #[cfg(unix)]
     ("a_crash_leaves_no_dump", no_dump),
     #[cfg(target_os = "linux")]
@@ -234,6 +247,14 @@ fn play(role: &str) {
         "works" => real(held, async |_, out: Outbox, _| {
             work(address).await;
             out.count(Counter::PeersTried, 1).await.unwrap();
+        }),
+        "direct" => real(held, async |start: Start, out: Outbox, _| {
+            use_direct(address, &start, &out).await;
+        }),
+        "unset" => real(held, async |start: Start, out: Outbox, _| {
+            let way = way_out::open(&start.settings).await.unwrap();
+            let opened = u32::from(way.is_some());
+            out.count(Counter::QueriesSent, opened + 1).await.unwrap();
         }),
         #[cfg(target_os = "linux")]
         "last-socket" => {
@@ -442,6 +463,35 @@ async fn work(address: &str) {
         .unwrap();
     four.shutdown_background();
     assert!(begun.elapsed() >= Duration::from_millis(40));
+}
+
+/// The way out of `direct` mode, from the settings that came over the pipe. `there` are a node and a peer, on 127.0.0.1.
+async fn use_direct(there: &str, start: &Start, out: &Outbox) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let contact = |a: &str| Filter::only_loopback().allow(a.parse().unwrap()).unwrap();
+    let (node, peer) = there.split_once('+').unwrap();
+    let (node, peer) = (contact(node), contact(peer));
+    let way = way_out::open(&start.settings).await.unwrap().unwrap();
+    way.send(node, b"first").unwrap();
+    assert_eq!(
+        way.recv().await,
+        (node.addr(), b"d2:ip4:\x7f\0\0\x01e".to_vec())
+    );
+    let mut buffer = [0; 64];
+    let mut stream = way.connect(peer).await.unwrap();
+    stream.write_all(b"question").await.unwrap();
+    let n = stream.read(&mut buffer).await.unwrap();
+    assert_eq!(&buffer[..n], b"answer");
+    drop(stream);
+    let mut stream = way.connect(peer).await.unwrap();
+    way.send(node, b"second").unwrap();
+    let late = tokio::time::timeout(Duration::from_secs(1), way.recv()).await;
+    assert!(late.is_err() && way.hit());
+    assert!(stream.write_all(b"question").await.is_err());
+    assert!(way.send(node, b"third").is_err());
+    assert!(way.connect(peer).await.is_err());
+    way_out::report(&way, out).await.unwrap();
+    out.count(Counter::PeersTried, 1).await.unwrap();
 }
 
 /// As in `wireguard` mode, once the tunnel's socket is open. The bytes tell the test how far it came.
@@ -847,7 +897,7 @@ fn keys() {
     let start = Start::new(Settings {
         install_key: Some(InstallKey::new([1; 32])),
         tunnel: Some(INVENTED.as_bytes().to_vec().into()),
-        budget: Budget::default(),
+        ..Settings::default()
     });
     let (_, seen) = keep("keys", start, limits(), |_, _| {});
     assert_eq!(seen.counted, 1, "1 is not seen, 2 is seen");
@@ -1047,6 +1097,60 @@ fn works() {
     let (result, seen) = keep(&role, Start::default(), limits(), |_, _| {});
     assert_eq!((result, seen.counted), (Err(Fault::Left), 1));
     assert_eq!(peer.join().unwrap(), 0);
+}
+
+/// The real way out, in a real crawler. The far end sees all that it sent: two datagrams, two connections, and nothing
+/// after the second answer.
+fn direct() {
+    let node = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (listener, peer) = listener();
+    let role = format!("direct@{}+{peer}", node.local_addr().unwrap());
+    let node = thread::spawn(move || {
+        let mut heard = Vec::new();
+        let mut buffer = [0; 100];
+        for seen in [*b"\x7f\0\0\x01", *b"\xc6\x33\x64\x09"] {
+            let (n, from) = node.recv_from(&mut buffer).unwrap();
+            heard.push(buffer[..n].to_vec());
+            let answer = [&b"d2:ip4:"[..], &seen, b"e"].concat();
+            node.send_to(&answer, from).unwrap();
+        }
+        node.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // An error that says nobody is there is nothing that was sent
+        assert!(node.recv_from(&mut buffer).is_err());
+        heard
+    });
+    let peer = thread::spawn(move || {
+        let (mut first, _) = listener.accept().unwrap();
+        let mut question = [0; 8];
+        first.read_exact(&mut question).unwrap();
+        first.write_all(b"answer").unwrap();
+        let (mut second, _) = listener.accept().unwrap();
+        assert!(is_gone(&mut second));
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_secs(1));
+        assert!(listener.accept().is_err());
+    });
+    let start = Start::new(Settings {
+        direct: Understood::read("my address is visible"),
+        forbid: vec![Prefix4::parse("198.51.100.0/24").unwrap()],
+        ..Settings::default()
+    });
+    let (result, seen) = keep(&role, start, limits(), |_, _| {});
+    assert_eq!(result, Err(Fault::Left));
+    assert_eq!((seen.counted, seen.events), (1, 1));
+    assert_eq!(node.join().unwrap(), [&b"first"[..], b"second"]);
+    peer.join().unwrap();
+}
+
+fn unset() {
+    for (words, want) in [("yes", 1), ("my address is visible", 2)] {
+        let start = Start::new(Settings {
+            direct: Understood::read(words),
+            ..Settings::default()
+        });
+        let (_, seen) = keep("unset", start, limits(), |_, _| {});
+        assert_eq!(seen.counted, want, "1 is none, 2 is one");
+    }
 }
 
 #[cfg(unix)]

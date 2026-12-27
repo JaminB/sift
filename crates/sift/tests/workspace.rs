@@ -334,9 +334,14 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 8] = [
+const MAY_OPEN_SOCKETS: [&str; 11] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
+    // The far end, on 127.0.0.1
+    "sift-net/src/direct/tests.rs",
+    // The system's sockets, for the ways out that use them
+    "sift-net/src/system.rs",
+    "sift-net/src/system/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts the crawler, which is `sift` itself
     "sift-sys/src/sandbox/child.rs",
@@ -357,6 +362,86 @@ const MAY_OPEN_SOCKETS: [&str; 8] = [
 fn sockets_are_opened_nowhere_else() {
     let found = socket_users(&root().join("crates"));
     assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
+}
+
+/// The system's sockets are told where to in three places: a datagram and a connection, whose address the way out gives and
+/// the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has nothing but contacts.
+#[test]
+fn the_systems_sockets_are_told_an_address_in_three_places() {
+    let net = crates()["sift-net"].join("src");
+    let system = read(&net.join("system.rs"));
+    let told = [".try_send_to(", ".send_to(", ".connect(", "bind("];
+    assert_eq!(
+        lines_with(&system, &told),
+        [
+            "let Ok(socket) = std::net::UdpSocket::bind((HERE, 0)) else {",
+            "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+            "let udp = UdpSocket::bind((HERE, 0)).await?;",
+            "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
+            "socket.connect(to.into()).await",
+        ]
+    );
+    assert_eq!(system.matches("        fence(to);\n").count(), 2);
+    let makes = ["new_v4(", "new_v6(", "from_std("];
+    let socket = ["let socket = TcpSocket::new_v4()?;"];
+    assert_eq!(lines_with(&system, &makes), socket);
+    let direct = read(&net.join("direct.rs"));
+    assert_eq!(
+        lines_with(&direct, &["system.send(", "system.connect("]),
+        [
+            "self.system.send(to.addr(), packet)",
+            "self.system.connect(to.addr()).await",
+        ]
+    );
+}
+
+/// Without comments.
+fn lines_with<'a>(source: &'a str, words: &[&str]) -> Vec<&'a str> {
+    let lines = source.lines().map(str::trim);
+    lines
+        .filter(|l| !l.starts_with("//") && words.iter().any(|w| l.contains(w)))
+        .collect()
+}
+
+/// Nothing opens a way out by itself yet: `sift run` sends nothing. The change that starts the crawl takes this away.
+#[test]
+fn nothing_opens_a_way_out_yet() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f));
+    let opens = ["Direct::open(", "way_out::open", "way_out::{", "way_out::*"];
+    let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
+    assert_eq!(lines, ["let direct = Direct::open(understood).await?;"]);
+}
+
+/// The address filter for tests lets this machine through. The program is built without it, which the compiler sees only when
+/// the program is built by itself.
+#[test]
+fn only_tests_use_the_filter_for_this_machine() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f) && names(&read(f), &["only_loopback"]).is_some());
+    assert_eq!(files, [dir.join("sift-wire").join("src").join("addr.rs")]);
+    // There, each time behind the feature
+    let source = read(&files[0]);
+    let lines: Vec<_> = source.lines().map(str::trim).collect();
+    let guard = "#[cfg(any(test, feature = \"testkit\"))]";
+    let used = [
+        "only_loopback: bool,",
+        "only_loopback: false,",
+        "pub fn only_loopback() -> Self {",
+        "if self.only_loopback {",
+    ];
+    for line in used {
+        let at = lines.iter().position(|l| *l == line).expect(line);
+        assert_eq!(lines[at - 1], guard, "{line}");
+    }
+    let all = lines_with(&source, &["only_loopback"]);
+    // And once inside the function
+    assert_eq!(all.len(), used.len() + 1, "{all:?}");
 }
 
 /// The files under `dir` that name a socket, in order.
@@ -903,7 +988,24 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 20] = [
+const WAIVERS: [(&str, &str); 24] = [
+    // Judges what real sockets sent and leaves nothing out
+    (
+        "sift-net/src/direct/tests.rs",
+        "emission::{self, Event, Rule},",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "fn check(&self) -> Result<(), emission::Broken> {",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "emission::check(&self.0.lock().unwrap(), &[])",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "assert_eq!(broken.faults[0].rule, Rule::Ping);",
+    ),
     (
         "sift-net/src/sim/dht/tests.rs",
         "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
@@ -1345,6 +1447,10 @@ fn the_scans_see_what_they_look_for() {
     assert_eq!(bytes_to_mark("impl From<[u8; 32]> for Mark {").len(), 1);
     assert_eq!(bytes_to_mark("Mark::from_pipe(b)\nMark::of(k, h)").len(), 1);
 
+    assert_eq!(
+        lines_with("s.send_to(b, a)\n// s.send_to(", &[".send_to("]).len(),
+        1
+    );
     let socket = |s| names(s, &SOCKETS);
     assert_eq!(socket("tokio::net::UdpSocket::bind(a)"), Some("UdpSocket"));
     assert_eq!(socket("std::net::TcpStream::connect"), Some("TcpStream"));

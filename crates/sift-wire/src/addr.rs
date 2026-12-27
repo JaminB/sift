@@ -62,17 +62,42 @@ impl fmt::Debug for Contact {
 #[derive(Clone)]
 pub struct Filter {
     own: Vec<Ipv4Addr>,
+    /// See [`Filter::only_loopback`].
+    #[cfg(any(test, feature = "testkit"))]
+    only_loopback: bool,
 }
 
 impl Filter {
     /// `own` are this machine's addresses on the way out, such as the tunnel's: usually private and so refused already,
     /// but a provider may hand out public ones.
     pub fn new(own: Vec<Ipv4Addr>) -> Self {
-        Self { own }
+        Self {
+            own,
+            #[cfg(any(test, feature = "testkit"))]
+            only_loopback: false,
+        }
+    }
+
+    /// For tests with real sockets: this machine itself and nobody else, where a filter otherwise lets everybody through
+    /// but this machine. The program is built without it, and a scan in `workspace.rs` looks that only tests name it.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn only_loopback() -> Self {
+        Self {
+            own: vec![],
+            only_loopback: true,
+        }
+    }
+
+    fn may(&self, ip: Ipv4Addr) -> bool {
+        #[cfg(any(test, feature = "testkit"))]
+        if self.only_loopback {
+            return ip.is_loopback();
+        }
+        public(ip)
     }
 
     pub fn allow(&self, to: SocketAddrV4) -> Option<Contact> {
-        let ok = to.port() != 0 && public(*to.ip()) && !self.own.contains(to.ip());
+        let ok = to.port() != 0 && self.may(*to.ip()) && !self.own.contains(to.ip());
         ok.then_some(Contact(to))
     }
 

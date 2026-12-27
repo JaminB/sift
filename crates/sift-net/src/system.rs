@@ -1,0 +1,329 @@
+//! The system's own sockets: one for datagrams, and one for each connection. The only file of `sift-net` that opens any.
+//!
+//! IPv4 only, and nothing here can wait for a connection from outside. Whoever holds a [`System`] says which addresses it
+//! may be told ([`Direct`](crate::direct::Direct): contacts), and whether the way out is there. A loss closes every
+//! connection at once and in here, not when its owner next looks: a socket that stays open goes on sending by itself what
+//! the system still holds, and asks again for what it misses.
+
+use crate::{
+    gate::{Gate, Lost, State},
+    transport::{MAX_DATAGRAM, MAX_SENT},
+};
+use std::{
+    future::{Future, poll_fn},
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, Weak},
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::{TcpSocket, TcpStream, UdpSocket},
+    sync::{Notify, watch},
+    time::sleep,
+};
+
+/// A build with the simulator is one for tests. It can reach this machine and nothing else, whatever a test does.
+const FENCED: bool = cfg!(any(test, feature = "sim"));
+/// The address that sockets are bound to: any of this machine, since the system chooses.
+const HERE: Ipv4Addr = if FENCED {
+    Ipv4Addr::LOCALHOST
+} else {
+    Ipv4Addr::UNSPECIFIED
+};
+/// Where [`look`] asks for the way to. Nobody has this address: it is set aside for documents (RFC 5737). Nothing is sent
+/// there.
+const OUTSIDE: SocketAddrV4 = SocketAddrV4::new(
+    if FENCED {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::new(192, 0, 2, 1)
+    },
+    9,
+);
+
+fn fence(to: SocketAddrV4) {
+    assert!(
+        !FENCED || to.ip().is_loopback(),
+        "a build for tests sends nothing off this machine"
+    );
+}
+
+/// What the system says about the way to the network.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// There is one, and packets would leave from this address of the machine.
+    From(Ipv4Addr),
+    Nowhere,
+    /// The system had no socket to spare, so nothing is known.
+    Unknown,
+}
+
+/// Asks the system which address it would send from. To connect a socket for datagrams sends nothing: the system only looks
+/// the way up. A new one each time, since Linux ties a socket to the first answer.
+pub(crate) fn look() -> Look {
+    let Ok(socket) = std::net::UdpSocket::bind((HERE, 0)) else {
+        return Look::Unknown;
+    };
+    match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {
+        Ok(SocketAddr::V4(own)) => leaves_from(*own.ip(), *OUTSIDE.ip()),
+        _ => Look::Nowhere,
+    }
+}
+
+/// An address of the machine's inside is no way out of it.
+fn leaves_from(own: Ipv4Addr, to: Ipv4Addr) -> Look {
+    let fine = !own.is_unspecified() && own.is_loopback() == to.is_loopback();
+    if fine { Look::From(own) } else { Look::Nowhere }
+}
+
+pub(crate) struct System {
+    udp: UdpSocket,
+    gate: Gate,
+    /// Always locked before a connection, and a connection before the gate.
+    core: Mutex<Core>,
+    /// Something could not be sent: the time to look whether the way out is still there.
+    trouble: Notify,
+}
+
+#[derive(Default)]
+struct Core {
+    /// Lost for good.
+    stopped: bool,
+    connections: Vec<Weak<Connection>>,
+}
+
+impl System {
+    /// Lost until [`System::ready`].
+    pub async fn open() -> io::Result<Self> {
+        let udp = UdpSocket::bind((HERE, 0)).await?;
+        // tokio knows only from here on that there is room, and drops what is sent before
+        udp.writable().await?;
+        Ok(Self {
+            udp,
+            gate: Gate::default(),
+            core: Mutex::default(),
+            trouble: Notify::new(),
+        })
+    }
+
+    fn core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().expect("no panic while it was held")
+    }
+
+    pub fn ready(&self) {
+        let core = self.core();
+        if !core.stopped {
+            self.gate.set(State::Ready);
+        }
+    }
+
+    /// When this returns nothing is being sent and every connection is closed. The system tells the other end of each with
+    /// one packet that it does not repeat.
+    pub fn lose(&self) {
+        self.close(&mut self.core());
+    }
+
+    /// The same, for good.
+    pub fn stop(&self) {
+        let mut core = self.core();
+        core.stopped = true;
+        self.close(&mut core);
+    }
+
+    fn close(&self, core: &mut Core) {
+        self.gate.set(State::Lost);
+        let all = std::mem::take(&mut core.connections);
+        all.iter()
+            .filter_map(Weak::upgrade)
+            .for_each(|c| c.break_off());
+    }
+
+    pub fn state(&self) -> watch::Receiver<State> {
+        self.gate.watch()
+    }
+
+    pub async fn trouble(&self) {
+        self.trouble.notified().await;
+    }
+
+    pub fn send(&self, to: SocketAddrV4, packet: &[u8]) -> Result<(), Lost> {
+        assert!(packet.len() <= MAX_SENT, "Sift sends nothing this long");
+        fence(to);
+        let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;
+        if sent.is_err_and(|e| e.kind() != io::ErrorKind::WouldBlock) {
+            self.trouble.notify_one();
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&self) -> (SocketAddrV4, Vec<u8>) {
+        // One more, to tell a datagram that is too long. Windows gives an error for one instead
+        let mut buffer = [0; MAX_DATAGRAM + 1];
+        let mut errors = 0u32;
+        loop {
+            match self.udp.recv_from(&mut buffer).await {
+                Ok((n, SocketAddr::V4(from))) => {
+                    errors = 0;
+                    // What comes in during a loss belongs to questions from before it
+                    if n <= MAX_DATAGRAM && self.gate.pass(|| ()).is_ok() {
+                        return (from, buffer[..n].to_vec());
+                    }
+                }
+                Ok(_) => {}
+                // Windows reports here that a node is not there. One that stays must not keep a processor busy
+                Err(_) => {
+                    errors += 1;
+                    if errors.is_multiple_of(64) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn connect(self: &Arc<Self>, to: SocketAddrV4) -> io::Result<Stream> {
+        fence(to);
+        // Nothing of it happens before the first poll, inside the gate
+        let opening = async move {
+            let socket = TcpSocket::new_v4()?;
+            // However it ends, also with this process, the system keeps nothing to send
+            socket.set_zero_linger()?;
+            // Else a request waits until the one before it has arrived
+            socket.set_nodelay(true)?;
+            socket.connect(to.into()).await
+        };
+        let stream = Stream {
+            system: self.clone(),
+            connection: Arc::new(Connection(Mutex::new(Inside {
+                slot: Slot::Opening(Box::pin(opening)),
+                waiting: [None, None],
+            }))),
+        };
+        {
+            let mut core = self.core();
+            // Found by a loss from here on, or there was one
+            self.gate.pass(|| {
+                core.connections.retain(|c| c.strong_count() > 0);
+                core.connections.push(Arc::downgrade(&stream.connection));
+            })?;
+        }
+        let opened = poll_fn(|cx| stream.poll_open(cx)).await;
+        if opened.is_err() {
+            self.trouble.notify_one();
+        }
+        opened.map(|()| stream)
+    }
+}
+
+type Opening = Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
+
+enum Slot {
+    Opening(Opening),
+    Open(TcpStream),
+    /// The way out was lost since it began.
+    Broken,
+}
+
+struct Connection(Mutex<Inside>);
+
+struct Inside {
+    slot: Slot,
+    /// Who waits to read, and who to write. The system's socket wakes nobody when it is closed from here.
+    waiting: [Option<Waker>; 2],
+}
+
+const READER: usize = 0;
+const WRITER: usize = 1;
+
+impl Connection {
+    fn inside(&self) -> MutexGuard<'_, Inside> {
+        self.0.lock().expect("no panic while it was held")
+    }
+
+    fn break_off(&self) {
+        let mut inside = self.inside();
+        inside.slot = Slot::Broken;
+        let waiting = std::mem::take(&mut inside.waiting);
+        drop(inside);
+        waiting.into_iter().flatten().for_each(Waker::wake);
+    }
+}
+
+/// A connection. Dropping it ends it at once: the system sends nothing more of it but that it is over.
+pub struct Stream {
+    system: Arc<System>,
+    connection: Arc<Connection>,
+}
+
+impl Stream {
+    fn poll_open(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.with(READER, cx, |slot, cx| match slot {
+            Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {
+                *slot = Slot::Open(tcp);
+            }),
+            Slot::Open(_) => Poll::Ready(Ok(())),
+            Slot::Broken => Poll::Ready(Err(Lost.into())),
+        })
+    }
+
+    fn on<T>(
+        &self,
+        who: usize,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(Pin<&mut TcpStream>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        self.with(who, cx, |slot, cx| match slot {
+            Slot::Open(tcp) => f(Pin::new(tcp), cx),
+            Slot::Opening(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),
+        })
+    }
+
+    /// Everything that is asked of the system for this connection, inside the gate.
+    fn with<T>(
+        &self,
+        who: usize,
+        cx: &mut Context<'_>,
+        f: impl FnOnce(&mut Slot, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let mut inside = self.connection.inside();
+        let done = self.system.gate.pass(|| f(&mut inside.slot, cx))?;
+        if done.is_pending() {
+            inside.waiting[who] = Some(cx.waker().clone());
+        }
+        done
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.on(READER, cx, |tcp, cx| tcp.poll_read(cx, buf))
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.on(WRITER, cx, |tcp, cx| tcp.poll_write(cx, data))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.on(WRITER, cx, |tcp, cx| tcp.poll_flush(cx))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.on(WRITER, cx, |tcp, cx| tcp.poll_shutdown(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests;

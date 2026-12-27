@@ -37,4 +37,7 @@ pub trait Transport: Send + Sync + 'static {
 
     /// A short loss can be over before anyone looks: every change seen here means that there was one, whatever the value.
     fn state(&self) -> watch::Receiver<State>;
+
+    /// Ends all sending for good: a loss that never ends. When it returns nothing is being sent.
+    fn stop(&self);
 }

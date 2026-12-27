@@ -162,6 +162,12 @@ pub fn parse(packet: &[u8], filter: &Filter) -> Packet {
     }
 }
 
+/// Our address as the sender saw it, by itself: what [`Packet::seen_as`] holds.
+pub fn seen_by(packet: &[u8]) -> Option<Seen> {
+    let doc = bencode::parse(packet, &Limits::PACKET).ok()?;
+    text(doc.root(), b"ip").and_then(seen_as)
+}
+
 fn message(root: Value, strict_keys: bool, filter: &Filter) -> Result<Message, Dropped> {
     match text(root, b"y") {
         Some(b"r") => {

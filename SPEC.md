@@ -109,7 +109,7 @@ keeper:   writer -> store + index -> families and campaigns        api (loopback
 | --- | --- | --- |
 | Holds | every socket to the network; hostile bytes; the rule set in memory | every file; the loopback listener; the keys |
 | Cannot | create, write or rename a file | connect anywhere, or send a datagram |
-| Gets from the other side | at start: rule set, node cache, budgets, tunnel config, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
+| Gets from the other side | at start: rule set, node cache, budgets, tunnel config or the owner's words for `direct` (6.4), `egress.forbid`, `install.key`, and copies of the stored-hash filter and the do-not-fetch set | accepted records; `HMAC(install_key, hash)` of each refusal, computed by the crawler with a key it holds in memory; counters and events as enums |
 
 Why: rule 4 of 4.1 (a refused torrent leaves nothing on disk) and the log rule of section 11 become facts about
 which process can do what. The pipe's message types have no field that can hold a refused name, path or hash,
@@ -659,7 +659,9 @@ to hide that would be deception toward other nodes, which Sift does not do.
 | 11 | HTTP answers | loopback clients | the API | nothing leaves the machine |
 
 The operating system may emit ICMP errors or TCP resets for packets arriving at closed ports; Sift cannot
-stop that and opens no listening port that would invite traffic.
+stop that and opens no listening port that would invite traffic. In `direct` mode a connection that Sift is done with ends
+with a reset, which is part of row 5: a regular end would let the system go on sending what the peer has not confirmed, for
+minutes and also after the way out was lost.
 
 ### 6.3 What Sift never sends
 
@@ -699,6 +701,23 @@ nothing for it and asks no service what its address is.
   route. So the words are "a VPN seems to be on", never that the owner is hidden, anonymous or protected.
 * If a VPN was seen and is gone, Sift stops sending and says so, until it is back or the owner says to go on. This lowers the
   risk and does not remove it, since packets can leave between two looks.
+
+**How `direct` works.**
+
+* The keeper hands the crawler the owner's words, not a yes, and the crawler reads them again: without them, letter for
+  letter, there is no way out to open. Settings that name a tunnel too are refused.
+* One UDP socket for the run and one TCP socket for each connection, all IPv4. The system picks the ports. None listens.
+* Ready: the system knows a way to the network. Sift asks it by connecting a UDP socket of its own to `192.0.2.1`, an address
+  set aside for documents, which looks the way up and sends nothing. It asks every 2 s, and within 0.1 s when a packet or
+  a connection fails. So a machine whose routes leave out that address cannot use `direct`. Run by hand on Linux, in a
+  network namespace with two made-up cards: a new way, another address and a lost card were each noticed within 2 s, in the
+  sandbox too.
+* Lost: there is no way. All sending stops, and every connection is closed at that moment, which costs each one
+  reset. It is ready again when there is a way.
+* Another address of this machine than before, as when a VPN comes or goes, is a loss too, though a short one: what was open
+  is broken, and Sift goes on from the new address. Whether it may go on is for the look at the VPN above to say (#102, not built).
+* Between two looks, up to 2 s, the system sends as it likes.
+* Names cannot be looked up in this mode yet: that needs the DNS question of 6.5, which comes with the tunnel.
 
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
 contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
@@ -743,7 +762,10 @@ Facts and unknowns:
 * **Second guard, no extra packets.** DHT responses may carry the requester's address as the responder saw it
   (the `ip` key, BEP 42 [SPEC]). If any response reports an address inside `egress.forbid` (the owner's home
   address or prefix, optional), Sift stops sending at once and says so. It works only after the first
-  packets, so it backs the binding up and does not replace it.
+  packets, so it backs the binding up and does not replace it. Every datagram is looked at before anything else is done with it, also a refusal
+  and one that nobody asked for. The stop holds until Sift is started again, also when the network changes, and closes every
+  connection. Anybody who knows the owner's address can stop Sift that way; the other mistake would be worse. The log says that it
+  happened, without the address.
 * A Linux network namespace whose only route is a kernel WireGuard interface gives the same guarantee from
   the kernel, with the OS's own TCP stack, and works with `direct`. It needs root to set up and exists on one
   OS, so it is documented, not built in.
@@ -1505,8 +1527,12 @@ loopback, so an accidental public send fails the build.
   `lookups`. A run of Sift itself waives nothing, with one exception: the measurement of H1 (8.3) may waive "the sampler is
   asked first", and only that, since with H1 off the sampler is not. Source scans fail on the words of
   forbidden messages in the program, on any other word in the two encoders, and on any socket opened outside `Transport`.
-  * *Not covered:* what goes around the simulator: the tunnel's own packets and its DNS questions, the system's sockets in
-    `direct` mode, SOCKS5 and HTTPS (rows 1, 5 and 8 to 10 of 6.2). Each needs its own recording; `emission::check` judges
+  * *The system's sockets* (`direct` mode) have a recording of their own: a node and a peer in the test process, on `127.0.0.1`,
+    write down what reaches them, and `emission::check` judges it with no rule left out. It shows what arrived, not packets to
+    somebody else: against those, a build for tests refuses every address but this machine's before the system is asked, and a
+    scan lists the three places where a socket is told an address.
+  * *Not covered:* what goes around both: the tunnel's own packets and its DNS questions, SOCKS5 and HTTPS (rows 1 and 8 to 10
+    of 6.2), and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
     the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:

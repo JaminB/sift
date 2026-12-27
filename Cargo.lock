@@ -180,6 +180,7 @@ dependencies = [
  "sift-core",
  "sift-crawler",
  "sift-keeper",
+ "sift-net",
  "sift-sys",
  "sift-wire",
  "tokio",

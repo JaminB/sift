@@ -242,3 +242,26 @@ fn debug_shows_no_word_of_it() {
     let g = of("Night.Harbor.2019-GRPX");
     assert_eq!(format!("{g:?}"), "guesses about Video");
 }
+
+/// The store keeps these digests, so another one for the same title is a new schema.
+#[test]
+fn the_key_of_a_title() {
+    let key = |name: &str| of(name).title_key();
+    let want = Sha256::digest("sift title key 1nightharbor");
+    assert_eq!(key("Night Harbor").unwrap()[..], want[..16]);
+    for same in [
+        "NIGHT.HARBOR.2019.1080p.BluRay.x264-GRPX.mkv",
+        "[Quill] night_harbor S02E05 720p",
+        "Night-Harbor",
+        "Night: Harbor!",
+    ] {
+        assert!(key(same) == key("Night Harbor"), "{same}");
+    }
+    for other in ["Night Harbour", "Night Harbor 2", "Harbor Night", "夜"] {
+        assert!(key(other).is_some());
+        assert!(key(other) != key("Night Harbor"), "{other}");
+    }
+    assert!(key("ГОРОД") == key("город"));
+    assert_eq!(key("..."), None);
+    assert_eq!(Guesses::default().title_key(), None);
+}

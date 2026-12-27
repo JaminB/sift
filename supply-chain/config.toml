@@ -202,6 +202,11 @@ version = "0.2.19"
 criteria = "safe-to-deploy"
 notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
 
+[[exemptions.pkg-config]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the build script of zstd-sys needs it. It runs when Sift is built, and nothing of it is in Sift."
+
 [[exemptions.poly1305]]
 version = "0.8.0"
 criteria = "safe-to-deploy"
@@ -216,6 +221,11 @@ notes = "Not audited by us and not read; exempted because boringtun needs it wha
 version = "1.0.109"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
+
+[[exemptions.redb]]
+version = "5.0.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us. Its functions for opening, committing and errors were looked up while the store was written, the rest was not read. Exempted because it is the store that SPEC 8.6 names. It has unsafe code of its own."
 
 [[exemptions.redox_syscall]]
 version = "0.5.18"
@@ -431,3 +441,18 @@ notes = "Not audited by us and not read; exempted because x25519-dalek and borin
 version = "1.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because x25519-dalek and boringtun wipe keys with it."
+
+[[exemptions.zstd]]
+version = "0.13.6"
+criteria = "safe-to-deploy"
+notes = "Not audited by us; its bulk interface was looked at, the rest was not read. Exempted because the store compresses lists of files with it (SPEC 8.6)."
+
+[[exemptions.zstd-safe]]
+version = "7.4.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because zstd needs it."
+
+[[exemptions.zstd-sys]]
+version = "2.2.1+zstd.1.6.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because zstd needs it. It holds the C library zstd 1.6.0 and builds it with a build script. Sift hands it only what Sift compressed, under a seal and with the length looked at first (SPEC 8.6)."

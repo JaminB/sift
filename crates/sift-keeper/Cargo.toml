@@ -26,4 +26,6 @@ sift-wire = { path = "../sift-wire" }
 toml = { version = "1.1.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
+sift-core = { path = "../sift-core", features = ["testkit"] }
+sift-store = { path = "../sift-store", features = ["testkit"] }
 sift-wire = { path = "../sift-wire" }

@@ -52,6 +52,8 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::DenyCrowded,
         Event::DenyTooFast,
         Event::DenyFull,
+        Event::StoreMade,
+        Event::StoreUpgraded,
         Event::Crawler(pipe::Event::WayOutReady),
         Event::Crawler(pipe::Event::WayOutLost),
         Event::Crawler(pipe::Event::NoLandlock),

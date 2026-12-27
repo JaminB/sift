@@ -487,9 +487,11 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 16] = [
+const MAY_OPEN_SOCKETS: [&str; 18] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
+    // Starts itself, to be killed while it writes to the store
+    "sift-keeper/src/records/tests.rs",
     // The far end, on 127.0.0.1
     "sift-net/src/direct/tests.rs",
     // The proxy, a node and a peer, on 127.0.0.1
@@ -501,6 +503,8 @@ const MAY_OPEN_SOCKETS: [&str; 16] = [
     "sift-net/src/wireguard/outer.rs",
     // Its tests, on 127.0.0.1
     "sift-net/src/wireguard/outer/tests.rs",
+    // Starts itself, to read damaged files that may end it
+    "sift-store/src/records/tests.rs",
     "sift-sys/src/owner_only/tests.rs",
     // Starts the crawler, which is `sift` itself
     "sift-sys/src/sandbox/child.rs",
@@ -980,6 +984,45 @@ fn one_file_knows_boringtun() {
     );
 }
 
+/// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
+/// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
+/// would have no types that keep an address or a refused name out.
+const STORE: [(&str, &str); 4] = [
+    ("sift-keeper/src/records.rs", "sift_store::records"),
+    ("sift-store/src/records.rs", "redb"),
+    ("sift-store/src/records/read.rs", "redb"),
+    ("sift-store/src/records/renew.rs", "redb"),
+];
+
+#[test]
+fn only_the_keeper_has_the_record_store() {
+    let mut found = Vec::new();
+    for dir in crates().values() {
+        for f in shipped_sources(dir) {
+            if f.ends_with("tests/workspace.rs") {
+                continue;
+            }
+            let file = f.strip_prefix(root().join("crates")).unwrap();
+            let file = file.to_str().unwrap().replace('\\', "/");
+            found.extend(names_the_store(&read(&f)).map(|word| (file.clone(), word)));
+        }
+    }
+    found.sort();
+    assert_eq!(found, STORE.map(|(f, w)| (f.to_owned(), w)));
+}
+
+fn names_the_store(source: &str) -> Option<&'static str> {
+    // Without strings: `store.redb` is a file
+    let code = split(source).0;
+    let words = [
+        "redb",
+        "sift_store::records",
+        "sift_store::*",
+        "sift_store as",
+    ];
+    words.into_iter().find(|word| uses(&code, word))
+}
+
 fn contact_makers(source: &str) -> Vec<String> {
     wrappers(source, "Contact")
 }
@@ -1020,15 +1063,16 @@ fn wrappers(source: &str, kind: &str) -> Vec<String> {
 /// That only a cleared torrent becomes a record holds in the crawler. The keeper makes one again from the bytes of a
 /// crawler that may have been taken over, so there it can only be held to what a record may look like. Whether the filter
 /// read it the keeper finds out when it filters what it reads from the store (SPEC 3, 4.6).
-const MAKERS: [(&str, &str); 6] = [
+const MAKERS: [(&str, &str); 7] = [
     ("sift-core/src/info.rs", "true => Ok(Cleared {"),
     ("sift-core/src/info.rs", "Record {"),
-    // `write` takes one apart
+    // `write` and `wipe` take one apart
     ("sift-core/src/record.rs", "let Self {"),
-    // `read`: the keeper's end of the pipe
+    ("sift-core/src/record.rs", "let Self {"),
+    // `Loose::checked`: what the keeper reads from the pipe and from the store
     ("sift-core/src/record.rs", "Some(Record {"),
-    // `wipe` takes one apart
-    ("sift-core/src/record.rs", "let Self {"),
+    // `to_store` takes one apart
+    ("sift-core/src/record/stored.rs", "let Self {"),
     // Behind a feature that only tests may ask for
     ("sift-core/src/testkit.rs", "Record {"),
 ];
@@ -2254,6 +2298,18 @@ fn the_scans_see_what_they_look_for() {
 
     assert_eq!(contact("let c = one.map(Contact);"), 1);
     assert_eq!(wrappers("Note::LocalEndpoint(1)", "Endpoint").len(), 0);
+    for bad in [
+        "use sift_store::{deny::View, records::Store};",
+        "let s = sift_store::records::Store::open(o);",
+        "use sift_store::*;",
+        "use sift_store as other;",
+        "use redb::Database;",
+    ] {
+        assert!(names_the_store(bad).is_some(), "{bad}");
+    }
+    for good in ["use sift_store::{deny::View, known::Known};", "// redb"] {
+        assert_eq!(names_the_store(good), None, "{good}");
+    }
     assert_eq!(addressed("s.send_to(b, a)\n// send_to").len(), 1);
     for bad in [
         "use boringtun::noise::Tunn;",

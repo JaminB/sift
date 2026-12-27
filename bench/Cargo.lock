@@ -938,6 +938,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sift-core",
+ "sift-store",
  "sift-wire",
  "sysinfo",
  "tantivy",
@@ -952,6 +953,17 @@ dependencies = [
  "sha2",
  "sift-wire",
  "unicode-bidi",
+]
+
+[[package]]
+name = "sift-store"
+version = "0.0.1"
+dependencies = [
+ "redb",
+ "sha2",
+ "sift-core",
+ "sift-wire",
+ "zstd",
 ]
 
 [[package]]

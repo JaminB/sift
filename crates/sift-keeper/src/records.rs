@@ -1,0 +1,299 @@
+//! `store.redb` on the disk (SPEC 8.6, 11). What is in the file is decided in `sift_store::records`.
+//!
+//! It is in the data directory, or in the folder that `store.dir` names. Beside it can be `store.redb.new`, which is being
+//! written and is worth nothing, and `store.redb.old`, the file of an older Sift, which stays until the next start that goes
+//! well. A torrent that is deleted takes that one along: the old file has it too.
+
+use crate::{
+    deny::Now,
+    files::{self, Data, Error},
+    log::Event,
+    saving,
+};
+use sift_core::record::Record;
+use sift_store::records::{
+    Backend, Done, Fault, FileBackend, Mark, Not, Opener, Shelf, Sighting, Store, make, renew,
+};
+use sift_sys::owner_only;
+use sift_wire::id::InfoHash;
+use std::{
+    fmt,
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// How long records wait to be written together. A crash loses this much, and those torrents are met again.
+const TOGETHER: Duration = Duration::from_secs(10);
+const NAME: &str = "store.redb";
+
+/// The files of a store.
+#[derive(Clone)]
+struct Paths {
+    now: PathBuf,
+    new: PathBuf,
+    old: PathBuf,
+}
+
+impl Paths {
+    fn of(dir: &Path) -> Self {
+        Self {
+            now: dir.join(NAME),
+            new: dir.join("store.redb.new"),
+            old: dir.join("store.redb.old"),
+        }
+    }
+
+    /// The store itself, as it is there and only if it is the owner's alone.
+    fn open(&self) -> Result<Box<dyn Backend>, Error> {
+        files::patient(|| {
+            // Asked first, since opening a named pipe would wait for ever
+            let what = fs::metadata(&self.now).map_err(files::io(NAME))?;
+            if !what.is_file() {
+                return Err(Error::Unreadable(NAME));
+            }
+            let mut open = OpenOptions::new();
+            let file = open.read(true).write(true).open(&self.now);
+            let file = file.map_err(files::io(NAME))?;
+            files::owners_alone(owner_only::is(&file), NAME)?;
+            Ok(Box::new(FileBackend::new(file)) as Box<dyn Backend>)
+        })
+    }
+
+    fn opener(&self) -> Opener {
+        let paths = self.clone();
+        Box::new(move || {
+            paths.open().map_err(|e| match e {
+                Error::Io(_, kind) => kind.into(),
+                Error::Loose(_) => io::ErrorKind::PermissionDenied.into(),
+                _ => io::ErrorKind::InvalidData.into(),
+            })
+        })
+    }
+
+    /// Has `fill` write a new file, whole or not at all, and leaves it under its own name.
+    fn write_new(
+        &self,
+        fill: impl FnOnce(Box<dyn Backend>) -> Result<(), Fault>,
+    ) -> Result<(), Error> {
+        remove(&self.new)?;
+        let written = (|| {
+            let file = files::create_owned(&self.new, NAME)?;
+            fill(Box::new(FileBackend::new(file))).map_err(error)?;
+            // The length of the file too, which redb leaves to the system
+            let mut open = OpenOptions::new();
+            let file = open.write(true).open(&self.new);
+            file.and_then(|f| f.sync_all()).map_err(files::io(NAME))
+        })();
+        if written.is_err() {
+            let _ = remove(&self.new);
+        }
+        written
+    }
+
+    /// Puts a new name in place, for good.
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), Error> {
+        files::rename(from, to, NAME)?;
+        self.sync()
+    }
+
+    fn sync(&self) -> Result<(), Error> {
+        let dir = self.now.parent().unwrap_or(Path::new("."));
+        files::sync_folder(dir).map_err(files::io(NAME))
+    }
+}
+
+fn remove(path: &Path) -> Result<(), Error> {
+    files::patient(|| files::remove(path).map_err(files::io(NAME)))
+}
+
+fn error(fault: Fault) -> Error {
+    match fault {
+        Fault::Io(kind) => Error::Io(NAME, kind),
+        Fault::Newer => Error::Newer(NAME),
+        Fault::InUse => Error::Io(NAME, io::ErrorKind::ResourceBusy),
+        Fault::Damaged | Fault::Older => Error::Unreadable(NAME),
+    }
+}
+
+/// The record store and its files. The keeper alone has one.
+pub struct Records {
+    store: Store,
+    paths: Paths,
+    /// The folder is held for as long as this lives.
+    _place: Arc<Data>,
+    /// Running time of the last commit, and whether it went wrong.
+    tried: Duration,
+    failed: bool,
+    /// A torrent was deleted that the old file may have too.
+    forget_old: bool,
+}
+
+impl fmt::Debug for Records {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Records")
+    }
+}
+
+impl Records {
+    /// Opens the store, begins one when there is none, and writes one of an older Sift anew. `dir` is `store.dir`.
+    ///
+    /// Any error means that the crawler does not start, and the store is left as it is.
+    pub fn open(
+        data: &Arc<Data>,
+        dir: Option<&Path>,
+        now: Now,
+    ) -> Result<(Records, Vec<Event>), Error> {
+        let place = place(data, dir)?;
+        let paths = Paths::of(place.dir());
+        let mut events = Vec::new();
+        remove(&paths.new)?;
+        if !files::there(&paths.now) {
+            if files::there(&paths.old) {
+                // Cut off between the two renames of an upgrade
+                paths.rename(&paths.old, &paths.now)?;
+            } else {
+                paths.write_new(|new| make(new, nanos(now.wall)))?;
+                paths.rename(&paths.new, &paths.now)?;
+                events.push(Event::StoreMade);
+            }
+        }
+        // What is wrong with the file itself is said better here than by the store
+        drop(paths.open()?);
+        let store = match Store::open(paths.opener()) {
+            Err(Fault::Older) => {
+                let old = paths.open()?;
+                paths.write_new(|new| renew(old, new))?;
+                paths.rename(&paths.now, &paths.old)?;
+                paths.rename(&paths.new, &paths.now)?;
+                events.push(Event::StoreUpgraded);
+                Store::open(paths.opener())
+            }
+            opened => {
+                if opened.is_ok() {
+                    remove(&paths.old)?;
+                }
+                opened
+            }
+        };
+        let records = Records {
+            store: store.map_err(error)?,
+            paths,
+            _place: place,
+            tried: now.running,
+            failed: false,
+            forget_old: false,
+        };
+        Ok((records, events))
+    }
+
+    /// Takes in a torrent, durable after the next [`commit`](Records::commit). `Not::Full` says that it has to be given
+    /// again after that.
+    pub fn add(&mut self, record: &Record, sighting: Sighting, now: SystemTime) -> Result<(), Not> {
+        self.store.add(record, sighting, secs(now))
+    }
+
+    pub fn sight(
+        &mut self,
+        hash: InfoHash,
+        sighting: Sighting,
+        now: SystemTime,
+    ) -> Result<(), Not> {
+        self.store.sight(hash, sighting, secs(now))
+    }
+
+    /// Takes a torrent out with the next commit. Its bytes can stay in the file until [`compact`](Records::compact).
+    pub fn delete(&mut self, hash: InfoHash) {
+        self.store.delete(hash);
+        self.forget_old = true;
+    }
+
+    /// The index has everything up to there.
+    pub fn indexed(&mut self, mark: Mark) {
+        self.store.indexed(mark);
+    }
+
+    /// For those who read.
+    pub fn shelf(&self) -> Shelf {
+        self.store.shelf()
+    }
+
+    /// To be called every second or so: a [`commit`](Records::commit) when the last one is 10 s old, or 5 s if it went
+    /// wrong. `None` if it is not time yet or nothing waits.
+    pub fn tick(&mut self, now: Now) -> Result<Option<Done>, Error> {
+        let since = now.running.saturating_sub(self.tried);
+        let idle = !self.failed && !self.store.waits();
+        if idle || !saving::due(self.failed, since, TOGETHER) {
+            return Ok(None);
+        }
+        self.commit(now).map(Some)
+    }
+
+    /// Makes all that waits durable. For the end of a run, after a report, and when something was `Not::Full`.
+    ///
+    /// After an error everything still waits here and the next call tries again. [`saving::Failing`] says how long that may
+    /// go on.
+    pub fn commit(&mut self, now: Now) -> Result<Done, Error> {
+        (self.tried, self.failed) = (now.running, true);
+        let done = self.store.commit().map_err(error)?;
+        if self.forget_old {
+            remove(&self.paths.old)?;
+            self.forget_old = false;
+        }
+        self.failed = false;
+        Ok(done)
+    }
+
+    /// Writes the store anew, with nothing left of what was deleted, and gives the room back to the disk. Needs as much room
+    /// again as is in use. Until it is done nobody can read, and what is added waits.
+    pub fn compact(&mut self, now: Now) -> Result<(), Error> {
+        self.commit(now)?;
+        let paths = &self.paths;
+        let written = self.store.closed_for(|| {
+            let old = paths.open()?;
+            paths.write_new(|new| renew(old, new))?;
+            paths.rename(&paths.new, &paths.now)?;
+            remove(&paths.old)
+        });
+        // Also when that went wrong: the store is then the one it was
+        self.failed = true;
+        self.store.commit().map_err(error)?;
+        self.failed = false;
+        written
+    }
+
+    /// Bytes in use, which `store.max_gb` limits. The file is longer.
+    pub fn used(&self) -> Result<u64, Error> {
+        self.shelf()
+            .snapshot()
+            .and_then(|s| s.used())
+            .map_err(error)
+    }
+}
+
+/// The data directory, or the other one, which this Sift then holds as well.
+fn place(data: &Arc<Data>, dir: Option<&Path>) -> Result<Arc<Data>, Error> {
+    let same = |dir: &Path| {
+        let (a, b) = (fs::canonicalize(dir), fs::canonicalize(data.dir()));
+        matches!((a, b), (Ok(a), Ok(b)) if a == b)
+    };
+    match dir {
+        Some(dir) if !same(dir) => Data::open(dir).map(Arc::new),
+        _ => Ok(data.clone()),
+    }
+}
+
+fn secs(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Tells this store from others. Nothing depends on the clock being right.
+fn nanos(now: SystemTime) -> u64 {
+    now.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+#[cfg(test)]
+mod tests;

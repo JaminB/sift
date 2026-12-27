@@ -186,6 +186,33 @@ def start():
     }
 
 
+def stored():
+    def record(kind, head, name, files, tail=b"\0\0"):
+        one = bytes([len(name)]) + name
+        head = bytes([kind, 0]) + head + one + tail
+        lengths, marks, beside, paths = zip(*files)
+        text = b"" if kind & 1 else b"".join(p + b"\n" for p in paths)
+        files = bytes([len(files)]) + b"".join(lengths) + bytes(marks) + bytes(beside) + text
+        return struct.pack("<H", len(head)) + head + files
+
+    # Padding, related torrents of two kinds, the size of the dict, the length of a piece and their number
+    numbers = b"\0\0\0\x64\x80\x80\x01"
+    v2, print_ = b"\x33" * 32, b"\x44" * 16
+    large = b"\x80\x80\x02"
+    return {
+        "single": record(1, HASH + numbers + b"\1", b"zorb blick.txt", [(b"\x09", 0, 0, b"")]),
+        "many": record(2, HASH + numbers + b"\1", b"zorb", [(b"\5", 0, 0, b"quen/blick.txt"), (b"\7", 1, 0, b"zorb.txt")]),
+        "hybrid": record(
+            0x80,
+            HASH + v2 + numbers + b"\2",
+            b"zorb",
+            [(large, 0, 0, b"zorb.exe")],
+            b"\1\4mark\2\1\0" + print_ + b"\2\0" + print_,
+        ),
+        "v2": record(0x44, v2 + numbers + b"\2", b"zorb", [(large, 0, 0, b"zorb.txt")], b"\6marble\0\0"),
+    }
+
+
 def socks():
     at = bytes([9, 9, 9, 9, 0x1A, 0xE1])
     return {
@@ -337,7 +364,7 @@ def peer():
 
 
 ALL = [bencode, config, dns, info, krpc, nodes, normaliser, outside, packet, peer, pipe, planted]
-ALL += [socks, start, tunnel, wireguard]
+ALL += [socks, start, stored, tunnel, wireguard]
 
 
 def main():

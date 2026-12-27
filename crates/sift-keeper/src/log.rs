@@ -61,6 +61,10 @@ pub enum Event {
     DenyTooFast,
     /// The do-not-fetch set takes no more marks from the crawler for now.
     DenyFull,
+    /// There was none, so an empty one was begun.
+    StoreMade,
+    /// It was one of an older Sift and was written anew.
+    StoreUpgraded,
     /// The crawler says so.
     Crawler(pipe::Event),
     /// The crawler said more than the log takes from it.
@@ -111,6 +115,10 @@ impl fmt::Display for Event {
             Event::DenyFull => {
                 f.write_str("deny.bin is full: what is declined from now on may be fetched again")
             }
+            Event::StoreMade => f.write_str("a new store.redb was begun"),
+            Event::StoreUpgraded => f.write_str(
+                "store.redb was brought into the form of this version; the old file stays until the next start",
+            ),
             Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
             Event::Crawler(pipe::Event::WayOutLost) => {
                 f.write_str("the way out is lost: nothing is sent but to bring it back")

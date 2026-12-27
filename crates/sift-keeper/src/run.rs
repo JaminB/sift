@@ -8,6 +8,7 @@ use crate::{
     log::{Event, Log},
     places::Places,
     rules::{self, Keys},
+    saving::{Failing, Turn},
 };
 use sift_core::{
     caught,
@@ -34,8 +35,6 @@ use std::{
 
 /// How often what waits to be saved is looked at.
 const LOOK: Duration = Duration::from_secs(1);
-/// How long refusals may go unsaved before the crawler has to stop. A backup or a virus scanner holds a file for less.
-const PATIENCE: Duration = Duration::from_secs(60);
 /// Between two tries of the last commit.
 const PAUSE: Duration = Duration::from_millis(250);
 
@@ -174,8 +173,8 @@ struct Inside {
     deny: Option<Deny>,
     began: Instant,
     stopper: Stopper,
-    /// Running time of the first save that failed since the last one that did not.
-    failing: Option<Duration>,
+    /// How long refusals could not be saved.
+    failing: Failing,
     /// Why Sift ends: refusals could not be saved for too long.
     failed: Option<files::Error>,
     /// The system would not take the right to open connections from this process, so Sift ends.
@@ -189,7 +188,7 @@ impl Desk {
             deny: None,
             began: Instant::now(),
             stopper,
-            failing: None,
+            failing: Failing::default(),
             failed: None,
             not_offline: false,
         })))
@@ -222,31 +221,30 @@ impl Desk {
     /// What is refused has to be remembered. If it cannot be for a minute, the crawler stops, and Sift with it (SPEC 4.9).
     /// Until then the marks are held in memory, here and by the crawler. `how` says whether it saved anything.
     fn save(&self, now: Now, how: impl FnOnce(&mut Deny, Now) -> Result<bool, files::Error>) {
-        self.with(
-            |inside| match inside.deny.as_mut().map(|deny| how(deny, now)) {
-                None | Some(Ok(false)) => {}
-                Some(Ok(true)) => {
-                    if inside.failing.take().is_some() {
-                        inside.log.write(Event::SavedAgain(Kept::Deny), now.wall);
-                    }
+        self.with(|inside| {
+            let done = match inside.deny.as_mut().map(|deny| how(deny, now)) {
+                None | Some(Ok(false)) => return,
+                Some(done) => done,
+            };
+            match (inside.failing.after(done.is_ok(), now.running), done) {
+                (Some(Turn::Over), _) => {
+                    inside.log.write(Event::SavedAgain(Kept::Deny), now.wall);
                 }
-                Some(Err(e)) => {
-                    let since = *inside.failing.get_or_insert_with(|| {
-                        let kind = match e {
-                            files::Error::Io(_, kind) => kind,
-                            _ => io::ErrorKind::Other,
-                        };
-                        let event = Event::NotSaved(Kept::Deny, kind);
-                        inside.log.write(event, now.wall);
-                        now.running
-                    });
-                    if inside.failed.is_none() && now.running.saturating_sub(since) >= PATIENCE {
-                        inside.failed = Some(e);
-                        inside.stopper.stop();
-                    }
+                (Some(Turn::Began), Err(e)) => {
+                    let kind = match e {
+                        files::Error::Io(_, kind) => kind,
+                        _ => io::ErrorKind::Other,
+                    };
+                    let event = Event::NotSaved(Kept::Deny, kind);
+                    inside.log.write(event, now.wall);
                 }
-            },
-        );
+                (Some(Turn::TooLong), Err(e)) if inside.failed.is_none() => {
+                    inside.failed = Some(e);
+                    inside.stopper.stop();
+                }
+                _ => {}
+            }
+        });
     }
 
     /// The last commit. What it cannot save within `limit` is lost, and that is an error.

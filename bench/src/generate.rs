@@ -118,7 +118,8 @@ impl Shape {
         }
     }
 
-    pub fn item(&self, n: u64, zip: &mut impl FnMut(&[u8]) -> Vec<u8>) -> Item {
+    /// The torrent `n`, of which other one it is a copy, and what is left of chance.
+    pub fn record(&self, n: u64) -> (Record, u64, Rng) {
         assert!(n < self.count, "first seen after the last of them");
         let mut rng = Rng::new(!self.seed, n);
         let of = if n > 100 && rng.chance(0.2) {
@@ -149,6 +150,14 @@ impl Shape {
             part.copy_from_slice(&rng.next().to_le_bytes()[..part.len()]);
         }
         record.hashes = Hashes::V1(InfoHash(hash));
+        // One byte in the dict for each of the text, and 20 for each piece: near enough
+        let text: usize = record.files.iter().map(|f| f.path.len() + 20).sum();
+        record.dict_size = (text as u64 + 20 * record.piece_count).min(16 << 20) as u32;
+        (record, of, rng)
+    }
+
+    pub fn item(&self, n: u64, zip: &mut impl FnMut(&[u8]) -> Vec<u8>) -> Item {
+        let (record, of, mut rng) = self.record(n);
         let first = NOW - SPAN + (n as f64 / self.count as f64 * SPAN as f64) as u64;
         let facts = Facts {
             size: record.derived.total,
@@ -163,7 +172,7 @@ impl Shape {
         let (names, paths) = searched(&record.name, record.files.iter().map(|f| f.path.as_str()));
         Item {
             id: n,
-            hash,
+            hash: record.hashes.key().0,
             record: crate::corpus::encode_record(&record, &keys),
             files: zip(&crate::corpus::encode_files(&record.files)),
             keys,

@@ -25,6 +25,10 @@ getrandom = { path = "third-party/getrandom" }
 [profile.dev.package.sha2]
 opt-level = 3
 
+# The tests write and read many stores
+[profile.dev.package.redb]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = true

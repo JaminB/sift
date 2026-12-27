@@ -140,6 +140,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "stored"
+path = "fuzz_targets/stored.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "tunnel"
 path = "fuzz_targets/tunnel.rs"
 test = false

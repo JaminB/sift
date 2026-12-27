@@ -67,7 +67,7 @@ fn the_bench_hands_on_the_answer_to_a_name() {
         let name = Name::new("moss.example").unwrap();
         let server = tunnel().dns[0];
         let mut told = bench.ask(server, &name, 9, 0xc001);
-        let mut packet = dns::question(9, &name);
+        let mut packet = sift_wire::dns::question(9, &name);
         // It is an answer, and there is no such name
         (packet[2], packet[3]) = (0x81, 3);
         let to = SocketAddrV4::new(OWN, 0xc001);

@@ -160,17 +160,22 @@ def start():
         return bytes([kind]) + struct.pack(">H", len(body)) + body
 
     budget = struct.pack("<IIQIQ", 200, 128, 64 << 20, 8, 4 << 20)
-    nothing = text(b"") + b"\0"
+    # No words of the owner's, no name server, no forbidden address
+    nothing = text(b"") + b"\0" + b"\0"
     bare = message(0x81, b"\0\0" + nothing + budget)
     keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + nothing + budget)
     forbid = b"\2" + bytes([192, 0, 2, 0, 24, 198, 51, 100, 7, 32])
-    direct = message(0x81, b"\0\0" + text(b"my address is visible") + forbid + budget)
+
+    def direct(server):
+        return message(0x81, b"\0\0" + text(b"my address is visible") + b"\1" + bytes(server) + forbid + budget)
+
     rules = message(0x82, struct.pack("<BI", 0, 10)) + message(0x85, b"zorb ") + message(0x85, b"blick")
     empty = message(0x82, struct.pack("<BI", 3, 0))
     go = message(0x83)
     return {
         "bare": b"\0" + bare + go,
-        "direct": b"\0" + direct + go,
+        "direct": b"\0" + direct([192, 168, 1, 1]) + go,
+        "server-here": b"\0" + direct([127, 0, 0, 53]) + go,
         "whole": b"\6" + keyed + rules + empty + go + message(0x84),
         "twice": b"\6" + bare + empty + empty + rules + rules + go,
         "order": b"\6" + rules + bare + go,
@@ -288,6 +293,7 @@ def tunnel():
         "many": b"\x09\x09\x09" + b"\x10\xff\xff\0" + b"\x20\xff\xff\0" + b"\x11\0\x10" + read + b"\x14\0\x10",
         "datagram": b"\x0c\x1a\xe1\0\6marble",
         "answer": b"\x0d\0" + short(dns()["whole"][3:]),
+        "answer-of-another": b"\x0d\1" + short(dns()["whole"][3:]) + b"\x0d\0" + short(dns()["whole"][3:]),
         "packets": b"\x0a" + short(TCP) + b"\x0a" + short(UDP),
     }
 

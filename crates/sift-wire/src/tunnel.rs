@@ -4,7 +4,10 @@
 //! Nothing in it is run or looked up. What would change how the tunnel works and is not understood is refused; what
 //! Sift merely has no use for is passed over with a [`Note`].
 
-use crate::wiped::Wiped;
+use crate::{
+    egress::{Resolver, usable},
+    wiped::Wiped,
+};
 use std::{
     fmt,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
@@ -48,22 +51,6 @@ impl Endpoint {
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Endpoint")
-    }
-}
-
-/// Who may be asked for the address of a name, inside the tunnel. Often a private address. Only [`parse`] makes one.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Resolver(Ipv4Addr);
-
-impl Resolver {
-    pub fn addr(self) -> SocketAddrV4 {
-        SocketAddrV4::new(self.0, 53)
-    }
-}
-
-impl fmt::Debug for Resolver {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Resolver")
     }
 }
 
@@ -441,14 +428,11 @@ impl Found {
 
     fn dns(&mut self, value: &str) -> Result<(), Why> {
         for one in words(value) {
-            if let Ok(a) = one.parse::<Ipv4Addr>()
-                && usable(a)
-                && !a.is_loopback()
-            {
+            if let Some(resolver) = one.parse().ok().and_then(Resolver::new) {
                 if self.dns.len() == MAX_DNS {
                     return Err(Why::TooManyDns);
                 }
-                self.dns.push(Resolver(a));
+                self.dns.push(resolver);
             } else if one.parse::<Ipv6Addr>().is_ok() {
                 self.note(Note::Ipv6);
             } else if name(one) {
@@ -618,11 +602,6 @@ fn number(s: &str) -> Option<u16> {
     s.bytes()
         .all(|b| b.is_ascii_digit())
         .then(|| s.parse().ok())?
-}
-
-/// An address something can be sent to. Private ones are fine: the owner's file says it, not a stranger.
-fn usable(a: Ipv4Addr) -> bool {
-    a.octets()[0] != 0 && a.octets()[0] < 224
 }
 
 #[cfg(test)]

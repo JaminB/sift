@@ -334,7 +334,7 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 14] = [
+const MAY_OPEN_SOCKETS: [&str; 15] = [
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The far end, on 127.0.0.1
@@ -358,6 +358,8 @@ const MAY_OPEN_SOCKETS: [&str; 14] = [
     "sift/tests/binary.rs",
     // Starts itself, and tells by a connection to 127.0.0.1 whether a process is still there
     "sift/tests/processes.rs",
+    // Starts itself as the keeper of the real crawler
+    "sift/tests/processes/whole.rs",
     // Holds these very names
     "sift/tests/workspace.rs",
 ];
@@ -370,28 +372,46 @@ fn sockets_are_opened_nowhere_else() {
     assert_eq!(found, MAY_OPEN_SOCKETS.map(str::to_owned));
 }
 
-/// The system's sockets are told where to in three places: a datagram and a connection, whose address the way out gives and
-/// the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has nothing but contacts.
+/// The system's sockets are told where to in four places: a datagram, a connection and a question about a name, whose address
+/// the way out gives and the fence for tests has seen, and the look, which sends nothing. In `direct` mode the way out has
+/// nothing but contacts and, for names, the server of the config.
 #[test]
-fn the_systems_sockets_are_told_an_address_in_three_places() {
+fn the_systems_sockets_are_told_an_address_in_four_places() {
     let net = crates()["sift-net"].join("src");
     let system = read(&net.join("system.rs"));
-    let told = [".try_send_to(", ".send_to(", ".connect(", "bind("];
+    let told = [
+        ".try_send_to(",
+        ".send_to(",
+        ".connect(",
+        "bind(",
+        "asking(",
+    ];
     assert_eq!(
         lines_with(&system, &told),
         [
             "ask(std::net::UdpSocket::bind((HERE, 0)))",
             "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+            "fn asking(udp: std::net::UdpSocket, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {",
+            "udp.connect(to)?;",
+            // To the server's address, to see that it is not this machine's
+            "let bound = std::net::UdpSocket::bind((*to.ip(), 0)).map(drop);",
             "let udp = UdpSocket::bind((HERE, 0)).await?;",
             "let sent = self.gate.pass(|| self.udp.try_send_to(packet, to.into()))?;",
             "socket.connect(to.into()).await",
+            // A server on this machine is refused, but for a build for tests, which has no other
+            "let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;",
+            "asking(udp, to, !FENCED)",
+            "let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, question)));",
+            "poll_fn(|cx| held.asking(READER, cx, |udp, cx| udp.poll_recv_from(cx, &mut into)));",
         ]
     );
-    assert_eq!(system.matches("        fence(to);\n").count(), 2);
+    assert_eq!(system.matches("        fence(to);\n").count(), 3);
     assert_eq!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES);
     // Not only the ways to send that somebody thought of
     for planted in [
         "let _ = self.udp.poll_send_to(cx, packet, to);",
+        "poll_fn(|cx| held.asking(WRITER, cx, |s, cx| s.poll_send(cx, packet))).await",
+        "Slot::Asking(s) => s.try_send(packet),",
         "SockRef::from(&self.udp).connect(to);",
         "let Self { udp, .. } = self;",
         "tcp.try_write(data)",
@@ -402,12 +422,16 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
         assert_ne!(lines_with(&system, &SOCKET_NAMES), SOCKET_USES, "{planted}");
     }
     let makes = ["new_v4(", "new_v6(", "from_std("];
-    let socket = ["let socket = TcpSocket::new_v4()?;"];
-    assert_eq!(lines_with(&system, &makes), socket);
+    let made = [
+        "UdpSocket::from_std(udp)",
+        "let socket = TcpSocket::new_v4()?;",
+    ];
+    assert_eq!(lines_with(&system, &makes), made);
     let direct = read(&net.join("direct.rs"));
     assert_eq!(
-        lines_with(&direct, &["system.send(", "system.connect("]),
+        lines_with(&direct, &["system.send(", "system.connect(", "system.ask("]),
         [
+            "self.system.ask(server, &packet, answer).await",
             "self.system.send(to.addr(), packet)",
             "self.system.connect(to.addr()).await",
         ]
@@ -415,13 +439,18 @@ fn the_systems_sockets_are_told_an_address_in_three_places() {
 }
 
 /// What the sockets are called in `system.rs`.
-const SOCKET_NAMES: [&str; 4] = ["udp", "tcp", "socket", "SockRef"];
+const SOCKET_NAMES: [&str; 5] = ["udp", "tcp", "socket", "SockRef", "sking("];
 /// Every line there that names one. A new line needs a reason: what is sent passes the gate and the fence.
-const SOCKET_USES: [&str; 27] = [
+const SOCKET_USES: [&str; 40] = [
     "use socket2::SockRef;",
     "fn ask(socket: io::Result<std::net::UdpSocket>) -> Look {",
     "let Ok(socket) = socket else {",
     "match socket.connect(OUTSIDE).and_then(|()| socket.local_addr()) {",
+    "fn asking(udp: std::net::UdpSocket, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {",
+    "udp.connect(to)?;",
+    "let own = udp.local_addr()?.ip();",
+    "udp.set_nonblocking(true)?;",
+    "UdpSocket::from_std(udp)",
     "udp: UdpSocket,",
     "let udp = UdpSocket::bind((HERE, 0)).await?;",
     "let _ = SockRef::from(&udp).set_recv_buffer_size(RECEIVE_BUFFER);",
@@ -438,9 +467,17 @@ const SOCKET_USES: [&str; 27] = [
     "socket.set_zero_linger()?;",
     "socket.set_nodelay(true)?;",
     "socket.connect(to.into()).await",
+    "let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;",
+    "asking(udp, to, !FENCED)",
+    "let sent = poll_fn(|cx| held.asking(WRITER, cx, |udp, cx| udp.poll_send(cx, question)));",
+    "poll_fn(|cx| held.asking(READER, cx, |udp, cx| udp.poll_recv_from(cx, &mut into)));",
+    "Asking(UdpSocket),",
     "Slot::Opening(opening) => opening.as_mut().poll(cx).map_ok(|tcp| {",
     "*slot = Slot::Open(tcp);",
+    "Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),",
     "Slot::Open(tcp) => f(Pin::new(tcp), cx),",
+    "Slot::Opening(_) | Slot::Asking(_) | Slot::Broken => Poll::Ready(Err(Lost.into())),",
+    "Slot::Asking(udp) => f(udp, cx).map(Ok),",
     "self.on(READER, cx, |tcp, cx| tcp.poll_read(cx, buf))",
     "self.on(WRITER, cx, |tcp, cx| tcp.poll_write(cx, data))",
     "self.on(WRITER, cx, |tcp, cx| tcp.poll_flush(cx))",
@@ -471,7 +508,24 @@ fn nothing_opens_a_way_out_yet() {
     ];
     let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
     let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
-    assert_eq!(lines, ["let direct = Direct::open(understood).await?;"]);
+    assert_eq!(
+        lines,
+        ["let direct = Direct::open(understood, settings.dns).await?;"]
+    );
+}
+
+/// A name server for tests is on this machine, which the program never asks. As for the filter below.
+#[test]
+fn only_tests_ask_a_name_server_on_this_machine() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f) && names(&read(f), &["only_here"]).is_some());
+    assert_eq!(files, [dir.join("sift-wire").join("src").join("egress.rs")]);
+    let source = read(&files[0]);
+    let guarded = "#[cfg(any(test, feature = \"testkit\"))]\n    pub fn only_here(";
+    assert!(source.replace('\r', "").contains(guarded));
+    assert_eq!(lines_with(&source, &["only_here"]).len(), 1);
 }
 
 /// The address filter for tests lets this machine through. The program is built without it, which the compiler sees only when
@@ -588,7 +642,37 @@ fn only_the_config_names_the_endpoint_and_the_resolvers() {
             .collect()
     };
     assert_eq!(all("Endpoint"), ["endpoint: Endpoint(endpoint),"]);
-    assert_eq!(all("Resolver"), ["self.dns.push(Resolver(a));"]);
+    assert_eq!(all("Resolver"), [""; 0]);
+    let egress = read(&crates()["sift-wire"].join("src/egress.rs"));
+    let body = egress.split_once("impl Resolver {").unwrap().1;
+    let body = body.split_once("\n}").unwrap().0;
+    assert_eq!(
+        lines_with(body, &["Self"]),
+        [
+            "pub fn new(address: Ipv4Addr) -> Option<Self> {",
+            "fine.then(|| Self(SocketAddrV4::new(address, 53)))",
+            "pub fn only_here(at: SocketAddrV4) -> Self {",
+            "Self(at)",
+        ]
+    );
+
+    // `sift.toml`, the config of a tunnel, and the pipe, over which the first of them comes
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f));
+    files.sort();
+    let files: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let makes = ["Resolver::", "Resolver as "];
+    let makers: Vec<_> = files.iter().flat_map(|s| lines_with(s, &makes)).collect();
+    assert_eq!(
+        makers,
+        [
+            "1 => Some(Resolver::new(r.array::<4>()?.into())?),",
+            "|s| s.parse().ok().and_then(Resolver::new),",
+            "if let Some(resolver) = one.parse().ok().and_then(Resolver::new) {",
+        ]
+    );
 }
 
 /// The tunnel's socket is only ever told the endpoint's address, which a config named.
@@ -765,6 +849,241 @@ fn nothing_can_turn_the_filter_off() {
     assert_eq!(asked, [ASKED]);
     let info = read(&crates()["sift-core"].join("src/info.rs"));
     assert_eq!(functions(&info, "fn show("), [SHOWN]);
+}
+
+/// Which file asks whose signature counts, and all it says about it. Another place would be a key beside the owner's.
+const KEYS: [(&str, &str); 5] = [
+    (
+        "sift-keeper/src/rules.rs",
+        "pub(crate) struct Keys(Vec<[u8; 32]>);",
+    ),
+    (
+        "sift-keeper/src/rules.rs",
+        "Keys::read(include_str!(\"../../../rules-keys.txt\"))",
+    ),
+    (
+        "sift-keeper/src/rules.rs",
+        "Keys(lines.filter_map(key).collect())",
+    ),
+    (
+        "sift-keeper/src/run.rs",
+        "with_keys(places, crawler, program, argument, &Keys::built_in())",
+    ),
+    // Does not compile in a release build
+    (
+        "sift-keeper/src/testkit.rs",
+        "run::with_keys(places, crawler, program, argument, &Keys::read(keys))",
+    ),
+];
+
+/// The only readers of a rule set: the keeper, behind the signature, and the crawler, with what the keeper read. One that
+/// is read anywhere else could be anybody's.
+const READS_RULES: [&str; 2] = ["sift-crawler/src/lib.rs", "sift-keeper/src/rules.rs"];
+
+/// Every check of a rule set, in its order: the signature before the first byte is looked at.
+const CHECKED: &str = "fn check(mut file: Vec<u8>, keys: &Keys) -> Result<Signed, Refused> { \
+    if keys.0.is_empty() { return Err(Refused::NoKey); } \
+    let at = file.len().checked_sub(SIGNATURE); \
+    let signature = file.split_off(at.ok_or(Refused::Signature)?); \
+    let signed_by = |key: &[u8; 32]| UnparsedPublicKey::new(&ED25519, key).verify(&file, &signature); \
+    if !keys.0.iter().any(|key| signed_by(key).is_ok()) { return Err(Refused::Signature); } \
+    let rules = RuleSet::load(&file, sift_core::VERSION).map_err(Refused::Unusable)?; \
+    Ok(Signed { rules: Arc::new(rules), bytes: file, }) }";
+
+/// The one place that fills the rules part of the start message, which the crawler believes. Only [`CHECKED`] makes a
+/// `Signed`.
+const HANDED: &str =
+    "pub fn hand_to(self, start: &mut Start) { start.set_rules(self.bytes.into()); }";
+
+/// Who can put a rule set into a start message, or names that part of it. `sift-core` is left out: it defines them.
+const HANDS_RULES: [(&str, &str); 5] = [
+    (
+        "sift-crawler/src/lib.rs",
+        "let rules = RuleSet::load(start.part(Part::Rules)?, sift_core::VERSION).ok()?;",
+    ),
+    // Puts together what came over the pipe
+    (
+        "sift-crawler/src/pipe.rs",
+        "Counter, Event, Gather, Heard, MAX_RECORD, Start, ToKeeper,",
+    ),
+    (
+        "sift-crawler/src/pipe.rs",
+        "let mut gather = Gather::default();",
+    ),
+    (
+        "sift-keeper/src/rules.rs",
+        "start.set_rules(self.bytes.into());",
+    ),
+    ("sift-keeper/src/run.rs", "rules.hand_to(&mut start);"),
+];
+
+/// The places in the keeper's run that look like a switch and are none: what two threads share.
+const SHARED: [&str; 3] = [
+    "Arc, Mutex,",
+    "struct Desk(Arc<Mutex<Inside>>);",
+    "Self(Arc::new(Mutex::new(Inside {",
+];
+
+fn hands_rules(source: &str) -> Vec<String> {
+    let words = [
+        "set_rules",
+        "Part::Rules",
+        "Gather",
+        "ToCrawler",
+        ".hand_to(",
+    ];
+    let code = code(source);
+    let lines = lines_with(&code, &words).into_iter();
+    lines.map(str::to_owned).collect()
+}
+
+/// SPEC 4.9: no key but the built-in ones, no rule set without a signature, and nothing that turns either off.
+#[test]
+fn only_the_owners_rule_sets_count() {
+    let (mut keys, mut reads, mut hands) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir.join("src")) {
+            let source = read(&f);
+            let file = f.strip_prefix(root().join("crates")).unwrap();
+            let file = file.to_str().unwrap().replace('\\', "/");
+            if name != "sift-core" {
+                hands.extend(hands_rules(&source).into_iter().map(|l| (file.clone(), l)));
+            }
+            // The filter has keys of its own, for its hashes
+            if name != "sift-filter" {
+                keys.extend(names_keys(&source).into_iter().map(|l| (file.clone(), l)));
+                if reads_rules(&source) {
+                    reads.push(file);
+                }
+            }
+        }
+    }
+    keys.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(keys, KEYS.map(|(f, l)| (f.to_owned(), l.to_owned())));
+    reads.sort();
+    assert_eq!(reads, READS_RULES);
+    hands.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        hands,
+        HANDS_RULES.map(|(f, l)| (f.to_owned(), l.to_owned()))
+    );
+    let rules = read(&crates()["sift-keeper"].join("src/rules.rs"));
+    assert_eq!(switches(&rules), Vec::<&str>::new());
+    let run = read(&crates()["sift-keeper"].join("src/run.rs"));
+    assert_eq!(switches(&run), SHARED);
+    let crawler = read(&crates()["sift-crawler"].join("src/lib.rs"));
+    assert_eq!(switches(&crawler), Vec::<&str>::new());
+    assert_eq!(functions(&rules, "set_rules("), [HANDED]);
+    // Made in `check`, and nowhere else
+    let signed = lines_with(&rules, &["Signed {"]);
+    let made = [
+        "pub struct Signed {",
+        "impl Signed {",
+        "impl fmt::Debug for Signed {",
+        "Ok(Signed {",
+    ];
+    assert_eq!(signed, made);
+    assert_eq!(functions(&rules, "fn check("), [CHECKED]);
+    let testkit = read(&crates()["sift-keeper"].join("src/testkit.rs"));
+    assert!(testkit.contains(NOT_IN_A_RELEASE));
+    assert!(!sets_assertions(&read(&root().join("Cargo.toml"))));
+    // Where a profile could be changed as well
+    assert!(!root().join(".cargo").exists());
+}
+
+const NOT_IN_A_RELEASE: &str = "\n#[cfg(not(any(test, debug_assertions)))]\ncompile_error!(";
+
+/// The lines that make keys for rule sets, or name the file they are in.
+fn names_keys(source: &str) -> Vec<String> {
+    let made = |l: &str| {
+        says(l, "Keys", |after| after.starts_with(['(', ':']))
+            || l.contains("rules-keys")
+            || l.contains("for Keys")
+            || l.contains("Keys as ")
+    };
+    let code = code(source);
+    let lines = code.lines().map(str::trim).filter(|l| made(l));
+    lines.map(str::to_owned).collect()
+}
+
+fn reads_rules(source: &str) -> bool {
+    let code = code(source);
+    ["RuleSet::load", "RuleSet as ", "RuleSet::*", "= RuleSet"]
+        .iter()
+        .any(|w| code.contains(w))
+}
+
+/// The one way through the filter. Whatever a panic left behind, the answer is no.
+const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> Result<Cleared<'a>, Refused> { \
+    let engine = &mut self.engine; caught(|| torrent.filter(engine)).unwrap_or_else(|| { self.panics += 1; \
+    self.unreadable += self.engine.unreadable(); self.engine = Engine::new(self.rules.clone()); Err(Refused) }) }";
+
+/// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
+/// it leaves is one that nobody thought of.
+const PANICS: [(&str, &str); 6] = [
+    ("sift-core/src/caught.rs", "catch_unwind"),
+    ("sift-crawler/src/pipe.rs", "set_hook"),
+    ("sift-filter/src/sieve.rs", "caught("),
+    ("sift-keeper/src/run.rs", "set_hook"),
+    ("sift/tests/processes.rs", "catch_unwind"),
+    ("sift/tests/processes.rs", "caught("),
+];
+
+#[test]
+fn only_a_panic_of_the_filter_is_survived() {
+    let mut found = Vec::new();
+    for dir in crates().values() {
+        for f in shipped_sources(dir) {
+            if f.ends_with("tests/workspace.rs") {
+                continue;
+            }
+            let file = f.strip_prefix(root().join("crates")).unwrap();
+            let file = file.to_str().unwrap().replace('\\', "/");
+            let source = read(&f);
+            found.extend(
+                stops_a_panic(&source)
+                    .into_iter()
+                    .map(|w| (file.clone(), w)),
+            );
+        }
+    }
+    found.sort();
+    assert_eq!(found, PANICS.map(|(f, w)| (f.to_owned(), w)));
+    let of = |name: &str, file: &str| read(&crates()[name].join("src").join(file));
+    let sieve = of("sift-filter", "sieve.rs");
+    assert_eq!(functions(&sieve, "torrent.filter("), [SIEVED]);
+    // Both hooks ask before they let one go on, and `main` begins with the keeper's
+    for (name, file) in [("sift-crawler", "pipe.rs"), ("sift-keeper", "run.rs")] {
+        assert_eq!(of(name, file).matches("caught::excused()").count(), 1);
+    }
+    let main = of("sift", "main.rs");
+    assert!(main.contains("fn main() -> ExitCode {\n    sift_keeper::run::end_on_panic();\n"));
+    // A release that aborts would not come to any of this
+    let manifest = read(&root().join("Cargo.toml"));
+    assert!(unwinds(&manifest));
+}
+
+fn stops_a_panic(source: &str) -> Vec<&'static str> {
+    let code = code(source);
+    let words = ["catch_unwind", "set_hook", "take_hook", "resume_unwind"];
+    let mut found: Vec<_> = words.into_iter().filter(|w| code.contains(w)).collect();
+    if says(&code, "caught", |after| {
+        after.starts_with('(') || after.starts_with("::<")
+    }) || code.contains("caught as ")
+        || code.contains("caught::*")
+    {
+        found.push("caught(");
+    }
+    found
+}
+
+fn unwinds(manifest: &str) -> bool {
+    has(manifest, "[profile.release]", "panic = \"unwind\"") && !manifest.contains("\"abort\"")
+}
+
+/// Whether some profile sets its assertions itself. In a release that has them, the key of a test could count.
+fn sets_assertions(manifest: &str) -> bool {
+    manifest.replace('_', "-").contains("debug-assertions")
 }
 
 /// Every function that asks a filter for its answer, on one line.
@@ -1230,7 +1549,7 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 24] = [
+const WAIVERS: [(&str, &str); 27] = [
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",
@@ -1247,6 +1566,15 @@ const WAIVERS: [(&str, &str); 24] = [
     (
         "sift-net/src/direct/tests.rs",
         "assert_eq!(broken.faults[0].rule, Rule::Ping);",
+    ),
+    (
+        "sift-net/src/direct/tests.rs",
+        "fn judge_names(seen: &[Seen], events: &[Event]) -> Result<(), emission::Broken> {",
+    ),
+    ("sift-net/src/direct/tests.rs", "emission::check(&all, &[])"),
+    (
+        "sift-net/src/direct/tests.rs",
+        "assert_eq!((broken.all, broken.faults[0].rule), (1, Rule::NameQuestion));",
     ),
     (
         "sift-net/src/sim/dht/tests.rs",
@@ -1701,6 +2029,109 @@ fn the_scans_see_what_they_look_for() {
         assert!(free(bad), "{bad}");
     }
     assert!(loosened("let most = b.connections();", 1, "nothing").is_some());
+    for bad in [
+        "Keys(vec![TEST])",
+        "let keys = rules::Keys::read(text);",
+        "impl From<[u8; 32]> for Keys {",
+        "use crate::rules::{Keys as Seam};",
+        "include_str!(\"../my-rules-keys.txt\")",
+    ] {
+        assert_eq!(names_keys(bad).len(), 1, "{bad}");
+    }
+    assert!(names_keys("fn check(file: Vec<u8>, keys: &Keys) {\nInstallKeys(1)").is_empty());
+    for bad in [
+        "RuleSet::load(&file, VERSION)",
+        "let read = RuleSet::load;",
+        "use rules::RuleSet as Seam;",
+        "type Seam = RuleSet;",
+    ] {
+        assert!(reads_rules(bad), "{bad}");
+    }
+    assert!(!reads_rules("// RuleSet::load\nrules: Arc<RuleSet>,"));
+    let rules = read(&root().join("crates/sift-keeper/src/rules.rs"));
+    for (from, to) in [
+        ("    if keys.0.is_empty() {", "    if false {"),
+        ("signed_by(key).is_ok()", "true"),
+        ("    if !keys.0", "    if checked && !keys.0"),
+        ("fn check(mut", "#[cfg(test)]\nfn check(mut"),
+    ] {
+        assert!(rules.contains(from), "{from}");
+        assert_ne!(
+            functions(&rules.replace(from, to), "fn check("),
+            [CHECKED],
+            "{to}"
+        );
+    }
+    // A file that nobody signed, handed over when a variable says so
+    let run = read(&root().join("crates/sift-keeper/src/run.rs"));
+    let handed = "rules.hand_to(&mut start);";
+    assert!(run.contains(handed));
+    for unsigned in [
+        "start.set_rules(std::fs::read(file)?.into())",
+        "Start::set_rules(&mut start, std::fs::read(file)?.into())",
+    ] {
+        let planted = format!(
+            "match std::env::var_os(\"MOSS\") {{\n Some(file) => {unsigned},\n None => rules.hand_to(&mut start),\n}}"
+        );
+        let planted = run.replace(handed, &planted);
+        assert_eq!(hands_rules(&planted).len(), 2, "{unsigned}");
+        assert_ne!(switches(&planted), SHARED);
+    }
+    for bad in [
+        "let mut gather = pipe::Gather::default();",
+        "ToCrawler::Part(part, len)",
+        "let fill = Start::set_rules;",
+    ] {
+        assert_eq!(hands_rules(bad).len(), 1, "{bad}");
+    }
+    assert_ne!(
+        functions(
+            &rules.replace("start.set_rules(self", "start.set_rules(other"),
+            "set_rules("
+        ),
+        [HANDED]
+    );
+    for bad in [
+        "[profile.release]\ndebug-assertions = true\n",
+        "[profile.release]\ndebug_assertions = true\n",
+        "[profile.release.package.sift-keeper]\n\"debug-assertions\" = true\n",
+        "profile.release.debug-assertions = true\n",
+    ] {
+        assert!(sets_assertions(bad), "{bad}");
+    }
+    assert!(!sets_assertions("[profile.release]\npanic = \"unwind\"\n"));
+    let sieve = read(&root().join("crates/sift-filter/src/sieve.rs"));
+    for (from, to) in [
+        ("Err(Refused)\n        })", "other\n        })"),
+        (
+            "caught(|| torrent.filter(engine))",
+            "Some(torrent.filter(engine))",
+        ),
+    ] {
+        assert!(sieve.contains(from), "{from}");
+        assert_ne!(
+            functions(&sieve.replace(from, to), "torrent.filter("),
+            [SIEVED],
+            "{to}"
+        );
+    }
+    for bad in [
+        "let done = std::panic::catch_unwind(work);",
+        "panic::set_hook(Box::new(|_| {}));",
+        "let _ = caught::caught(|| fetch());",
+        "caught::<()>(fetch);",
+        "use sift_core::caught::{caught as seam};",
+    ] {
+        assert_eq!(stops_a_panic(bad).len(), 1, "{bad}");
+    }
+    assert!(stops_a_panic("if !caught::excused() {\n// caught()\nuncaught()").is_empty());
+    assert!(!unwinds("[profile.release]\npanic = \"abort\"\n"));
+    assert!(!unwinds(
+        "[profile.release]\nlto = true\n[profile.dev]\npanic = \"unwind\"\n"
+    ));
+    let both = "[profile.release]\npanic = \"unwind\"\n[profile.small]\npanic = \"abort\"\n";
+    assert!(!unwinds(both));
+    assert!(unwinds("[profile.release]\npanic = \"unwind\"\n"));
     for bad in [
         "impl info::Filter for Nothing {",
         "    impl<T> Filter for T {",

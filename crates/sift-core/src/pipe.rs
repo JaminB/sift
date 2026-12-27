@@ -29,7 +29,7 @@ use crate::{
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
-    egress::{Prefix4, Understood},
+    egress::{Prefix4, Resolver, Understood},
     wiped::Wiped,
 };
 
@@ -206,6 +206,8 @@ pub struct Settings {
     pub tunnel: Option<Wiped>,
     /// The way out is `direct`, and the owner knows what that shows. Never beside a tunnel.
     pub direct: Option<Understood>,
+    /// Who is asked for the address of a name in `direct` mode. A tunnel's config names its own.
+    pub dns: Option<Resolver>,
     /// Where Sift must never be seen, at most [`MAX_FORBID`] of them.
     pub forbid: Vec<Prefix4>,
     pub budget: Budget,
@@ -227,6 +229,10 @@ impl Settings {
         // The words themselves, so that the crawler too opens nothing without them
         let words = self.direct.map_or("", |_| Understood::WORDS);
         w.bytes(words.as_bytes(), Understood::WORDS.len())?;
+        w.u8(self.dns.is_some().into());
+        if let Some(dns) = self.dns {
+            w.raw(&dns.addr().ip().octets());
+        }
         if self.forbid.len() > MAX_FORBID {
             return Err(TooLong);
         }
@@ -266,6 +272,11 @@ impl Settings {
         if direct.is_some() && tunnel.is_some() {
             return None;
         }
+        let dns = match r.u8()? {
+            0 => None,
+            1 => Some(Resolver::new(r.array::<4>()?.into())?),
+            _ => return None,
+        };
         let count = usize::from(r.u8()?);
         if count > MAX_FORBID {
             return None;
@@ -283,6 +294,7 @@ impl Settings {
             install_key,
             tunnel,
             direct,
+            dns,
             forbid,
             budget,
         })
@@ -294,7 +306,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 closed! {
     /// The long parts of the start message. Their formats belong to the crates that make and read them.
     Part {
-        /// The signed, compiled rule set.
+        /// The compiled rule set, whose signature the keeper checked (SPEC 4.9). Without its signature.
         Rules = 0,
         /// The node cache.
         Nodes = 1,
@@ -339,8 +351,16 @@ impl Start {
         self.parts[part as usize].as_deref()
     }
 
+    /// For every part but the rule set, which has [`Self::set_rules`].
     pub fn set(&mut self, part: Part, bytes: Wiped) {
+        assert_ne!(part, Part::Rules, "a rule set has a way of its own");
         self.parts[part as usize] = Some(bytes);
+    }
+
+    /// The crawler believes what is handed over here. So the keeper calls it in one place only, with a rule set whose
+    /// signature was good, and a scan in `workspace.rs` holds that.
+    pub fn set_rules(&mut self, bytes: Wiped) {
+        self.parts[Part::Rules as usize] = Some(bytes);
     }
 
     /// The whole start message. Each frame is made only when it is asked for, so a long part is not held twice.
@@ -460,7 +480,7 @@ impl Gather {
                     return Err(Bad::Order);
                 }
                 // All at once: growing step by step would leave copies and take up to three times as much
-                self.start.set(part, Wiped::with_capacity(len));
+                self.start.parts[part as usize] = Some(Wiped::with_capacity(len));
                 self.coming = Some((part, len));
             }
             ToCrawler::Piece(piece) => {

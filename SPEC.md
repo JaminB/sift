@@ -139,15 +139,15 @@ Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
-Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
-end by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is
-then killed. The time the store takes for what the crawler hands over meanwhile does not count, up
-to 1,024 messages or 32 MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it
-ends the keeper 5 s later, so there the crawler has 3 s, store included. A crawler that says it is done and stays is
-killed before the last commit, so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The crawler's standard
-error goes nowhere, since a panic message can quote what a stranger sent, and a panic ends the process without the
-abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the crawler does not hear the terminal, the keeper
-halts it and lets it go on.
+Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to end
+by itself. A crawler that is gone ends the keeper after its last commit; one that was asked to stop has 10 s and is then
+killed. The time the store takes for what the crawler hands over meanwhile does not count, up to 1,024 messages or 32
+MiB: as much as its queue holds. When Windows closes the console, logs off or shuts down it ends the keeper 5 s later,
+so there the crawler has 3 s, store included. A crawler that says it is done and stays is killed before the last commit,
+so that it holds no socket while the store writes. Ctrl+C is the keeper's to act on: the crawler leaves it alone. The
+crawler's standard error goes nowhere, since a panic message can quote what a stranger sent, and a panic outside the
+filter (4.9) ends the process without the abort that could leave a memory dump. Ctrl+Z halts both: on Linux, where the
+crawler does not hear the terminal, the keeper halts it and lets it go on.
 
 What the split does not do:
 
@@ -383,6 +383,11 @@ A readable term list in a public repository is a guide for the people it is mean
 * Tests use synthetic rule sets built in the test from invented tokens. CI never sees the real set's source.
 * The compiled set is signed with a rules key separate from the release key (16.3), carries a version and a
   minimum-binary version, and a baseline is compiled into the binary.
+* **The signature** is Ed25519, 64 bytes behind the compiled set, over exactly the bytes before it. It is checked before
+  anything in the file is read, its version included. The public keys are in `rules-keys.txt`, which is built in: 64 hex
+  digits a line, and one of them must fit. A point of small order is no key: anybody could sign for it. While that file
+  has no key, no rule set counts (4.9). The baseline is signed and checked in the same way. Tests make their keys when
+  they run; the code that lets one count does not compile in a release build.
 
 ### 4.4 What is remembered about a refusal
 
@@ -527,10 +532,44 @@ content in either direction.
 
 | Condition | Crawler | Search |
 | --- | --- | --- |
-| Rule set missing, unreadable, bad signature, or older than the binary's minimum | does not start | `503 rules` |
+| No rule set that can be used (below) | does not start | `503 rules` |
 | Re-scan after an update not finished | paused | `503 rules` |
 | `install.key`, the do-not-fetch set or `files.bin` unreadable; `install.key` missing beside one of the two, or not the one it was made with | does not start; the file is left as it is and never replaced by a guess | allowed |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
+
+**Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
+large, damaged, cut off, without a rule in it, not signed with a key of 4.3, made for another version of the normaliser or
+for a newer Sift is refused, and stays where it is. Of what is left the newer is used, the file when both are the same
+version, and never one that is older than what was used before:
+
+* `rules/seen` holds the version of the newest set that was ever used. It is written before the crawler starts, and when it
+  cannot be written the crawler does not start. So a set that is deleted, or replaced by an older one, is not followed by a
+  weaker one, whether that is the old file or the built-in set. A damaged `rules/seen` ends the start.
+* Only the version is compared. A set with the same version and other contents is used, if its signature is good: that
+  would be a mistake of the owner's, who signs both.
+* The built-in set takes the place of a file that is refused only if it is not older than that version. If there is a file
+  that cannot be read and no `rules/seen`, nothing says how new it was, so there is no rule set.
+* **What this does not stop.** Whoever can write in the data directory can delete `rules/seen` as well, or put back an old
+  one, and then use an older signed set or the built-in one. They cannot make a set of their own. They could as well
+  replace the program.
+* The log has one line for each set that is refused, with the reason, and one with the version in use. Neither says a rule.
+* **While no key and no set are built in** (until the first signed set exists) no set can be used, so `sift run` ends with
+  these words and starts no crawler.
+* There is no API yet, so today a start without a rule set ends Sift. With the API (9) the keeper stays, to say `503 rules`.
+
+**A panic in the filter** refuses the torrent it was reading, and the crawler goes on. The release is built with
+`panic = "unwind"`, and there is one place that stops a panic: around the reading of one torrent. The engine
+it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. Not wiped is what
+the standard library leaves behind when it puts a long message together (seen with names from 137 bytes on), and what
+stood on the stack: that stays in the crawler's memory until something else is written there. The torrent is
+marked like any other. A panic anywhere else ends the process, in the crawler without a word and in the keeper with its
+place in the source: the hook that each process sets when it starts sees to that, also in threads. A second panic while
+the first is cleaned up ends the process too.
+
+The other way was that a panic ends the crawler and its hash is marked before the next start. It was not taken: then the
+keeper would have to be told of every torrent before it is read; and whoever finds a name that panics could end every
+crawler with it, again and again under new hashes. Running out of memory or of stack still ends the
+process at once, and then nothing is marked. That the engine has no such input is for the fuzzer to look for (15).
 
 ### 4.10 Legal
 
@@ -822,7 +861,8 @@ nothing for it and asks no service what its address is.
 
 * The keeper hands the crawler the owner's words, not a yes, and the crawler reads them again: without them, letter for
   letter, there is no way out to open. Settings that name a tunnel too are refused.
-* One UDP socket for the run and one TCP socket for each connection, all IPv4. The system picks the ports. None listens.
+* One UDP socket for the run, one TCP socket for each connection and one UDP socket for each question about a name, all IPv4.
+  The system picks the ports, but for the questions about names. None listens.
 * Ready: the system knows a way to the network. Sift asks it by connecting a UDP socket of its own to `192.0.2.1`, an address
   set aside for documents, which looks the way up and sends nothing. It asks every 2 s, and within 0.1 s when a packet or
   a connection fails. So a machine whose routes leave out that address cannot use `direct`.
@@ -841,7 +881,24 @@ nothing for it and asks no service what its address is.
   nothing raises the system's limit of open files. macOS allows 256 for a program unless told otherwise, Linux often 1,024. With a
   budget of connections above the limit the attempts beyond it fail at once and count as peers that could not be
   reached; the socket for datagrams is there from the start and goes on.
-* Names cannot be looked up in this mode yet: the DNS question of 6.5 is only sent through the tunnel so far.
+* Names: the question of 6.5 goes to `egress.dns` and nobody else, over the default route as everything here. So a resolver
+  in the owner's network is asked there, also beside a VPN of the system, and asks onward by its own way.
+  * Each question has a socket of its own, which hears only that server, and a port that Sift draws from 16,384, since some
+    systems hand ports out in order. It is opened inside the same gate, and a loss closes it at once.
+  * A resolver on this machine is refused: `127.0.0.0/8` when the config is read and again when the crawler gets it, and any
+    other address of the machine before each question. For that Sift tries to use the resolver's address as its own, with a
+    socket that sends nothing and is closed at once. The system allows it only for an address the machine has, a second one
+    on the same card too, and must say that it does not have it. Any other answer leaves it open, and the lookup fails.
+    Tried by hand with a second address on one card in Linux and with the addresses of a Windows machine; on macOS only
+    `127.0.0.1` and an address nobody has were tried, by a test. With `net.ipv4.ip_nonlocal_bind` set to 1 Linux allows
+    every address, so every resolver is refused, and names cannot be looked up in this mode.
+  * Not noticed: a forwarder in a container or a virtual machine here, which has an address of its own, and a resolver that a
+    VPN client on this machine serves at an address no card has, as Tailscale does at `100.100.100.100`. Each asks onward by
+    its own way.
+  * What can go wrong after the question was handed over counts as silence, also when the system says that the server is not
+    there: a made-up ICMP packet ends nothing early. What goes wrong before that (no route, an address that cannot be
+    asked, no socket to spare) ends the lookup at once: it is this machine's own word and not that of a packet, and
+    there is no second server to try. Sift then looks at the way out, and whoever wanted the name asks again later.
 
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
 contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what
@@ -947,10 +1004,11 @@ Facts and unknowns:
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
   through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
-  names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
+  names are refused. The tunnel and `direct` share one piece of code for it, and one set of tests. Each server has 2 s and
+  the list is gone through twice, each time with another id and another source port. The question goes over UDP alone: an answer
   marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
   a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
-  passes the address filter like any other.
+  passes the address filter like any other; when none is left, the name counts as one without an address.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The bootstrap list is used only when no node is known, or when for 60 s nobody answered anything, or a
   machine that was off for a year could never start again (with 2,000 dead nodes in the cache it takes more than 10 minutes to come to full speed); and when 10 minutes after the start or later the known nodes are of fewer than 256 /16
@@ -1611,7 +1669,7 @@ Config: `sift.toml` in the per-user config directory (`%APPDATA%\sift`, `~/Libra
 
 | Section | Keys, with bounds and defaults |
 | --- | --- |
-| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is not noticed); `forbid` (up to 32 addresses or prefixes); `i_understand` |
+| `egress` | `mode` (none by default, 6.4); `wireguard` (the full path of the imported config, which holds the tunnel's private key and must be owner-only); `interface`; `proxy` (IPv4 address and port, no user name); `dns` (IPv4 address, not a loopback one, since a local resolver asks onward by its own way; this machine's own LAN address is only noticed at the first question, and only in `direct` mode, 6.4); `forbid` (up to 32 addresses or prefixes); `i_understand` |
 | `budget` | `queries` 1 to 400 (200); `connections` 1 to 512 (128); `metadata_mb` 1 to 256 (64); `lookups` 0 to 16 (8); `info_dict_mb` 1 to 16 (4), never over `metadata_mb`. Memory (8.4) is a target and has no key |
 | `rules` | `auto` (true) |
 | `api` | `port` 1024 to 65535 (6785); `origins` (up to 32, written as a browser sends them) |
@@ -1637,16 +1695,17 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | `endpoint.json` | port and token; owner-only | yes |
 | `tunnel.conf` | the WireGuard config that `sift setup` imported (6.4); owner-only | yes: the tunnel's private key |
 | `nodes.bin` | DHT node addresses; the interval table (keyed hashes and times) | public infrastructure addresses |
-| `rules/` | the signed compiled rule set | obfuscated (4.3) |
+| `rules/rules.bin` | the signed compiled rule set | obfuscated (4.3) |
+| `rules/seen` | the version of the newest rule set that was ever used (4.9) | no |
 | `hashes/` | imported hash sets | no |
 | `sift.log`, `sift.log.1` | 1 MiB each, owner-only | see below |
 | `sift.lock` | one instance per data directory | no |
 
 Each JSON or binary file of Sift's own is written through a temporary name and renamed. One whose content is not what
-Sift writes there is damaged and is set aside as `<name>.unusable-<time>`, except rule sets, `install.key`, `deny.bin` and
-`files.bin`, where 4.9 applies. One that cannot be opened or read is not damaged: Sift tries again for a third of a
-second, then says so and leaves it. A link that leads nowhere counts as that, not as a missing file, so a disk that is
-not mounted is no first start.
+Sift writes there is damaged and is set aside as `<name>.unusable-<time>`, except rule sets, `rules/seen`,
+`install.key`, `deny.bin` and `files.bin`, where 4.9 applies. One that cannot be opened or read is not damaged: Sift
+tries again for a third of a second, then says so and leaves it. A link that leads nowhere counts as that, not as a
+missing file, so a disk that is not mounted is no first start.
 
 `install.key` is made once, never replaced, and not made anew while `deny.bin` or `files.bin` is there. Those two are
 written only after they were read, or found missing, in the same run. With the key there and no list, Sift says so in the
@@ -1723,7 +1782,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Tunnel: a name server's answer | 2,048 bytes | not read; the next server is asked |
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
-| Rule-set file / update download | 4 MiB / 64 MiB | refused |
+| Rule-set file / update download | 4 MiB, and 64 bytes for its signature / 64 MiB | refused |
 | Rule set: texts and chains / bytes of a text / tokens of a sequence / bytes of a window / count of window lengths (4.3) | 120,000 / 128 / 8 / 64 / 48 | the rule compiler fails, and Sift refuses the file |
 | Work of the filter on one torrent (4.2) | 2,000 million steps | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
@@ -1806,9 +1865,13 @@ loopback, so an accidental public send fails the build.
   * *The system's sockets* (`direct` mode) have a recording of their own: a node and a peer in the test process, on `127.0.0.1`,
     write down what reaches them, and `emission::check` judges it with no rule left out. It shows what arrived, not packets to
     somebody else: against those, a build for tests refuses every address but this machine's before the system is asked, and a
-    scan lists the three places where a socket is told an address.
-  * *Not covered:* what goes around both: the tunnel's own packets and its DNS questions, SOCKS5 and HTTPS (rows 1 and 8 to 10
-    of 6.2), and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
+    scan lists the four places where a socket is told an address.
+  * *Questions about names* (row 1) in `direct` mode: a name server in the test process, on `127.0.0.1`, writes down what
+    reaches it. The recording names the server and the names of the config; the check then allows there the one A query for
+    one of these names, byte by byte, and finds ids that are constant or counted. The source ports are looked at in a test of
+    their own.
+  * *Not covered:* what goes around both: the tunnel's own packets, SOCKS5 and HTTPS (rows 8 to 10
+    of 6.2), the tunnel's DNS questions, which its own tests compare, and what the system adds by itself to a connection (row 5). Each needs its own recording; `emission::check` judges
     the DHT and peer messages in one. Nor whether requests fit what the peer said (its number for `ut_metadata`, the size),
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:
@@ -1837,7 +1900,8 @@ Mote does: what was run, where, and what never was.
 ### 16.1 `ci.yml` (pushes to `main`, pull requests)
 
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
-loopback-only namespace; coverage with its thresholds; a dependency check for licences (permissive only)
+loopback-only namespace; coverage with its thresholds; a check that a release build compiles, and does not with the
+feature that lets the key of a test count (4.9); a dependency check for licences (permissive only)
 and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
 line. New and updated dependencies pass `cargo vet` before they merge. A second job runs the interface's lint, tests, coverage and colour checks.
@@ -1858,7 +1922,7 @@ the signature against `release-keys.txt`, writes `SHA256SUMS`, and publishes. No
 also gets a GitHub build-provenance attestation (`actions/attest`; checked with `gh attestation verify`), and
 a second job rebuilds the Linux targets from the tag and fails if the bytes differ. Reproducible Windows and
 macOS builds are [UNK] and not promised. Release
-profile as Mote's, but `opt-level = 3` (speed over size) with `panic = "abort"`.
+profile as Mote's, but `opt-level = 3` (speed over size) and `panic = "unwind"`, which 4.9 needs.
 
 `sift update` (explicit only): fixed URLs, every redirect checked, signature before parsing, strictly newer
 version, SHA-256 of the download, exactly one regular file unpacked, swap with rollback; does nothing in a
@@ -1866,9 +1930,9 @@ debug build. This is Mote's `update.rs` contract.
 
 ### 16.3 Rule-set releases
 
-Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the
-binary), published as a release asset on the public repository. A rules signer cannot ship a binary and the
-release key cannot ship rules.
+Built and signed in the private rules repository with a separate Ed25519 key (`rules-keys.txt` in the binary; file and
+signature are described in 4.3), published as a release asset on the public repository. A rules signer cannot ship a
+binary and the release key cannot ship rules.
 
 ### 16.4 Git workflow
 
@@ -1877,13 +1941,14 @@ the packet table or the filter's order says so in its description.
 
 ## 17. Dependencies (intended; each confirmed by the licence check)
 
-tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand,
-hyper with rustls over the `Transport` (rule and program updates only, so they too go through the tunnel), an Ed25519 verifier (aws-lc-rs, as Mote), boringtun and
-smoltcp (6.4; boringtun brings ring, whose C and assembly seal the packets), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
-or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
-The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
-`NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
-of its own.
+tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, socket2, rand, hyper with rustls over the `Transport` (rule
+and program updates only, so they too go through the tunnel), boringtun and smoltcp (6.4; boringtun brings ring, whose C
+and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mote: ring is there already, and aws-lc-rs
+would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
+exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No code is taken from any project without a
+licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
+licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would
+bring a Unicode version of its own.
 
 ## 18. Milestones
 

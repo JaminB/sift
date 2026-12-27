@@ -145,6 +145,7 @@ fn start() -> Start {
         install_key: Some(InstallKey::new(KEY)),
         tunnel: Some(b"PrivateKey = zzz".to_vec().into()),
         direct: None,
+        dns: Resolver::new([192, 168, 1, 1].into()),
         forbid: ["192.0.2.7", "198.51.100.0/24", "0.0.0.0/0"]
             .map(|p| Prefix4::parse(p).unwrap())
             .into(),
@@ -156,7 +157,7 @@ fn start() -> Start {
             info_dict_bytes: 5,
         },
     });
-    start.set(Part::Rules, vec![1; 10].into());
+    start.set_rules(vec![1; 10].into());
     start.set(Part::Nodes, Wiped::default());
     // Two pieces and a little
     let long: Vec<_> = (0..2 * PIECE + 5).map(|n| n as u8).collect();
@@ -231,9 +232,9 @@ fn a_start_message_out_of_order_or_too_long_is_refused() {
     }
 
     let mut long = Start::default();
-    long.set(Part::Rules, vec![0; Part::Rules.cap()].into());
+    long.set_rules(vec![0; Part::Rules.cap()].into());
     assert!(long.frames().is_ok());
-    long.set(Part::Rules, vec![0; Part::Rules.cap() + 1].into());
+    long.set_rules(vec![0; Part::Rules.cap() + 1].into());
     assert!(long.frames().is_err());
 
     let part = |len| {
@@ -291,6 +292,32 @@ fn direct_comes_through_with_the_owners_words_only() {
     assert_eq!(over_the_pipe(both, |_| {}), None);
 }
 
+/// The crawler looks again: one on this machine would ask onward by its own way.
+#[test]
+fn a_name_server_on_this_machine_does_not_come_through() {
+    let server = [192, 168, 1, 1];
+    let settings = || Settings {
+        dns: Resolver::new(server.into()),
+        ..Settings::default()
+    };
+    let change = |ip: [u8; 4]| {
+        over_the_pipe(settings(), |bytes| {
+            let at = bytes.windows(4).position(|w| w == server).unwrap();
+            assert_eq!(bytes[at - 1], 1);
+            bytes[at..at + 4].copy_from_slice(&ip);
+        })
+    };
+    assert_eq!(change(server), Some(settings()));
+    let other = change([9, 9, 9, 9]).unwrap().dns.unwrap();
+    assert_eq!(other.addr().to_string(), "9.9.9.9:53");
+    assert_eq!(change([127, 0, 0, 53]), None);
+    let neither = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(4).position(|w| w == server).unwrap();
+        bytes[at - 1] = 2;
+    };
+    assert_eq!(over_the_pipe(settings(), neither), None);
+}
+
 #[test]
 fn the_forbidden_addresses_have_a_limit_and_real_lengths() {
     let forbid = |n| Settings {
@@ -329,4 +356,11 @@ fn a_crawler_of_another_version_does_not_start() {
     let mut d = Decoder::<ToCrawler>::default();
     d.feed(&bytes);
     assert_eq!(d.next(), Err(Bad::Body));
+}
+
+/// A rule set goes in by a way of its own, which only what was checked takes.
+#[test]
+#[should_panic = "a rule set has a way of its own"]
+fn a_rule_set_is_no_part_like_the_others() {
+    Start::default().set(Part::Rules, Wiped::default());
 }

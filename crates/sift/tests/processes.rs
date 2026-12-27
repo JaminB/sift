@@ -14,18 +14,24 @@ use sift_core::{
     caught::caught,
     mark::{InstallKey, Mark},
     pipe::{
-        Counter, Event, Part, ProxyWay, Settings, Start, ToKeeper,
+        Counter, Event, Fetched, Part, ProxyWay, Settings, Start, ToKeeper, Unchecked, Wanted,
         frame::{Bad, Frame},
     },
     record::Record,
 };
 use sift_crawler::{
-    pipe::{Outbox, Stopping},
+    fetch,
+    pipe::{Outbox, Stopping, Wishes},
     way_out::{self, Way},
 };
 use sift_keeper::crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper};
 use sift_net::{
-    direct::Leave, gate::State, guard::Guarded, transport::Transport, wireguard::Wireguard,
+    direct::Leave,
+    gate::State,
+    guard::Guarded,
+    sim::web::{Authority, Manner, Web},
+    transport::Transport,
+    wireguard::Wireguard,
 };
 use sift_sys::{
     sandbox::{self, Held},
@@ -40,14 +46,16 @@ use sift_wire::{
 };
 use std::{
     env,
+    future::poll_fn,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     panic,
     path::{Path, PathBuf},
+    pin::pin,
     process::{self, Command, ExitCode, Stdio},
     sync::{Arc, Mutex, mpsc::RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const ROLE: &str = "role:";
@@ -139,6 +147,7 @@ const TESTS: &[(&str, fn())] = &[
         proxy,
     ),
     ("the_tunnel_begins_in_the_sandbox", tunnel_begins),
+    ("https_works_in_the_sandbox", fetches),
     #[cfg(windows)]
     ("no_program_with_the_tunnel_imports_bcrypt", imports),
     ("without_the_owners_words_the_crawler_opens_nothing", unset),
@@ -206,14 +215,14 @@ fn sleep() -> ! {
 
 fn real<F: Future<Output = ()>>(
     held: io::Result<Held>,
-    crawl: impl FnOnce(Start, Outbox, Stopping) -> F,
+    crawl: impl FnOnce(Start, Outbox, Stopping, Wishes) -> F,
 ) {
     let _ = sift_crawler::pipe::process(held, crawl);
 }
 
 /// In a thread, where a panic would leave the rest of the process running.
 fn silent_panic(held: io::Result<Held>) {
-    real(held, async |_, _, _| {
+    real(held, async |_, _, _, _| {
         thread::spawn(|| panic!("{INVENTED}"));
         sleep();
     });
@@ -280,7 +289,7 @@ fn play(role: &str) {
     let held = sandbox::enter();
     match name {
         "hostile" | "hostile-old" => hostile_crawl(held, address, program),
-        "without" => real(held, async |_, _, _| {}),
+        "without" => real(held, async |_, _, _, _| {}),
         "dumps" => {
             held.unwrap();
             process::abort();
@@ -296,19 +305,38 @@ fn play(role: &str) {
             raw(frame(ToKeeper::Ready).bytes());
             sleep();
         }
-        "works" => real(held, async |_, out: Outbox, _| {
+        "works" => real(held, async |_, out: Outbox, _, _| {
             work(address).await;
             out.count(Counter::PeersTried, 1).await.unwrap();
         }),
+        "fetches" => real(
+            held,
+            async |mut start: Start, out: Outbox, mut stopping: Stopping, wishes| {
+                let way = way_out::open(&mut start.settings, stopping.leave())
+                    .await
+                    .unwrap();
+                if let Some(Way::Socks(way)) = &way {
+                    let mut state = way.state();
+                    state.wait_for(|s| *s == State::Ready).await.unwrap();
+                }
+                let mut files = pin!(fetch::serve(way.as_ref(), SystemTime::now, wishes, &out));
+                let mut stop = pin!(stopping.wait());
+                poll_fn(|cx| {
+                    assert!(files.as_mut().poll(cx).is_pending());
+                    stop.as_mut().poll(cx)
+                })
+                .await;
+            },
+        ),
         "direct" | "socks" => real(
             held,
-            async |start: Start, out: Outbox, stopping: Stopping| {
+            async |start: Start, out: Outbox, stopping: Stopping, _| {
                 use_way(address, start, &out, stopping.leave()).await;
             },
         ),
         "held" => real(
             held,
-            async |mut start: Start, out: Outbox, mut stopping: Stopping| {
+            async |mut start: Start, out: Outbox, mut stopping: Stopping, _| {
                 let way = way_out::open(&mut start.settings, stopping.leave());
                 let Some(Way::Direct(way)) = way.await.unwrap() else {
                     panic!("another way out");
@@ -328,13 +356,13 @@ fn play(role: &str) {
                 stopping.wait().await;
             },
         ),
-        "tunnel" => real(held, async |_, _, mut stopping: Stopping| {
+        "tunnel" => real(held, async |_, _, mut stopping: Stopping, _| {
             let _open = (open_tunnel(address).await, open_tunnel(address).await);
             stopping.wait().await;
         }),
         "unset" => real(
             held,
-            async |mut start: Start, out: Outbox, stopping: Stopping| {
+            async |mut start: Start, out: Outbox, stopping: Stopping, _| {
                 let leave = stopping.leave();
                 let way = way_out::open(&mut start.settings, leave).await.unwrap();
                 let opened = u32::from(way.is_some());
@@ -346,7 +374,7 @@ fn play(role: &str) {
             held.unwrap();
             use_the_last_socket(address);
         }
-        "good" => real(held, async |_, out, mut stopping| {
+        "good" => real(held, async |_, out, mut stopping, _| {
             for n in 0..5 {
                 out.record(record(n)).await.unwrap();
             }
@@ -359,7 +387,7 @@ fn play(role: &str) {
                 out.record(record(n)).await.unwrap();
             }
         }),
-        "leaves" => real(held, async |_, _, _| {}),
+        "leaves" => real(held, async |_, _, _, _| {}),
         "crash" => {
             raw(frame(ToKeeper::Ready).bytes());
             raw(frame(ToKeeper::Record(record(1))).bytes());
@@ -395,7 +423,7 @@ fn play(role: &str) {
             sleep();
         }
         "deaf" => sleep(),
-        "keys" => real(held, async |start: Start, out: Outbox, _| {
+        "keys" => real(held, async |start: Start, out: Outbox, _, _| {
             let secret = start.settings.tunnel.unwrap();
             let secret = String::from_utf8(secret.to_vec()).unwrap();
             let seen = env::args().any(|a| a.contains(&secret))
@@ -410,7 +438,7 @@ fn play(role: &str) {
         }
         "silent-panic" | "silent-panic-old" => silent_panic(held),
         // What the filter runs in, with a panic and without one, and the crawler is still there to tell
-        "filter-panics" => real(held, async |_, out: Outbox, _| {
+        "filter-panics" => real(held, async |_, out: Outbox, _, _| {
             let first = caught(|| -> u32 { panic!("{INVENTED}") });
             let second = caught(|| 2);
             let sum = first.map_or(1, |_| 1000) + second.unwrap_or(1000);
@@ -418,7 +446,7 @@ fn play(role: &str) {
         }),
         "connected" => {
             let mut alive = connect(address);
-            real(held, async |_, _, mut stopping: Stopping| {
+            real(held, async |_, _, mut stopping: Stopping, _| {
                 stopping.wait().await;
                 // It has time to end in order
                 thread::sleep(Duration::from_millis(500));
@@ -427,9 +455,9 @@ fn play(role: &str) {
         }
         "stuck" => {
             let _alive = connect(address);
-            real(held, async |_, _, _| sleep());
+            real(held, async |_, _, _, _| sleep());
         }
-        "backlog" => real(held, async |_, out, mut stopping| {
+        "backlog" => real(held, async |_, out, mut stopping, _| {
             out.count(Counter::PeersTried, 1).await.unwrap();
             stopping.wait().await;
             for n in 0..1000 {
@@ -447,7 +475,7 @@ fn play(role: &str) {
             raw(INVENTED.as_bytes());
             sleep();
         }
-        "surroundings" => real(held, async |_, out: Outbox, _| {
+        "surroundings" => real(held, async |_, out: Outbox, _, _| {
             let names = env::vars_os().map(|(name, _)| name);
             let strange = names.filter(|n| {
                 // macOS and the coverage build each put one of their own there, in every process
@@ -482,7 +510,7 @@ fn tries() -> impl Iterator<Item = &'static Try> {
 
 /// It behaves until it has its start message, as one does that is taken over later. What got through is sent as records.
 fn hostile_crawl(held: io::Result<Held>, given: &str, program: PathBuf) {
-    real(held, async |_, out: Outbox, _| {
+    real(held, async |_, out: Outbox, _, _| {
         let mut got = Vec::new();
         try_all(given, program, |name, through| got.push((name, through)));
         #[cfg(windows)]
@@ -703,6 +731,7 @@ struct Seen {
     events: u32,
     no_landlock: bool,
     lost: u64,
+    fetched: Option<Result<Unchecked, Fetched>>,
     finished: u32,
 }
 
@@ -745,6 +774,9 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     }
     fn events_lost(&mut self, number: u64) {
         self.note(|s| s.lost += number);
+    }
+    fn fetched(&mut self, _: Wanted, file: Result<Unchecked, Fetched>) {
+        self.note(|s| s.fetched = Some(file));
     }
     fn finish(&mut self, _: Duration) {
         self.note(|s| s.finished += 1);
@@ -1334,6 +1366,90 @@ fn proxy() {
         ..Settings::default()
     };
     way_in_a_crawler("socks", settings);
+}
+
+/// From the keeper's wish to a web server and back, with the real crawler in its sandbox: it needs random numbers, the time
+/// and the authorities, and none of them from a file. Its certificate is from nobody the crawler knows, so that is as far as
+/// a test can come.
+fn fetches() {
+    let (listener, address) = listener();
+    let (tell, told) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let tell = tell.clone();
+            thread::spawn(move || tell.send(play_releases(stream.unwrap())));
+        }
+    });
+    let start = Start::new(Settings {
+        proxy: Some(ProxyWay {
+            at: Proxy::new(address.parse().unwrap()).unwrap(),
+            login: None,
+        }),
+        ..Settings::default()
+    });
+    let crawler = Crawler::default();
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let then = |seen: &Seen, stopper: &Stopper| {
+        if seen.fetched.is_some() {
+            stopper.stop();
+        }
+    };
+    let notes = Notes(seen.clone(), crawler.stopper(), then);
+    // Before there is a crawler: it waits
+    assert!(crawler.fetcher().fetch(Wanted::Rules, None));
+    let result = crawl(crawler, "fetches", start, notes, limits());
+    assert_eq!(result, Ok(()));
+    let fetched = seen.lock().unwrap().fetched.take();
+    assert_eq!(fetched, Some(Err(Fetched::Certificate)));
+    // One connection was for that host, by its name, and it was asked for nothing
+    let hosts: Vec<_> = told.try_iter().flatten().collect();
+    assert_eq!(hosts, [(b"\x0agithub.com\x01\xbb".to_vec(), 0)]);
+}
+
+/// A proxy that is also the web server for every name it is told, so that nothing leaves this machine. Gives the name and
+/// how many requests it had.
+fn play_releases(mut near: TcpStream) -> Option<(Vec<u8>, usize)> {
+    let mut hear = |n: usize| {
+        let mut bytes = vec![0; n];
+        near.read_exact(&mut bytes).map(|()| bytes).ok()
+    };
+    assert_eq!(hear(3)?, [5, 1, 0]);
+    near.write_all(&[5, 0]).ok()?;
+    let mut hear = |n: usize| {
+        let mut bytes = vec![0; n];
+        near.read_exact(&mut bytes).map(|()| bytes).ok()
+    };
+    let head = hear(4)?;
+    let length = match head[3] {
+        1 => 6,
+        _ => 13,
+    };
+    let host = hear(length)?;
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = relay.local_addr().unwrap().port().to_be_bytes();
+    near.write_all(&[&[5, 0, 0, 1, 127, 0, 0, 1], &port[..]].concat())
+        .ok()?;
+    if head[1] == 3 {
+        // The relay lasts as long as this
+        let _ = near.read(&mut [0]);
+        return None;
+    }
+    let by = Authority::default();
+    let web = Web::new(
+        &by,
+        ("github.com", 443),
+        "github.com",
+        Manner::default(),
+        &[],
+        |_| vec![],
+    );
+    near.set_nonblocking(true).unwrap();
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap().block_on(async {
+        let near = tokio::net::TcpStream::from_std(near).unwrap();
+        web.clone().serve(near).await;
+    });
+    Some((host, web.asked().len()))
 }
 
 /// What a SOCKS5 proxy does with one connection.

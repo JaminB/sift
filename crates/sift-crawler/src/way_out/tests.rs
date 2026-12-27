@@ -49,6 +49,18 @@ fn without_the_owners_words_there_is_no_way_out() {
     });
 }
 
+/// A name of a host can lead to this machine itself, or to its router.
+#[test]
+fn a_fetch_does_not_connect_to_this_machine() {
+    let (now, own) = watch::channel(None);
+    let at = |text: &str| text.parse().unwrap();
+    let (ours, other) = (at("185.0.0.9:443"), at("185.0.0.10:443"));
+    assert!(without_own(&own).allow(ours).is_some());
+    now.send_replace(Some(*ours.ip()));
+    assert!(without_own(&own).allow(ours).is_none());
+    assert!(without_own(&own).allow(other).is_some());
+}
+
 /// Says that it sees Sift at home.
 struct Home;
 

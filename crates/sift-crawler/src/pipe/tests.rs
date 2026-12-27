@@ -1,6 +1,6 @@
 use super::*;
 use sift_core::{
-    pipe::{Settings, may_leave, stop},
+    pipe::{Settings, fetch, may_leave, stop},
     testkit,
 };
 use std::{
@@ -16,7 +16,7 @@ fn record(size: u32) -> Record {
 
 /// A crawler in a thread of its own, and the keeper's ends of its two pipes.
 fn crawler<F: Future<Output = ()>>(
-    crawl: impl FnOnce(Start, Outbox, Stopping) -> F + Send + 'static,
+    crawl: impl FnOnce(Start, Outbox, Stopping, Wishes) -> F + Send + 'static,
 ) -> (PipeWriter, PipeReader, thread::JoinHandle<Result<(), End>>) {
     let (input, to) = pipe().unwrap();
     let (from, output) = pipe().unwrap();
@@ -40,7 +40,7 @@ fn hear(from: &mut PipeReader) -> Vec<ToKeeper> {
 
 #[test]
 fn it_says_ready_first_and_done_last() {
-    let (mut to, mut from, end) = crawler(async |_start, out, mut stopping: Stopping| {
+    let (mut to, mut from, end) = crawler(async |_start, out, mut stopping: Stopping, _| {
         stopping.wait().await;
         out.event(Event::WayOutLost).await.unwrap();
         out.count(Counter::PeersTried, 3).await.unwrap();
@@ -67,7 +67,7 @@ fn it_says_ready_first_and_done_last() {
 /// The same word again is news too.
 #[test]
 fn the_crawl_hears_whether_packets_may_leave() {
-    let (mut to, mut from, end) = crawler(async |_, out: Outbox, stopping: Stopping| {
+    let (mut to, mut from, end) = crawler(async |_, out: Outbox, stopping: Stopping, _| {
         let mut leave = stopping.leave();
         for (n, want) in [5000, 5000, 0, 70].into_iter().enumerate() {
             leave.changed().await.unwrap();
@@ -103,7 +103,7 @@ fn the_crawl_hears_whether_packets_may_leave() {
 
 #[test]
 fn a_stop_before_the_start_message_is_whole_ends_it_in_order() {
-    let (mut to, mut from, end) = crawler(async |_, _, _| panic!("nothing to crawl with"));
+    let (mut to, mut from, end) = crawler(async |_, _, _, _| panic!("nothing to crawl with"));
     to.write_all(stop().bytes()).unwrap();
     assert_eq!(hear(&mut from), [ToKeeper::Done]);
     assert!(end.join().unwrap().is_ok());
@@ -111,7 +111,7 @@ fn a_stop_before_the_start_message_is_whole_ends_it_in_order() {
 
 #[test]
 fn without_a_keeper_or_with_a_wrong_start_message_nothing_is_crawled() {
-    let crawl = async |_, _, _| panic!("must not run");
+    let crawl = async |_, _, _, _| panic!("must not run");
     let (to, _from, end) = crawler(crawl);
     drop(to);
     let end = end.join().unwrap().unwrap_err();
@@ -126,7 +126,7 @@ fn without_a_keeper_or_with_a_wrong_start_message_nothing_is_crawled() {
 #[test]
 fn a_keeper_that_goes_or_repeats_itself_stops_the_crawl() {
     for repeat in [false, true] {
-        let (mut to, from, end) = crawler(async |_, out: Outbox, mut stopping: Stopping| {
+        let (mut to, from, end) = crawler(async |_, out: Outbox, mut stopping: Stopping, _| {
             stopping.wait().await;
             // Soon nobody takes it any longer, and this must not wait for ever
             while out.record(record(1)).await != Err(NotSent::Gone) {}
@@ -147,7 +147,7 @@ fn a_keeper_that_goes_or_repeats_itself_stops_the_crawl() {
 fn a_full_pipe_makes_the_crawl_wait_and_loses_nothing() {
     const ALL: u32 = 3 * QUEUE as u32;
     static SENT: AtomicU32 = AtomicU32::new(0);
-    let (mut to, mut from, end) = crawler(async |_, out: Outbox, _| {
+    let (mut to, mut from, end) = crawler(async |_, out: Outbox, _, _| {
         for n in 0..ALL {
             out.record(record(n)).await.unwrap();
             SENT.fetch_add(1, Ordering::SeqCst);
@@ -259,12 +259,120 @@ fn a_broken_pipe_counts_as_a_keeper_that_is_gone() {
     let (started, start) = oneshot::channel();
     let (stop, stopping) = watch::channel(false);
     let (may, leave) = watch::channel(Some(Instant::now()));
-    listen(Interrupted(0), started, &stop, &may);
+    listen(Interrupted(0), started, &stop, &may, &mpsc::channel(1).0);
     assert!(leave.borrow().is_none());
     assert!(start.blocking_recv().is_err());
     assert!(*stopping.borrow());
     let e = End::System(io::ErrorKind::OutOfMemory.into());
     assert!(e.to_string().contains("out of memory"));
+}
+
+/// One at a time, each handed to the crawl. A keeper of ours never asks twice before it was answered.
+#[test]
+fn wishes_reach_the_crawl_one_after_the_other() {
+    let day = Day::new(9);
+    let (mut to, mut from, end) = crawler(async |_, out, mut stopping, mut wishes| {
+        let mut said = Err(Fetched::NotNewer);
+        for _ in 0..2 {
+            assert_eq!(wishes.next().await, Some((Wanted::Rules, Day::new(9))));
+            out.fetched(said).await.unwrap();
+            said = Ok(Unchecked::new(vec![7; 3]));
+        }
+        stopping.wait().await;
+    });
+    send_start(&mut to);
+    let mut decoder = Decoder::default();
+    let mut until = |last: ToKeeper| {
+        let mut all = Vec::new();
+        while all.last() != Some(&last) {
+            match decoder.next().unwrap() {
+                Some(message) => all.push(message),
+                None => {
+                    let mut bytes = [0; 9];
+                    let n = from.read(&mut bytes).unwrap();
+                    decoder.feed(&bytes[..n]);
+                }
+            }
+        }
+        all
+    };
+    to.write_all(fetch(Wanted::Rules, day).bytes()).unwrap();
+    let none = ToKeeper::Fetched(Fetched::NotNewer);
+    assert_eq!(until(none.clone()), [ToKeeper::Ready, none]);
+    to.write_all(fetch(Wanted::Rules, day).bytes()).unwrap();
+    let whole = ToKeeper::Fetched(Fetched::Whole);
+    let piece = ToKeeper::Piece(Unchecked::new(vec![7; 3]));
+    assert_eq!(until(whole.clone()), [piece, whole]);
+    to.write_all(stop().bytes()).unwrap();
+    until(ToKeeper::Done);
+    end.join().unwrap().unwrap();
+}
+
+/// One is worked on and one waits. The keeper never has more than one open, so a third ends the crawl.
+#[test]
+fn a_wish_too_many_ends_the_crawl() {
+    let (mut to, mut from, end) = crawler(async |_, out, mut stopping: Stopping, mut wishes| {
+        for said in 1..=2 {
+            wishes.next().await.unwrap();
+            out.count(Counter::PeersTried, said).await.unwrap();
+        }
+        stopping.wait().await;
+    });
+    send_start(&mut to);
+    let mut ask = |n| {
+        for _ in 0..n {
+            to.write_all(fetch(Wanted::Rules, None).bytes()).unwrap();
+        }
+    };
+    ask(1);
+    let count = |n| ToKeeper::Count(Counter::PeersTried, n).frame().unwrap();
+    let want = [ToKeeper::Ready.frame().unwrap(), count(1)];
+    let mut bytes = vec![0; want.iter().map(|f| f.bytes().len()).sum()];
+    from.read_exact(&mut bytes).unwrap();
+    // The first was taken and has no answer yet
+    ask(1);
+    let mut bytes = vec![0; count(2).bytes().len()];
+    from.read_exact(&mut bytes).unwrap();
+    assert_eq!(bytes, count(2).bytes());
+    // Nobody takes these: one waits, and the next is one too many. It ends without having been asked to
+    ask(1);
+    thread::sleep(SHORT);
+    assert!(!end.is_finished());
+    ask(1);
+    end.join().unwrap().unwrap();
+    drop(to);
+}
+
+/// The word on the way out does not wait behind a file: nobody reads what the crawler sends, and it still hears.
+#[test]
+fn a_file_on_its_way_does_not_hold_up_whether_packets_may_leave() {
+    let (heard, hear_it) = std::sync::mpsc::channel();
+    let (mut to, _from, _end) = crawler(async move |_, out, stopping, mut wishes| {
+        wishes.next().await.unwrap();
+        tokio::spawn(async move { out.fetched(Ok(Unchecked::new(vec![7; 4 << 20]))).await });
+        let mut leave = stopping.leave();
+        for _ in 0..2 {
+            leave.changed().await.unwrap();
+            let may = leave.borrow_and_update().is_some();
+            heard.send(may).unwrap();
+        }
+    });
+    send_start(&mut to);
+    to.write_all(fetch(Wanted::Rules, None).bytes()).unwrap();
+    thread::sleep(SHORT);
+    for left in [Duration::from_secs(5), Duration::ZERO] {
+        to.write_all(may_leave(left).bytes()).unwrap();
+        let may = hear_it.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(may, !left.is_zero());
+    }
+}
+
+impl Wishes {
+    /// With what makes them.
+    pub(crate) fn to_ask() -> (mpsc::Sender<Wish>, Wishes) {
+        let (ask, wishes) = mpsc::channel(1);
+        (ask, Wishes(wishes))
+    }
 }
 
 impl Stopping {

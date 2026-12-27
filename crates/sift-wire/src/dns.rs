@@ -47,15 +47,16 @@ impl Name {
     }
 
     /// As people write it, for who looks it up without a question to a name server.
-    pub(crate) fn text(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.0.len());
+    pub fn text(&self) -> String {
+        let mut out = String::with_capacity(self.0.len());
         let mut rest = &self.0[..];
         while let Some((&n @ 1.., after)) = rest.split_first() {
             let (label, next) = after.split_at(n.into());
             if !out.is_empty() {
-                out.push(b'.');
+                out.push('.');
             }
-            out.extend(label);
+            // Letters, digits, `-` and `_`, by `new`
+            out.extend(label.iter().map(|b| char::from(*b)));
             rest = next;
         }
         out

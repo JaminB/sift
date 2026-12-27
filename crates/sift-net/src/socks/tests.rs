@@ -46,7 +46,7 @@ const HOST: &str = "node.example";
 
 /// How the proxy behaves from now on.
 #[derive(Clone)]
-struct How {
+pub(crate) struct How {
     /// Asks for this login.
     login: Option<(&'static str, &'static str)>,
     /// Instead of the answer to the greeting.
@@ -54,7 +54,7 @@ struct How {
     /// The answer to the wish for a relay on this port.
     relay: fn(u16) -> Vec<u8>,
     /// The answer to the wish for a connection, instead of making one.
-    connect: Option<Vec<u8>>,
+    pub connect: Option<Vec<u8>>,
     /// Takes connections and says nothing.
     silent: bool,
     /// Carries datagrams there and nothing back.
@@ -82,7 +82,7 @@ fn bound(ip: [u8; 4], port: u16) -> Vec<u8> {
 }
 
 /// A proxy in this process, on 127.0.0.1. It carries to sockets on this machine, and writes down what reaches it.
-struct Fake {
+pub(crate) struct Fake {
     at: Proxy,
     times: Times,
     inside: Arc<Inside>,
@@ -106,7 +106,7 @@ struct Inside {
 }
 
 impl Fake {
-    async fn new(how: How) -> Self {
+    pub async fn new(how: How) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let SocketAddr::V4(at) = listener.local_addr().unwrap() else {
             panic!()
@@ -136,7 +136,12 @@ impl Fake {
         change(&mut self.inside.how.lock().unwrap());
     }
 
-    async fn way(&self) -> Socks {
+    /// All names are of this machine, whatever the port.
+    pub fn knows_names(&self) {
+        *self.inside.host.lock().unwrap() = Some("127.0.0.1:0".parse().unwrap());
+    }
+
+    pub async fn way(&self) -> Socks {
         self.way_with(None).await
     }
 
@@ -146,11 +151,11 @@ impl Fake {
     }
 
     /// Ends every connection that a relay hangs on, and the relay with it.
-    fn hang_up(&self) {
+    pub fn hang_up(&self) {
         self.inside.controls.lock().unwrap().abort_all();
     }
 
-    fn reached(&self) -> Vec<(Duration, Reached)> {
+    pub fn reached(&self) -> Vec<(Duration, Reached)> {
         self.inside.reached.lock().unwrap().clone()
     }
 
@@ -285,8 +290,10 @@ impl Inside {
             return Ok(address(&at));
         }
         let n = self.hear(stream, id, 1).await?[0];
-        self.hear(stream, id, usize::from(n) + 2).await?;
-        Ok(self.host.lock().unwrap().unwrap())
+        let named = self.hear(stream, id, usize::from(n) + 2).await?;
+        let port = u16::from_be_bytes(*named.last_chunk().unwrap());
+        let host = self.host.lock().unwrap().unwrap();
+        Ok(SocketAddrV4::new(*host.ip(), port))
     }
 
     /// Until the connection ends.
@@ -362,7 +369,7 @@ fn contact(at: SocketAddrV4) -> Contact {
     Filter::only_loopback().allow(at).unwrap()
 }
 
-async fn ready(way: &impl Transport) {
+pub(crate) async fn ready(way: &impl Transport) {
     let mut state = way.state();
     state.wait_for(|s| *s == State::Ready).await.unwrap();
 }

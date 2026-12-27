@@ -4,6 +4,7 @@
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
 };
 
 /// The owner typed that `direct` shows their address. The only way to one is [`Understood::read`], and the `direct` way
@@ -23,6 +24,12 @@ impl Understood {
         (words == Self::WORDS).then_some(Self(()))
     }
 }
+
+/// In `direct` mode the keeper looks this often whether a VPN of the system is on, and tells the crawler each time whether
+/// packets may leave (SPEC 6.4).
+pub const LOOKED: Duration = Duration::from_secs(1);
+/// A yes of the keeper is good for this long, from the look on that it comes from. Without another one nothing leaves.
+pub const YES_LASTS: Duration = Duration::from_secs(5);
 
 /// An address something can be sent to. Private ones are fine: the owner wrote it, not a stranger.
 pub fn usable(a: Ipv4Addr) -> bool {

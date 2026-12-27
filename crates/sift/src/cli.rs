@@ -5,11 +5,14 @@ use std::{ffi::OsString, path::PathBuf};
 pub const HELP: &str = "\
 Usage: sift run
        sift setup <file>
+       sift go-on
        sift <option>
 
   run            start Sift; Ctrl+C ends it. It does not crawl yet and sends nothing. Without a
                  signed rule set it does not start, and there is none yet
   setup <file>   import the WireGuard config in this file. Nothing is sent
+  go-on          send again after a VPN that was seen is gone (mode \"direct\"). Holds until
+                 a VPN is seen again
   --version      print the version
   --help         print this text
 
@@ -26,6 +29,8 @@ pub enum Action {
     Crawler,
     Version,
     Help,
+    /// The owner does without the VPN that was seen.
+    GoOn,
     /// Import this file.
     Setup(PathBuf),
     /// Something that is not understood, and why. Exit code 2.
@@ -51,6 +56,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Action {
     }
     match first.to_str() {
         Some("run") => Action::Run,
+        Some("go-on") => Action::GoOn,
         Some(CRAWLER) => Action::Crawler,
         Some("--version" | "-V") => Action::Version,
         Some("--help" | "-h") => Action::Help,

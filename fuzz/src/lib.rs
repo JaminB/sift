@@ -4,6 +4,11 @@
 
 pub mod far;
 
+#[cfg(fuzzing)]
+compile_error!(
+    "smoltcp takes any checksum with this; cargo fuzz leaves it out with --no-cfg-fuzzing"
+);
+
 use std::net::Ipv4Addr;
 
 /// The input, taken apart from the front.

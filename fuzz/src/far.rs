@@ -21,7 +21,14 @@ pub const OWN: Ipv4Addr = Ipv4Addr::new(10, 64, 1, 2);
 /// Its one name server.
 pub const SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 64, 0, 1), 53);
 
-pub struct Far(Tunn);
+pub struct Far {
+    tunn: Tunn,
+    /// The number of its last session. They count from one, in a byte.
+    last: u8,
+}
+
+/// The upper bytes of what its sessions are called.
+const INDEX: u32 = 77;
 
 impl Default for Far {
     fn default() -> Self {
@@ -29,7 +36,10 @@ impl Default for Far {
         let own = StaticSecret::from([2; 32]);
         // Nobody counts the seconds of a limit here
         let limit = Arc::new(RateLimiter::new(&PublicKey::from(&own), u64::MAX));
-        Self(Tunn::new(own, public, None, None, 77, Some(limit)))
+        Self {
+            tunn: Tunn::new(own, public, None, None, INDEX, Some(limit)),
+            last: 0,
+        }
     }
 }
 
@@ -39,22 +49,35 @@ impl Far {
         let (mut back, mut inside) = (Vec::new(), Vec::new());
         let mut buf = [0; 2048];
         for datagram in came {
-            match self.0.decapsulate(None, datagram, &mut buf) {
-                TunnResult::WriteToNetwork(m) => back.push(m.to_vec()),
+            match self.tunn.decapsulate(None, datagram, &mut buf) {
+                TunnResult::WriteToNetwork(m) => {
+                    // An answer has a number of its own
+                    self.last = self.last.wrapping_add(u8::from(m[0] == 2));
+                    back.push(m.to_vec());
+                }
                 TunnResult::WriteToTunnelV4(packet, _) => inside.push(packet.to_vec()),
                 TunnResult::Done => {}
-                // Of a session this end has put another in the place of: it keeps eight, those it only began included
-                TunnResult::Err(WireGuardError::WrongIndex) => {}
+                // This end keeps eight sessions, and Sift may still use one that had to make room
+                TunnResult::Err(WireGuardError::WrongIndex) if self.gave_up(datagram) => {}
                 _ => panic!("Sift sent what the other end cannot read"),
             }
         }
         (back, inside)
     }
 
+    /// Whether a sealed message is of a session with eight or more after it.
+    fn gave_up(&self, message: &[u8]) -> bool {
+        let [4, 0, 0, 0, number, index @ ..] = &message[..8] else {
+            return false;
+        };
+        *index == INDEX.to_le_bytes()[..3] && self.last.wrapping_sub(*number) >= 8
+    }
+
     /// Begins a handshake from this end.
     pub fn begin(&mut self) -> Vec<u8> {
         let mut buf = [0; 148];
-        match self.0.format_handshake_initiation(&mut buf, true) {
+        self.last = self.last.wrapping_add(1);
+        match self.tunn.format_handshake_initiation(&mut buf, true) {
             TunnResult::WriteToNetwork(m) => m.to_vec(),
             _ => panic!("no handshake"),
         }
@@ -62,8 +85,11 @@ impl Far {
 
     pub fn seal(&mut self, packet: &[u8]) -> Vec<u8> {
         let mut buf = vec![0; packet.len() + 148];
-        match self.0.encapsulate(packet, &mut buf) {
-            TunnResult::WriteToNetwork(m) => m.to_vec(),
+        match self.tunn.encapsulate(packet, &mut buf) {
+            TunnResult::WriteToNetwork(m) => {
+                assert!(m[0] == 4, "no session");
+                m.to_vec()
+            }
             _ => panic!("no session"),
         }
     }

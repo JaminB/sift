@@ -18,10 +18,11 @@ programs=fuzz/target/$host/release
 
 build() {
   python3 scripts/fuzz_seeds.py
+  # Without the `--cfg fuzzing` of cargo-fuzz: smoltcp then takes any checksum, and Sift is not built like that
   RUSTFLAGS="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4 \
     -Cllvm-args=-sanitizer-coverage-inline-8bit-counters -Cllvm-args=-sanitizer-coverage-pc-table \
     -Cllvm-args=-sanitizer-coverage-trace-compares -Cllvm-args=-simplifycfg-branch-fold-threshold=0 \
-    -Ccodegen-units=1 --cfg fuzzing" \
+    -Ccodegen-units=1" \
     cargo build --manifest-path fuzz/Cargo.toml --locked --release --target "$host" \
     --target-dir fuzz/target --bins
 }

@@ -127,7 +127,8 @@ What was run, where, and what never was. Do not paper over them.
   come or go, a peer behaves the same for every torrent, and Transmission and libtorrent are imitated from their sources,
   never compared with the programs. Node ids do not follow BEP 42, and a sampled hash never goes stale. A yield
   measured there says how two crawlers compare, not what a real one gets.
-* The fuzz targets run without AddressSanitizer in CI. `outside` and `tunnel` do a handshake for every input, so they get
+* The fuzz targets run without AddressSanitizer in CI. Only `info`, `outside`, `peer` and `tunnel` ever ran with it, once
+  for 15 minutes or less. `outside` and `tunnel` do a handshake for every input, so they get
   some hundred runs a second where others get tens of thousands. They call what the tunnel's driver calls, but the driver
   itself, and a socket without room, are not fuzzed.
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

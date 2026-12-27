@@ -306,7 +306,7 @@ A deterministic rule engine, not a learned model. Stages:
      time, a step took 0.3 to 0.8 ns in the quieter hours and up to 1.2 in the busiest. So the worst torrents take 1.3 to
      1.5 s there, and up to 2.4 s when the machine is busy (measured: 60 kinds of names, four rule sets, the time for one
      name times the names that the budget or 4 MiB allows). The largest
-     ordinary torrents, whose names fill an info dict of 4 MiB, take 350 to 1,260 million with the most expensive rule set
+     ordinary torrents, whose names fill an info dict of 4 MiB, take 350 to 1,240 million with the most expensive rule set
      there can be (4.3), and 1,880 million if every name has escapes, signs, numbers and letters with two looks all at
      once; a test counts them. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as
      releases have can go over.

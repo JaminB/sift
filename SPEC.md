@@ -767,9 +767,49 @@ Facts and unknowns:
   against relying on it for now) and smoltcp for
   TCP/IP (0BSD). onetun (MIT) joins the same two without root, so the combination exists; it calls its UDP
   side experimental and gives no throughput figure. Sift's load is light [EST]: 200 datagrams a second and,
-  at 5 torrents a second of about 50 KB each, 250 KB/s. [HYP] until M1: smoltcp holds 512 short connections
-  at once; a capture on the machine's own interface shows only packets to the endpoint; the tunnel's MTU
-  (1,420) never needs fragmenting.
+  at 5 torrents a second of about 50 KB each, 250 KB/s. Shown in tests and by a measurement on one machine (issue 18): the two
+  hold 512 connections at once and carry many times that load. [HYP] until M1: a capture on the machine's own
+  interface shows only packets to the endpoint.
+* **When the tunnel counts as there.** Ready: the endpoint answered a handshake that Sift began. Lost: nothing was
+  heard for 25 s after something that calls for an answer, in which two handshakes, at 15 s and 20 s, went unanswered
+  too; or for 8 s after the socket reported an error (one error
+  alone proves nothing, since an ICMP packet can be made up); or the session is 3 minutes old and was not renewed.
+  Sift renews it every 2 minutes, also when it has nothing to send. While the tunnel is lost, only a new handshake
+  leaves, at most every 5 s and without end; no sign of life that the config asks for (`PersistentKeepalive`) does. The
+  5 s hold for what leaves: a socket that took nothing for a while gets the last handshake only.
+* **Only Sift begins a handshake.** One that the endpoint begins is dropped unread: whoever recorded it could send it
+  later, and it would set back the age of Sift's own session, which would then end without having been renewed. The
+  cost: an endpoint that was started again knows no session and cannot say so, and Sift finds out when nothing has
+  answered for 15 s. What it sends in that time is lost, but it is no loss of the tunnel, and connections go on if the
+  other side is still there. Measured in the simulator: answers again after 15 to 17 s under steady traffic, and at
+  once after a quiet time. Copies of other old messages change nothing either, however many come.
+* **After a sleep** of the machine the session is too old, and nothing is sealed with it, whoever asks first. The tunnel
+  is lost and comes back with the first handshake that is answered.
+* **After a change of network** the system may keep the socket tied to an address this machine no longer has: Linux does,
+  for good. What brings the tunnel back depends on the sandbox (3).
+  * *Windows and macOS:* while the tunnel is lost Sift connects the same socket to the same endpoint again, every 20 s
+    with a handshake, which takes the address the machine has then. The source port seen outside may change with it.
+  * *Linux:* the sandbox refuses `connect` once the socket is open. It has to: a filter cannot see the address, so a
+    crawler that was taken over could otherwise aim the one socket at anybody and show the owner's address. Sift asks
+    once, hears no, goes on with handshakes over the old socket, and says in the state of the tunnel that a new address
+    needs a new crawler. When the tunnel has been lost for about a minute in that state, the crawler ends with a reason
+    of its own and the keeper starts another at once, with growing pauses. That is no crash and does not count as one.
+    An endpoint that was only silent costs such a start too: nothing tells the two apart.
+  * Run by hand: on Linux without the sandbox, between two network namespaces, connecting again was enough. The tunnel was
+    lost 8 s after the address was gone and back 10 s after a new one was there, or 15 s after when there had been none
+    for 35 s. On Windows only the choice of the new address was tried, on one machine. On macOS it follows from the
+    system's source and was not tried, nor was the new crawler on Linux.
+* **A loss is final for what was under way.** Every connection breaks, waiting packets and unread datagrams are thrown
+  away, and name lookups fail. The tunnel says how long it has been lost and whether the system complains (no network) or
+  the endpoint is silent, for the keeper to show and log.
+* **Nothing inside answers a stranger.** Only a datagram to Sift's one UDP port, a name server's answer and a segment of
+  a connection Sift began are looked at. A ping, a connection from outside, any other protocol and IPv6 are dropped
+  without a word.
+* **No fragments.** Sift sends none: a packet longer than the tunnel's MTU is dropped, and TCP keeps below it. One that
+  comes in is dropped and counted, since putting them together needs memory a stranger can fill. The cost is an answer
+  longer than the tunnel carries [UNK how many nodes send one; the count will say].
+* Packets are filled up with zeros to 16 bytes, as WireGuard says. The UDP port nodes see is chosen at random for each run, that
+  of each TCP connection and each DNS question for each one.
 * **What `sift setup <file>` takes.** A text file in UTF-8, or in UTF-16 with its mark, with one `[Interface]` with `PrivateKey`, `Address`, `DNS` and `MTU`, and one `[Peer]` with
   `PublicKey`, `PresharedKey`, `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. Refused: `PreUp`, `PostUp`, `PreDown` and
   `PostDown` (Sift runs nothing), a second peer, an `Endpoint` that is a name or IPv6, `AllowedIPs` that together leave
@@ -806,7 +846,10 @@ Facts and unknowns:
 * Sift never calls the system resolver. Bootstrap entries are `ip:port` or names. A name is resolved only
   through the egress: in `socks5` mode by a domain-typed destination, otherwise by Sift's own A query to
   `egress.dns` (in `wireguard` mode the config's `DNS`, inside the tunnel), which is then required. Without it,
-  names are refused.
+  names are refused. Each server has 2 s and the list is gone through twice. The question goes over UDP alone: an answer
+  marked as cut short counts as none, and the next server is asked; one over 2,048 bytes is not read, nor one that lacks
+  a record it promises. Aliases are followed in whatever order the records come. An address in an answer is a stranger's claim and
+  passes the address filter like any other.
 * After the first run, start-up uses the node cache (`nodes.bin`: up to 2,000 DHT node addresses) and asks no
   DNS at all. The same file holds the interval table: a keyed 64-bit hash of each sampled node's address and its
   next-allowed time and when it was first heard, up to 1,835,008 entries. The same hash is its key in memory. An address
@@ -1480,6 +1523,13 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Results per page / depth | 100 / 10,000 | `400` |
 | Searches at once / time | 8 / 2 s | `429` / `503` |
 | Report body | 256 bytes | `400` |
+| Tunnel: connections, those still closing included | 512 | one that is closing makes way, otherwise the attempt fails |
+| Tunnel: packets waiting for the socket / datagrams waiting to be read | 256, of which TCP fills 128 / 1,024 | dropped and counted; TCP waits |
+| Tunnel: memory per connection, received / to send | 128 KiB / 4 KiB | the other side, or Sift, waits |
+| Tunnel: a closed connection whose other side does not close | 2 s | reset |
+| Tunnel: asked of the system for what arrived and was not read yet | 2 MiB; the system may give less | packets lost, which TCP makes up for slowly |
+| Tunnel: a name server's answer | 2,048 bytes | not read; the next server is asked |
+| Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
@@ -1565,8 +1615,7 @@ loopback, so an accidental public send fails the build.
     how often a node is asked (8.4), whether a node asked was ever heard of, or whether bytes that look random can be guessed.
 * **Egress:** interface vanishing, address changing, proxy closing the control connection, a `forbid` hit:
   sending stops within the stated time in the simulator. In `wireguard` mode the outer socket's bytes are
-  recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, none after the first
-  attempts. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
+  recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
 * **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
   factor of it; with invented hashes injected it rises, and the test records by how much.
 * **Fuzz** (cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes, `ut_metadata` message,
@@ -1623,7 +1672,7 @@ the packet table or the filter's order says so in its description.
 
 tokio, axum, serde, toml, redb, tantivy, zstd, sha1, sha2, blake3, socket2, rand,
 hyper with rustls over the `Transport` (rule and program updates only, so they too go through the tunnel), an Ed25519 verifier (aws-lc-rs, as Mote), boringtun and
-smoltcp (6.4), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
+smoltcp (6.4; boringtun brings ring, whose C and assembly seal the packets), and on Linux the seccompiler crate (Landlock without exceptions is three calls, so it needs none). No BitTorrent
 or DHT crate. No code is taken from any project without a licence (rusty-magnet shows none).
 The normaliser's table is made from Unicode's data files (4.2), under the Unicode licence v3: its notice is in
 `NOTICE`, and `sift licenses` prints it. A Unicode crate is not used there, since it would bring a Unicode version
@@ -1651,7 +1700,7 @@ of its own.
 | Legal exposure of the owner or users | open questions listed in 4.10; no conclusions here |
 | The rule set leaks or is reversed | accepted and stated (4.3) |
 | The tunnel stack fails under load or has a flaw a hostile peer can reach | M1 load test; fuzzing; it runs in the crawler, which cannot write a file; `forbid` guard; namespace advice |
-| boringtun is being restructured upstream | pinned release; GotaTun as the alternative (21.13) |
+| boringtun is being restructured upstream | pinned release; GotaTun as the alternative (21.13). A second one is defguard_boringtun 0.7.3 (BSD-3-Clause), a fork that takes x25519-dalek 3 and with it the repaired curve25519-dalek, so it would end the exception for RUSTSEC-2026-0620 in `deny.toml`. Against it now: that release was 11 days old when it was looked at, it follows upstream by its own rules, nearly every cryptographic crate below it is another major version that would have to be vetted anew, and nobody here has read what it changed |
 | There is no sandbox on macOS, and the one on Windows leaves files that every account may read | Sift says what is enforced; the split holds by code meanwhile |
 | A malware mark is wrong, or is used to smear a good torrent | marks move only with the exact file; a program under its own title is never "suspicious" for the company it keeps; must-not-mark tests; words say "signs", never a verdict |
 | The always-on list is small | said plainly (4.8); adult drop; report route; 4.11 if it proves worth building |
@@ -1666,7 +1715,8 @@ of its own.
 
 ## 20. Claims not verified
 
-* Per-OS interface binding. That boringtun and smoltcp carry Sift's load, and every [HYP] of 6.4.
+* Per-OS interface binding, and every [HYP] of 6.4. That boringtun and smoltcp carry Sift's load over a real network:
+  they were measured on `127.0.0.1` only.
 * Any sandbox on macOS; the one on Windows with a socket to another machine, and the one on Linux with a whole crawl (3).
 * How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
   from bytes, by the BEPs; none was compared with a torrent that another program made.

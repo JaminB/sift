@@ -679,6 +679,9 @@ fn a_form_counts_characters_that_stand_alone() {
     let all = forms("a b zo c 夭 ж d");
     let singles: Vec<_> = (0..8).map(|n| all[0].singles(n)).collect();
     assert_eq!(singles, [1, 2, 0, 1, 2, 3, 4, 0]);
+    // One character may have up to four bytes
+    let all = forms("a \u{20000} \u{20001}");
+    assert_eq!([0, 1, 2].map(|n| all[0].singles(n)), [1, 2, 3]);
 }
 
 /// What every input must hold to. The fuzz target asks the same.

@@ -130,9 +130,10 @@ only `SystemRoot`, which its sockets need) and does not start in its directory.
 A record is held to everything a real one keeps to: the limits of 13, checked before memory is taken; text that is
 already clean; paths, sums, piece numbers and the number of padding files that go together; nothing left over. What
 follows from the names and lengths (7) is not sent: the keeper works it out itself, so a crawler that was taken over
-cannot lie about it. It can lie about the rest, and send a record that no filter has read: that only a filtered
-torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the store before it
-shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
+cannot lie about it. File identities are sent, since the keeper never sees the piece hashes; it checks that the files
+can have them, not that they are true (5.1). It can lie about the rest, and send a record that no filter has read: that
+only a filtered torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the
+store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
 
 Still to be added to the pipe, each with its issue: the node
 cache on its way back at shutdown (8.2), and update bytes.
@@ -451,6 +452,9 @@ Proposal: when either filter refuses a torrent, the crawler marks each of its fi
   Sift indexes for up to a year, gains nothing else, and cannot see whether it worked.
 * **Reach:** only where an identity exists [UNK how often].
 
+What the code has today works out identities only for a torrent that passed the filter; this section would need them for a
+refused one, only as keyed marks.
+
 Decision: built only if M3 shows at least 5% of resolved torrents have an identity for their largest file (a
 count, no names). Otherwise this section is removed.
 
@@ -461,28 +465,63 @@ says "safe", "clean" or "verified".
 
 ### 5.1 File identity
 
-Two torrents hold the same file, whatever it is called, when:
+Two torrents claim the same file, whatever it is called, when they give it the same identity:
 
-* **v2:** the files have the same `pieces root` [SPEC, BEP 52].
-* **v1:** the file starts on a piece boundary and is the last file or is followed by padding to the next
-  boundary (BEP 47); every single-file torrent qualifies. Its identity is SHA-256 over the piece length, the
-  file's length and the piece hashes that cover it. The same bytes cut at the same piece length give the same
-  identity; different bytes give a different one [HYP, follows from BEP 3; tested with generated torrents].
-  The same file cut at another piece length is a missed match, never a false one.
+* **v2:** SHA-256 over a tag for this kind, the file's length and its `pieces root` [SPEC, BEP 52]. The root does not
+  depend on the piece length.
+* **v1:** SHA-256 over a tag of its own, the piece length, the file's length and the piece hashes that cover it. Only
+  for a file that starts on a piece boundary, and that ends on one, or is the last, or is followed by nothing but
+  padding up to the next one (BEP 47); every torrent of one file qualifies. Padding is what the record leaves out, and
+  also what it keeps and flags (7). The same file cut at another piece length is a missed match, never a false one.
 
-Kept per torrent: a 128-bit digest of each identity, for files of 1 MiB or more and for every file that can
-run code, at most 64. v1 and v2 identities are never compared with each other. How many DHT torrents have an
-identity for their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act.
+The first 128 bits are kept. v1 and v2 identities are never compared with each other; a hybrid has both.
 
-A known file hash is available in two narrow cases only: a single-file v1 torrent no longer than one piece
-(`pieces[0]` is the file's SHA-1) and a v2 file of at most 16 KiB (its root is the file's SHA-256) [HYP,
-follows from BEP 3 and BEP 52; same test].
+**The last piece.** Padding is zeros, and they are in the hash of the piece. So in v1 a file whose end nothing follows
+and the same file with padding behind it have different identities, unless it ends on a boundary: one hash cannot be
+worked out from the other. A missed match again. Leaving the last piece out would find both, but call files the same
+that differ at the end.
+
+**What equality proves**, and for whom. Two torrents with the same v1 identity for a file give the same bytes to every
+client that checks the v1 hashes; two with the same v2 identity, to every client that checks the v2 hashes. One kind
+says nothing about the other: a hybrid can have the root of a genuine installer and the piece hashes of another file of
+that length. It shares the v2 identity of the genuine one, and a client that knows only v1 gets the other file. Beyond
+that, somebody who makes both files can make two different ones with one identity, since v1 rests on SHA-1, for which
+two files with one hash can be made, and 128 bits can be met after about 2^64 tries. To imitate a file that somebody
+else made in the same kind of hash is not known to be possible.
+
+**What it does not prove:** that there is such a file. Hashes are claims like the rest, and copying those of a
+well-known file into a torrent costs nothing. So the number of torrents with one identity is a number of claims (8.7).
+The keeper gets identities from the crawler and never sees what they were made of, so of a crawler that was taken over
+it can check only that the files could have them (3).
+
+**Hybrids that contradict each other.** Two hybrids with the same v2 identity, the same piece length and the same
+padding behind the file, but different v1 identities, cannot both be honest. They are not one family, and neither lends
+the other a mark or takes one from it by that v2 identity. The padding is the same where the file ends on a piece
+boundary or is not the last file of either torrent. Which of the two lies cannot be told. For the same reason a hybrid
+never joins two others: that a v1 torrent shares its v1 identity and a v2 torrent its v2 identity does not make those
+two the same. Nor does a contradiction show between a hybrid and a torrent of one kind. Within one torrent it shows
+only if two of its files agree in one half and not in the other; the record then says that its halves differ. That a
+record does not say so proves nothing.
+
+**Which are kept:** those of files of 1 MiB or more and of every file that can run code (5.4), for at most 64 files of
+a torrent. The file that the record calls the largest comes first, since families and campaigns go by it; then programs
+and installers; then libraries, scripts and documents with macros; then the others. The larger first each time, and
+files of one length by their hashes, so names do not change what is kept, and the order of the files does only where
+several are the largest. A symlink has none: what it leads to is another file. Whoever adds 63 programs that are at
+least as large still keeps a smaller one out: lengths are claims and cost nothing. The label of 5.4 does not rest on
+identities and counts every file. A torrent the filter refused has none. How many DHT torrents have an identity for
+their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act.
+
+The hash of a whole file, as hash sets have it (5.2), is used in two cases, and kept whole beside the identity: a v1
+torrent of one file no longer than one piece, with no padding (`pieces[0]` is the file's SHA-1), and a v2 file of at
+most 16 KiB (its root is the file's SHA-256). There are more, such as a last file that fits in one piece, which are
+left alone. In a hybrid the two hashes can be those of different files, like the identities.
 
 ### 5.2 Signals from one torrent
 
 | Signal | Kind | Notes |
 | --- | --- | --- |
-| Known file hash in an imported set | exact | the two narrow cases of 5.1 |
+| Known file hash in an imported set | exact | the two cases of 5.1 |
 | Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | claim | weak either way |
 | A program or script as the payload of something named as media | heuristic | by extension and share of bytes |
 | Double extension; a shortcut, installer or script beside media | heuristic | |
@@ -510,7 +549,7 @@ Each also re-marks copies already stored.
    genuine program by publishing it again as five films. The cost: one bad program spread under many software
    titles is pointed out, not marked suspicious.
 2. **A warning spreads only by the flagged file itself.** A torrent takes a campaign or known-bad mark only
-   by containing that exact file (identity, or a known hash). Never by a similar name, a similar size, a
+   by claiming that exact file (identity, or a known hash), and not by a v2 identity alone where 5.1 finds a contradiction. Never by a similar name, a similar size, a
    shared title, or by sharing some other file with a marked torrent. So adding a harmless file to a flagged
    torrent marks nothing else, and a fake built around a flagged file marks only the fake. **Common files:**
    an identity found in more than 20 stored torrents where it is not the main payload (a runtime shipped with
@@ -523,9 +562,17 @@ Each also re-marks copies already stored.
 
 ### 5.4 What is shown
 
-**The label.** A torrent with a file that can run code (a program, an installer, a script, a document with
-macros) always carries "can run code" and the kind. It is a fact about the file type, shown on a compiler
+**The label.** A torrent with a file that can run code (a program, an installer, a library, a script or shortcut, a
+document with macros) always carries "can run code" and the kind. It is a fact about the file type, shown on a compiler
 and a game alike, searchable as `code:`, and adds nothing to the score by itself.
+
+The endings are in one list, `code.rs` in `sift-core`, which 5.1 uses too. Dots and spaces at the end of a name do not
+count, since Windows drops them, and numbers at the end are a version, no ending: `libquill.so.6` is a library. A file
+without an ending is a program if the torrent marks it executable (BEP 47). Shortcuts are in, `url` and `webloc` too,
+because they can name a program or a place on another machine; many torrents carry one to a website, so many get the
+label for that. Left out are: `doc`, `xls` and `ppt`, which can hold macros but mostly do not; archives and disc
+images, whose names do not say what is in them; `html`, `svg` and `pdf`, whose scripts the program that shows them
+keeps in; `bin` and `dat`, which can be anything; and source code that must be built first.
 
 | Band | Reached by | Words shown | In results |
 | --- | --- | --- | --- |
@@ -745,7 +792,7 @@ them must treat them as text.
 | `length` or `files[]` (`path`, `path.utf-8`, `length`) | info dict | yes, compressed | |
 | `file tree`, `meta version`, per-file `pieces root` | info dict (v2) | paths, lengths; roots only as file identities | |
 | `piece length`, piece count | info dict | yes | the `pieces` string is not kept |
-| file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, at most 64 | for families, campaigns and 4.11 |
+| file identities (5.1) | derived from `pieces root`, or from `pieces` for an aligned v1 file | 128-bit digests, for at most 64 files; the hash of a whole file in two cases; whether the halves of a hybrid were seen to differ | for families, campaigns and 4.11 |
 | `private` | info dict | yes | a private torrent met on the DHT is stored and marked |
 | `source`, `publisher`, `publisher-url` when inside the info dict | info dict | cleaned strings, capped | |
 | per-file `attr`, pad files, symlinks (BEP 47) | info dict | flags | pad files left out of the list and the counts: only what fills a gap (shorter than a piece and up to the end of one) **and** has a name that programs give to padding, `.pad/<number>`, BiglyBT's `.pad/<number>_<size>`, `.____padding_file/<number>` of older libtorrent, or BitComet's `_____padding_file_<number>_…` without a file type at its end. Any other file marked or named so is kept and flagged, since clients that ignore the mark download it as an ordinary file |
@@ -1004,7 +1051,7 @@ benchmark compares the candidates on this workload, so the choice is gated: at M
 torrents go into redb + Tantivy and into SQLite + FTS5, and SQLite wins if it is within 20% on ingest and
 query time and smaller on disk, because one engine is simpler than two.
 
-Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `meta`. File lists are
+Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `identity -> ids`, `meta`. File lists are
 zstd blobs with a trained dictionary. One document per torrent in the index: the name with positions (phrase
 queries), path tokens without positions, and fast fields for size, counts, dates, type, risk and estimates.
 The store commits first; the index is derived and can be rebuilt (`sift reindex`).
@@ -1016,8 +1063,15 @@ Bytes per torrent [EST], to be measured at M2:
 | Record | 150 | hash, cleaned name, numbers, flags |
 | File list | 450 | 33 files per torrent on average (950,660,089 files in 28,606,694 torrents [PAPER]) x about 50 bytes, compressed about 3.5x |
 | Index | 250 | name and path postings, fast fields |
-| File identities | 50 | about 3 per torrent x 16 bytes [EST, weak] |
-| Total | about 900 | about 9 GB per 10 M |
+| File identities | 110 | 2 per torrent [EST, weak]: 21 bytes each in the record (kind, file, 16 bytes), and about 35 in `identity -> ids` (key 17, id 8, the rest the tree) |
+| Total | about 950 | about 9.5 GB per 10 M |
+
+**The worst torrent for identities** is a hybrid with 64 small files that can run code: 128 identities and 64 hashes of
+whole files, 5 KB in the record and, with a key for each, about 7 KB in `identity -> ids`. Anyone can make one. It is
+no cheap way to fill a disk: each identity needs its hash in the info dict, so such a dict has 8 KB or more, which
+someone must serve and Sift must fetch and check first. So identities take at most about twice what was fetched, and
+never more than 12 KB of a torrent, where a file list may be megabytes. All of it counts toward `store.max_gb`, at 90%
+of which fetching stops (8.8), and how fast it fills is limited by the budgets of 8.4.
 
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
@@ -1040,12 +1094,14 @@ a poor match over a good one. A suspicious torrent is never raised by its counts
 that is not. The weights are constants in one file with a table of test queries; nothing is learned from what the
 owner searches.
 
-* **Families.** Torrents whose main file has the same identity (5.1) are one family, exactly. Torrents with
-  the same title key and a size within 1% are a likely family, and are called that. A family is folded into
-  its best member with a count and a way to open the rest.
-* **What makes a result worth trusting** is shown as facts, never as one score: how many independent torrents
-  carry the byte-identical main file; how many different nodes held the hash; first and last seen; the
-  estimates with their time; the risk words and the label of 5.4.
+* **Families.** Torrents whose main file has the same identity (5.1) are one family: they claim the same main file. Two
+  hybrids that contradict each other (5.1) are not one. Torrents with the same title key and a size within 1% are a
+  likely family, and are called that. A family is folded into its best member with a count and a way to open the rest.
+* **What helps to judge a result** is shown as facts, never as one score: how many torrents claim the same main file;
+  how many different nodes held the hash; first and last seen; the estimates with their time; the risk words and the
+  label of 5.4. The first is a number of claims and says so: copied hashes cost nothing (5.1), and one person can
+  publish any number of torrents. It never raises a result, never chooses the best member of a family, and never makes
+  a torrent look less risky.
 * **Typos.** A word with fewer than 5 hits is tried again within one edit (two for words of 8 letters or
   more) through Tantivy's fuzzy term query, and the answer says which word was changed.
 * **Other scripts.** Words are split by Unicode rules and folded (case, marks). Runs in scripts written
@@ -1131,7 +1187,7 @@ Search syntax, close to Mote's (`js/query.js`): words (all must match), `"a phra
 ranges `size:>1g`, `files:2..10`, `seen:<7d`. Fields: `type`, `ext`, `size`, `files`, `year`, `res`, `seen`,
 `first`, `seeders`, `risk`, `v`, `private`. `sort`: `relevance`, `seen`,
 `first`, `size`, `seeders`. `limit` 1 to 100, default 25. Paging by an opaque `cursor`; at most 10,000 results
-deep. Further fields: `code` and `agree` (independent torrents with the same main file). Known-bad matches are
+deep. Further fields: `code` and `agree` (how many torrents claim the same main file). Known-bad matches are
 left out of every search answer, which carries `hidden: {"known_bad": n}`; `show=known_bad` includes them. An
 answer that used a corrected word says so in `corrected`.
 
@@ -1365,7 +1421,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Names looked up at once / addresses used per answer | 16 / 16 | the lookup fails / rest ignored |
 | Tunnel config | 64 KiB, 8 addresses under `DNS` | `sift setup` says so and imports nothing |
 | Rule-set file / update download | 4 MiB / 64 MiB | refused |
-| File identities kept per torrent | 64 | the largest files first; the rest have none |
+| Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else can run code, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
@@ -1396,7 +1452,9 @@ loopback, so an accidental public send fails the build.
   in the private repository. The glob compiler is tested here on invented entries: each kind of wildcard, the
   same answers as a reference matcher, and a failed build for each entry it cannot express.
 * **Malware:** file identity from generated v1 and v2 torrents (same file, another name: equal; another piece
-  length: different). Each rule of 5.3 at and below its threshold, and re-marking of stored copies. Cases that
+  length: different in v1; the last piece with padding and without; names and orders by chance; the 64 that are kept; a
+  hybrid with the root of one file and the pieces of another).
+  Each rule of 5.3 at and below its threshold, and re-marking of stored copies. Cases that
   must **not** be marked: a runtime shipped inside 50 programs; one film under five titles; a genuine program
   published again under five film titles (the copies are marked, the original is not); a program torrent with no
   other sign; a program whose title five video torrents copy; four copies with one odd; a smaller copy among larger ones; a torrent sharing a harmless
@@ -1540,12 +1598,11 @@ of its own.
 
 ## 20. Claims not verified
 
-* That `pieces[0]` or a v2 `pieces root` equals a file hash in the narrow cases of section 5 (derived from
-  the BEPs; not tested).
 * Per-OS interface binding, and every [HYP] of 6.4. That boringtun and smoltcp carry Sift's load over a real network:
   they were measured on `127.0.0.1` only.
 * The seccomp and Landlock arrangement of section 3, and any sandbox on macOS or Windows.
-* The v1 file identity of 5.1; how many torrents have one.
+* How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
+  from bytes, by the BEPs; none was compared with a torrent that another program made.
 * `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
 * That bitmagnet's glob entries all compile to the five rule kinds.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.

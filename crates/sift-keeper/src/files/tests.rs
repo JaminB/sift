@@ -531,6 +531,21 @@ fn a_new_data_directory_is_the_owners_alone() {
     assert_eq!(mode & 0o777, 0o700);
 }
 
+/// The second handle stands for a child between its making and the start of its program: it has the same open file.
+#[test]
+fn a_child_that_still_has_the_lock_file_does_not_stop_the_next_start() {
+    let dir = Dir::new("inherited");
+    let data = Data::open(&dir.0).unwrap();
+    let childs = data.lock.try_clone().unwrap();
+    assert_eq!(Data::open(&dir.0).err(), Some(Error::Busy));
+    drop(data);
+    let next = Data::open(&dir.0).unwrap();
+    // When the child closes it at last, the next one keeps its own
+    drop(childs);
+    assert_eq!(Data::open(&dir.0).err(), Some(Error::Busy));
+    drop(next);
+}
+
 #[test]
 fn errors_are_plain_words() {
     for (e, said) in [

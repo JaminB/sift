@@ -1316,9 +1316,10 @@ If a target is missed the number is published as it is; the budgets are not rais
 ### 8.6 Storage and index
 
 Decision: **redb** as the store of record and **Tantivy** for search, both embedded and permissively licensed (16.1
-checks it), both Rust throughout. The rule was fixed before anything was measured: SQLite with FTS5 wins if it is within
-20% on ingest and query time and smaller on disk, because one engine is simpler than two. `bench/` compared them, with
-invented torrents only; every number, the machine and what else ran on it are in #34.
+checks it), both Rust throughout. The benchmark `bench/` (#34) decided only the search: Tantivy against FTS5. redb is a
+choice, with its reasons below. The rule was fixed before anything was measured: SQLite with FTS5 wins if it is within
+20% on ingest and query time and smaller on disk, because one engine is simpler than two. Invented torrents only; every
+number, the machine and what else ran on it are in #34.
 
 | Measured in #34, SQLite's cost over the other's | 200,000 torrents, 3 rounds | 1 M, 1 round |
 | --- | --- | --- |
@@ -1330,18 +1331,37 @@ invented torrents only; every number, the machine and what else ran on it are in
 | Bytes a torrent when loaded | 1,907 against 1,870 | 1,726 against 2,583 |
 | Bytes a torrent when compacted | 1,713 against 1,588 | 1,643 against 1,501 |
 
-**Why it is not SQLite.** With both, a question takes longer the more torrents match, since the order of 8.7 looks at every
-match. At 1 M torrents a match cost FTS5 about 1.2 µs and Tantivy about 25 ns. So a word with a million hits takes over
-a second and about 25 ms [EST], where 8.5 allows 100. FTS5's own order, by the score of the text alone, was hardly quicker
-(276 ms for the common word). This fails the rule by itself, whatever the other rows say.
+**Speed decides against FTS5.** With both, a question takes longer the more torrents match, since the order of 8.7
+looks at every match. With that order as written in SQL, a match cost FTS5 about 1.2 µs at 1 M torrents and Tantivy
+about 25 ns. So a word with a million hits takes over a second and about 25 ms [EST], where 8.5 allows 100. Most of
+FTS5's time is not the matching but the look-ups for each match: the numbers in the table beside it, and the length of
+the text for bm25. The quickest variant found keeps those numbers in memory and stores no lengths (`columnsize=0`): 5
+to 7 ms where Tantivy took 0.7 to 0.8 (200,000 torrents, 7 to 9 times instead of 35 and more). Without lengths it
+cannot rank a short name above a long one, so it is not the order of 8.7, and it still takes about 120 to 170 ms at a
+million hits [EST]. Only counting the matches, in no order at all, took FTS5 1.4 to 2.5 times as long as Tantivy's
+whole first page.
 
-**What speaks for SQLite**, and is accepted. It is one engine and one file, so store and index cannot differ. It brings
-6 crates nobody we import has vetted, against 96. Small commits cost it less CPU time and a third of the waiting (7 ms
-against 23), though both are far quicker than the 5 torrents a second of 8.5 need. Its file was a third smaller at 1 M
-before compacting, since redb grows its file ahead of need; compacted, it was a tenth larger. Loading speed says
-nothing against it either: on the shared machine the same load ran at 600 and at 8,000 torrents a second, and on a
-runner of CI that did nothing else (Linux, 20,000 torrents) the two loaded equally fast. The questions gave the same
-picture there: 24 times for the common word, 4 to 11 for the others.
+The gap is one of common words. The rows for rare words and phrases mostly show that FTS5 had not merged its index:
+after merging it took about twice as long as Tantivy for two rare words and 1.3 to 5 times for a phrase, in runs that
+differed, and all of it under a millisecond.
+
+**Disk speaks for SQLite.** The table above has it a tenth larger when compacted, but only because FTS5 has one setting
+for a whole table, so one table stores positions for paths that this section does not want. With two tables, names with
+positions and paths without, the index takes 276 bytes a torrent and not 607, and SQLite about 1,380 in all against
+1,588 (200,000 torrents). How long a question of several words takes over two tables was not timed.
+
+**The rest.** SQLite is one engine and one file, so store and index cannot differ, and small commits cost it less CPU
+time and a third of the waiting (7 ms against 23), though both are far quicker than the 5 torrents a second of 8.5
+need. Loading speed says nothing: on the shared machine the same load ran at 600 and at 8,000 torrents a second, and on
+a runner of CI that did nothing else (Linux, 20,000 torrents) the two loaded equally fast. A sighting costs Tantivy
+much more: it cannot change a number of a torrent in the index, so the whole torrent is indexed again, 5,074 a second
+against SQLite's 50,640 on that runner. Nobody we import has vetted 96 crates that Tantivy and redb bring; all but one
+are Tantivy's.
+
+**Why redb is the store**, and not SQLite beside Tantivy: it is one Rust crate, brings no large C library, and Sift
+needs no SQL for a few tables read by key. That is a choice and not a result. As a store alone SQLite was the smaller,
+about 1,109 bytes a torrent against 1,298 with both compacted (200,000 torrents, measured by the reviewer of #114), and
+its commits were quicker. The two were never timed beside the same index.
 
 **Not measured:** 10 M torrents, which the gate named: they would not fit the disk there was, and the choice rests on a
 gap that grows with the number. Real torrents; a machine with nothing else to do, but for that run in CI; macOS; a
@@ -1354,8 +1374,9 @@ power cut.
   with the file in the system's cache, so about 25 s with 10 M [EST], and longer from the disk.
 * **File lists.** redb gives a value that does not fit a page its own pages, in powers of two, so 624 bytes of list take 885.
 * **After a kill** the index is behind the store: the store commits first and keeps a list of what changed until the
-  index has it. Neither engine lost a commit that had returned in 13 kills each at work, and store and index had the
-  same torrents each time.
+  index has it. Each engine was killed 12 times in the middle of adding, sightings and deletions, with 20,000 torrents:
+  each new torrent was as the steps that were told had left it, and the tables and the index agreed for all torrents.
+  The index learns of new torrents by the id it has come to, so an id must never be used again.
 
 Layout: tables `hash -> id`, `id -> record`, `id -> file list`, `group key -> ids`, `identity -> ids`, `meta`. File lists are
 zstd blobs with a trained dictionary. One document per torrent in the index: the name with positions (phrase
@@ -1375,9 +1396,14 @@ torrents [PAPER]) and lists compressed by zstd with a trained dictionary:
 | Free in redb's file, which it grows ahead of need | | 969 |
 | Total | | 2,583, and 1,501 after compacting |
 
-So 10 M take 15 GB compacted and up to 26 as they grow [EST], where this section had estimated 9.5, and the 20 GB of
-`store.max_gb` hold 8 to 13 M. The largest unknown is what real names and paths look like: the file list is the largest
-part, and how well invented ones compress says little about real ones. How many identities a torrent has is a guess too (5.1).
+The free space is no rate: redb doubles its file up to 4 GiB and then adds 4 GiB at a time, and this file had just been
+doubled. In use were 1,313 bytes a torrent in redb and 301 in the index. So 10 M take about 20 GB [EST]: 13 in a redb
+file of 17, and 3 of index. This section had estimated 9.5. The 20 GB of `store.max_gb` hold about 10 M by the size of
+the files, and 12 M if only what is in use counts [EST].
+
+What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little
+about real ones. The mean of 33 files is of one paper's torrents: with twice as many a torrent takes about 1.7 times
+the bytes. How many identities a torrent has is a guess too (5.1).
 
 **The worst torrent for identities** is a hybrid with 64 small files of the list of 5.4: 128 identities and 64 hashes of
 whole files, 5 KB in the record and, with a key for each, about 7 KB in `identity -> ids`. Anyone can make one. It is

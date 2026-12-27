@@ -21,8 +21,8 @@ use rusqlite::{Connection, functions::FunctionFlags, params};
 const TABLES: &str = "PRAGMA synchronous = off;
     CREATE VIRTUAL TABLE both USING fts5 (names, paths, content='', tokenize='ascii', detail='full');
     CREATE VIRTUAL TABLE short USING fts5 (names, paths, content='', tokenize='ascii', detail='full', columnsize=0);
-    CREATE VIRTUAL TABLE names USING fts5 (names, content='', tokenize='ascii', detail='full');
-    CREATE VIRTUAL TABLE paths USING fts5 (paths, content='', tokenize='ascii', detail='none');";
+    CREATE VIRTUAL TABLE only_names USING fts5 (names, content='', tokenize='ascii', detail='full');
+    CREATE VIRTUAL TABLE only_paths USING fts5 (paths, content='', tokenize='ascii', detail='none');";
 
 /// Both engines must be loaded.
 pub fn variants(p: &Place) -> R<()> {
@@ -58,15 +58,15 @@ pub fn variants(p: &Place) -> R<()> {
                 tx.prepare_cached(&sql)?
                     .execute(params![id, i.names, i.paths])?;
             }
-            for (table, text) in [("names", &i.names), ("paths", &i.paths)] {
-                let sql = format!("INSERT INTO {table} (rowid, {table}) VALUES (?, ?)");
+            for (column, text) in [("names", &i.names), ("paths", &i.paths)] {
+                let sql = format!("INSERT INTO only_{column} (rowid, {column}) VALUES (?, ?)");
                 tx.prepare_cached(&sql)?.execute(params![id, text])?;
             }
             lifts.push(f64::from(boost(i.facts.seen, i.facts.swarm)));
         }
         tx.commit()?;
     }
-    for table in ["both", "short", "names", "paths"] {
+    for table in ["both", "short", "only_names", "only_paths"] {
         db.execute_batch(&format!(
             "INSERT INTO {table} ({table}) VALUES ('optimize')"
         ))?;

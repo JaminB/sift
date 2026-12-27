@@ -846,11 +846,20 @@ nothing for it and asks no service what its address is.
   in the owner's network is asked there, also beside a VPN of the system, and asks onward by its own way.
   * Each question has a socket of its own, which hears only that server, and a port that Sift draws from 16,384, since some
     systems hand ports out in order. It is opened inside the same gate, and a loss closes it at once.
-  * A resolver on this machine is refused: `127.0.0.0/8` when the config is read and again when the crawler gets it, and one
-    of the machine's other addresses before the first question, by the address the system would ask it from, which is then
-    the same. That it is was seen by hand on Windows and Linux, not on macOS. A forwarder in a container or a virtual machine
-    has an address of its own and is not noticed.
-  * A server that is not there counts as a silent one, also when the system says so: a made-up ICMP packet ends nothing early.
+  * A resolver on this machine is refused: `127.0.0.0/8` when the config is read and again when the crawler gets it, and any
+    other address of the machine before each question. For that Sift tries to use the resolver's address as its own, with a
+    socket that sends nothing and is closed at once. The system allows it only for an address the machine has, a second one
+    on the same card too, and must say that it does not have it. Any other answer leaves it open, and the lookup fails.
+    Tried by hand with a second address on one card in Linux and with the addresses of a Windows machine; on macOS only
+    `127.0.0.1` and an address nobody has were tried, by a test. With `net.ipv4.ip_nonlocal_bind` set to 1 Linux allows
+    every address, so every resolver is refused, and names cannot be looked up in this mode.
+  * Not noticed: a forwarder in a container or a virtual machine here, which has an address of its own, and a resolver that a
+    VPN client on this machine serves at an address no card has, as Tailscale does at `100.100.100.100`. Each asks onward by
+    its own way.
+  * What can go wrong after the question was handed over counts as silence, also when the system says that the server is not
+    there: a made-up ICMP packet ends nothing early. What goes wrong before that (no route, an address that cannot be
+    asked, no socket to spare) ends the lookup at once: it is this machine's own word and not that of a packet, and
+    there is no second server to try. Sift then looks at the way out, and whoever wanted the name asks again later.
 
 **A proxy of the owner's.** `socks5` takes one proxy, chosen by the owner. Whoever runs it sees which nodes and peers Sift
 contacts, and what it sends them, which is not encrypted. Sift ships no list of proxies and looks for none in v1. A finder for free ones waits for what

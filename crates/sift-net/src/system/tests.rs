@@ -398,6 +398,10 @@ fn the_system_says_where_packets_would_leave_from() {
     }
 }
 
+fn unbound() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind((HERE, 0)).unwrap()
+}
+
 /// The port of the only question that is open.
 fn port_of(system: &System) -> u16 {
     let connection = system.core().connections[0].upgrade().unwrap();
@@ -448,7 +452,7 @@ fn no_question_leaves_while_the_way_out_is_lost() {
         assert_eq!(arrives(&server).await, None);
         // Lost before it could leave: nobody has polled since it was opened
         system.ready();
-        let held = system.hold(|| asking(0, at, false).map(Slot::Asking));
+        let held = system.hold(|| asking(unbound(), at, false).map(Slot::Asking));
         let held = held.unwrap();
         system.lose(None);
         system.ready();
@@ -478,7 +482,7 @@ fn a_question_waits_for_its_answer() {
         let server = answer.await.unwrap();
 
         let mut held = system
-            .hold(|| asking(0, at, false).map(Slot::Asking))
+            .hold(|| asking(unbound(), at, false).map(Slot::Asking))
             .unwrap();
         assert!(held.write(b"x").await.is_err());
         assert!(poll_fn(|cx| held.poll_open(cx)).await.is_err());
@@ -501,10 +505,37 @@ fn a_server_that_is_not_there_is_a_silent_one() {
 fn a_server_on_this_machine_is_known_before_anything_is_sent() {
     live(async {
         let (server, at) = node().await;
-        let e = asking(0, at, true).unwrap_err();
+        let e = asking(unbound(), at, true).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         assert!(!e.to_string().contains("127."));
-        assert!(asking(0, at, false).is_ok());
+        assert!(asking(unbound(), at, false).is_ok());
         assert_eq!(arrives(&server).await, None);
     });
+}
+
+/// Nothing is sent to any of these.
+#[test]
+fn only_a_server_that_nobody_here_has_the_address_of_is_asked() {
+    use io::ErrorKind::{AddrNotAvailable, InvalidInput, PermissionDenied, QuotaExceeded};
+    let ip = |last| Ipv4Addr::new(192, 168, 77, last);
+    let no = Err(AddrNotAvailable);
+    for (bound, own, server, want) in [
+        (no, ip(5), ip(1), Ok(())),
+        // Two addresses on one card: Linux asks the second from the first
+        (Ok(()), ip(5), ip(6), Err(InvalidInput)),
+        (Ok(()), ip(5), ip(5), Err(InvalidInput)),
+        (no, ip(5), ip(5), Err(InvalidInput)),
+        (no, Ipv4Addr::LOCALHOST, ip(5), Err(InvalidInput)),
+        // Nothing is known
+        (Err(PermissionDenied), ip(5), ip(1), Err(PermissionDenied)),
+        (Err(QuotaExceeded), ip(5), ip(1), Err(QuotaExceeded)),
+    ] {
+        let said = not_here(bound.map_err(io::Error::from), own.into(), server.into());
+        assert_eq!(said.map_err(|e| e.kind()), want);
+    }
+    // What each system says of an address that it has, and of one that nobody has
+    let bind = |ip| std::net::UdpSocket::bind((ip, 0)).map(drop);
+    assert!(bind(Ipv4Addr::LOCALHOST).is_ok());
+    let nobodys = bind(Ipv4Addr::new(192, 0, 2, 1)).unwrap_err();
+    assert_eq!(nobodys.kind(), AddrNotAvailable);
 }

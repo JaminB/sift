@@ -94,7 +94,7 @@ impl Names {
     }
 
     /// Those of the name's addresses that `filter` lets through, with this port. `ask` sends a question and waits for its
-    /// answer without end; an error of it ends the lookup, as a loss of the way out does.
+    /// answer without end; an error of it ends the lookup: the way out was lost, or this machine cannot ask at all.
     pub async fn look_up<F>(
         &self,
         name: &Name,

@@ -15,7 +15,7 @@ use socket2::SockRef;
 use std::{
     future::{Future, poll_fn},
     io::{self, Read},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     task::{Context, Poll, Waker},
@@ -99,19 +99,32 @@ fn leaves_from(own: Ipv4Addr, to: Ipv4Addr) -> Look {
     }
 }
 
-/// A socket for one question, which hears only this server. The system finds the way there and sends nothing yet. Refused, if
-/// `elsewhere`, when the server turns out to be this machine: a resolver here asks onward by its own way.
-fn asking(port: u16, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {
-    let udp = std::net::UdpSocket::bind((HERE, port))?;
-    udp.set_nonblocking(true)?;
+/// Makes this socket one for a question, which hears only this server. The system finds the way there and sends nothing
+/// yet. With `elsewhere` a server that is this machine is refused.
+fn asking(udp: std::net::UdpSocket, to: SocketAddrV4, elsewhere: bool) -> io::Result<UdpSocket> {
     udp.connect(to)?;
-    let own = udp.local_addr()?.ip();
-    // To one of its own addresses a machine sends from that same one
-    if elsewhere && (own.is_loopback() || own == *to.ip()) {
-        let why = "the DNS server is this machine itself";
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    if elsewhere {
+        let own = udp.local_addr()?.ip();
+        // A system lets nobody bind to an address that it does not have. Closed again at once
+        let bound = std::net::UdpSocket::bind((*to.ip(), 0)).map(drop);
+        not_here(bound, own, (*to.ip()).into())?;
     }
+    udp.set_nonblocking(true)?;
     UdpSocket::from_std(udp)
+}
+
+/// A name server on this machine asks onward by its own way, not by the way out. `bound` is what the system says to the use
+/// of its address as one's own, and `own` the address that it would be asked from, often the server's when both are here.
+/// With an error that says something else nothing is known, and the server is not asked either.
+fn not_here(bound: io::Result<()>, own: IpAddr, server: IpAddr) -> io::Result<()> {
+    match bound {
+        Err(e) if e.kind() != io::ErrorKind::AddrNotAvailable => Err(e),
+        Err(_) if !own.is_loopback() && own != server => Ok(()),
+        _ => {
+            let why = "the DNS server is this machine itself";
+            Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+        }
+    }
 }
 
 pub(crate) struct System {
@@ -335,7 +348,11 @@ impl System {
     ) -> io::Result<T> {
         assert!(question.len() <= MAX_SENT, "Sift sends nothing this long");
         fence(to);
-        let open = || on_a_port(|port| asking(port, to, !FENCED));
+        // Only a port that is taken is drawn again: what `asking` says is not about the port
+        let open = || {
+            let udp = on_a_port(|port| std::net::UdpSocket::bind((HERE, port)))?;
+            asking(udp, to, !FENCED)
+        };
         let held = self.hold(|| {
             open()
                 .map(Slot::Asking)

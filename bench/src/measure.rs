@@ -139,6 +139,13 @@ pub fn size(dir: &Path) -> R<u64> {
     Ok(sizes.filter_map(|f| Some(f.metadata().ok()?.len())).sum())
 }
 
+/// Each file by its ending, with its size.
+pub fn kinds(dir: &Path) -> R<impl Iterator<Item = (String, u64)>> {
+    let kind = |f: &PathBuf| Some(f.extension()?.to_string_lossy().into_owned());
+    let all = files(dir)?.into_iter();
+    Ok(all.filter_map(move |f| Some((kind(&f)?, f.metadata().ok()?.len()))))
+}
+
 /// Free bytes on the volume of `dir`.
 pub fn free(dir: &Path) -> R<u64> {
     let dir = std::path::absolute(dir)?;

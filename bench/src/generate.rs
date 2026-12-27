@@ -11,6 +11,8 @@
 //!   groups follow the curve too.
 //! * **Kinds:** video 45%, audio 20%, books 10%, software 12%, pictures 8%, anything else 5%.
 //! * **Copies:** one torrent in five is an earlier one again under a changed name, with the same files but for one or two.
+//! * **File identities** (SPEC 5.1): in one torrent in five the files are lined up with the pieces, and each of 1 MiB or
+//!   more has one, 64 at most. In the others only the first has. That share is a guess.
 //! * **Words found nowhere else** (`unique`): this share of the files has a random code in its name, as checksums,
 //!   numbers of a database and the like do. 0.05 if nothing else is asked for.
 //! * **Seen:** first seen evenly over two years, in the order of the ids; last seen after that.
@@ -20,11 +22,13 @@
 //! `mean` move it, and the report has a run with both changed.
 
 use crate::{
-    corpus::{Facts, Item},
+    corpus::{Facts, Item, Key},
     words::{self, Rng, Script, draw},
 };
 use sift_core::{
+    code::Beside,
     guess::Kind,
+    identity::{LARGE, MAX_FILES_KNOWN},
     record::{Attributes, File, Hashes, Record},
     testkit,
 };
@@ -48,6 +52,7 @@ pub const DAY: u64 = 86_400;
 const SPAN: u64 = 730 * DAY;
 const LARGEST: f64 = 50_000.0;
 const SINGLE: f64 = 0.35;
+const ALIGNED: f64 = 0.2;
 const SPREAD: f64 = 1.9;
 
 const RESOLUTIONS: [&str; 6] = ["1080p", "1080p", "1080p", "720p", "2160p", "480p"];
@@ -167,15 +172,22 @@ impl Shape {
         }
     }
 
-    /// The identities of the largest files, three at most, and the key of the title: 16 bytes each. A copy has the ones
-    /// of its original.
-    fn keys(&self, record: &Record, of: u64) -> Vec<[u8; 16]> {
+    /// The key of the title, and the identities of files (SPEC 5.1). A copy has the ones of its original.
+    fn keys(&self, record: &Record, of: u64) -> Vec<Key> {
         let mut rng = Rng::new(self.seed ^ 0x4b45_5953, of);
-        (0..=record.files.len().min(3))
-            .map(|_| {
-                let mut key = [0; 16];
-                key[..8].copy_from_slice(&rng.next().to_le_bytes());
-                key[8..].copy_from_slice(&rng.next().to_le_bytes());
+        // Without padding only the first file of a v1 torrent is sure to start on a piece boundary
+        let most = if rng.chance(ALIGNED) {
+            MAX_FILES_KNOWN
+        } else {
+            1
+        };
+        let known = |f: &&File| f.length >= LARGE;
+        let files = record.files.iter().filter(known).take(most).count();
+        (0..=files)
+            .map(|n| {
+                let mut key = [u8::from(n > 0); 17];
+                key[1..9].copy_from_slice(&rng.next().to_le_bytes());
+                key[9..].copy_from_slice(&rng.next().to_le_bytes());
                 key
             })
             .collect()
@@ -222,6 +234,8 @@ fn file(path: String, length: u64) -> File {
         path,
         length,
         attributes: Attributes::default(),
+        oddities: Default::default(),
+        beside: Beside::Same,
     }
 }
 

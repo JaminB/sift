@@ -25,6 +25,10 @@ pub fn boost(seen: u64, swarm: u64) -> f32 {
     1.0 + 0.01 * swarm.min(15) as f32 + 0.01 * 10_u64.saturating_sub(days) as f32
 }
 
+/// What one table or kind of file takes: its name, the bytes put into it (0 if the engine does not say), and its bytes on
+/// the disk.
+pub type Room = (String, u64, u64);
+
 pub trait Engine {
     /// The next id: everything below was added.
     fn next(&self) -> R<u64>;
@@ -42,6 +46,8 @@ pub trait Engine {
     fn purge(&mut self) -> R<()>;
     /// Another view of it, for another thread.
     fn searcher(&self) -> R<Box<dyn Search + Send>>;
+    /// Where the bytes on the disk are.
+    fn rooms(&self) -> R<Vec<Room>>;
     /// Looks for damage and for ids that only one of store and index has.
     fn check(&mut self) -> R<()>;
 }

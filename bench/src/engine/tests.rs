@@ -60,7 +60,11 @@ fn both_engines_answer_alike_after_every_kind_of_change() {
         for some in items.chunks(500) {
             db.add(some).unwrap();
         }
-        db.index().unwrap();
+        db.settle().unwrap();
+        // Every byte on the disk is some table's or file's, but for a little that is the engine's own
+        let rooms: u64 = db.rooms().unwrap().iter().map(|(_, _, room)| room).sum();
+        let size = crate::measure::size(&at).unwrap();
+        assert!(rooms > size / 4 && rooms <= size, "{rooms} of {size}");
         db.sight(&sighted).unwrap();
         db.delete(&gone).unwrap();
         assert_eq!(db.next().unwrap(), LOADED);

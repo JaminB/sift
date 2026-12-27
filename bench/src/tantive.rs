@@ -3,6 +3,8 @@
 //! What was chosen, and why:
 //! * **redb** commits with `Durability::Immediate`, its default: on the disk when it returns. 32 MiB of cache instead of
 //!   its 1 GiB. The numbers a search sorts by are in a table of their own, so that a new sighting writes a few bytes.
+//! * **Quick repair** is on: redb writes down with each commit which pages are free. Without it, it reads the whole file
+//!   after a kill before it opens.
 //! * **Tantivy** syncs its files at each commit by itself. One thread with 64 MiB, the figure of SPEC 8.6: two that shared it
 //!   made more and smaller segments for more CPU time (100,000 torrents).
 //! * **Only the id and the numbers are kept in the index**, as columns; no text is stored there. Names have positions,
@@ -15,12 +17,17 @@
 
 use crate::{
     R,
-    corpus::{Class, Dictionary, Facts, Item, Query, Unzip, hash, name_and_keys, paths},
-    engine::{Engine, NAME_WEIGHT, PAGE, Search, Sighting, boost},
+    corpus::{Class, Dictionary, Facts, Item, Key, Query, Unzip, hash, name_and_keys, paths},
+    engine::{Engine, NAME_WEIGHT, PAGE, Room, Search, Sighting, boost},
     generate::searched,
 };
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
-use std::{ops::Bound, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    ops::Bound,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tantivy::{
     DocAddress, Index, IndexReader, IndexWriter, Order, ReloadPolicy, Score, SegmentReader,
     TantivyDocument, Term,
@@ -36,7 +43,7 @@ use tantivy::{
 const HASHES: TableDefinition<&[u8; 20], u64> = TableDefinition::new("hashes");
 const RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("records");
 const LISTS: TableDefinition<u64, &[u8]> = TableDefinition::new("lists");
-const KEYS: TableDefinition<(&[u8; 16], u64), ()> = TableDefinition::new("keys");
+const KEYS: TableDefinition<(&Key, u64), ()> = TableDefinition::new("keys");
 const FACTS: TableDefinition<u64, &[u8]> = TableDefinition::new("facts");
 /// Torrents changed or deleted, by the number of the change, until the index has them.
 const CHANGES: TableDefinition<u64, u64> = TableDefinition::new("changes");
@@ -70,6 +77,7 @@ fn schema() -> (Schema, Fields) {
 pub struct Tantive {
     db: Arc<Database>,
     index: Index,
+    path: PathBuf,
     writer: Option<IndexWriter>,
     reader: IndexReader,
     fields: Fields,
@@ -81,6 +89,10 @@ pub struct Tantive {
 
 fn mib(name: &str, usual: u32) -> usize {
     (crate::knob(name, usual) as usize) << 20
+}
+
+fn quick_repair() -> bool {
+    crate::knob("REDB_QUICK_REPAIR", 1) == 1
 }
 
 fn writer(index: &Index) -> R<IndexWriter> {
@@ -97,7 +109,8 @@ impl Tantive {
         let db = Database::builder()
             .set_cache_size(mib("REDB_MIB", 32))
             .create(dir.join("store.redb"))?;
-        let tx = db.begin_write()?;
+        let mut tx = db.begin_write()?;
+        tx.set_quick_repair(quick_repair());
         let next = tx
             .open_table(RECORDS)?
             .last()?
@@ -127,6 +140,7 @@ impl Tantive {
             .try_into()?;
         let mut all = Self {
             db: Arc::new(db),
+            path: dir.to_owned(),
             writer: Some(writer(&index)?),
             index,
             reader,
@@ -137,6 +151,12 @@ impl Tantive {
         };
         all.catch_up(had, change)?;
         Ok(all)
+    }
+
+    fn write(&self) -> R<redb::WriteTransaction> {
+        let mut tx = self.db.begin_write()?;
+        tx.set_quick_repair(quick_repair());
+        Ok(tx)
     }
 
     fn catch_up(&mut self, had: u64, change: u64) -> R<()> {
@@ -213,7 +233,7 @@ impl Engine for Tantive {
     }
 
     fn add(&mut self, items: &[Item]) -> R<()> {
-        let tx = self.db.begin_write()?;
+        let tx = self.write()?;
         {
             let mut by_hash: Vec<_> = items.iter().map(|i| (&i.hash, i.id)).collect();
             by_hash.sort_unstable();
@@ -263,7 +283,7 @@ impl Engine for Tantive {
         if self.db.begin_read()?.open_table(CHANGES)?.is_empty()? {
             return Ok(());
         }
-        let tx = self.db.begin_write()?;
+        let tx = self.write()?;
         tx.open_table(CHANGES)?.retain(|_, _| false)?;
         Ok(tx.commit()?)
     }
@@ -287,7 +307,7 @@ impl Engine for Tantive {
     }
 
     fn sight(&mut self, these: &[Sighting]) -> R<()> {
-        let tx = self.db.begin_write()?;
+        let tx = self.write()?;
         {
             let mut table = tx.open_table(FACTS)?;
             for s in these {
@@ -302,7 +322,7 @@ impl Engine for Tantive {
     }
 
     fn delete(&mut self, ids: &[u64]) -> R<()> {
-        let tx = self.db.begin_write()?;
+        let tx = self.write()?;
         {
             let mut keys = tx.open_table(KEYS)?;
             let mut hashes = tx.open_table(HASHES)?;
@@ -348,6 +368,32 @@ impl Engine for Tantive {
             fields: self.fields,
             unzip: self.dictionary.unzip()?,
         }))
+    }
+
+    fn rooms(&self) -> R<Vec<Room>> {
+        let read = self.db.begin_read()?;
+        let mut all: Vec<Room> = Vec::new();
+        let mut add = |name: &str, s: redb::TableStats| {
+            let data = s.stored_bytes();
+            let room = data + s.metadata_bytes() + s.fragmented_bytes();
+            all.push((name.to_owned(), data, room));
+        };
+        add("hashes", read.open_table(HASHES)?.stats()?);
+        add("records", read.open_table(RECORDS)?.stats()?);
+        add("lists", read.open_table(LISTS)?.stats()?);
+        add("keys", read.open_table(KEYS)?.stats()?);
+        add("facts", read.open_table(FACTS)?.stats()?);
+        let mut kinds = BTreeMap::new();
+        for (kind, size) in crate::measure::kinds(&self.path.join("index"))? {
+            *kinds.entry(kind).or_insert(0) += size;
+        }
+        all.extend(
+            kinds
+                .into_iter()
+                .map(|(k, size)| (format!("index .{k}"), 0, size)),
+        );
+        all.sort_by_key(|(_, _, room)| std::cmp::Reverse(*room));
+        Ok(all)
     }
 
     fn check(&mut self) -> R<()> {

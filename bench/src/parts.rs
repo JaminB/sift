@@ -4,7 +4,7 @@
 use crate::{
     R,
     corpus::{self, Class, Item, Query},
-    engine::{Engine, Kind, Search, Sighting},
+    engine::{Engine, Kind, Room, Search, Sighting},
     generate::NOW,
     measure::{self, Cost, GB, Meter, Times, times},
     words::Rng,
@@ -36,7 +36,7 @@ pub struct Place<'p> {
 pub const MORE: u64 = 40_000;
 /// Torrents in a durable commit while loading, and in one of the crawler: 5 a second, every 5 seconds.
 const BULK: usize = 20_000;
-const FEW: usize = 25;
+pub const FEW: usize = 25;
 /// How many the deleting part deletes.
 const GONE: u64 = 1_000;
 /// Commits of the store to one of the index: new torrents are found within half a minute.
@@ -85,14 +85,15 @@ impl Place<'_> {
 
 #[derive(Serialize, Deserialize)]
 pub struct Load {
-    /// Torrents a second: all, with settling; the first tenth; the last tenth.
+    /// Torrents a second, settling included.
     pub rate: f64,
-    pub first: f64,
-    pub last: f64,
+    /// Seconds for each tenth.
+    pub tenths: Vec<f64>,
     pub settle_s: f64,
     pub cost: Cost,
     pub size: u64,
     pub store_size: u64,
+    pub rooms: Vec<Room>,
 }
 
 pub fn load(p: &Place) -> R<Load> {
@@ -110,27 +111,24 @@ pub fn load(p: &Place) -> R<Load> {
             p.room()?;
         }
     }
-    if std::env::var_os("MARKS").is_some() {
-        eprintln!("{marks:.2?}");
-    }
     let loaded = Instant::now();
     db.settle()?;
     let (all, settle_s) = (
         start.elapsed().as_secs_f64(),
         loaded.elapsed().as_secs_f64(),
     );
-    drop(db);
     let cost = meter.stop();
-    let tenth = p.count as f64 / 10.0;
+    let rooms = db.rooms()?;
+    drop(db);
     let index = p.db.join("index");
     let size = measure::size(p.db)?;
     Ok(Load {
         rate: p.count as f64 / all,
-        first: tenth / (marks[1] - marks[0]),
-        last: tenth / (marks[10] - marks[9]),
+        tenths: marks.windows(2).map(|m| m[1] - m[0]).collect(),
         settle_s,
         cost,
         size,
+        rooms,
         store_size: size
             - if index.is_dir() {
                 measure::size(&index)?
@@ -164,7 +162,8 @@ fn of_class(queries: &[Query], class: Class) -> impl Iterator<Item = &Query> {
     queries.iter().filter(move |q| q.class == class)
 }
 
-/// Each query once untimed, then all in rounds until there are enough.
+/// Each query once untimed, then all in rounds until there are enough. Of each query the quickest counts: what makes the
+/// same one slower the next time is the rest of the machine.
 fn rounds<'q>(
     long: Duration,
     queries: impl Iterator<Item = &'q Query>,
@@ -178,17 +177,18 @@ fn rounds<'q>(
             break;
         }
     }
-    let (start, mut all) = (Instant::now(), Vec::new());
+    let (start, mut all) = (Instant::now(), vec![f64::INFINITY; queries.len()]);
     'enough: for _ in 0..ROUNDS {
-        for q in &queries {
+        for (q, least) in queries.iter().zip(&mut all) {
             let one = Instant::now();
             ask(q)?;
-            all.push(ms(one));
+            *least = least.min(ms(one));
             if start.elapsed() > long {
                 break 'enough;
             }
         }
     }
+    all.retain(|t| t.is_finite());
     Ok(times(all))
 }
 
@@ -438,12 +438,11 @@ pub fn recover(p: &Place) -> R<Recover> {
 pub fn kill(mut crash: std::process::Command, rng: &mut Rng) -> R<u64> {
     let mut child = crash.stdout(std::process::Stdio::piped()).spawn()?;
     let mut lines = std::io::BufReader::new(child.stdout.take().ok_or("no pipe")?).lines();
-    lines.next().ok_or("it did not start")??;
+    let mut said = lines.next().ok_or("it did not start")??.parse()?;
     std::thread::sleep(Duration::from_millis(rng.from(100, 1_500)));
     child.kill()?;
     child.wait()?;
     // Everything it said before it died was on the disk
-    let mut said = 0;
     for line in lines {
         said = line?.parse()?;
     }

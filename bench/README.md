@@ -8,23 +8,29 @@ because one engine is simpler than two.
 cargo run --release --manifest-path bench/Cargo.toml -- all --data bench/data
 ```
 
-makes a million torrents, runs both engines three times in turns, checks that they answer alike, and prints the table (also
-in `bench/data/report.md`). It needs a C compiler, about 7 GB of disk, and an hour or so. It stops before the disk
-has less than 20 GB free (`--floor`). A run whose result is in `bench/data/results` is not repeated, so an interrupted one
-goes on where it was; `run --engine sqlite --run 2` repeats a single one. Delete `bench/data` afterwards.
+makes a million torrents, runs both engines in three rounds, checks that they answer alike, and prints the table (also in
+`bench/data/report.md`). It needs a C compiler, about 9 GB of disk (6 GB with `--compact no`), and an hour or more. It
+stops before the disk has less than 20 GB free (`--floor`). A round whose results are in `bench/data/results` is not
+repeated, so an interrupted run goes on where it was. Delete `bench/data` afterwards.
+
+In a round the engines take turns part by part, and who goes first changes. The table compares only within a round and
+shows the middle ratio with the least and the most. Where the rounds fall on both sides of the limit it says "not clear",
+and that row decides nothing. A tight spread is no proof either: another program that is busy each time an engine has its
+turn looks like a slow engine. So the table also has the load with each tenth taken from its best round, the CPU time and
+the bytes written, and of a warm question its quickest answer. The other times are too long if the machine is busy.
 
 This is a workspace of its own: none of its crates, and no C compiler, reach Sift.
 
 | Option | Usual | |
 | --- | --- | --- |
 | `--torrents` | 1000000 | how many are loaded; 40,000 more are made for the parts after that |
-| `--runs` | 3 | of each engine |
-| `--kills` | 5 | in each run |
+| `--rounds` | 3 | each of both engines |
+| `--kills` | 5 | of each engine in each round |
 | `--unique`, `--mean` | 0.05, 33 | share of files with a word found nowhere else; files per torrent |
 | `--seed` | 34 | another one makes other torrents |
 | `--seconds` | 12 | the longest that one kind of question is asked |
 | `--quiet` | 100 | wait up to two minutes before each part until the machine is less busy than this, in percent |
-| `--compact` | yes | `no` leaves out the last part, which needs room for everything twice more |
+| `--compact` | yes | `no` leaves out the last part, which only the first round has: it needs room for everything twice more |
 | `--floor` | 20 | GB that stay free |
 
 ## What is done, in this order
@@ -32,7 +38,7 @@ This is a workspace of its own: none of its crates, and no C compiler, reach Sif
 Each part is a process of its own.
 
 1. **Load:** all torrents, 20,000 to a durable commit, then wait until nothing is merged or moved any more.
-2. **Ask:** 40 questions of each of six kinds, a page of 25 with its records read from the store. Cold (a new process state,
+2. **Ask:** 40 questions of each of six kinds, a page of 25 with its records read from the store. Cold (opened anew,
    the files dropped from the system's cache), warm, and while 100 torrents a second come in. Then every match of every
    question is counted and compared between the engines, and so is the order of the pages sorted by date.
 3. **Steady:** 10,000 new torrents, 25 to a durable commit, as a crawler makes them at 5 a second in 5 seconds; without
@@ -48,7 +54,8 @@ at the top of `src/sqlite.rs` and `src/tantive.rs`.
 
 * Both get the same bytes: the record, the file list (zstd with one trained dictionary), the keys, the numbers, and the
   same words, split beforehand by the same code. Making them is not timed.
-* A commit is on the disk when it returns, in SQLite, redb and Tantivy alike.
+* A commit is on the disk when it returns, in SQLite, redb and Tantivy alike, and after a kill each opens without reading
+  everything.
 * About 96 MiB to work with: 64 of cache and 32 for new words in SQLite; 32 of cache in redb and 64 for new words in Tantivy.
 * The order by relevance is that of SPEC 8.7: BM25 with the name above the paths, raised a little by seeders and by when it
   was last seen. The two compute BM25 a little differently, so for these questions the matches are compared and the order

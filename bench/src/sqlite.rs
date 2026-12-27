@@ -20,7 +20,7 @@
 use crate::{
     R,
     corpus::{Class, Dictionary, Item, Query, Unzip, name_and_keys, paths},
-    engine::{Engine, NAME_WEIGHT, PAGE, Search, Sighting},
+    engine::{Engine, NAME_WEIGHT, PAGE, Room, Search, Sighting},
     generate::{DAY, NOW},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -47,7 +47,11 @@ impl Sqlite {
         db.pragma_update(None, "journal_mode", "wal")?;
         db.pragma_update(None, "synchronous", "full")?;
         db.pragma_update(None, "cache_size", -(64 << 10))?;
-        db.pragma_update(None, "wal_autocheckpoint", (32 << 20) / pages())?;
+        db.pragma_update(
+            None,
+            "wal_autocheckpoint",
+            (crate::knob("SQLITE_WAL_MIB", 32) << 20) / pages(),
+        )?;
         db.pragma_update(None, "journal_size_limit", 32 << 20)?;
         db.set_prepared_statement_cache_capacity(64);
         db.execute_batch(
@@ -187,6 +191,20 @@ impl Engine for Sqlite {
             db,
             unzip: self.dictionary.unzip()?,
         }))
+    }
+
+    fn rooms(&self) -> R<Vec<Room>> {
+        let mut all = self.db.prepare(
+            "SELECT name, sum(payload), sum(pgsize) FROM dbstat GROUP BY name ORDER BY 3 DESC",
+        )?;
+        let all = all.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?;
+        Ok(all.collect::<Result<_, _>>()?)
     }
 
     fn check(&mut self) -> R<()> {

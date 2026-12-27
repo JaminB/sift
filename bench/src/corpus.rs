@@ -58,6 +58,10 @@ impl Facts {
     }
 }
 
+/// What finds other torrents: the kind of it, and 16 bytes.
+pub type Key = [u8; 17];
+const KEY: usize = size_of::<Key>();
+
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Item {
     pub id: u64,
@@ -67,7 +71,7 @@ pub struct Item {
     /// The file list, compressed.
     pub files: Vec<u8>,
     /// Identities of files and the key of the title.
-    pub keys: Vec<[u8; 16]>,
+    pub keys: Vec<Key>,
     pub facts: Facts,
     /// The words of the name, and those only in paths, with a space behind each.
     pub names: String,
@@ -108,7 +112,7 @@ fn take<'b>(from: &mut &'b [u8]) -> &'b [u8] {
 }
 
 /// The record without its files: near what #35 will write, so that the size is right. Not a format to keep.
-pub fn encode_record(r: &Record, keys: &[[u8; 16]]) -> Vec<u8> {
+pub fn encode_record(r: &Record, keys: &[Key]) -> Vec<u8> {
     let mut out = Vec::with_capacity(200);
     text(&mut out, r.name.as_bytes());
     varint(&mut out, keys.len() as u64);
@@ -121,7 +125,11 @@ pub fn encode_record(r: &Record, keys: &[[u8; 16]]) -> Vec<u8> {
             out.extend_from_slice(&b.0);
         }
     }
-    out.push(u8::from(r.single) | u8::from(r.private) << 1);
+    // Which file each key is of, but for that of the title, which comes first
+    (1..keys.len() as u64).for_each(|n| varint(&mut out, n));
+    out.push(u8::from(r.single) | u8::from(r.private) << 1 | u8::from(r.halves_differ) << 2);
+    // The marks of the name, and how many related torrents, collections and unknown keys: none here
+    out.extend_from_slice(&[0; 4]);
     for n in [
         r.piece_length,
         r.piece_count,
@@ -149,26 +157,31 @@ pub fn encode_record(r: &Record, keys: &[[u8; 16]]) -> Vec<u8> {
     out
 }
 
-pub fn name_and_keys(mut record: &[u8]) -> (&str, &[[u8; 16]]) {
+pub fn name_and_keys(mut record: &[u8]) -> (&str, &[Key]) {
     let name = std::str::from_utf8(take(&mut record)).expect("written as text");
     let n = take_varint(&mut record) as usize;
-    (name, record[..16 * n].as_chunks().0)
+    (name, record[..KEY * n].as_chunks().0)
 }
 
 /// The v1 hash, which is all these torrents have.
 pub fn hash(mut record: &[u8]) -> &[u8; 20] {
     take(&mut record);
     let keys = take_varint(&mut record) as usize;
-    record[16 * keys..].first_chunk().expect("whole")
+    record[KEY * keys..].first_chunk().expect("whole")
 }
 
-/// Lengths first, then the paths: each half looks more like itself, which helps the compressor.
+const MARKS: usize = 2;
+
+/// Lengths first, then two bytes of marks for each file, then the paths: each part looks more like itself, which helps
+/// the compressor.
 pub fn encode_files(files: &[Listed]) -> Vec<u8> {
     let mut out = Vec::new();
     varint(&mut out, files.len() as u64);
     for f in files {
         varint(&mut out, f.length);
     }
+    // Attributes with oddities, and what the other spelling of the name says: nothing in nearly every file
+    out.resize(out.len() + MARKS * files.len(), 0);
     for f in files {
         out.extend_from_slice(f.path.as_bytes());
         // No cleaned path holds one
@@ -178,10 +191,13 @@ pub fn encode_files(files: &[Listed]) -> Vec<u8> {
 }
 
 pub fn paths(mut list: &[u8]) -> impl Iterator<Item = &str> {
-    for _ in 0..take_varint(&mut list) {
+    let files = take_varint(&mut list);
+    for _ in 0..files {
         take_varint(&mut list);
     }
-    std::str::from_utf8(list).expect("written as text").lines()
+    std::str::from_utf8(&list[MARKS * files as usize..])
+        .expect("written as text")
+        .lines()
 }
 
 /// Unpacks a file list.
@@ -292,7 +308,7 @@ fn decode(id: u64, from: &mut &[u8]) -> Item {
     *from = rest;
     let (record, files) = (take(from).to_vec(), take(from).to_vec());
     let keys = take_varint(from) as usize;
-    let (these, rest) = from.split_at(16 * keys);
+    let (these, rest) = from.split_at(KEY * keys);
     *from = rest;
     let words = |b: &[u8]| String::from_utf8(b.to_vec()).expect("written as text");
     Item {
@@ -371,7 +387,7 @@ pub fn make(dir: &Path, shape: Shape) -> R<()> {
                 about.most_files = about.most_files.max(i.facts.files);
                 about.record_bytes += i.record.len() as u64;
                 about.list_bytes += i.files.len() as u64;
-                about.key_bytes += 16 * i.keys.len() as u64;
+                about.key_bytes += (KEY * i.keys.len()) as u64;
                 about.text_bytes += (i.names.len() + i.paths.len()) as u64;
                 if i.id < sample {
                     // No word is there twice but in a name, which changes little

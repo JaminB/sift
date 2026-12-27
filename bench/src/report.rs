@@ -1,5 +1,5 @@
 //! The table, and what the rule of issue #34 makes of it: SQLite wins if it is within 20% on ingest and query time and
-//! smaller on disk. It is applied to each row as it stands.
+//! smaller on disk. Each round compares the two within itself, and a row counts only if all rounds say the same.
 
 use crate::{
     R,
@@ -50,22 +50,43 @@ fn middle(values: &[f64]) -> f64 {
 }
 
 impl Row {
-    /// SQLite's cost over the other's: 1.2 is a fifth worse, whichever way the row counts.
-    fn ratio(&self) -> f64 {
-        let [sqlite, other] = [0, 1].map(|n| middle(&self.values[n]));
-        if self.more {
-            other / sqlite
-        } else {
-            sqlite / other
+    /// SQLite's cost over the other's in each round: 1.2 is a fifth worse, whichever way the row counts.
+    fn ratios(&self) -> Vec<f64> {
+        let pairs = self.values[0].iter().zip(&self.values[1]);
+        pairs
+            .map(|(a, b)| if self.more { b / a } else { a / b })
+            .collect()
+    }
+
+    /// Whether every round is at `most` or below, or every one above. `None`: they differ, so nobody can say.
+    fn holds(&self, most: f64) -> Option<bool> {
+        let below = self.ratios().iter().filter(|r| **r <= most).count();
+        match below {
+            0 => Some(false),
+            n if n == self.values[0].len() => Some(true),
+            _ => None,
         }
     }
 
-    fn cell(&self, n: usize) -> String {
-        let (v, d) = (&self.values[n], self.digits);
-        let least = v.iter().copied().fold(f64::INFINITY, f64::min);
-        let most = v.iter().copied().fold(0.0, f64::max);
-        format!("{:.d$} ({least:.d$} to {most:.d$})", middle(v))
+    fn judged(&self) -> Option<bool> {
+        self.holds(if self.of == Counts::Disk { 0.999 } else { 1.2 })
     }
+
+    fn cell(&self, n: usize) -> String {
+        spread(&self.values[n], self.digits)
+    }
+}
+
+fn spread(v: &[f64], d: usize) -> String {
+    let least = v.iter().copied().fold(f64::INFINITY, f64::min);
+    let most = v.iter().copied().fold(0.0, f64::max);
+    if v.is_empty() {
+        return "not run".to_owned();
+    }
+    if v.len() < 2 {
+        return format!("{:.d$}", middle(v));
+    }
+    format!("{:.d$} ({least:.d$} to {most:.d$})", middle(v))
 }
 
 type CostOf = fn(&Run) -> &Cost;
@@ -75,7 +96,10 @@ const MIB: f64 = (1 << 20) as f64;
 fn rows(runs: &[Run], count: u64) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut row = |name: &str, of, more, digits, value: &dyn Fn(&Run) -> f64| {
-        let values = Kind::ALL.map(|k| runs.iter().filter(|r| r.kind == k).map(value).collect());
+        let values = Kind::ALL.map(|k| {
+            let of = runs.iter().filter(|r| r.kind == k).map(value);
+            of.filter(|v| v.is_finite()).collect()
+        });
         rows.push(Row {
             name: name.to_owned(),
             of,
@@ -92,8 +116,13 @@ fn rows(runs: &[Run], count: u64) -> Vec<Row> {
         0,
         &|r| r.load.rate,
     );
-    row("Load, first tenth", No, true, 0, &|r| r.load.first);
-    row("Load, last tenth", No, true, 0, &|r| r.load.last);
+    let tenth = count as f64 / 10.0;
+    row("Load, first tenth", No, true, 0, &|r| {
+        tenth / r.load.tenths[0]
+    });
+    row("Load, last tenth", No, true, 0, &|r| {
+        tenth / r.load.tenths[9]
+    });
     row("Load, CPU seconds", No, false, 0, &|r| {
         r.load.cost.cpu_ms as f64 / 1e3
     });
@@ -231,12 +260,30 @@ fn rows(runs: &[Run], count: u64) -> Vec<Row> {
     row("Compacting, s", No, false, 1, &|r| {
         shrunk(r, |s| s.compact_s)
     });
+    rows.insert(
+        1,
+        Row {
+            name: "Load, each tenth as fast as in its best round".to_owned(),
+            of: No,
+            more: true,
+            digits: 0,
+            values: Kind::ALL.map(|k| vec![count as f64 / undisturbed(runs, k)]),
+        },
+    );
     rows
 }
 
-/// Zero where that part was left out.
+/// Seconds to load if every tenth took what it took in its quickest round, and settling likewise. Other programs stop an
+/// engine for many seconds now and then, and seldom twice at the same place.
+fn undisturbed(runs: &[Run], kind: Kind) -> f64 {
+    let loads = || runs.iter().filter(|r| r.kind == kind).map(|r| &r.load);
+    let least = |of: &dyn Fn(&Load) -> f64| loads().map(of).fold(f64::INFINITY, f64::min);
+    (0..10).map(|n| least(&|l| l.tenths[n])).sum::<f64>() + least(&|l| l.settle_s)
+}
+
+/// No number where that part was left out.
 fn shrunk(r: &Run, what: fn(&Shrink) -> f64) -> f64 {
-    r.shrink.as_ref().map_or(0.0, what)
+    r.shrink.as_ref().map_or(f64::NAN, what)
 }
 
 /// Every run must have found the same torrents for the same question.
@@ -273,15 +320,15 @@ pub fn write(runs: &[Run], about: &About, count: u64, machine: &str) -> R<String
     writeln!(out, "{machine}\n")?;
     writeln!(
         out,
-        "{count} torrents, {:.1} files each on average, {} at most; seed {}, unique {}, mean {}. Runs: {} and {}. \
-         Medians, with the least and the most.\n",
+        "{count} torrents, {:.1} files each on average, {} at most; seed {}, unique {}, mean {}. Rounds: {}. \
+         Medians, with the least and the most. Warm: of each question its \
+         quickest answer.\n",
         about.files as f64 / about.torrents as f64,
         about.most_files,
         about.seed,
         about.unique,
         about.mean,
         of(Kind::Sqlite),
-        of(Kind::Tantivy),
     )?;
     let per = about.torrents as f64;
     writeln!(
@@ -302,46 +349,74 @@ pub fn write(runs: &[Run], about: &About, count: u64, machine: &str) -> R<String
         "\n\nAll {same} questions had the same answers in every run. Kills survived: {}.\n",
         runs.iter().map(|r| r.kills.len()).sum::<usize>()
     )?;
+    for kind in Kind::ALL {
+        let Some(run) = runs.iter().find(|r| r.kind == kind) else {
+            continue;
+        };
+        write!(
+            out,
+            "Bytes a torrent in {}, on the disk (and put in):",
+            kind.name()
+        )?;
+        for (name, data, room) in &run.load.rooms {
+            let [data, room] = [data, room].map(|n| *n as f64 / count as f64);
+            if room >= 1.0 {
+                write!(out, " {name} {room:.0} ({data:.0});")?;
+            }
+        }
+        writeln!(out, "\n")?;
+    }
     writeln!(
         out,
-        "| | SQLite + FTS5 | redb + Tantivy | SQLite's cost, times the other's | Within 20% |"
+        "| | SQLite + FTS5 | redb + Tantivy | SQLite's cost, times the other's in the same round | Within 20% |"
     )?;
     writeln!(out, "| --- | --- | --- | --- | --- |")?;
     for r in &rows {
-        let within = match r.of {
-            Counts::No => "",
-            Counts::Disk if r.ratio() < 1.0 => "smaller",
-            Counts::Disk => "**not smaller**",
-            _ if r.ratio() <= 1.2 => "yes",
-            _ => "**no**",
+        let within = match (r.of, r.judged()) {
+            (Counts::No, _) => "",
+            (_, None) => "not clear",
+            (Counts::Disk, Some(true)) => "smaller",
+            (Counts::Disk, Some(false)) => "**not smaller**",
+            (_, Some(true)) => "yes",
+            (_, Some(false)) => "**no**",
         };
         writeln!(
             out,
-            "| {} | {} | {} | {:.2} | {within} |",
+            "| {} | {} | {} | {} | {within} |",
             r.name,
             r.cell(0),
             r.cell(1),
-            r.ratio()
+            spread(&r.ratios(), 2)
         )?;
     }
-    let holds = |of| rows.iter().filter(|r| r.of == of).all(|r| r.ratio() <= 1.2);
-    let smaller = rows
-        .iter()
-        .filter(|r| r.of == Counts::Disk)
-        .all(|r| r.ratio() < 1.0);
-    let (ingest, query) = (holds(Counts::Ingest), holds(Counts::Query));
-    let yes = |b| if b { "yes" } else { "no" };
+    let holds = |of| {
+        let mut all = Some(true);
+        for r in rows.iter().filter(|r| r.of == of) {
+            match r.judged() {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => all = None,
+            }
+        }
+        all
+    };
+    let three = [Counts::Ingest, Counts::Query, Counts::Disk].map(holds);
+    let [ingest, query, smaller] = three.map(|h| match h {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "not clear",
+    });
+    let so = if three.contains(&Some(false)) {
+        "redb + Tantivy"
+    } else if three.contains(&None) {
+        "these rounds do not say"
+    } else {
+        "SQLite + FTS5"
+    };
     writeln!(
         out,
-        "\nThe rule: within 20% on ingest: {}; on every kind of query: {}; smaller on disk: {}. So: **{}**.",
-        yes(ingest),
-        yes(query),
-        yes(smaller),
-        if ingest && query && smaller {
-            "SQLite + FTS5"
-        } else {
-            "redb + Tantivy"
-        },
+        "\nThe rule: within 20% on ingest: {ingest}; on every kind of query: {query}; smaller on disk: {smaller}. \
+         So: **{so}**."
     )?;
     Ok(out)
 }
@@ -362,9 +437,21 @@ mod tests {
 
     #[test]
     fn a_ratio_over_one_is_worse_for_sqlite_either_way() {
-        assert_eq!(row(false, 12.0, 10.0).ratio(), 1.2);
-        assert_eq!(row(true, 50.0, 100.0).ratio(), 2.0);
+        assert_eq!(row(false, 12.0, 10.0).ratios()[0], 1.2);
+        assert_eq!(row(true, 50.0, 100.0).ratios()[0], 2.0);
         assert_eq!(row(false, 1.0, 10.0).cell(1), "10.0 (10.0 to 900.0)");
         assert_eq!(middle(&[4.0, 1.0]), 2.5);
+    }
+
+    #[test]
+    fn rounds_that_differ_decide_nothing() {
+        assert_eq!(row(false, 12.0, 10.0).judged(), Some(true));
+        // The last round has 900
+        assert_eq!(row(false, 13.0, 10.0).judged(), None);
+        assert_eq!(row(true, 10.0, 13.0).judged(), Some(false));
+        let mut disk = row(false, 10.0, 10.0);
+        disk.values[1] = vec![10.0; 3];
+        disk.of = Counts::Disk;
+        assert_eq!(disk.judged(), Some(false));
     }
 }

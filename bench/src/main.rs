@@ -31,12 +31,11 @@ fn knob(name: &str, usual: u32) -> u32 {
 struct Options {
     data: PathBuf,
     count: u64,
-    runs: u64,
+    rounds: u64,
     kills: u64,
     floor: u64,
     shape: Shape,
     engine: Option<Kind>,
-    run: u64,
     /// The longest that one kind of question is asked, in seconds.
     seconds: u64,
     /// Before each part, wait until the whole machine is less busy than this, in percent, but not for ever.
@@ -44,15 +43,15 @@ struct Options {
     compact: bool,
 }
 
-const USAGE: &str = "sift-bench all|make|run|report [--torrents N] [--runs N] [--kills N] [--data DIR] \
-    [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] [--engine sqlite|tantivy --run N] \
+const USAGE: &str = "sift-bench all|make|report [--torrents N] [--rounds N] [--kills N] [--data DIR] \
+    [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] \
     [--seconds N] [--quiet PERCENT] [--compact yes|no]";
 
 fn options(args: &[String]) -> R<Options> {
     let mut o = Options {
         data: "data".into(),
         count: 1_000_000,
-        runs: 3,
+        rounds: 3,
         kills: 5,
         floor: 20,
         shape: Shape {
@@ -62,7 +61,6 @@ fn options(args: &[String]) -> R<Options> {
             mean: 33.0,
         },
         engine: None,
-        run: 1,
         seconds: 12,
         quiet: 100.0,
         compact: true,
@@ -74,7 +72,7 @@ fn options(args: &[String]) -> R<Options> {
         match name.as_str() {
             "--data" => o.data = value.into(),
             "--torrents" => o.count = value.parse()?,
-            "--runs" => o.runs = value.parse()?,
+            "--rounds" => o.rounds = value.parse()?,
             "--kills" => o.kills = value.parse()?,
             "--floor" => o.floor = value.parse()?,
             "--seed" => o.shape.seed = value.parse()?,
@@ -83,7 +81,6 @@ fn options(args: &[String]) -> R<Options> {
             "--seconds" => o.seconds = value.parse()?,
             "--compact" => o.compact = value != "no",
             "--quiet" => o.quiet = value.parse()?,
-            "--run" => o.run = value.parse()?,
             "--engine" => {
                 let kind = Kind::ALL.into_iter().find(|k| k.name() == value);
                 o.engine = Some(kind.ok_or(USAGE)?);
@@ -104,9 +101,9 @@ impl Options {
         self.data.join("corpus")
     }
 
-    fn result(&self, kind: Kind, run: u64) -> PathBuf {
+    fn result(&self, kind: Kind, round: u64) -> PathBuf {
         self.data
-            .join(format!("results/{}-{run}.json", kind.name()))
+            .join(format!("results/{}-{round}.json", kind.name()))
     }
 
     /// Makes the torrents, unless the ones asked for are there.
@@ -145,7 +142,7 @@ impl Options {
 
     fn ask<T: serde::de::DeserializeOwned>(&self, what: &str, kind: Kind) -> R<T> {
         let busy = calm(self.quiet);
-        eprintln!("  {what} (the machine was {busy:.0}% busy)");
+        eprintln!("  {} {what} (the machine was {busy:.0}% busy)", kind.name());
         let out = self
             .part(what, kind)?
             .stderr(std::process::Stdio::inherit())
@@ -156,39 +153,64 @@ impl Options {
         Ok(serde_json::from_slice(&out.stdout)?)
     }
 
-    /// One engine once, from nothing. Its files are deleted afterwards.
-    fn run(&self, kind: Kind, run: u64) -> R<()> {
-        eprintln!("{} run {run}", kind.name());
-        let db = self.db(kind);
-        clear(&db)?;
-        std::fs::create_dir_all(&db)?;
-        let (load, ask) = (self.ask("load", kind)?, self.ask("ask", kind)?);
-        let steady = self.ask("steady", kind)?;
-        eprintln!("  kills");
-        let mut rng = words::Rng::new(run, 99);
-        let mut kills = Vec::new();
-        for _ in 0..self.kills {
-            let said = parts::kill(self.part("crash", kind)?, &mut rng)?;
-            let found: parts::Recover = self.ask("recover", kind)?;
-            // One commit can be on the disk without having been told
-            if !(said..=said + 25).contains(&found.next) && said > 0 {
-                return Err(format!("said {said} and has {}", found.next).into());
-            }
-            kills.push(found);
+    /// Both engines once, from nothing, one part of one and the same part of the other. So what else the machine does hits
+    /// both, and the two are never compared across more time than a part takes.
+    fn round(&self, round: u64) -> R<()> {
+        // Who goes first changes
+        let mut order = Kind::ALL;
+        if round.is_multiple_of(2) {
+            order.reverse();
         }
-        let shrink = self.ask("shrink", kind)?;
-        clear(&db)?;
-        let result = Run {
-            kind,
-            load,
-            ask,
-            steady,
-            kills,
-            shrink,
+        for kind in order {
+            clear(&self.db(kind))?;
+            std::fs::create_dir_all(self.db(kind))?;
+        }
+        eprintln!("round {round}");
+        let load = self.both("load", order)?;
+        let ask = self.both("ask", order)?;
+        let steady = self.both("steady", order)?;
+        let mut kills = [Vec::new(), Vec::new()];
+        let mut rng = words::Rng::new(round, 99);
+        for _ in 0..self.kills {
+            for (kind, kills) in order.into_iter().zip(&mut kills) {
+                kills.push(self.kill(kind, &mut rng)?);
+            }
+        }
+        // How small they get does not change from round to round, and it takes long
+        let shrink = if round == 1 && self.compact {
+            self.both("shrink", order)?.map(Some)
+        } else {
+            [None, None]
         };
-        let to = self.result(kind, run);
         std::fs::create_dir_all(self.data.join("results"))?;
-        Ok(std::fs::write(to, serde_json::to_vec(&result)?)?)
+        let parts = load.into_iter().zip(ask).zip(steady).zip(kills).zip(shrink);
+        for (kind, ((((load, ask), steady), kills), shrink)) in order.into_iter().zip(parts) {
+            clear(&self.db(kind))?;
+            let result = Run {
+                kind,
+                load,
+                ask,
+                steady,
+                kills,
+                shrink,
+            };
+            std::fs::write(self.result(kind, round), serde_json::to_vec(&result)?)?;
+        }
+        Ok(())
+    }
+
+    fn both<T: serde::de::DeserializeOwned>(&self, what: &str, order: [Kind; 2]) -> R<[T; 2]> {
+        Ok([self.ask(what, order[0])?, self.ask(what, order[1])?])
+    }
+
+    fn kill(&self, kind: Kind, rng: &mut words::Rng) -> R<parts::Recover> {
+        let said = parts::kill(self.part("crash", kind)?, rng)?;
+        let found: parts::Recover = self.ask("recover", kind)?;
+        // One commit can be on the disk without having been told
+        if !(said..=said + parts::FEW as u64).contains(&found.next) {
+            return Err(format!("{} said {said} and has {}", kind.name(), found.next).into());
+        }
+        Ok(found)
     }
 
     fn db(&self, kind: Kind) -> PathBuf {
@@ -197,9 +219,9 @@ impl Options {
 
     fn report(&self) -> R<()> {
         let mut runs: Vec<Run> = Vec::new();
-        for run in 1..=self.runs {
+        for round in 1..=self.rounds {
             for kind in Kind::ALL {
-                if let Ok(bytes) = std::fs::read(self.result(kind, run)) {
+                if let Ok(bytes) = std::fs::read(self.result(kind, round)) {
                     runs.push(serde_json::from_slice(&bytes)?);
                 }
             }
@@ -215,19 +237,12 @@ impl Options {
         Ok(())
     }
 
-    /// The engines take turns, and who goes first changes, so that what else the machine does hits both. Runs whose
-    /// results are there are not repeated.
+    /// Rounds whose results are there are not repeated.
     fn all(&self) -> R<()> {
         self.make()?;
-        for run in 1..=self.runs {
-            let mut order = Kind::ALL;
-            if run % 2 == 0 {
-                order.reverse();
-            }
-            for kind in order {
-                if !self.result(kind, run).exists() {
-                    self.run(kind, run)?;
-                }
+        for round in 1..=self.rounds {
+            if !Kind::ALL.iter().all(|k| self.result(*k, round).exists()) {
+                self.round(round)?;
             }
         }
         self.report()
@@ -317,11 +332,6 @@ fn main() -> R<()> {
         "all" => options(rest)?.all(),
         "make" => options(rest)?.make(),
         "report" => options(rest)?.report(),
-        "run" => {
-            let o = options(rest)?;
-            o.make()?;
-            o.run(o.engine.ok_or(USAGE)?, o.run)
-        }
         "part" => {
             let (what, rest) = rest.split_first().ok_or(USAGE)?;
             part(what, &options(rest)?)

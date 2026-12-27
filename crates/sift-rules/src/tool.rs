@@ -180,7 +180,8 @@ pub fn run(args: impl IntoIterator<Item = OsString>, said: &mut impl Write) -> R
             out,
         } => {
             // Before all that takes time
-            let last = after.map_or(Ok(0), |path| version_of(&path))?;
+            let before = after.map(|path| before(&path)).transpose()?;
+            let last = before.as_ref().map_or(0, |b| b.version);
             if !follows(last, version) {
                 return Err(Error::Version(last));
             }
@@ -202,6 +203,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>, said: &mut impl Write) -> R
             let new = File::options().write(true).create_new(true).open(&out);
             fill(new, &out, What::Out, &file)?;
             let own = public(&pair);
+            let before = match before {
+                None => "There was no rule set before.".to_owned(),
+                Some(before) => {
+                    let who = before.signer(&own, KNOWN);
+                    format!("The rule set before has version {last}, {who}.")
+                }
+            };
             let counts = match is_known(&own, KNOWN) {
                 true => "It is one of the keys that Sift knows",
                 false => {
@@ -210,7 +218,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>, said: &mut impl Write) -> R
             };
             format!(
                 "{}{} bytes were written, version {version}, for version {} of the normaliser, \
-                 signed with the key {own}\n{counts}\n",
+                 signed with the key {own}\n{counts}\n{before}\n",
                 tell(&report),
                 file.len(),
                 normalise::VERSION,
@@ -328,13 +336,51 @@ impl Sources {
     }
 }
 
-/// Of the last rule set, with its signature behind it. That one is not checked: it may be of a key that is gone, and
-/// whoever can change the file can leave it out as well.
-fn version_of(path: &Path) -> Result<u64, Error> {
+/// The last rule set. A signature that does not fit is no reason to stop: it may be of a key that is gone. It is said.
+struct Before {
+    version: u64,
+    body: Vec<u8>,
+    signature: [u8; SIGNATURE],
+}
+
+fn before(path: &Path) -> Result<Before, Error> {
     let most = (rules::MAX_FILE + SIGNATURE) as u64;
     let file = read(path, What::After, most)?;
-    let body = file.split_last_chunk::<SIGNATURE>().map(|(body, _)| body);
-    body.and_then(rules::version_of).ok_or(Error::NoRuleSet)
+    let (body, signature) = file.split_last_chunk().ok_or(Error::NoRuleSet)?;
+    Ok(Before {
+        version: rules::version_of(body).ok_or(Error::NoRuleSet)?,
+        body: body.to_vec(),
+        signature: *signature,
+    })
+}
+
+impl Before {
+    /// `own` is the public half of the key given now, and `keys` the text of `rules-keys.txt`.
+    fn signer(&self, own: &str, keys: &str) -> &'static str {
+        let signed = |key: &str| {
+            let key = bytes_of(key.trim());
+            let key = key.map(|key| UnparsedPublicKey::new(&ED25519, key));
+            key.is_some_and(|key| key.verify(&self.body, &self.signature).is_ok())
+        };
+        match (keys.lines().any(signed), signed(own)) {
+            (true, true) => "signed with the key given now, which Sift knows",
+            (true, false) => "signed with another key that Sift knows",
+            (false, true) => "signed with the key given now, which Sift does not know",
+            (false, false) => {
+                "BUT NOT SIGNED with the key given now or one that Sift knows: make sure it is the last one"
+            }
+        }
+    }
+}
+
+/// A key as it stands in the list.
+fn bytes_of(digits: &str) -> Option<Vec<u8>> {
+    let (pairs, []) = digits.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let digit = |c: u8| char::from(c).to_digit(16);
+    let byte = |two: &[u8; 2]| Some((digit(two[0])? << 4 | digit(two[1])?) as u8);
+    pairs.iter().map(byte).collect()
 }
 
 fn follows(last: u64, version: u64) -> bool {

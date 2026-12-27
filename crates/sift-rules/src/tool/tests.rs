@@ -86,7 +86,8 @@ fn a_key_is_made_and_a_set_is_signed_with_it() {
     let file = fs::read(&out).unwrap();
     let end = format!(
         "{} bytes were written, version 7, for version {} of the normaliser, signed with the key {half}\n\
-         SIFT DOES NOT KNOW THIS KEY: no Sift uses the rule set until it is built with the key\n",
+         SIFT DOES NOT KNOW THIS KEY: no Sift uses the rule set until it is built with the key\n\
+         There was no rule set before.\n",
         file.len(),
         normalise::VERSION
     );
@@ -209,6 +210,55 @@ fn a_version_follows_the_last_one_and_not_from_far() {
         .unwrap();
     let large = Error::TooLarge(What::After);
     assert_eq!(ask("--after @large --version 7", "four"), Err(large));
+}
+
+#[test]
+fn whose_the_rule_set_before_is_is_said() {
+    let (dir, ask) = ready("signer");
+    ask("--first --version 7", "one").unwrap();
+    let said = ask("--after @one --version 8", "two").unwrap();
+    let own = "\nThe rule set before has version 7, signed with the key given now, which Sift does not know.\n";
+    assert!(said.ends_with(own), "{said}");
+    // Changed, or by a key that nobody has any more
+    let mut file = fs::read(dir.path("one")).unwrap();
+    *file.last_mut().unwrap() ^= 1;
+    fs::write(dir.path("odd"), &file).unwrap();
+    let said = ask("--after @odd --version 8", "three").unwrap();
+    assert!(
+        said.contains("has version 7, BUT NOT SIGNED with the key given now"),
+        "{said}"
+    );
+
+    let own = public(&read_key(Path::new(&dir.path("key"))).unwrap());
+    let other = "0a".repeat(32);
+    let old = before(Path::new(&dir.path("one"))).unwrap();
+    let list = format!("# a key\n\n {} \n", own.to_uppercase());
+    for (now, keys, wanted) in [
+        (
+            &own,
+            &list,
+            "signed with the key given now, which Sift knows",
+        ),
+        (&other, &list, "signed with another key that Sift knows"),
+        (
+            &own,
+            &other,
+            "signed with the key given now, which Sift does not know",
+        ),
+    ] {
+        assert_eq!(old.signer(now, keys), wanted);
+    }
+    assert!(old.signer(&other, &other).starts_with("BUT NOT SIGNED"));
+    assert!(
+        before(Path::new(&dir.path("odd")))
+            .unwrap()
+            .signer(&own, &list)
+            .starts_with("BUT NOT")
+    );
+    assert_eq!(bytes_of("0aF1"), Some(vec![0x0a, 0xf1]));
+    for bad in ["0a1", "zo", "# a"] {
+        assert_eq!(bytes_of(bad), None);
+    }
 }
 
 /// The finished file goes through what the keeper asks of it.

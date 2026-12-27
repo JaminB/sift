@@ -587,6 +587,11 @@ impl RuleSet {
         let ones: u32 = bitmap.0.iter().map(|w| w.count_ones()).sum();
         let texts = wholes.len() + windows.len();
         let used: BTreeSet<u32> = chains.iter().flat_map(Chain::steps).collect();
+        // Hashed apart, so one that chains of both kinds name would never be found by one of them
+        let of = |run: bool| -> BTreeSet<u32> {
+            let of_it = chains.iter().filter(|c| (c.place == IN_RUN) == run);
+            of_it.flat_map(Chain::steps).collect()
+        };
         let partial: BTreeSet<u32> = (chains.iter().filter(|c| c.is_partial()))
             .flat_map(Chain::steps)
             .collect();
@@ -616,6 +621,7 @@ impl RuleSet {
             && after.iter().all(|a| a & !APART <= MAX_CLASS)
             && chains.iter().all(|c| c.valid(windows.len()))
             && used.len() == windows.len()
+            && of(true).is_disjoint(&of(false))
             && partial.len() <= MAX_PARTIAL
             && stems.len() <= MAX_STEMS
             && classes == paired

@@ -37,8 +37,9 @@ use std::{fmt, mem, ops::Range, sync::Arc};
 /// busy machine; up to 2.6 s with a rule set made of the pieces of just these names.
 ///
 /// The largest ordinary torrents, whose names fill all of 4 MiB, take up to 0.85 of it, with sets made to cost them as
-/// much as the limits on a set allow: a test counts them. Without those limits there would be a set for which they are too
-/// much ([`MAX_PARTIAL`], [`MAX_STEMS`](crate::rules::MAX_STEMS)).
+/// much as the limits on a set allow: a test counts them. Names of about 40 random hex digits or more can go over with such
+/// a set, the worst found from some 7,000 files with 128 digits each. Without those limits there would be a set for
+/// which they are too much ([`MAX_PARTIAL`], [`MAX_STEMS`](crate::rules::MAX_STEMS)).
 pub const BUDGET: u64 = 2_000_000_000;
 
 /// What a string costs before any of it is read.

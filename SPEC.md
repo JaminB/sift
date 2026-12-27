@@ -322,11 +322,13 @@ A deterministic rule engine, not a learned model. Stages:
      name times the names that the budget or 4 MiB allows). The largest
      ordinary torrents, whose names fill an info dict of 4 MiB, take 130 to 1,700 million with sets that the limits of
      4.3 allow and that are made of the pieces of just their names, so that each piece costs what it can: a test counts 14
-     kinds of names against six such sets. The most are names of made-up words of which hardly one comes twice, and names
-     with escapes, signs, numbers and letters with two looks all at once. *One kind goes over:* names of 64 random hex
-     digits, each read as digits and as letters. With a set that names nothing in them, all 41,000 for which there is room
-     take 900 million; with one made of their pieces about 20,000 fit, and a torrent of more is refused. With the
-     size limit raised to 16 MiB (13), one of 100,000 files with names as long as releases have can go over.
+     such kinds of names against six such sets, and the next kind at three lengths. The most are names of made-up words of
+     which hardly one comes twice, and names with escapes, signs, numbers and letters with two looks all at once. *One
+     kind goes over:* names of about 40 random hex digits or more, each read as digits and as letters. With a set that
+     names nothing in them, all for which there is room fit. With one made of just their pieces, a torrent is refused
+     from about 51,000 files with 40 digits (SHA-1), 23,000 with 64 (SHA-256) and 7,000 with 128 (SHA-512), the worst
+     found. With the size limit raised to 16 MiB (13), one of 100,000 files with names as long as releases have can go
+     over.
    * **Outside the budget** is what works out the ways of 4.1, before the filter reads a string. It grows with the length
      of the names alone: at most 0.7 s for 4 MiB of names full of marks for the direction of text (measured), and 0.003 s
      for 4 MiB of plain ones.
@@ -382,9 +384,9 @@ A readable term list in a public repository is a guide for the people it is mean
   lie in a token, or in the run. And at most 1,024 different beginnings of chains, which are rows of windows that another
   one must follow. The engine asks which chains go on with what a token has and does not try each, so it does not matter
   how many begin alike. Both limits hold for the whole set, in the compiler and when a file is read. *What can still be
-  written:* `*zorb*(vel|vek|vem|ven)###*` has one beginning and 4,001 windows, and 14 entries that differ only in the
-  first word fit together; two such entries with different ends do not. `*###*vel*` takes 1,000 of the 1,024 beginnings
-  and `*vel*###*` one. Entries without `*`, and those of the kind `*zorb*`, count for neither.
+  written:* `*zorb*(vel|vek|vem|ven)###*` has one beginning and 4,001 windows, and 28 entries that differ only in the
+  first word, all of one length, fit together; two such entries with different ends do not. `*###*vel*` takes 1,000 of
+  the 1,024 beginnings and `*vel*###*` one. Entries without `*`, and those of the kind `*zorb*`, count for neither.
 * **Sources.** The private repository holds 18 always-on patterns taken from bitmagnet (MIT) and an adult
   class taken from bitmagnet and from LDNOOBW (CC BY 4.0). Every build that ships a rule set, and the docs,
   carry both notices (`sift licenses` prints them; `NOTICE` is in each release). Those entries are public in
@@ -2136,10 +2138,12 @@ can open, or not at all.
 
 The version is given by hand, and with it the last rule set that was published (`--after FILE`), or `--first` when there is
 none. A Sift that has seen a version never takes a lower one (4.9), so the new one must be higher than that of the file, and
-by 1,000 at most: a slip that lands far too high could never be taken back. Of the old file only the digest is looked at
-and not the signature, since its key may be gone. `--oldest` may not be newer than the program itself. The finished file
-goes through the check of 4.9 with the key that signed it before it is written. The program says which version of the
-normaliser the set is for, and whether its key is in the `rules-keys.txt` it was built with: if not, no Sift uses the set.
+by 1,000 at most: a slip that lands far too high could never be taken back. Of the old file the digest has to fit, and
+the signature need not, since its key may be gone: the program says the version of that file and whether it is signed
+with the key given now, with one Sift knows, or with neither. `--oldest` may not be newer than the program itself. The
+finished file goes through the check of 4.9 with the key that signed it before it is written. The program says which
+version of the normaliser the set is for, and whether its key is in the `rules-keys.txt` it was built with: if not, no
+Sift uses the set.
 
 ### 16.4 Git workflow
 

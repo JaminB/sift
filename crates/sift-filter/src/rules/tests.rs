@@ -526,6 +526,42 @@ fn a_window_no_chain_has_is_no_rule() {
     assert_eq!(refusal(&steps(1, 1)), Unusable::Invalid);
 }
 
+/// The windows of the run are hashed apart from those of tokens, so one of the two chains would never match.
+#[test]
+fn a_window_is_of_tokens_or_of_the_run() {
+    let mut draft = Draft::new([3; 32], 1, NOW);
+    let any = Ends::default();
+    draft.run("quokkel", Then::Refuse).unwrap();
+    draft.run("tazzigo", Then::Refuse).unwrap();
+    draft
+        .chain(&["quokkel", "tazzigo"], any, Then::Refuse)
+        .unwrap();
+    // One text in both places is two windows
+    let file = draft.finish().unwrap();
+    let rules = RuleSet::load(&file, NOW).unwrap();
+    // One chain more, of a single window, with all else as it has to be
+    let more = |window: &[u8], run: bool, place: u8| {
+        let mut chain = [0xff; CHAIN];
+        let number = rules.window(window, run).unwrap();
+        chain[..4].copy_from_slice(&number.to_le_bytes());
+        chain[16..].copy_from_slice(&[place, 0]);
+        let mut body = file[..file.len() - DIGEST].to_vec();
+        let chains = body.len() - 3 * CHAIN;
+        let mut all: Vec<[u8; CHAIN]> = body[chains..].as_chunks().0.to_vec();
+        all.push(chain);
+        all.sort_by_key(|c| [0, 4, 8, 12].map(|n| word(&c[n..n + 4])));
+        body.truncate(chains);
+        body.extend(all.iter().flatten());
+        body[102] += 1;
+        RuleSet::load(&sealed(body), NOW).err()
+    };
+    for window in [b"quokkel", b"tazzigo"] {
+        assert_eq!(more(window, false, 0), None);
+        assert_eq!(more(window, false, IN_RUN), Some(Unusable::Invalid));
+        assert_eq!(more(window, true, 0), Some(Unusable::Invalid));
+    }
+}
+
 /// Whether a text is marked cannot be seen in the file without the text.
 #[test]
 fn the_mark_of_a_text_is_hidden() {

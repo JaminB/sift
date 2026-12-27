@@ -777,6 +777,13 @@ fn a_used_up_budget_refuses_and_every_step_is_counted() {
 
 const ROOT: &str = "Zorbel.Blick.2020.Collection-QUEN";
 
+/// Digits of a hash, new for each `n`.
+fn hex(n: usize, digits: usize) -> String {
+    let hash = sha2::Sha512::digest(n.to_le_bytes());
+    let all: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    all[..digits].to_owned()
+}
+
 type Rules<'a> = &'a mut dyn FnMut(&mut Draft) -> Result<(), BadRule>;
 
 /// Sets with windows of as many lengths as there may be, for torrents with these names. None refuses one of them, and
@@ -942,7 +949,7 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
     ];
     let word = |n: usize| WORDS[n % 7];
     type Kind = fn(&dyn Fn(usize) -> &'static str, usize) -> String;
-    let kinds: [(&str, Kind); 15] = [
+    let kinds: [(&str, Kind); 17] = [
         ("numbers", |_, n| format!("{n:05}.ts")),
         ("pictures", |_, n| format!("IMG_2020_{n:05}.jpg")),
         ("tracks", |w, n| {
@@ -991,10 +998,9 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
                 word(n + 3)
             )
         }),
-        ("hashes", |_, n| {
-            let hash = sha2::Sha256::digest(n.to_le_bytes());
-            hash.iter().map(|b| format!("{b:02x}")).collect()
-        }),
+        ("40 hex digits", |_, n| hex(n, 40)),
+        ("64 hex digits", |_, n| hex(n, 64)),
+        ("128 hex digits", |_, n| hex(n, 128)),
         ("sources", |w, n| {
             format!("{}_{}{}_test_{n}.cpp", w(n), w(n / 7), n % 9)
         }),
@@ -1031,9 +1037,15 @@ fn an_ordinary_torrent_does_not_come_near_the_budget() {
             }
             // What bencode puts around each
             let each = 33 + names.iter().map(String::len).sum::<usize>() / names.len();
-            // Every one of them is new and long, and is read as letters as well: there is room for 41,000 of them, and
-            // so many are too much for a set that is made of their pieces
-            let fits = if kind == "hashes" { 16_000 } else { 100_000 };
+            // Every one of them is new and long, and is read as letters as well. There is room for 57,000, 43,000 and
+            // 26,000. Too many for a set that is made of their pieces are 51,000, 23,000 and 7,000, counted one by one;
+            // what is worked out from a few names, as here, comes out higher
+            let fits = match kind {
+                "40 hex digits" => 34_000,
+                "64 hex digits" => 16_000,
+                "128 hex digits" => 5_000,
+                _ => 100_000,
+            };
             let files = ((4 << 20) / each).min(fits);
             let work = e.search.work * files as u64 / NAMES as u64;
             assert!(e.passes(), "{kind} {set}");

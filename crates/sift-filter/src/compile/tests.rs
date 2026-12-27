@@ -576,6 +576,21 @@ fn what_is_wrong_with_all_together_names_who_brought_it() {
     assert_eq!(ids(&stems("###"), why), ["d", "a", "c"]);
 }
 
+/// The example of SPEC 4.3.
+#[test]
+fn entries_with_the_same_end_fit_together() {
+    let entry = |n: usize| {
+        let word: String = [n / 5, n % 5]
+            .map(|i| ["zo", "ve", "qui", "ta", "bli", "mu"][i])
+            .concat();
+        format!("e{n}\tm\tglob\t*{word:x<6}*(vel|vek|vem|ven)###*\n")
+    };
+    let mut lines: String = (0..28).map(entry).collect();
+    assert_eq!(made(&lines, "").err(), None);
+    lines += &entry(28);
+    assert!(made(&lines, "").is_err());
+}
+
 /// The same text again takes no room, and time all the same.
 #[test]
 fn all_entries_together_have_only_so_many_alternatives() {

@@ -395,3 +395,24 @@ fn what_is_said_names_a_reason_and_no_rule() {
     said.dedup();
     assert_eq!(said.len(), all.len());
 }
+
+/// What came by HTTPS is held to the same as the file: who signed it.
+#[test]
+fn a_fetched_rule_set_counts_only_with_a_good_signature() {
+    let signer = Signer::new();
+    let rules = for_sift([0, 0, 1]);
+    let whole = signer.sign(rules.clone());
+    let come = |bytes: &[u8], by: &Signer| {
+        let file = Unchecked::new(bytes.to_vec());
+        fetched_with(file, &keys(&[by])).map(|s| s.rules().version())
+    };
+    assert_eq!(come(&whole, &signer), Ok(5));
+    let mut other = whole.clone();
+    other[9] ^= 1;
+    for bytes in [&other[..], &rules, &whole[1..], b"", b"<html>"] {
+        assert_eq!(come(bytes, &signer), Err(Refused::Signature));
+    }
+    assert_eq!(come(&whole, &Signer::new()), Err(Refused::Signature));
+    // Under the keys of the program, or without any
+    assert!(fetched(Unchecked::new(whole)).is_err());
+}

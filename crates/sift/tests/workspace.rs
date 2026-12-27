@@ -487,11 +487,15 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 17] = [
+const MAY_OPEN_SOCKETS: [&str; 19] = [
+    // Finds a port of 127.0.0.1 that nobody listens on
+    "sift-crawler/src/fetch/tests.rs",
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // The far end, on 127.0.0.1
     "sift-net/src/direct/tests.rs",
+    // Web servers, and the far end of a tunnel, on 127.0.0.1
+    "sift-net/src/https/tests/real/tests.rs",
     // The proxy, a node and a peer, on 127.0.0.1
     "sift-net/src/socks/tests.rs",
     // The system's sockets, for the ways out that use them
@@ -811,6 +815,65 @@ fn only_tests_use_the_filter_for_this_machine() {
     assert_eq!(all.len(), used.len() + 1, "{all:?}");
 }
 
+/// Whom a certificate has to come from is built in (SPEC 6.7). Tests have an authority of their own, by a function that the
+/// program is built without.
+#[test]
+fn only_tests_choose_whom_certificates_are_believed_from() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.sort();
+    // The last three would write the keys of TLS where `SSLKEYLOGFILE` says
+    let words = [
+        "trusting",
+        "webpki_roots",
+        "RootCertStore",
+        "dangerous",
+        "key_log",
+        "KeyLog",
+        "KeyLogFile",
+    ];
+    files.retain(|f| !tests_only(&dir, f) && names(&read(f), &words).is_some());
+    let net = dir.join("sift-net").join("src");
+    // The second is compiled for tests only
+    assert_eq!(
+        files,
+        [net.join("https.rs"), net.join("sim").join("web.rs")]
+    );
+    let source = read(&files[0]).replace('\r', "");
+    let guarded = "#[cfg(any(test, feature = \"sim\"))]\n    pub fn trusting(";
+    assert!(source.contains(guarded));
+    let lines = [
+        "ClientConfig, ClientConnection, RootCertStore,",
+        "let roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();",
+        "Self::with(RootCertStore { roots }, now)",
+        "pub fn trusting(roots: RootCertStore, now: SystemTime) -> Self {",
+        "fn with(roots: RootCertStore, now: SystemTime) -> Self {",
+    ];
+    assert_eq!(lines_with(&code(&source), &words), lines);
+}
+
+/// What came by HTTPS leaves its wrapping in one place, which is the check of the signature (SPEC 6.7).
+#[test]
+fn a_fetched_file_is_checked_before_anything_else() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.sort();
+    let mut found = Vec::new();
+    for file in files.iter().filter(|f| !tests_only(&dir, f)) {
+        let source = code(&read(file));
+        let lines = lines_with(&source, &["to_be_checked"]);
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        found.extend(lines.iter().map(|l| (name.clone(), (*l).to_owned())));
+    }
+    let want = [
+        ("pipe.rs", "pub fn to_be_checked(self) -> Vec<u8> {"),
+        ("rules.rs", "check(file.to_be_checked(), keys)"),
+    ];
+    assert_eq!(found, want.map(|(f, l)| (f.to_owned(), l.to_owned())));
+}
+
 /// The files under `dir` that name a socket, in order.
 fn socket_users(dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
@@ -1107,7 +1170,7 @@ fn nothing_can_turn_the_filter_off() {
 }
 
 /// Which file asks whose signature counts, and all it says about it. Another place would be a key beside the owner's.
-const KEYS: [(&str, &str); 6] = [
+const KEYS: [(&str, &str); 7] = [
     (
         "sift-keeper/src/rules.rs",
         "pub(crate) struct Keys(Vec<[u8; 32]>);",
@@ -1119,6 +1182,11 @@ const KEYS: [(&str, &str); 6] = [
     (
         "sift-keeper/src/rules.rs",
         "Keys(lines.filter_map(key).collect())",
+    ),
+    // For what came by HTTPS
+    (
+        "sift-keeper/src/rules.rs",
+        "fetched_with(file, &Keys::built_in())",
     ),
     (
         "sift-keeper/src/run.rs",
@@ -1168,7 +1236,7 @@ const HANDS_RULES: [(&str, &str); 5] = [
     // Puts together what came over the pipe
     (
         "sift-crawler/src/pipe.rs",
-        "Counter, Event, Gather, Heard, MAX_RECORD, Start, ToKeeper,",
+        "Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Start, ToKeeper, Unchecked, Wanted,",
     ),
     (
         "sift-crawler/src/pipe.rs",
@@ -1886,7 +1954,7 @@ fn a_planted_message_is_found() {
 /// Every place that leaves out rules of the emission check, as it is written there. All are tests of the simulator, which
 /// send what Sift never would or know what Sift would have to ask. A test of Sift has no reason to be here, but for one:
 /// the measurement of H1 (SPEC 8.3) may waive `NotTheSampler`, and only that. A run with `lookups` over 8 is listed too.
-const WAIVERS: [(&str, &str); 29] = [
+const WAIVERS: [(&str, &str); 43] = [
     // Judges what real sockets sent and leaves nothing out
     (
         "sift-net/src/direct/tests.rs",
@@ -1913,6 +1981,38 @@ const WAIVERS: [(&str, &str); 29] = [
         "sift-net/src/direct/tests.rs",
         "assert_eq!((broken.all, broken.faults[0].rule), (1, Rule::NameQuestion));",
     ),
+    // Judges what reached web servers through each way out and leaves nothing out
+    ("sift-net/src/https/tests/real/tests.rs", "emission::{"),
+    (
+        "sift-net/src/https/tests/real/tests.rs",
+        "fn check(&self) -> Result<(), emission::Broken> {",
+    ),
+    (
+        "sift-net/src/https/tests/real/tests.rs",
+        "emission::check(&self.0.lock().unwrap(), &[])",
+    ),
+    (
+        "sift-net/src/https/tests/real/tests.rs",
+        "emission::check(&through, &[]).unwrap();",
+    ),
+    (
+        "sift-net/src/https/tests/real/tests.rs",
+        "let broken = emission::check(&through[2..], &[]).unwrap_err();",
+    ),
+    (
+        "sift-net/src/https/tests/real/tests.rs",
+        "assert_eq!(broken.faults[0].rule, Rule::Stranger);",
+    ),
+    // What the web server of the tests has to find
+    ("sift-net/src/https/tests.rs", "emission::Rule,"),
+    (
+        "sift-net/src/https/tests.rs",
+        "(more, Some(Rule::HostRequest)),",
+    ),
+    (
+        "sift-net/src/https/tests.rs",
+        "(goodbye, Some(Rule::TlsRecord)),",
+    ),
     (
         "sift-net/src/sim/dht/tests.rs",
         "sim::{Link, Sent, Sim, What, emission::Rule, run, until},",
@@ -1937,6 +2037,24 @@ const WAIVERS: [(&str, &str); 29] = [
     ("sift-net/src/sim/dht/tests.rs", "sim.waive(Rule::ALL);"),
     // Bytes that only have to travel
     ("sift-net/src/sim/tests.rs", "sim.waive(Rule::ALL);"),
+    // The host's part of the check: what is sealed, which only a web server can read
+    ("sift-net/src/sim/web.rs", "emission::{Rule, tls},"),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::TlsRecord);",
+    ),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::HostRequest);",
+    ),
+    (
+        "sift-net/src/sim/web.rs",
+        "self.inside().wrong = Some(Rule::TlsRecord);",
+    ),
+    (
+        "sift-net/src/sim/web.rs",
+        "inside.wrong = Some(Rule::HostRequest);",
+    ),
     // The ways to waive and to widen
     ("sift-net/src/sim.rs", "use emission::{Checker, Rule};"),
     (

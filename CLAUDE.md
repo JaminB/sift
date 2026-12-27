@@ -147,11 +147,14 @@ What was run, where, and what never was. Do not paper over them.
   others wrote, a paid proxy or a real network, and no capture was taken. How many real proxies name a relay at their own
   address, the only one taken, is not known. In this mode, as in `direct`, nothing but Sift's code keeps the crawler from
   other addresses, on every system (SPEC 3).
+* HTTPS (`sift-net/src/https.rs`) only ever met the web servers its tests make, on `127.0.0.1` or in memory: never a real host, and
+  never a certificate that an authority of the built-in list has signed. In the sandbox the crawler came as far as refusing an unknown
+  one. Nothing asks for a file yet (#66).
 * Nothing looks at the system's limit of open files. Where it is below the budget of connections (macOS: 256 by default) the
   attempts beyond it fail and look like peers that could not be reached. Never tried.
-* The emission check sees only what goes through the simulator, and what a node and a peer on `127.0.0.1` get from the system's
-  sockets, or in `socks5` mode at a proxy in the test. The tunnel has tests of its own for what leaves it; DNS and
-  HTTPS each need a check of their own (SPEC 15). It finds ids that are constant, counted or
+* The emission check sees only what goes through the simulator, and what a node, a peer and a web server on `127.0.0.1` get from the system's
+  sockets, or in `socks5` mode at a proxy in the test. The tunnel has tests of its own for what leaves it; its
+  DNS needs a check of its own (SPEC 15). It finds ids that are constant, counted or
   signed, and cannot show that a generator is unpredictable. Machine and user names are looked for only when they have
   4 bytes or more and an environment variable gives them; on Linux and macOS the machine's name is seldom there.
 * The shares of node and peer kinds in the simulated DHT are made up, but for the two numbers of SPEC 8.1. Its nodes never

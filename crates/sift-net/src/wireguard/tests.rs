@@ -1,4 +1,4 @@
-pub(super) mod far;
+pub(crate) mod far;
 
 use super::*;
 use crate::{
@@ -24,8 +24,8 @@ const MTU: usize = 1420;
 const DNS: &str = "DNS = 10.64.0.1, 10.64.0.2";
 
 /// A tunnel over an outside in memory, with its far end.
-struct Pair {
-    sift: Arc<Wireguard>,
+pub(crate) struct Pair {
+    pub sift: Arc<Wireguard>,
     wire: Arc<Wire>,
     far: Arc<Mutex<Far>>,
 }
@@ -42,7 +42,7 @@ impl Pair {
         Self::with(plain(DNS), Far::new(2, false, MTU))
     }
 
-    async fn ready() -> Self {
+    pub async fn ready() -> Self {
         let pair = Self::new();
         pair.until(State::Ready).await;
         pair
@@ -61,7 +61,7 @@ impl Pair {
         *self.sift.state().borrow()
     }
 
-    fn far(&self) -> MutexGuard<'_, Far> {
+    pub fn far(&self) -> MutexGuard<'_, Far> {
         self.far.lock().unwrap()
     }
 

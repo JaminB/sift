@@ -13,6 +13,7 @@
 pub mod proxied;
 mod shape;
 mod spread;
+pub mod tls;
 
 use super::{Sent, What};
 use shape::{Question, Said};
@@ -73,6 +74,14 @@ rules! {
     // Names
     NameQuestion: "sent to a name server, and no question for the IPv4 address of a name in the config",
     NameId: "ids of questions about names that are constant or counted",
+    // Hosts of the program
+    NotTls: "bytes to a host that do not begin as TLS does",
+    OtherHost: "another name than that of the host in the clear, or none",
+    HelloField: "something in the first message of TLS that is not in the table, such as a ticket of an earlier connection",
+    HelloReused: "a value of TLS that was not drawn for this connection",
+    TlsRecord: "a record of TLS that has no place there",
+    TooMuchSealed: "more sealed bytes to a host than one request has",
+    HostRequest: "a request to a host other than the one in the table",
     // Any message
     NotBencode: "no bencode where there must be some",
     Trailing: "bytes after the end of a message",
@@ -172,6 +181,8 @@ pub enum Event {
     /// The config names this server and these names: it may be asked for their IPv4 addresses, and nothing else may reach
     /// it. The owner's word, so it need not be a public address.
     Names(SocketAddrV4, Vec<String>),
+    /// The program names this host, and it is at this address: it may be connected to, and spoken to in TLS.
+    Host(SocketAddrV4, String),
     /// This connection broke, by a loss of the way out, a reset or a failed write: it may end inside a message.
     Failed(u64),
 }
@@ -185,6 +196,7 @@ pub fn check(events: &[Event], waived: &[Rule]) -> Result<(), Broken> {
             Event::Sent(sent) => checker.sent(sent),
             Event::Heard(from, data) => checker.heard(*from, data),
             Event::Names(server, names) => checker.may_ask(*server, names),
+            Event::Host(at, name) => checker.may_fetch(*at, name),
             Event::Failed(id) => checker.failed(*id),
         }
     }
@@ -285,9 +297,14 @@ fn mark(a: SocketAddrV4) -> u32 {
     (mix(0, place(a)) >> 32) as u32 | 1
 }
 
+enum Reader {
+    Peer(shape::Stream),
+    Host(tls::Stream),
+}
+
 struct Stream {
     to: SocketAddrV4,
-    reader: shape::Stream,
+    reader: Reader,
     failed: bool,
     /// The last write on it.
     last: (u64, Duration),
@@ -323,6 +340,9 @@ pub struct Checker {
     /// Name servers, each with the names it may be asked for, as the program gets them from the config.
     servers: Vec<(SocketAddrV4, Vec<String>)>,
     name_ids: Vec<u16>,
+    /// Hosts of the program, and what was drawn for connections to them.
+    hosts: Vec<(SocketAddrV4, String)>,
+    drawn: Set,
 }
 
 impl Default for Checker {
@@ -360,6 +380,8 @@ impl Checker {
             streams: HashMap::new(),
             servers: Vec::new(),
             name_ids: Vec::new(),
+            hosts: Vec::new(),
+            drawn: Set::default(),
         }
     }
 
@@ -387,6 +409,11 @@ impl Checker {
     /// See [`Event::Names`].
     pub fn may_ask(&mut self, server: SocketAddrV4, names: &[String]) {
         self.servers.push((server, names.to_vec()));
+    }
+
+    /// See [`Event::Host`].
+    pub fn may_fetch(&mut self, at: SocketAddrV4, name: &str) {
+        self.hosts.push((at, name.to_owned()));
     }
 
     /// To compare with other runs, unless that is waived.
@@ -438,12 +465,16 @@ impl Checker {
             }
             What::Connect(id) => {
                 self.destination(sent.to);
-                if !self.peers.contains(&place(sent.to)) {
+                let host = self.hosts.iter().any(|(at, _)| *at == sent.to);
+                if !host && !self.peers.contains(&place(sent.to)) {
                     self.fault(Rule::Stranger);
                 }
                 let stream = Stream {
                     to: sent.to,
-                    reader: shape::Stream::default(),
+                    reader: match host {
+                        true => Reader::Host(tls::Stream::default()),
+                        false => Reader::Peer(shape::Stream::default()),
+                    },
                     failed: false,
                     last: (self.count, sent.at),
                 };
@@ -552,7 +583,18 @@ impl Checker {
             return self.fault(Rule::Undialled);
         };
         stream.last = (self.count, self.at);
-        let hello = match stream.reader.read(data) {
+        let reader = match &mut stream.reader {
+            Reader::Peer(reader) => reader,
+            Reader::Host(reader) => {
+                let names = self.hosts.iter().filter(|(at, _)| *at == to);
+                let names: Vec<_> = names.map(|(_, name)| name.as_str()).collect();
+                return match reader.read(data, &names) {
+                    Ok(drawn) => self.drawn(&drawn),
+                    Err(rule) => self.fault(rule),
+                };
+            }
+        };
+        let hello = match reader.read(data) {
             Ok(None) => return,
             Ok(Some(hello)) => hello,
             Err((hello, rule)) => {
@@ -577,6 +619,23 @@ impl Checker {
             self.fault(Rule::PeerId);
         }
         if self.names.told(&hello.peer_id) {
+            self.fault(Rule::Name);
+        }
+    }
+
+    /// What stands in the clear in a connection to a host must say nothing of this machine or of another connection.
+    fn drawn(&mut self, drawn: &tls::Drawn) {
+        let mut used = false;
+        for value in drawn {
+            let ends = value.first_chunk().zip(value.last_chunk());
+            let (first, last) = ends.expect("32 bytes at least");
+            used |= plain(first) || plain(last) || !self.drawn.insert(short(first));
+        }
+        if used {
+            self.fault(Rule::HelloReused);
+        }
+        let named = drawn.iter().filter(|value| self.names.anywhere(value));
+        if named.count() > 0 {
             self.fault(Rule::Name);
         }
     }
@@ -631,7 +690,11 @@ impl Checker {
         let count = self.count;
         for s in streams {
             (self.count, self.at, self.to) = (s.last.0, s.last.1, Some(s.to));
-            match s.reader.end() {
+            let end = match &s.reader {
+                Reader::Peer(reader) => reader.end(),
+                Reader::Host(reader) => reader.end(),
+            };
+            match end {
                 Ok(()) | Err(Rule::Cut) if s.failed => {}
                 Ok(()) => {}
                 Err(rule) => self.fault(rule),

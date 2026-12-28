@@ -91,7 +91,7 @@ pub const CELLS: usize = Table::Hours.start() + Table::Hours.cells();
 pub const BYTES: usize = CELLS * 2;
 
 /// The class of a number of hashes: 0 when the node did not say, 1 for none, and then one for each power of two, up to all
-/// from four million on.
+/// from two million on.
 pub fn load(total: Option<u64>) -> u8 {
     let class = match total {
         None => 0,

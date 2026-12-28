@@ -2482,7 +2482,7 @@ On disk, `shape.redb` holds one snapshot a day of the grids, the histograms and 
 * **Hourly totals** go in rounded down to two digits, and as nothing when under 100, once their hour is over or Sift ends. With them go the shares of 5.1 and of the panel (8.5) the hours it is made of, the hashes seen, those seen once, both lower bounds and the
   coverage. The decided share and the times until decided are left out: they are off by the factor of the run, and a history of many runs would show the true ones. The keeper has them in memory while it runs.
 * **Writing** has a thread of its own in the keeper, once in 10 minutes at most, in one transaction. A write that is cut off leaves the file as it was before or as it is after. One that cannot be written is said once in the log and tried again; up to 48 hours and 2 days wait in memory, then
-  the oldest are lost. Neither the crawl nor the store waits for it, and at the end of Sift it has 1 s more. A file of a newer Sift, or one that others can open, is left alone, and nothing is written as long as it is there.
+  the oldest are lost. Neither the crawl nor the store waits for it, and at the end of Sift it has 1 s more; what is not written by then is cut off. A file of a newer Sift, or one that others can open, is left alone, and nothing is written as long as it is there.
 * **Damage.** The whole file is checked each time it is opened. A damaged one is set aside like the others (11), with a line in the log, and a new one is begun with what was to be written. The history until then is lost to the plates. This is done once in a run: when the
   new one is damaged too, nothing more is written until the next start.
 

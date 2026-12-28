@@ -123,14 +123,10 @@ pub(crate) fn with_keys(
     let (stopper, mut looker) = (crawler.stopper(), Looker::open());
     let queue = desk.queue.clone();
     queue.begin();
+    let _shut = desk.shapes.start(data.clone(), desk.clone());
     let ended = thread::scope(|scope| {
         scope.spawn(|| writer.run(&queue));
         let _closed = Closed(&queue);
-        let (shapes, around) = (desk.shapes.clone(), desk.clone());
-        shapes.begin();
-        let _shut = shape::Shut(desk.shapes.clone());
-        let place = data.clone();
-        scope.spawn(move || shapes.run(&place, &around));
         let looking = desk.clone();
         scope.spawn(move || {
             looking.save_until(&wait, LOOK);

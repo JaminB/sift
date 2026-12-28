@@ -166,7 +166,14 @@ fn a_day_ends_by_the_days_clock_and_an_hour_within_it() {
     assert_eq!(c.clock(NOON + 40 * 60 * MIN), None);
     all(&mut c);
     assert_eq!(cells(&c, Table::Blocks), [(20 << 8, 5)]);
-    // A clock that is put back ends the day as well
+    // Put back within the day, no node is counted again for an hour that was there
+    c.clock(NOON + 43 * 60 * MIN);
+    all(&mut c);
+    let before = cells(&c, Table::Hours);
+    assert_eq!(c.clock(NOON + 40 * 60 * MIN), None);
+    all(&mut c);
+    assert_eq!(cells(&c, Table::Hours), before);
+    // A clock that is put back over midnight ends the day as well
     assert_eq!(c.clock(NOON).unwrap().day, 20_702);
 }
 

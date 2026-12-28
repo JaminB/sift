@@ -27,7 +27,7 @@ pub struct Batch {
     nodes: Option<Vec<u8>>,
     figures: Option<Figures>,
     kinds: Option<Kinds>,
-    /// The newest of each day, of two days at most: one that ended and the one that began.
+    /// One for each day, of two days at most: one that ended and the one that began.
     shapes: Vec<Snapshot>,
 }
 
@@ -62,9 +62,11 @@ impl Batch {
         self.kinds = Some(kinds);
     }
 
-    /// Takes the place of an older one of its day.
-    pub fn shape(&mut self, snapshot: Snapshot) {
-        self.shapes.retain(|s| s.day != snapshot.day);
+    /// Joined with an older one of its day: when the clock was put back over midnight, the day was begun again.
+    pub fn shape(&mut self, mut snapshot: Snapshot) {
+        if let Some(at) = self.shapes.iter().position(|s| s.day == snapshot.day) {
+            snapshot.join(&self.shapes.remove(at));
+        }
         self.shapes.push(snapshot);
         if self.shapes.len() > 2 {
             self.shapes.remove(0);

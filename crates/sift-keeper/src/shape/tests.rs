@@ -1,7 +1,7 @@
 use super::*;
 use crate::files::tests::{Dir, loosen};
 use sift_core::shape::{LONGER, Share, Table, Tally};
-use std::{cell::RefCell, io, thread};
+use std::{cell::RefCell, io};
 
 /// Clocks that are set by hand, and what was logged.
 #[derive(Default)]
@@ -10,6 +10,18 @@ struct Bench(Mutex<(u64, Vec<Event>)>);
 impl Bench {
     fn said(&self) -> Vec<Event> {
         std::mem::take(&mut self.0.lock().unwrap().1)
+    }
+}
+
+impl Around for Arc<Bench> {
+    fn now(&self) -> Now {
+        (**self).now()
+    }
+    fn log(&self, event: Event) {
+        (**self).log(event);
+    }
+    fn failed(&self, why: Error) {
+        (**self).failed(why);
     }
 }
 
@@ -84,25 +96,24 @@ fn names(dir: &Dir) -> Vec<String> {
 #[test]
 fn what_was_told_is_in_the_file_at_the_end() {
     let dir = Dir::new("shape-end");
-    let data = Data::open(&dir.0).unwrap();
-    let bench = Bench::default();
+    let bench = Arc::new(Bench::default());
     for _ in 0..2 {
+        // The directory is free again after each
+        let data = Arc::new(Data::open(&dir.0).unwrap());
         let shapes = Shapes::default();
-        shapes.begin();
-        thread::scope(|scope| {
-            let _shut = Shut(shapes.clone());
-            scope.spawn(|| shapes.run(&data, &bench));
-            shapes.count(Counter::QueriesSent, 1000, at(FIRST));
-            shapes.figures(figures(), at(FIRST));
-            shapes.kinds(Kinds::read([5, 10, 15]).unwrap(), at(FIRST));
-            shapes.snapshot(snapshot(TODAY, 10), at(FIRST));
-            // What was told last is here as it was told
-            assert_eq!(shapes.latest(), Some(figures()));
-            shapes.close();
-            shapes.wait(Duration::from_secs(60));
-            assert!(shapes.inside().over);
-        });
+        let shut = shapes.start(data, bench.clone());
+        shapes.count(Counter::QueriesSent, 1000, at(FIRST));
+        shapes.figures(figures(), at(FIRST));
+        shapes.kinds(Kinds::read([5, 10, 15]).unwrap(), at(FIRST));
+        shapes.snapshot(snapshot(TODAY, 10), at(FIRST));
+        // What was told last is here as it was told
+        assert_eq!(shapes.latest(), Some(figures()));
+        shapes.close();
+        shapes.wait(Duration::from_secs(60));
+        assert!(shapes.inside().over);
+        drop(shut);
     }
+    let data = Data::open(&dir.0).unwrap();
     // Two runs in one hour
     assert_eq!(there(&data), (2000, vec![TODAY]));
     let (_, hours) = shape::list(Box::new(File::new(&data).open().unwrap())).unwrap();
@@ -112,15 +123,51 @@ fn what_was_told_is_in_the_file_at_the_end() {
     assert_eq!(names(&dir), [NAME]);
 }
 
-/// Nobody waits for a thread that was never started, nor longer than allowed for one that hangs.
+/// Nobody waits for a thread that was never started, nor longer than allowed for one that hangs, as a disk can.
 #[test]
 fn waiting_has_an_end() {
     let shapes = Shapes::default();
     shapes.close();
     shapes.wait(Duration::from_secs(3600));
-    shapes.begin();
-    shapes.wait(Duration::from_millis(10));
+
+    let dir = Dir::new("shape-hangs");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let bench = Arc::new(Bench::default());
+    let shapes = Shapes::default();
+    // It asks for the time before it writes, and gets no answer
+    let hangs = bench.0.lock().unwrap();
+    let shut = shapes.start(data, bench.clone());
+    let began = std::time::Instant::now();
+    drop(shut);
+    assert!(began.elapsed() < 10 * LAST);
     assert!(!shapes.inside().over);
+    drop(hangs);
+    shapes.wait(Duration::from_secs(60));
+    assert!(shapes.inside().over);
+}
+
+/// A damaged file that another program holds for now is set aside later.
+#[cfg(windows)]
+#[test]
+fn setting_aside_is_tried_again_until_it_goes_well() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Dir::new("shape-held");
+    let data = Data::open(&dir.0).unwrap();
+    let bench = Bench::default();
+    let mut file = File::new(&data);
+    fs::write(&file.path, "").unwrap();
+    drop(files::create_owned(&dir.0.join("plum"), NAME).unwrap());
+    fs::rename(dir.0.join("plum"), &file.path).unwrap();
+    // Everything but renaming goes
+    let mut open = OpenOptions::new();
+    let held = open.read(true).share_mode(3).open(&file.path).unwrap();
+    assert!(!file.write(&told(1000), now(0), &bench));
+    drop(held);
+    assert!(file.write(&told(1000), now(0), &bench));
+    let said = bench.said();
+    let want = [Event::ShapeSetAside, Event::ShapeSavedAgain];
+    assert!(matches!(said[0], Event::ShapeNotSaved(_)), "{said:?}");
+    assert_eq!(said[1..], want);
 }
 
 /// SPEC 11: like the other files of the data directory, from the first byte on.

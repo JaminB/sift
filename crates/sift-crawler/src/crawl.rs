@@ -594,6 +594,10 @@ impl<T: Road> Crawl<T> {
         }
         let samples = answer.samples.as_ref().map_or(0, |s| s.hashes.len());
         self.batch.count(Counter::SamplesHeard, samples as u32);
+        // An answer after midnight is one of the new day
+        if let Some(day) = self.counts.clock((self.wall)()) {
+            self.batch.shape(day);
+        }
         self.counts.heard(from, answer, now);
     }
 

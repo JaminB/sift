@@ -31,6 +31,7 @@ use std::{
     fs::{self, OpenOptions},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -118,12 +119,13 @@ struct Inside {
 #[derive(Clone, Default)]
 pub struct Shapes(Arc<(Mutex<Inside>, Condvar)>);
 
-/// Lets the thread end, also when there was no crawler.
-pub struct Shut(pub Shapes);
+/// Lets the thread end, also when there was no crawler, and gives it [`LAST`] for that.
+pub struct Shut(Shapes);
 
 impl Drop for Shut {
     fn drop(&mut self) {
         self.0.close();
+        self.0.wait(LAST);
     }
 }
 
@@ -165,9 +167,18 @@ impl Shapes {
         self.inside().figures
     }
 
-    /// For whoever starts the thread, before it runs.
-    pub fn begin(&self) {
+    /// Starts the thread. Nobody joins it: a disk that hangs would hold up the end of Sift for as long as it likes. A write that the
+    /// end of the process cuts off is as good as never begun.
+    pub fn start(&self, data: Arc<Data>, around: impl Around + Send + 'static) -> Shut {
         self.inside().begun = true;
+        let shapes = self.clone();
+        thread::spawn(move || {
+            let _over = Over(&shapes);
+            // Given back before it is said that this is over: the lock on the directory hangs on it
+            let data = data;
+            shapes.run(&data, &around);
+        });
+        Shut(self.clone())
     }
 
     pub fn close(&self) {
@@ -182,8 +193,7 @@ impl Shapes {
     }
 
     /// Writes until it is closed, and then once more.
-    pub fn run(&self, data: &Data, around: &impl Around) {
-        let _over = Over(self);
+    fn run(&self, data: &Data, around: &impl Around) {
         let mut file = File::new(data);
         let mut wrote: Option<Duration> = None;
         loop {
@@ -246,9 +256,9 @@ impl<'a> File<'a> {
     fn write(&mut self, what: &Waiting, now: Now, around: &impl Around) -> bool {
         let mut done = self.add(what);
         if matches!(done, Err(Error::Unreadable(_))) && !self.set_aside {
-            self.set_aside = true;
             let aside = self.data.unused(NAME, now.wall);
             done = files::rename(&self.path, &aside, NAME).and_then(|()| {
+                self.set_aside = true;
                 around.log(Event::ShapeSetAside);
                 self.add(what)
             });

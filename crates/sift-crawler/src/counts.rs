@@ -256,13 +256,15 @@ impl Counts {
         self.dots.add(dot, now, random);
     }
 
-    /// What the day's clock says now: once a minute. When a day has ended, gives what was counted in it.
+    /// What the day's clock says now: before each answer is counted, and once a minute. When a day has ended, gives what was counted in it.
     pub fn clock(&mut self, wall: Duration) -> Option<Snapshot> {
         let hour = wall.as_secs() / HOUR;
-        if hour == self.hour {
+        let another_day = hour / 24 != self.hour / 24;
+        // Put back within the day, it counts on in the hour it was in: the nodes of an earlier one are no longer known
+        if !another_day && hour <= self.hour {
             return None;
         }
-        let ended = (hour / 24 != self.hour / 24).then(|| {
+        let ended = another_day.then(|| {
             let ended = self.snapshot();
             self.tally = Tally::default();
             self.any = false;

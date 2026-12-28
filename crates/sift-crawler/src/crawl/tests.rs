@@ -578,6 +578,28 @@ fn counting_changes_nothing_that_is_sent() {
     assert!(nodes(Table::Reach) > 200);
 }
 
+/// An answer counts for the day in which it came, also when midnight was less than a minute ago.
+#[test]
+fn an_answer_after_midnight_is_one_of_the_new_day() {
+    let dht = Dht::new(easy(5));
+    let day = WALL.as_secs() / 86_400;
+    let heard = simulate(async {
+        let sim = sim(&dht, 5);
+        let began = Instant::now();
+        let midnight = Duration::from_secs((day + 1) * 86_400);
+        let change = |host: &mut Host| {
+            host.wall = Box::new(move || midnight - 10 * SEC + began.elapsed());
+        };
+        let run = Run::with(&sim, Through::new(&sim), first(&dht), 5, QUEUE, change);
+        run.until(50).await;
+        Sorted::of(run.end().await.1)
+    });
+    let days: Vec<_> = heard.shapes.iter().map(|s| u64::from(s.day)).collect();
+    assert_eq!(days, [day, day + 1]);
+    let new = heard.shapes[1].table(Table::Clients).iter();
+    assert!(new.filter_map(|c| c.at_least()).sum::<u32>() > 50);
+}
+
 /// Each minute of a run: how much the keeper heard by then, and all that was sent in it. Not as a whole, which would be hundreds of
 /// megabytes.
 fn minutes(c: Config, rows: Option<usize>, long: u64) -> Vec<(usize, Vec<u8>)> {

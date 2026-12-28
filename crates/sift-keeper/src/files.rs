@@ -14,7 +14,7 @@ use std::{
     fs::{File, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -193,6 +193,8 @@ pub struct Data {
     lock: File,
     /// A bit for each file whose content, or absence, is known in this run.
     known: AtomicU8,
+    /// Something keeps the search index in this folder.
+    indexer: AtomicBool,
 }
 
 impl Data {
@@ -215,6 +217,7 @@ impl Data {
                 dir: dir.to_owned(),
                 lock,
                 known: AtomicU8::new(0),
+                indexer: AtomicBool::new(false),
             }),
             Err(TryLockError::WouldBlock) => Err(Error::Busy),
             Err(TryLockError::Error(e)) => Err(io("sift.lock")(e)),
@@ -223,6 +226,15 @@ impl Data {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// For the one that keeps the search index. `false` when there is one already.
+    pub(crate) fn begin_index(&self) -> bool {
+        !self.indexer.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn end_index(&self) {
+        self.indexer.store(false, Ordering::Release);
     }
 
     /// Whether there is anything under this name, a link to nothing too. None if that cannot be told, as when the whole

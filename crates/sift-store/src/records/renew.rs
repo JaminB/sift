@@ -4,9 +4,9 @@
 use super::testkit;
 use super::{
     Backend, CHANGED, CROWD, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_CHECK,
-    META_LEFT, META_NEXT, META_ROUND, META_SCHEMA, META_STORE, META_USED, Numbers, PRINTS, RECORDS,
-    Rows, SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check, guarded, in_order, number,
-    open_checked, pack, prints,
+    META_FORGOTTEN, META_LEFT, META_NEXT, META_ROUND, META_SCHEMA, META_STORE, META_USED, Numbers,
+    PRINTS, RECORDS, Rows, SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check, forgotten,
+    guarded, in_order, number, open_checked, pack, prints,
     read::{self, id_of},
     readable, tally, with_id,
 };
@@ -377,6 +377,9 @@ impl Copy<'_> {
                 (META_USED, self.used),
             ] {
                 meta.insert(name, n)?;
+            }
+            if !numbers.anew {
+                meta.insert(META_FORGOTTEN, forgotten(&old)?)?;
             }
             if let Some(round) = round {
                 meta.insert(META_ROUND, round)?;

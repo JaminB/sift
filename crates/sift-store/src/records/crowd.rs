@@ -23,8 +23,9 @@ pub(super) const CROWD: TableDefinition<&Key, ()> = TableDefinition::new("crowd"
 /// The rows of `crowd` looked at in one commit to tell an index of the groups that changed, and as many places in it where
 /// there may be none. With more it is a round.
 pub(super) const AT_ONCE: usize = if cfg!(test) { 20 } else { 1_000 };
-/// The torrents of one step of a round. An index takes a torrent anew in about 0.2 ms, so with [`AT_ONCE`] this is about 0.6 s
-/// of its time with each commit. A round over a million torrents takes 500 commits, about an hour and a half.
+/// The torrents of one step of a round. An index takes a torrent anew in about 0.25 ms, so with [`AT_ONCE`] this is about 0.8 s
+/// of its time with each commit, and a third of that where the marks are as they were. A round over a million torrents takes
+/// 500 commits, about an hour and a half.
 ///
 /// Few in the tests, which would else never see a second step.
 pub(super) const A_STEP: usize = if cfg!(test) { 24 } else { 2_000 };
@@ -226,4 +227,4 @@ impl Writing<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

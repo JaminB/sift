@@ -18,12 +18,12 @@ const PROGRAMS: u8 = 64;
 const COPIES: u64 = 100_000;
 
 /// Makes torrents, each with a hash of its own.
-struct Maker(u64);
+pub struct Maker(pub u64);
 
 impl Maker {
     /// `files` have a length in pieces and what their identities are made of, if they have any. With `ragged` each ends
     /// within a piece, so a hybrid does not show its v1 half and is counted in one group more.
-    fn torrent(
+    pub fn torrent(
         &mut self,
         name: &str,
         files: &[(u64, Option<u8>)],
@@ -68,7 +68,7 @@ impl Maker {
     }
 }
 
-fn film(n: u64) -> String {
+pub fn film(n: u64) -> String {
     let word: String = n.to_string().bytes().map(|b| char::from(b + 49)).collect();
     format!("Glass {word} Road 2011 1080p BluRay x264")
 }

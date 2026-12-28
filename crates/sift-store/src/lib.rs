@@ -4,5 +4,6 @@
 #![forbid(unsafe_code)]
 
 pub mod deny;
+pub mod index;
 pub mod known;
 pub mod records;

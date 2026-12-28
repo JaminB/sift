@@ -6,6 +6,7 @@
 use crate::{
     crawler::Fault,
     files::{self, Data, Error, Kept},
+    index::Why,
     rules::{Refused, Source},
     sign::Sign,
 };
@@ -74,6 +75,18 @@ pub enum Event {
     StoreUpgraded,
     /// Torrents, and numbers of sightings, that could not be read and are not in the new file.
     StoreLeftOut(u64, u64),
+    /// The search index is made out of the store, for this reason.
+    IndexMade(Why),
+    /// It cannot be written or read, and stays behind the store.
+    IndexNotSaved(io::ErrorKind),
+    /// After that.
+    IndexSavedAgain,
+    /// It failed too often and is left alone until the next start.
+    IndexOff,
+    /// There is a folder in its place that Sift did not make.
+    IndexNotOurs,
+    /// So many torrents since the start have more words in their paths than the index takes.
+    IndexCut(u64),
     /// Rows that lead from hashes to torrents were damaged, and were made anew from the torrents.
     StoreMended,
     /// What was found is held in memory meanwhile.
@@ -147,6 +160,25 @@ impl fmt::Display for Event {
             Event::StoreMade => f.write_str("a new store.redb was begun"),
             Event::StoreUpgraded => f.write_str(
                 "store.redb was brought into the form of this version; the old file stays until the next start",
+            ),
+            Event::IndexMade(why) => write!(
+                f,
+                "a new search index is made from store.redb: {why}. No torrent is lost, and until it is done a search does not find all"
+            ),
+            Event::IndexNotSaved(kind) => write!(
+                f,
+                "the search index could not be brought up to date: {kind}. A search does not find what is new"
+            ),
+            Event::IndexSavedAgain => f.write_str("the search index is up to date again"),
+            Event::IndexOff => f.write_str(
+                "the search index failed again and again: there is no search until the next start. The crawl goes on, and no torrent is lost",
+            ),
+            Event::IndexNotOurs => f.write_str(
+                "Sift did not make the folder index/, or it is a link, so it was left as it is: there is no search. Move it away and start Sift again",
+            ),
+            Event::IndexCut(n) => write!(
+                f,
+                "{n} torrents have more words in their paths than the search index takes: not all of them are found"
             ),
             Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
             Event::Crawler(pipe::Event::WayOutLost) => {

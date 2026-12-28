@@ -45,6 +45,7 @@ impl Bench {
             nodes: None,
             wrote: None,
             nodes_fail: false,
+            index: None,
         }
     }
 }
@@ -124,6 +125,82 @@ fn held(dir: &Dir) -> Vec<(u32, u32, u32, u64)> {
     all
 }
 
+/// It has a thread of its own, begun and ended with this one.
+#[test]
+fn the_index_follows_the_store_and_is_heard() {
+    let dir = Dir::new("storing-index");
+    let bench = Bench::new();
+    let run = |wait_for: Option<Event>| {
+        let work = bench.work(&dir);
+        let (queue, writer) = (work.queue, work.writer);
+        queue.begin();
+        for n in 0..3 {
+            queue.record(torrent(n, 0), MET, at(5), never);
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| writer.run(&queue));
+            let began = Instant::now();
+            let said = |e| bench.said.lock().unwrap().contains(&e);
+            // Judged only once the writer can end, or a failure would wait for it for good
+            while !wait_for.is_none_or(said) && began.elapsed().as_secs() < 30 {
+                thread::sleep(MOMENT);
+            }
+            queue.close(Duration::from_secs(5));
+            assert!(wait_for.is_none_or(said));
+        });
+    };
+    use crate::index::{State, Why};
+    run(Some(Event::IndexMade(Why::None)));
+    // The next one goes on with that index, and takes over what the last run left at the end
+    bench.said.lock().unwrap().clear();
+    run(None);
+    assert_eq!(*bench.said.lock().unwrap(), []);
+    let work = bench.work(&dir);
+    let index = work.writer.records.index().unwrap();
+    let began = Instant::now();
+    while index.state() != State::Ready {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(MOMENT);
+    }
+    assert_eq!(index.news(), []);
+    let found = index.index().unwrap().find("plum", 10).unwrap();
+    assert_eq!(found.len(), 3);
+    // What it says that it has, the store does not tell again
+    let mut work = work;
+    let mark = work.writer.records.shelf().snapshot().unwrap().mark();
+    work.writer.records.delete(hash(1));
+    work.writer.records.commit(bench.now()).unwrap();
+    index.purge().unwrap();
+    while index.purged() != Some(crate::index::Purge::Done) {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(MOMENT);
+    }
+    work.index = Some(index);
+    assert!(work.tick());
+    work.last(Instant::now());
+    let shelf = work.writer.records.shelf().snapshot().unwrap();
+    assert_eq!(shelf.changed(&mark.unwrap(), None, 9), Ok(None));
+    assert_eq!(*bench.failed.lock().unwrap(), None);
+}
+
+/// Such as when another one has it already.
+#[test]
+fn without_an_index_the_store_is_written_all_the_same() {
+    let dir = Dir::new("storing-no-index");
+    let bench = Bench::new();
+    let work = bench.work(&dir);
+    let other = work.writer.records.index().unwrap();
+    work.queue.begin();
+    work.queue.record(torrent(1, 0), MET, at(5), never);
+    work.queue.close(Duration::from_secs(5));
+    let queue = work.queue.clone();
+    work.writer.run(&queue);
+    assert!(other.stop(Duration::from_secs(60)));
+    let said = bench.said.lock().unwrap().clone();
+    assert_eq!(said, [Event::IndexNotSaved(io::ErrorKind::AlreadyExists)]);
+    assert_eq!(held(&dir).len(), 1);
+}
+
 #[test]
 fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     let dir = Dir::new("storing");
@@ -143,8 +220,10 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     queue.wait(Duration::from_secs(600));
     assert_eq!(held(&dir), [(1, 10, 3, 9), (2, 3, 3, 6)]);
     assert_eq!(fs::read(dir.0.join("nodes.bin")).unwrap(), b"two");
-    // Nothing of what came of a torrent is said
-    assert!(bench.said.lock().unwrap().is_empty() && bench.failed.lock().unwrap().is_none());
+    // Nothing of what came of a torrent is said. That there is a new index comes in time or not
+    let made = Event::IndexMade(crate::index::Why::None);
+    assert!(bench.said.lock().unwrap().iter().all(|e| *e == made));
+    assert_eq!(*bench.failed.lock().unwrap(), None);
     // Too late for that one, and nobody waits
     queue.record(torrent(4, 0), MET, at(9), never);
     assert_eq!(held(&dir).len(), 2);

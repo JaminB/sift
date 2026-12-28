@@ -50,14 +50,15 @@ impl Process {
     }
 }
 
+/// What a process has for itself alone, by the address space it asked for.
 #[cfg(windows)]
-fn own(committed: u64) -> u64 {
+pub fn own(committed: u64) -> u64 {
     committed
 }
 
 /// Address space says nothing there.
 #[cfg(not(windows))]
-fn own(_: u64) -> u64 {
+pub fn own(_: u64) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kib = status
         .lines()

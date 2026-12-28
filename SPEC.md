@@ -576,7 +576,12 @@ Deletion is honest about its limits. After the commit no read finds the torrent 
 its hash are still in the bytes of `store.redb`**, in pages that are free, until redb happens to use them again; nothing says
 when. A test shows that they are there. Tantivy drops deleted documents at a merge. A purge therefore forces a merge of the
 affected index segments, and `sift compact` writes the store into a new file, which holds only what is stored (tested over
-all its bytes), and takes the old one away. The disk may still hold the old file's blocks: Sift does not write over them.
+all its bytes), and takes the old one away. In the index (8.6) the torrent is found no more from its next commit on. That is 30 s later at most when the index is up to date. While it
+catches up it is later: a new index with many torrents is made first (8.6), and only then hears what was deleted meanwhile. Until then whoever searches gets an id for which the store has nothing. Its words stay in the files until a merge that Tantivy makes by
+itself, which may never come, or until the purge asks for it: then every file that has something of a deleted torrent is written
+anew and the old one removed. Then the ids in the index are held against those in the store: with one that should not be there, or twice, the index is made
+anew before the purge counts as done. A purge that was asked for is noted in `index.purge`, so a Sift that is started again goes on with it by itself. Where the index
+was given up (4.9) its files go, and the purge is done with that. In a folder that Sift did not make (8.6) it removes nothing, and the purge stays open. A test looks for the words in the files before and after. The disk may still hold the old file's blocks: Sift does not write over them.
 A deletion also removes the copy that an upgrade keeps (8.8), which has the torrent too. Backups and filesystem snapshots are outside Sift's reach; the
 docs say so.
 
@@ -642,6 +647,10 @@ content in either direction.
 | `store.redb` damaged as a whole, of a newer Sift, open to other accounts, or held by another program for 5 s | does not start; what is in it is left as it is, and Sift says what can be done | nothing to search |
 | Single torrents in `store.redb` damaged (8.6) | goes on without them; counted | those are left out |
 | The do-not-fetch set or the store cannot be saved (a full disk) | tried again every 5 s; after 60 s it is stopped, and Sift ends | until then |
+| `index/` missing, damaged, of another store or version (8.6) | goes on | what the new index has by then; the answer has to say so (#37) |
+| `index/` cannot be written (a full disk) | goes on, until the store fails too | what it had |
+| `index/` damaged for the third time in a run, or Sift ended in it three times | goes on | none until the next start; its files go |
+| `index/` was not made by Sift, or is a link (8.6), or a purge finds that its mark went | goes on | none until the next start; the folder is left as it is |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 **Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
@@ -665,7 +674,7 @@ version, and never one that is older than what was used before:
 * There is no API yet, so today a start without a rule set ends Sift. With the API (9) the keeper stays, to say `503 rules`.
 
 **A panic in the filter** refuses the torrent it was reading, and the crawler goes on. The release is built with
-`panic = "unwind"`, and there are two places that stop a panic: around the reading of one torrent, and around redb (below). The engine
+`panic = "unwind"`, and there are three places that stop a panic: around the reading of one torrent, around redb and around Tantivy (both below). The engine
 it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. Not wiped is what
 the standard library leaves behind when it puts a long message together (seen with names from 137 bytes on), and what
 stood on the stack: that stays in the crawler's memory until something else is written there. The torrent is
@@ -678,6 +687,20 @@ changed since. All of the store's work with it goes through one function that ca
 transaction that was open is used on, and it has to be opened again before anything else. Where that fails, Sift ends
 with words that name `store.redb` and say what can be done: put a copy back, or move the file away and begin a new
 store. Running out of stack, which redb also can at such a file, still ends the process at once.
+
+**A panic in Tantivy** counts as damage too, and the index is made anew. It has three threads of its own, where nobody can catch one. (A fourth, which would
+pack the texts that an index keeps, is turned off: this one keeps none.)
+
+* The thread that takes torrents in, and the one that merges, hand it back as an error. The hook knows them by their names, says
+  nothing, and the index is made anew. A panic of Sift's own code in the thread that keeps the index still ends the keeper.
+* In the third, which writes the lists of files, a panic ends the process, whatever a hook does. The hook then writes one byte into
+  `index.fell` and says that it was in the search index, that the next start makes a new one and that no torrent is lost. The next
+  start does so. After three such ends without a good one in between the files of the index are removed and there is none in the run that follows, so that Sift does not end again
+  and again. The start after that makes a new one.
+* Any other thread whose name is not on a list of Sift's own is treated as that third one, so a new version of Tantivy cannot bring one that ends every run without a note.
+  A scan of the sources looks that each thread of the keeper has a name of that list. A test panics in threads of these names and of an unknown one, in a process of its own.
+* The files are mapped into memory (8.6), and a place on the disk that cannot be read then ends the process at once, without a word.
+  So each start reads all files first, with calls that can fail. What goes bad while Sift runs is not covered.
 
 The other way was that a panic ends the crawler and its hash is marked before the next start. It was not taken: then the
 keeper would have to be told of every torrent before it is read; and whoever finds a name that panics could end every
@@ -910,8 +933,12 @@ one), somebody would have to go last in it, and it would hold digests of program
 
 What that costs, and what a gang can do with it: whoever makes enough verdicts change once in each round keeps the rounds going for ever, since one
 change too many for a commit has the round go round once more. Five torrents are enough that make a campaign of a program 1,100 stored torrents have, or 21 hybrids
-named as media with 64 programs each. Then an index writes about 2,000 torrents anew every 10 s, about 17 million a day. With changes in each commit
-as well it is up to 3,000, about 0.6 s of its time in 10 s [EST], and never more. The marks of others still arrive: each torrent is told of before two rounds are over.
+named as media with 64 programs each. Then an index reads about 2,000 torrents every 10 s, about 17 million a day, and with changes in each commit
+as well up to 3,000. It writes only those whose score or band is another than the one it has.
+For 3,000 torrents of the usual size that is about 0.25 s of its time in 10 s when none is another and 0.8 s when all are [EST from the numbers below]. Large ones cost more, up to 23 ms to read and 60 ms to write
+anew (measured, below), so what one follow does here is bounded: once 8 MiB of text were written anew, it leaves the rest their old numbers and goes on with those the next time. Names and paths
+that are only read count with a twelfth of their bytes, about what they cost beside writing. That took 0.6 to 1.4 s where it was reached, and 2.6 s once (below), every 30 s and whatever a gang sends. New torrents and deletions are not held to it and come at once.
+The marks of others still arrive: each torrent is told of before two rounds are over, and the index passes over none, though with many large ones it is behind by as many times 30 s as there are 8 MiB.
 That holds while fewer than 2,000 new torrents arrive with each commit. They get the highest ids, so with more, about 200 a second,
 a round does not end while that lasts, and a torrent it has passed is not told of again until it does. The budget of the crawl gives about 5 a second. A round takes 500 commits with 1 M torrents, about an hour and a half, and 5,000 with 10 M,
 about 14 hours. Without a gang, too, a campaign with more than 1,000 stored copies takes a round. Until then results are ranked by the
@@ -933,6 +960,36 @@ when redb doubled its file, as 8.6 has it. The rows of 5.3 bring that moment nea
 The rounds were put in place of a list of groups after that. With 100,000 torrents, two runs each of before and after in turn on a busy machine, no
 commit became slower that these runs could show. A commit that turned 100,000 stored copies into a campaign, in a store of 208,000,
 took 7 ms, and 103 more of 4 to 5 ms each ended the round; no index was there to read the list.
+
+**What the index makes of it**, measured for #36 (`bench/src/rounds.rs`): 99,562 invented torrents with 33 files each on average, of which 98,932 claim one of
+two programs, so that one film more or less changes the marks of them all. The store commits three times, then the index follows, as every 30 s. One run on
+2 cores at lowest priority, the machine 55% busy before and 27% after:
+
+| Each time the index follows | Told of | Written anew | Time: middle / longest | For one told of, by the middle | Folder at most, bytes a torrent |
+| --- | --- | --- | --- | --- | --- |
+| A crawl, no round | 308 | 0 | 0.09 / 0.13 s | 0.28 ms | 337 |
+| A round that changes no mark | 5,985 | 0 | 0.45 / 0.49 s | 0.08 ms | 294 |
+| The same and a crawl | 6,459 | 0 | 0.63 / 2.6 s | 0.10 ms | 296 |
+| A round that changes all, eight in a row | 5,763 | 5,450 | 1.1 to 1.7 / 23 s | 0.19 to 0.29 ms | 628 |
+| The same, about 830 more at once in each commit, and a crawl, four in a row | 7,300 | 6,286 | 1.6 to 1.8 / 22 s | 0.22 to 0.24 ms | 626 |
+
+The index had 298 bytes a torrent before and 301 after these twelve rounds, once nothing was merged any more, so it does not grow with them. In between it had up to twice as much, about what it has while it
+is made (8.6). At the end the score of each torrent in it was the one the store gave. In nine of the twelve rounds the longest time was between 6 and 23 s. That was most likely the disk: while the last rounds
+ran, a sync of 4 KB by another program in the same folder took 12 and 13 s too, and none took half a second in the 100 s after the end.
+A second run with the bound of 8 MiB, which none of these rounds reached, had 0.6 s where no mark changed and 1.2 to 1.9 s in the middle of the first eight that change all, and single times up to 41 s. The review of #36 ran it again and timed each sync: its slowest follows, of 34 and 35 s, were one sync of 30 and 31 s each and little else [measured], so it is the disk and not the work.
+
+**Large torrents**, measured for #36 (`sift-bench large`) with words that are all different, two runs on Windows 11, 2 cores at lowest
+priority, with other work on the machine. Both values are given where they differ
+
+| A torrent | Bytes in the index | When new | Written anew | Only read | Longest follow: written / read |
+| --- | --- | --- | --- | --- | --- |
+| 200 words of 6 letters | 1,631 / 1,597 | 0.12 / 0.14 ms | 0.16 / 0.19 ms | 0.03 / 0.05 ms | 0.9, 1.0 / 0.7, 0.9 s |
+| 32,768 words of 3 letters | 6,380 | 10 / 14 ms | 12 / 15 ms | 1.4 / 1.8 ms | 0.6, 0.8 / 0.4, 0.5 s |
+| 32,768 words of 7 letters, the most that fit | 286,000 / 322,000 | 130 / 37 ms | 54 / 28 ms | 3.4 / 2.5 ms | 2.6, 1.0 / 1.0, 0.7 s |
+| 32,768 words of 60 letters, of which 256 KiB are taken | 278,000 | 59 / 46 ms | 60 / 56 ms | 22 / 23 ms | 1.4, 1.2 / 1.1, 1.3 s |
+
+Without the bound on the bytes the last kind took 330 ms to write anew and 2.1 MB in the index (one run, by the review of #36).
+The 8 MiB, with what reading counts, are about 5,500 torrents of the first kind and 20 of the last.
 
 **What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
 
@@ -1549,10 +1606,14 @@ meanwhile refusals, events and the last message are read on. When it is full the
 ending waits for no room there: what is left out was never told as stored, and is met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; F reads for a moment longer (below); G commits
-what was refused, then the store, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
+what was refused, then the store, then writes the node cache, and then has the thread of the index stop; exit. The index comes last since it loses nothing: it commits what it has taken over, and the next start goes on from there. It is
+waited for no longer than what is left of the 10 s for the store, and 1 s at least. After that the process ends without it, also in the middle of a purge or of a
+follow, which on a disk that stood still took 35 s (5.3); that is as the hard kill below. One sync that is under way cannot be called off, though: a system may keep the
+process until its disk has answered. On loss of egress, A, C and E stop at once and
 F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up and asked for again (6.5). If a loss was over before
 the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
-(the index is rebuilt from the store's commit mark at start).
+(at the next start the index goes on from the mark in its last commit, 8.6). The index follows every 30 s in a thread of its own, which reads what the store has committed; the thread that writes the store tells it
+nothing, and passes on what the index says that it has, and what the log has to say of it.
 
 **F at the end.** 64 MiB of dicts can wait for F (8.4). The three kinds that were tried, of 4 MiB each and all allowed by the limits of 13, took 185, 258 and 611 ms to read and filter [measured, release build, one machine],
 so 64 MiB of them take 3 to 10 s, and the review of #24 reckoned with up to 38 s for the worst [EST]. The keeper waits 10 s for the crawler, and 3 s when Windows shuts down (3). So after a stop F begins no dict later than 1 s, and waits for the one it is reading until 2 s
@@ -2110,7 +2171,7 @@ power cut.
 
 | Table | From | To |
 | --- | --- | --- |
-| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use, how far a round is (5.3) |
+| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use, up to which change the rows of `changed` were let go, how far a round is (5.3) |
 | `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
 | `records` | id | the record without its files |
 | `lists` | id | the files, packed with deflate, or as they are where that gains nothing |
@@ -2195,9 +2256,71 @@ wrote; miniz_oxide is in Rust alone, without `unsafe`. #35 has the table.
 
 **The index** (#36) asks from a mark it keeps in its own commits: which store, the first id and the first change it does not
 have. The store tells it what was seen again or deleted since, or may have other marks (5.3), and new torrents are those from that id on. When the index has
-committed it says so, and those rows go. A mark of another store, or of a later state than this one, says that the index
+committed it says so, and those rows go. It reads each torrent it is told of and writes it anew only when its score, its band or when it was first seen is another, or it was last
+seen a day later than the index has it. A round (5.3) tells it of all, and most are as they were. A mark of another store, or of a later state than this one, says that the index
 has to be built anew. One document per torrent: the name with positions (phrase queries), path tokens without positions,
 and fast fields for size, counts, dates, type and risk. The index is derived and can be rebuilt (`sift reindex`).
+
+* **What is in it:** the words of the name, with their places; the words of the paths without places, up to 32,768 different ones or 256 KiB a torrent, whichever comes first (13); the endings of the files; and the numbers
+  by which a search sorts and narrows. No text to show, no info-hash, and no field for how many share it (7). The id leads to the record in the store. An
+  id that the store no longer has is left out by whoever searches.
+* **It comes only from the store**, which holds what the filter let through (4.1): no function of the index takes a record from anywhere else, and a scan
+  of the sources looks who names Tantivy.
+* **Words** (`words.rs`) are runs of letters and digits, made small, in one form (NFKD, and NFC for what is left), without the accents of Latin, Greek,
+  Cyrillic, Hebrew and Arabic. In other scripts marks are part of the word. Runs of a script without spaces are
+  their overlapping pairs, and the last letter alone, so that a single letter is found as the start of a word. Of a word the first 64 characters count, in what is asked too. It is
+  not the filter's normaliser (4.2): that one takes signs and digits for letters and gives several readings, and a search for `s` would
+  find `5`. The version of these rules is in each commit, and another one has the index made anew.
+* **What the bound on the paths leaves out:** the words of the last paths, in the order of the torrent. Such a torrent is still found by its name and by the words before. 256 KiB are 8 bytes for each of
+  32,768 words, spaces included: 7 letters of Latin, or a pair in Chinese or Japanese, which takes 7 bytes. So for those the number of words decides first. Cyrillic and Greek take two bytes a letter, so there about
+  17,000 different words of 7 letters fit. A pack with 5,000 songs or books, each with four words that no other has, has 20,000 words and about 140 KiB [EST]. Whoever has more is one of
+  very few [UNK until #43], and the log counts them.
+* **When it was last seen** follows only after a day: a sighting has the whole torrent indexed again, and most say nothing that
+  moves it in a list. The record has the exact time.
+* **One writer,** a thread of the keeper's. It commits every 30 s if there is anything, and every 200,000 torrents while it catches up. Tantivy has one
+  thread to take in and one to merge. What waits for it is held to 4 MiB of text. Nothing here is waited for by the keeper's main thread, and
+  whoever searches sees the last commit and waits for nobody.
+* **Damage is looked for, not waited for.** Tantivy believes its files. So each start holds every file to its checksum
+  before it is used. The two lists of files have none of Tantivy's, so Sift puts one behind them. A file that is missing, cut off, changed or open to other accounts
+  means that the index is made anew; files of an index that belong to nothing are removed. An index whose list names anything but files of its folder is made anew too, since Tantivy removes what that
+  list names, and no such name is ever followed. While Sift runs, the index is made anew twice at most.
+  In the tests each kind of file is taken away, emptied, cut, blanked and changed in single bits, and an index in memory is cut off after every step that reaches
+  the disk, as by a kill and by a power cut: it always went on from its last commit. Errors of the disk at each step never have it made anew. A real process was killed with real files 8 times.
+* **Files:** Tantivy's own way to the disk makes files that all accounts can read, keeps lock files, and puts temporary ones there. Sift gives
+  it one of its own (`disk.rs`): owner-only, each file synced, the lists written beside and renamed. Only the mapping is Tantivy's.
+  Its locks are kept in memory, since one process has the index: while the files of a commit are opened, none is removed. Tantivy does not wait
+  for its threads when a writer ends, so each writer has a gate, and behind a closed one nothing is changed any more.
+* **The folder is Sift's own, or it is left alone.** When Sift makes `index/`, or finds it empty, it puts a file `sift` into it first. A folder without that, with anything in it, and a link or junction are not touched: there is
+  no index then, and the log says why. Also in its own folder Sift removes only files, and only those with a name that Tantivy gives; what the owner puts there stays, and stops nothing.
+* **A deletion that Tantivy could lose.** Tantivy numbers what is done. A new writer begins with the number of the last commit, and a merge that begins before the next commit applies all deletions up to that number, so it could take the first new
+  one for an old one and lose it for good. So each writer uses that number up first. This rests on how Tantivy works inside, so a purge does not rely on it (4.5).
+* **Mapped, not read.** Tantivy without a mapping reads the lists of words whole, about 140 bytes a torrent, 1.4 GB with 10 M [EST]. Mapped they are the
+  system's to keep or to drop. The price is in 4.9.
+* **Windows:** a file that a search still uses can be removed all the same (tried on Windows 11, NTFS). One that another program holds, such as a virus scanner, cannot. A purge
+  is then not done, and it is tried every second.
+
+Measured for #36 with the invented torrents of #34, 33 files each on average, on Windows 11 with a Ryzen 7 7800X3D, at the lowest priority. The whole machine was
+about 45% busy before and after the run with 100,000, and 75% during the one with 1 M, so the times are rather too long:
+
+| | 100,000 torrents | 1 M |
+| --- | --- | --- |
+| Bytes a torrent, when nothing is merged any more | 306 | 249 |
+| The same after a tenth was seen again and a purge | 325 | 266 |
+| At most in the folder, while it is made / in a purge | 546 / 614 | 425 / 467 |
+| Made out of the store | 12 s | 364 s |
+| Commit of 30 s of a crawl (150 torrents, 600 sightings) | 0.15 s, at worst 0.2 | 0.2 s, at worst 0.4 |
+| Purge of one torrent, when a tenth had been seen again before | 2 s, and 24 s in another run | 70 s |
+| Rare word, a page of 25 by date and the count: middle / 95% within | 0.03 / 0.03 ms | 0.08 / 0.11 ms (28 hits) |
+| Common word | 0.11 / 0.22 ms (9,900 hits) | 0.89 / 1.77 ms (99,000 hits) |
+| Two words | 0.15 / 0.21 ms | 0.84 / 2.02 ms (17,000 hits) |
+| All words that begin with three letters | 4 / 11 ms (17,000 hits) | 14 / 36 ms (166,000 hits) |
+| Memory of the whole process while it is made, the store in it | 89 MiB | 111 MiB |
+| Memory of a process that only searches, mapped files left out | 2 MiB | 3 MiB |
+
+While the index was written and merged, a common word took 0.21 / 0.80 ms with 100,000 torrents, about twice as long as alone, and with 1 M as long as alone. All of this is with the files in the system's cache; nothing was measured
+cold. With 64 MiB for Tantivy's writer and not 32 the same process took 131 MiB and not 81 to 89, and was not quicker (36 s against 12 to 17, on a shared machine), so it is 32.
+Reading all files at a start took 0.1 s for 266 MB from the cache. With 10 M that is 3 GB, 20 s from a disk that reads 150 MB a second [EST], in which there is no search.
+A new index with 10 M takes an hour or more [EST].
 
 **The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
@@ -2226,8 +2349,8 @@ the files, and 12 M if only what is in use counts [EST]; Sift's own store, below
 With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 100,000 torrents took 1,193
 bytes each in redb: lists 772, records 181, identities 116, sightings 42, hashes 41, title keys 37. The start after a kill
 took 20 ms, a commit of 50 torrents and 200 sightings 42 ms, and a record was read in under 0.1 ms. With zstd it was 1,133
-with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. The rows of 5.3 came later and add 32. With the 301 of the index, 10 M torrents take about 15 GB in use, and
-the 20 GB of `store.max_gb` hold about 13 M [EST].
+with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. The rows of 5.3 came later and add 32. With the 266 of Sift's own index, 10 M torrents take about 15 GB in use, and
+the 20 GB of `store.max_gb` hold about 13 M [EST], with some room for what a merge writes before it removes the old files.
 
 What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little
 about real ones. The mean of 33 files is of one paper's torrents: with twice as many a torrent takes about 1.7 times
@@ -2244,7 +2367,7 @@ For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports a
 for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates, lookups and ranked torrents with their peers 39 MB when all are full (41 MB were measured on Windows with twice as many of the last), nodes that did not answer 3 MB, and hashes let alone for an hour 3 MB; peer reputation 500,000 x 8 B
-= 4 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; index writer 64 MiB; retry
+= 4 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; the index 64 MiB, of which 32 are what Tantivy gathers, 4 the text that waits for it and the rest a merge (with the store both took 111 MiB at 1 M, measured); retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
 why there is none.
@@ -2285,7 +2408,8 @@ owner searches.
   more) through Tantivy's fuzzy term query, and the answer says which word was changed.
 * **Other scripts.** Words are split by Unicode rules and folded (case, marks). Runs in scripts written
   without spaces are indexed as overlapping pairs of characters: no dictionary, so the binary stays small.
-  The cost in index size is measured at M2 [UNK].
+  With invented titles, of which 7% had words of two or three Chinese characters, the pairs made the index 3% larger (305 bytes a torrent against 297,
+  100,000 torrents). Longer runs, as real titles in those scripts have, cost more: not measured.
 * **Saved searches.** Up to 32 queries, kept in the store. Each index commit runs them over the new documents
   only, and the interface and `/v1/watches` show how many are new. Nothing leaves the machine: no mail, no
   webhook. A saved query is checked as in 4.6.
@@ -2517,6 +2641,8 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | File | Holds | Sensitive |
 | --- | --- | --- |
 | `store.redb`, `index/` | accepted torrents, and what was deleted until the file is compacted (4.5); owner-only. In the folder of `store.dir` if that is set, which then has a `sift.lock` too | the owner's index |
+| `index.fell` | how often Sift ended in the search index (4.9); owner-only, gone after a good end | no |
+| `index.purge` | that a purge of the index was asked for and is not done (4.5); owner-only | that something was deleted |
 | `store.redb.new`, `store.redb.old` | a store being written; the one before an upgrade (8.8); owner-only | as the store |
 | `shape.redb` | daily counts for the plates (10.4) | no address, id or hash |
 | `deny.bin`, `files.bin` | the do-not-fetch set (4.4); marked file identities, if 4.11 is built | not listable |
@@ -2667,6 +2793,11 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |
+| A word in the index (8.6) | 64 characters | the rest of it is left out, also when it is asked for |
+| Words of the paths of one torrent in the index | 32,768 different ones, and 256 KiB of them; the name's are all taken | the rest is left out (8.6), and the log has how many torrents that were |
+| Text that the index writes anew at once because numbers changed (5.3) | 8 MiB, and one torrent more | the rest keeps its old numbers until the next time, 30 s later |
+| Text waiting for the index's thread / memory of that thread | 4 MiB, or one torrent that is larger / 32 MiB | the writer of the index waits / writes a segment |
+| The index is made anew after damage / Sift ends in it (4.9) | twice in a run / 3 times | its files go, and no search until the next start |
 | Another program holding `store.redb` when it is opened | for 5 s, and 0.3 s when it is opened again while Sift runs | the store is not opened |
 | File list read from the store | 16 MiB unpacked, looked at before memory is taken | that torrent counts as damaged (8.6) |
 | Stored-hash filter | 100 M hashes, 125 MB | more are not added: a stored torrent may be fetched again and is then a sighting |
@@ -2802,6 +2933,9 @@ loopback, so an accidental public send fails the build.
   keeps any part of what was not synced; an error at each step, also one that is told although the work was done; a full
   disk. And on a real one: a keeper killed again and again while it adds, sights and deletes. Each time all torrents and all their
   numbers are held against a model, so that one sighting too few or too many shows.
+* **The index** in the same way, against the store as its model: cut off after each step, its files damaged, a full disk, a store that is
+  older, another one, or written anew (8.6). After each, the ids in both have to be the same, and so the score and the band of each torrent. For the marks of others (5.3)
+  that is tried with torrents by chance that come and go, while the index stops in the middle, starts again and is purged.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
@@ -2874,7 +3008,7 @@ the packet table or the filter's order says so in its description.
 
 ## 17. Dependencies (intended; each confirmed by the licence check)
 
-tokio, axum, serde, toml, redb, tantivy, miniz_oxide, sha1, sha2, socket2, rand, rustls over the `Transport` with webpki-roots (rule
+tokio, axum, serde, toml, redb, tantivy, unicode-normalization and crc32fast (both for the index), miniz_oxide, sha1, sha2, socket2, rand, rustls over the `Transport` with webpki-roots (rule
 and program updates only, so they too go through the tunnel), boringtun and smoltcp (6.4; boringtun brings ring, whose C
 and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mote: ring is there already, and aws-lc-rs
 would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
@@ -2882,7 +3016,13 @@ exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No cod
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
 licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. miniz_oxide packs the
 lists of files: zstd is 5.0% smaller, and a large C library that would read what strangers wrote (8.6). A Unicode crate is not used there, since it would
-bring a Unicode version of its own.
+bring a Unicode version of its own. The index does use one, since a word that a new version folds otherwise only has it made anew.
+
+**Tantivy with one feature.** Without its usual ones it brings no zstd, which is C, no lz4, no stemmers and no stop words. The keeper turns on `mmap` (8.6), which
+adds memmap2, fs4, tempfile and what they need. In all it is 112 crates more in the lock file, 98 of them built for some system. Nobody we import has vetted them, and neither
+have we: `supply-chain/config.toml` says for each what needs it, whether it has `unsafe`, and what its build script does. Those scripts were read. The code is in
+both processes, since they are one program, but the crawler never calls it; one crate (inventory) runs a little code of its own before
+`main` in both, which notes types in a list.
 
 **HTTPS without hyper.** What is needed is one GET with one answer per connection. rustls with webpki-roots adds five crates (rustls,
 rustls-webpki, rustls-pki-types, webpki-roots, once_cell). hyper with what joins it to rustls and to a stream that is not
@@ -2965,7 +3105,7 @@ a minute.
   them, and nothing is published there yet.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
 * Whether MalwareBazaar offers a hash-only export and under what terms.
-* redb's and Tantivy's performance with more than 1 M torrents and with real ones; the bytes per torrent of real ones; the
+* redb's and Tantivy's performance with more than 1 M torrents, with real ones and from a cold disk; how long a new index and a purge take with 10 M; the bytes per torrent of real ones; the
   memory estimates.
 * Every [SELF] number; none was reproduced.
 * That nodes commonly include the `ip` key in responses.

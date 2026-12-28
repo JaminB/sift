@@ -6,6 +6,7 @@ pub mod config;
 pub mod crawler;
 pub mod deny;
 pub mod files;
+pub mod index;
 pub mod log;
 mod look;
 pub mod places;

@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The checksum that Tantivy puts behind its files
+crc32fast = { version = "1.5", default-features = false }
 # For the lists of files. All of it is Rust
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
@@ -16,6 +18,9 @@ redb = { version = "5.0.1", default-features = false, features = ["std"] }
 sha2 = { version = "0.10.8", default-features = false }
 sift-core = { path = "../sift-core" }
 sift-wire = { path = "../sift-wire" }
+# Without `mmap`: the keeper has that, as it alone opens files. The other features would bring C (zstd) or are not used
+tantivy = { version = "0.27.0", default-features = false }
+unicode-normalization = { version = "0.1", default-features = false }
 
 # For tests of other crates only: a store of an older Sift. A release build with it does not compile
 [features]

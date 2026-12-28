@@ -5,6 +5,7 @@ use crate::{
     crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper},
     deny::{Deny, Now, install_key},
     files::{self, Data, Kept, Loaded},
+    index::{self, Fall},
     log::{Event, Log},
     look::Looker,
     places::Places,
@@ -57,7 +58,8 @@ const PAUSE: Duration = Duration::from_millis(250);
 /// shuts down does not.
 const LAST_WRITE: Duration = Duration::from_secs(1);
 
-/// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9). For the start of `main`.
+/// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9) or in a thread of the
+/// search index that ends alone. For the start of `main`.
 ///
 /// The message is not shown, since it can quote a stored name or a key. The place in the source is.
 pub fn end_on_panic() {
@@ -65,13 +67,30 @@ pub fn end_on_panic() {
         if caught::excused() {
             return;
         }
+        let index = index::fell();
+        if index == Some(Fall::Alone) {
+            return;
+        }
         let at = info
             .location()
             .map(|at| format!(" at {}:{}", at.file(), at.line()));
         let at = at.unwrap_or_default();
         let _ = writeln!(io::stderr(), "sift: ended by a mistake in the program{at}");
+        if index == Some(Fall::All) {
+            let _ = writeln!(
+                io::stderr(),
+                "sift: it was in the search index, the folder index/. The next start makes a new one; no torrent is lost"
+            );
+        }
         process::exit(101);
     }));
+}
+
+const NO_THREAD: &str = "the system gives no more threads";
+
+/// Each thread has a name, or a panic in it is taken for one of the search index's.
+fn named(name: &str) -> thread::Builder {
+    thread::Builder::new().name(name.to_owned())
 }
 
 /// Runs until the crawler has ended. `program` with `argument` is the crawler. Without a rule set there is none.
@@ -122,19 +141,25 @@ pub(crate) fn with_keys(
     let queue = desk.queue.clone();
     queue.begin();
     let ended = thread::scope(|scope| {
-        scope.spawn(|| writer.run(&queue));
+        named("storing")
+            .spawn_scoped(scope, || writer.run(&queue))
+            .expect(NO_THREAD);
         let _closed = Closed(&queue);
         let looking = desk.clone();
-        scope.spawn(move || {
-            looking.save_until(&wait, LOOK);
-        });
+        named("saving")
+            .spawn_scoped(scope, move || {
+                looking.save_until(&wait, LOOK);
+            })
+            .expect(NO_THREAD);
         let (looking, mut memory) = (desk.clone(), Memory::new(data.clone()));
         let egress = &config.egress;
-        scope.spawn(move || {
-            let sign = || Sign::of(egress, || looker.look());
-            let may_leave = |until| stopper.may_leave(until);
-            looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
-        });
+        named("watching")
+            .spawn_scoped(scope, move || {
+                let sign = || Sign::of(egress, || looker.look());
+                let may_leave = |until| stopper.may_leave(until);
+                looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
+            })
+            .expect(NO_THREAD);
         // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
         let ended = crawler.run(program, argument, start, desk.clone(), Limits::default());
@@ -355,10 +380,11 @@ impl Desk {
         let (telling, end) = mpsc::channel::<()>();
         let desk = self.clone();
         // Not waited for longer than a moment: a terminal that is halted would keep Sift from ending
-        thread::spawn(move || {
+        let tells = move || {
             let _telling = telling;
             told.iter().for_each(|event| desk.tell(event));
-        });
+        };
+        named("telling").spawn(tells).expect(NO_THREAD);
         loop {
             // What the look finds can be over by the time it is written down, so a yes counts from here
             let looked = Instant::now();

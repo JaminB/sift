@@ -180,6 +180,11 @@ pub fn says_what_it_sees() {
     assert_eq!(log.contains("sift go-on"), sign != Some(0));
 }
 
+/// All of it, read on while the keeper runs, or it would wait for room.
+fn said(from: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || std::io::read_to_string(from).unwrap())
+}
+
 /// Both hashes of these bytes, whatever kind of torrent they are.
 fn both(hash: &InfoHash) -> [InfoHash; 2] {
     let long = Sha256::digest(world::dict(hash));
@@ -209,9 +214,15 @@ pub fn finds_and_keeps() {
         );
         fs::write(home.0.join("sift.toml"), config).unwrap();
         let mut keeper = home.keeper_as("until");
-        let mut keeper = Ended(keeper.stdin(Stdio::piped()).spawn().unwrap());
-        let out = keeper.0.stdout.take().unwrap();
-        let reading = std::thread::spawn(move || std::io::read_to_string(out).unwrap());
+        let mut keeper = Ended(
+            keeper
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let out = said(keeper.0.stdout.take().unwrap());
+        let errors = said(keeper.0.stderr.take().unwrap());
         let begun = std::time::Instant::now();
         while !world.told(enough) {
             assert!(
@@ -224,7 +235,7 @@ pub fn finds_and_keeps() {
         }
         drop(keeper.0.stdin.take());
         assert!(keeper.0.wait().unwrap().success());
-        reading.join().unwrap()
+        out.join().unwrap() + &errors.join().unwrap()
     };
     let world = world::World::new();
     let said = run(&world, &|told| told.gave.len() == 1 + world::BAD.len());
@@ -344,12 +355,21 @@ pub async fn lies(out: Outbox, mut stopping: Stopping) {
 pub fn finds_out_a_liar() {
     let home = Home::new("liar");
     let mut keeper = home.keeper_as("liar");
-    let mut keeper = Ended(keeper.stdin(Stdio::piped()).spawn().unwrap());
+    let mut keeper = Ended(
+        keeper
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let errors = said(keeper.0.stderr.take().unwrap());
     let mut out = BufReader::new(keeper.0.stdout.take().unwrap());
     let lines = out.by_ref().lines().map(Result::unwrap);
-    lines.take_while(|l| l != sift_sys::sandbox::WORDS).count();
+    let before = lines.take_while(|l| l != sift_sys::sandbox::WORDS);
+    let before = before.collect::<Vec<_>>().concat();
     drop(keeper.0.stdin.take());
-    let said = std::io::read_to_string(out).unwrap();
+    let rest = std::io::read_to_string(out).unwrap();
+    let said = [before, rest, errors.join().unwrap()].concat();
     assert!(keeper.0.wait().unwrap().success());
 
     let data = Arc::new(Data::open(&home.0.join("data")).unwrap());

@@ -562,7 +562,8 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
 * **A list that cannot be saved.** Another program may hold the file for a moment, as a backup does. Marks then wait in
   memory, in the set itself, so they take no more of it, and a new try comes every 5 seconds. After 60 seconds of running
   time without a success the crawler is stopped and Sift ends with the error. The log has the first failure and the
-  recovery. The commit at the end is tried for 10 seconds, or for one when the system is shutting down.
+  recovery. The commit at the end is tried for 10 seconds, or for one when the system is shutting down;
+  what the writer refuses after it (3) is saved behind the store, and tried for as long again.
 * **What it costs the disk.** At most 8,640 syncs a day of a few pages each. The file is written anew every 65,536
   marks: at 5 a second, every torrent refused, 6.6 times a day, which is 0.4 GB for a full set of 56 MiB [EST]. At one in
   five it is a fifth of that.

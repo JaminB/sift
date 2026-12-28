@@ -150,7 +150,7 @@ pub(crate) fn with_keys(
         ended
     });
     // The writer has ended by now, and may have refused something after the last commit of the marks
-    desk.save_all(Duration::ZERO, Instant::now());
+    desk.save_the_rest();
     desk.outcome(ended)
 }
 
@@ -159,7 +159,7 @@ struct Closed<'a>(&'a Queue);
 
 impl Drop for Closed<'_> {
     fn drop(&mut self) {
-        self.0.close(Duration::ZERO);
+        self.0.close(Duration::ZERO, Instant::now());
     }
 }
 
@@ -437,6 +437,17 @@ impl Desk {
         });
     }
 
+    /// The marks the writer made after the last commit of them. It is tried as long as that one was (SPEC 4.4), but once only
+    /// when that one had failed already.
+    fn save_the_rest(&self) {
+        let failed = self.with(|inside| inside.failed.is_some());
+        let limit = match failed {
+            Some(false) => self.queue.limit(),
+            _ => Duration::ZERO,
+        };
+        self.save_all(limit, Instant::now());
+    }
+
     /// The last commit. What it cannot save within `limit` is lost, and that is an error.
     fn save_all(&self, limit: Duration, began: Instant) {
         let mut why = None;
@@ -553,8 +564,7 @@ impl Sink for Desk {
     fn finish(&mut self, limit: Duration) {
         let began = Instant::now();
         self.save_all(limit, began);
-        let left = limit.saturating_sub(began.elapsed());
-        self.queue.close(left);
+        self.queue.close(limit, began);
         // The rest of a write that is under way comes on top, as with the set
         self.queue.wait(limit.max(LAST_WRITE));
     }

@@ -938,6 +938,47 @@ fn refusals_are_saved_before_the_store() {
     assert!(is_saved(&data, 1) && seen(&data, &hash).is_some());
 }
 
+/// The writer refuses something after the marks were saved, and another program holds the file: the save is tried again for
+/// as long as the end has, and not once. After a failure it is.
+#[test]
+fn what_the_writer_refused_last_is_saved_too() {
+    let dir = Dir::new("run-rest");
+    let (data, mut desk, _crawler) = set_on_desk(&dir);
+    desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+    desk.finish(Duration::from_secs(120));
+    let refused = InfoHash([7; 20]);
+    Around::bar(&desk, &Hashes::V1(refused));
+    let held = Held::new(&dir);
+    let looking = desk.clone();
+    let ending = thread::spawn(move || desk.save_the_rest());
+    while looking.with(|inside| inside.failing.is_over()) != Some(false) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!ending.is_finished());
+    drop(held);
+    ending.join().unwrap();
+    assert_eq!(looking.with(|inside| inside.failed.is_none()), Some(true));
+    let set = || {
+        let (deny, _) = Deny::open(
+            data.clone(),
+            install_key(&data, now().wall, KEY).unwrap(),
+            9,
+            now(),
+        )
+        .unwrap();
+        deny.holds(&Mark::of(&InstallKey::new(KEY), &refused))
+    };
+    assert!(set());
+
+    Around::bar(&looking, &Hashes::V1(InfoHash([8; 20])));
+    let why = files::Error::Io("store.redb", io::ErrorKind::StorageFull);
+    looking.with(|inside| inside.failed = Some(why));
+    let _held = Held::new(&dir);
+    let began = Instant::now();
+    looking.save_the_rest();
+    assert!(began.elapsed() < Duration::from_secs(60));
+}
+
 /// What could not be saved is what Sift ends with, whatever became of the crawler.
 #[test]
 fn a_failure_to_save_is_what_it_ends_with() {

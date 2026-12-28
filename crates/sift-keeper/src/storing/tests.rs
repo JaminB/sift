@@ -164,7 +164,7 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     queue.again(again, at(9), never);
     queue.nodes(b"one".to_vec());
     queue.nodes(b"two".to_vec());
-    queue.close(Duration::from_secs(60));
+    queue.close(Duration::from_secs(60), Instant::now());
     work.writer.run(&queue);
     queue.wait(Duration::from_secs(600));
     assert_eq!(held(&dir), [(1, 10, 3, 9), (2, 3, 3, 6)]);
@@ -506,9 +506,10 @@ fn when_the_time_is_over_no_record_is_begun_with() {
     };
     assert_eq!([next(), next()], [0, 1]);
     // However little time is left, it goes on for a second
-    queue.close(Duration::ZERO);
+    queue.close(Duration::ZERO, Instant::now());
     let left = |waiting: &Waiting| waiting.late.unwrap() - waiting.end.unwrap();
-    assert_eq!(queue.with(|waiting, _| left(&waiting)), FILTER);
+    let more = queue.with(|waiting, _| left(&waiting));
+    assert!(more >= FILTER && more < 2 * FILTER, "{more:?}");
     assert_eq!([next(), next()], [1, 2]);
     queue.with(|mut waiting, _| waiting.late = Some(Instant::now()));
     assert_eq!([next(), next()], [2, 2]);
@@ -518,6 +519,6 @@ fn when_the_time_is_over_no_record_is_begun_with() {
     assert_eq!(there, [1, 3]);
     // With more time than that it goes on for as long
     let queue = Queue::default();
-    queue.close(Duration::from_secs(9));
+    queue.close(Duration::from_secs(9), Instant::now());
     assert_eq!(queue.with(|waiting, _| left(&waiting)), Duration::ZERO);
 }

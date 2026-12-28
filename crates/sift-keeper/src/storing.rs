@@ -64,6 +64,8 @@ struct Waiting {
     end: Option<Instant>,
     /// From then on no record is begun with.
     late: Option<Instant>,
+    /// How long a commit at the end is tried.
+    limit: Duration,
     /// There is a writer, or will be in a moment.
     begun: bool,
     /// The writer takes nothing more, because the disk did not for too long or because it is done.
@@ -129,12 +131,15 @@ impl Queue {
         )
     }
 
-    /// Nothing more comes. The writer writes what waits, and tries no longer than `limit` what fails.
-    pub fn close(&self, limit: Duration) {
+    /// Nothing more comes. The writer writes what waits, and tries no longer than `limit` from `began` on what fails.
+    pub fn close(&self, limit: Duration, began: Instant) {
         self.with(|mut waiting, changed| {
-            let now = Instant::now();
-            waiting.end.get_or_insert(now + limit);
-            waiting.late.get_or_insert(now + limit.max(FILTER));
+            if waiting.end.is_none() {
+                let end = began + limit;
+                waiting.limit = limit;
+                waiting.end = Some(end);
+                waiting.late = Some(end.max(Instant::now() + FILTER));
+            }
             changed.notify_all();
         });
     }
@@ -182,6 +187,11 @@ impl Queue {
     #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.with(|waiting, _| !waiting.over && waiting.end.is_none())
+    }
+
+    /// How long a commit at the end is tried, as whoever closed it said.
+    pub fn limit(&self) -> Duration {
+        self.with(|waiting, _| waiting.limit)
     }
 
     /// When Sift ends, if it does already.

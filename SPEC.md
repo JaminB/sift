@@ -2102,18 +2102,22 @@ power cut.
   is held to its sum as below. Only when no torrent that can be read has the hash does the one that cannot be read go for it.
 * **A lost row is noticed.** Without the row from a hash to its torrent, a delete would miss the torrent, and met again it would
   be stored a second time. So `tally` has a sum of 128 bits, cut from SHA-256, over all rows whose hash begins with the same two
-  bytes. When nothing is found for a hash to delete or to add, the rows of its part are added up: about 230 with 10 M
-  torrents. If they do not fit, all torrents are looked through once, and the rows of every part that does not fit are made
-  anew from them. The number of rows would not show it: redb keeps that number apart from the rows, and a key with a
-  wrong bit counts like the right one. A search does not look at the sum, so until the torrent is met again or deleted it is not
-  found by that hash. With 100,000 torrents the sums take 1.5 MB, and never more than about 3 [EST], which the bytes in use leave out;
-  a hash that is not stored takes 2 µs more to look for, and 28 µs in a part as full as with 10 M; putting the rows right took 0.1 s,
-  so 10 s and more with 10 M [EST].
-* **What a delete by hash says.** Deleted counts the torrents that were taken out. Not found means that no torrent that can be
-  read has the hash. Two things can still hide one. A torrent that cannot be read, and whose row was lost too, stays until
-  a new file is written, which leaves it out. And when a row and its sum are lost together, so that the rest fits again,
-  nothing shows it: met again the torrent is stored a second time, a delete takes out one of the two, and the other is found by
-  its hash again in a new file. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
+  bytes. When nothing is found for a hash to delete or to add, the rows of its part are added up and each is looked up under its
+  key: about 230 rows with 10 M torrents, once in a commit. If they do not fit, all rows of `hashes` are made anew from the torrents, and
+  all sums from them, which mends all damage of the two tables at once. It happens once in a commit at most, and the commit
+  says so for the log. The number of rows would not show it: redb keeps that number apart from the rows, and a key with a
+  wrong bit counts like the right one. A search does not look at the sums, so until then the torrent is not found by that hash.
+  With 100,000 torrents the sums take 1.5 MB, and never more than about 3 [EST], which the bytes in use leave out. A part with 230 rows
+  took under 0.2 ms, one with a million, which somebody can fill on purpose, 0.4 s. Making the rows anew took 0.25 s with 100,000 torrents
+  and 9 to 24 s with 1 M, so some minutes with 10 M [EST], in which nothing else is written.
+* **What a delete by hash says.** Deleted counts the torrents that were taken out. Not found means that none was found, and in
+  a damaged file that is no proof that there is none. Two things can still hide one. A torrent that cannot be read, and whose row
+  was lost too, stays until a new file is written, which leaves it out. And when a row is lost together with its sum, so that
+  the rest fits again, nothing shows it as long as nothing else is wrong: a delete says that it found nothing, or, when the torrent was
+  met again by then and so stored a second time, takes out one of the two. The other is found by its hash again once the rows were made
+  anew. When another row or sum that does not fit is come upon first, this is put right with it, and a hybrid that is met again gets back
+  the row of one hash as long as the other still leads to it. So what must go for certain, as in a purge, goes through all ids and
+  is deleted by id.
 * **A new file** (an upgrade, `sift compact`) leaves out what cannot be read, says how many, and tells the index. The
   number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. The tables
   that lead to torrents are held against the torrents before a row of them is written, and made anew when they differ, so nothing of a deleted torrent gets into the new file.

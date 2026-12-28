@@ -2,13 +2,16 @@
 //! was never stored: a delete by its hash would miss it, and met again it would be stored a second time.
 //!
 //! So the hashes are parted by their first two bytes, and beside the rows stands the sum of each part. Whoever finds
-//! nothing under a hash adds up the rows of its part, about 230 with 10 M torrents. When they do not fit, the rows are
-//! made anew from the torrents. How many rows there are would not do: redb keeps that number apart from the rows, and
-//! a key with a wrong bit counts like the right one.
+//! nothing under a hash adds up the rows of its part, about 230 with 10 M torrents, once in a commit. When they do not
+//! fit, the whole table is made anew from the torrents, and the sums from that. How many rows there are would not do: redb
+//! keeps that number apart from the rows, and a key with a wrong bit counts like the right one.
 //!
 //! It finds accidents. Who can write the file can write both.
 
-use super::{Fault, HASHES, Writing, both, pack, read, renew::sum_of};
+use super::{
+    Fault, HASHES, Writing, both, pack,
+    renew::{IN_MEMORY, sum_of},
+};
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
 use sift_wire::id::InfoHash;
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,9 +90,18 @@ impl Writing<'_> {
         Ok(n)
     }
 
-    /// Whether the rows around this hash are those that were written. If so, one that is not there never was, or went.
-    pub(super) fn sound(&self, hash: &InfoHash) -> Result<bool, Fault> {
+    /// Whether the rows around this hash are those that were written, and each is found under its key. If so, one that is
+    /// not found never was, or went. If not, whoever asks has to [`mend`](Self::mend): it is said once.
+    ///
+    /// A part is looked at once in a commit: anybody can make many torrents that share one, and each would go through the
+    /// rows of all others. What is written after that changes the rows and the sum alike.
+    pub(super) fn sound(&mut self, hash: &InfoHash) -> Result<bool, Fault> {
         let part = part(&hash.0);
+        if self.mended || !self.checked.insert(part) {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        LOOKS.with(|n| n.set(n.get() + 1));
         let (mut first, mut last) = ([0; 20], [u8::MAX; 20]);
         for end in [&mut first, &mut last] {
             end[..2].copy_from_slice(&part.to_be_bytes());
@@ -97,85 +109,82 @@ impl Writing<'_> {
         let mut sum = 0_u128;
         for row in self.hashes.range(&first..=&last)? {
             let (hash, id) = row?;
+            // The way down to a row can be damaged where the row is not
+            let found = self.hashes.get(hash.value())?.map(|id| id.value());
+            if found != Some(id.value()) {
+                return Ok(false);
+            }
             sum = sum.wrapping_add(sum_of(hash.value(), id.value()));
         }
         Ok(sum == self.tally.get(part)?.map_or(0, |sum| sum.value()))
     }
 
-    /// Makes the rows of all parts that do not fit their sums anew from the torrents, and says which one has this hash. That
-    /// comes from the torrents themselves, so it is right even where the rows cannot be put right.
+    /// Makes all rows anew from the torrents, and all sums from the rows. Of two torrents with one hash the first gets it,
+    /// as everywhere.
     ///
-    /// It goes through all torrents, once for all damage there is.
-    pub(super) fn mend(&mut self, hash: &InfoHash) -> Result<Option<u64>, Fault> {
-        let mut sums = sums(&self.hashes)?;
-        let mut said = BTreeMap::new();
-        for row in self.tally.iter()? {
-            let (part, sum) = row?;
-            said.insert(part.value(), sum.value());
-        }
-        let bad: BTreeSet<u16> = sums.keys().chain(said.keys()).copied().collect();
-        let bad: BTreeSet<u16> = bad
-            .into_iter()
-            .filter(|part| sums.get(part) != said.get(part))
-            .collect();
-        for part in &bad {
-            sums.insert(*part, 0);
-        }
-        // A row to a torrent that cannot be read stays: nothing else says what its hash is
-        let (records, mut fault) = (&self.records, None);
-        self.hashes.retain(|hash, id| {
-            let part = part(hash);
-            if !bad.contains(&part) {
-                return true;
-            }
-            let stays = read::hashes(records, id).map(|theirs| theirs.is_none());
-            let stays = stays.unwrap_or_else(|e| {
-                fault = Some(e);
-                true
-            });
-            if stays {
-                let sum = sums.entry(part).or_default();
-                *sum = sum.wrapping_add(sum_of(hash, id));
-            }
-            stays
-        })?;
-        if let Some(fault) = fault {
-            return Err(fault);
-        }
-        let mut found = None;
+    /// It takes long, but nothing is left of the damage after it, so once in a commit is enough. To put only the wrong
+    /// rows right is not: where keys are out of order, a row is not found again where it was written.
+    pub(super) fn mend(&mut self) -> Result<(), Fault> {
+        // Which torrents can be read, 64 to a number
+        let mut readable = BTreeMap::<u64, u64>::new();
         for row in self.records.iter()? {
             let (id, row) = row?;
             let id = id.value();
-            let Some(theirs) = pack::hashes(id, row.value()) else {
-                continue;
-            };
-            for own in both(&theirs) {
-                if own == *hash {
-                    found = found.or(Some(id));
-                }
-                let part = part(&own.0);
-                if !bad.contains(&part) {
-                    continue;
-                }
-                let old = self.hashes.get(&own.0)?.map(|id| id.value());
-                // Of two with one hash the first stays, as everywhere
-                if let Some(old) = old
-                    && read::hashes(&self.records, old)?.is_some()
-                {
-                    continue;
-                }
-                self.hashes.insert(&own.0, id)?;
-                let less = old.map_or(0, |old| sum_of(&own.0, old));
-                let sum = sums.entry(part).or_default();
-                *sum = sum.wrapping_sub(less).wrapping_add(sum_of(&own.0, id));
+            if pack::hashes(id, row.value()).is_some() {
+                *readable.entry(id / 64).or_default() |= 1 << (id % 64);
             }
         }
-        for part in bad {
-            self.set(part, sums.get(&part).copied().unwrap_or(0))?;
+        // Nothing but its row says what the hash of one is that cannot be read
+        let mut unreadable = Vec::new();
+        for row in self.hashes.iter()? {
+            let (hash, id) = row?;
+            let id = id.value();
+            let those = readable.get(&(id / 64)).copied().unwrap_or(0);
+            if those >> (id % 64) & 1 == 0 {
+                unreadable.push((*hash.value(), id));
+            }
         }
-        Ok(found)
+        self.hashes.retain(|_, _| false)?;
+        self.tally.retain(|_, _| false)?;
+        let mut from = Some(0);
+        while let Some(first) = from.take() {
+            let mut rows = Vec::new();
+            for row in self.records.range(first..)? {
+                let (id, row) = row?;
+                let id = id.value();
+                if rows.len() >= IN_MEMORY {
+                    from = Some(id);
+                    break;
+                }
+                if let Some(theirs) = pack::hashes(id, row.value()) {
+                    rows.extend(both(&theirs).map(|hash| (hash.0, id)));
+                }
+            }
+            self.fill(rows)?;
+        }
+        self.fill(unreadable)?;
+        for (part, sum) in sums(&self.hashes)? {
+            self.tally.insert(part, sum)?;
+        }
+        self.mended = true;
+        Ok(())
+    }
+
+    /// Writes these rows, but for hashes that have one. In their order, which is many times quicker.
+    fn fill(&mut self, mut rows: Vec<([u8; 20], u64)>) -> Result<(), Fault> {
+        rows.sort_unstable();
+        for (hash, id) in rows {
+            if self.hashes.get(&hash)?.is_none() {
+                self.hashes.insert(&hash, id)?;
+            }
+        }
+        Ok(())
     }
 }
+
+// How often the rows of a part were gone through.
+#[cfg(test)]
+thread_local!(pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 /// For the tests, whether each part has its sum and no sum is without a part.
 #[cfg(test)]

@@ -413,8 +413,9 @@ pub struct Done {
     /// Sightings of a hash that is not there: it was deleted, or the crawler's filter took it for another one.
     pub unknown: u32,
     pub deleted: u32,
-    /// Hashes and ids to delete that led to nothing: nothing is there under the id, and no torrent that can be read has the
-    /// hash. Of one that cannot be read nobody knows the hash once the row that led to it is lost too.
+    /// Hashes and ids to delete that led to nothing. For an id that means it is not there. For a hash it does not in a
+    /// damaged file: the row that led to a torrent can be lost together with its sum, or the torrent cannot be read and its
+    /// row is lost. Then only its id reaches it.
     pub missing: u32,
     /// Records that share one of their hashes with a stored torrent and not the other. Both cannot be true, and the one
     /// that was first stays.
@@ -422,6 +423,8 @@ pub struct Done {
     /// Torrents and numbers of sightings that could not be read any more. A torrent goes when it is deleted or met again,
     /// and its numbers begin anew.
     pub damaged: u32,
+    /// How often all rows that lead from hashes to torrents were made anew, since some were damaged. For the log.
+    pub mended: u32,
 }
 
 impl Done {
@@ -435,6 +438,7 @@ impl Done {
             missing: self.missing + more.missing,
             clashes: self.clashes + more.clashes,
             damaged: self.damaged + more.damaged,
+            mended: self.mended + more.mended,
         }
     }
 }
@@ -550,8 +554,9 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a torrent out, under either of its hashes, also when the rows that lead to it got lost. There is always room
-    /// for this. **It can miss one that cannot be read** ([`Done::missing`]): what must go for certain goes by its id.
+    /// Takes a torrent out, under either of its hashes. There is always room for this. Rows that lead to it and got lost are
+    /// noticed, but **not all damage is: it can miss one, or take out one of two copies** ([`Done::missing`]). What must go
+    /// for certain goes by its id.
     ///
     /// **Its bytes can stay in the file** until redb uses their pages for something else. Only [`renew`] leaves nothing.
     pub fn delete(&mut self, hash: InfoHash) {
@@ -783,6 +788,10 @@ struct Writing<'t> {
     /// Torrents that could not be read and are gone. Which rows of `hashes`, `titles`, `prints` and `crowd` lead to them nobody
     /// knows, so these tables are looked through once at the end, for all of them together.
     gone: BTreeSet<u64>,
+    /// The parts of `hashes` whose rows were held to their sum in this commit.
+    checked: BTreeSet<u16>,
+    /// All of them were made anew in this commit.
+    mended: bool,
 }
 
 /// What a hash leads to.
@@ -828,6 +837,8 @@ impl<'t> Writing<'t> {
             tally: tx.open_table(TALLY)?,
             others: Others::default(),
             gone: BTreeSet::new(),
+            checked: BTreeSet::new(),
+            mended: false,
         })
     }
 
@@ -858,6 +869,7 @@ impl<'t> Writing<'t> {
                 }
             }
         }
+        done.mended = self.mended.into();
         self.sweep()?;
         let behind = self.tell()?;
         self.numbers(batch)?;
@@ -890,10 +902,12 @@ impl<'t> Writing<'t> {
     }
 
     /// Follows a hash to its torrent, and looks whether that one has it. If there is no row, or a wrong one, or the torrent
-    /// cannot be read, then the right row may have got lost. So (`whole`) the rows around it are held to their sum. Only
-    /// when they do not fit it goes through all torrents, which takes long, and puts them right.
+    /// cannot be read, then the right row may have got lost. So (`whole`) the rows around it are held to their sum, and when
+    /// they do not fit it, all rows are made anew, which takes long.
     ///
     /// For a row that leads to another's that is always done.
+    ///
+    /// **Not found is no proof** that no torrent has it ([`Done::missing`]).
     fn find(&mut self, hash: &InfoHash, whole: bool) -> Result<Found, Fault> {
         let row = self.hashes.get(&hash.0)?.map(|id| id.value());
         let theirs = match row {
@@ -905,14 +919,12 @@ impl<'t> Writing<'t> {
         {
             return Ok(Found::Torrent(id));
         }
-        if (whole || theirs.is_some())
-            && !self.sound(hash)?
-            && let Some(id) = self.mend(hash)?
-        {
-            return Ok(Found::Torrent(id));
+        if (whole || theirs.is_some()) && !self.sound(hash)? {
+            // After this all rows are sound
+            self.mend()?;
+            return self.find(hash, whole);
         }
-        // No torrent that can be read has it. The row can be gone by now
-        let Some(id) = self.hashes.get(&hash.0)?.map(|id| id.value()) else {
+        let Some(id) = row else {
             return Ok(Found::Nothing);
         };
         // Out since a step before this one: the sweep takes the row
@@ -941,9 +953,11 @@ impl<'t> Writing<'t> {
             };
             match self.record(id)? {
                 Some(there) if there.hashes == new.hashes => {
-                    // The row of the other hash can be lost or wrong. Looking for it puts it right
+                    // The row of the other hash can be lost, also together with its sum
                     for hash in both(&new.hashes) {
-                        self.find(&hash, true)?;
+                        if !matches!(self.find(&hash, true)?, Found::Torrent(_)) {
+                            self.lead(&hash, id)?;
+                        }
                     }
                     return self.sight(id, new.sighting, new.at, done);
                 }
@@ -1049,7 +1063,7 @@ impl<'t> Writing<'t> {
                 self.unlead(&hash)?;
             } else if !self.sound(&hash)? {
                 // Its row was lost before, and is not made again: the torrent is out already
-                self.mend(&hash)?;
+                self.mend()?;
             }
             rows.hashes += 1;
         }

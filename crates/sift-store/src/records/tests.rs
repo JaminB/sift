@@ -1513,6 +1513,7 @@ fn nothing_is_deleted_by_a_hash_that_is_not_its_own() {
     store.delete(stray);
     let missing = Done {
         missing: 1,
+        mended: 1,
         ..Done::default()
     };
     assert_eq!(store.commit(), Ok(missing));
@@ -1533,6 +1534,7 @@ fn a_row_to_nothing_is_not_a_deleted_torrent() {
     store.delete(stray);
     let missing = Done {
         missing: 1,
+        mended: 1,
         ..Done::default()
     };
     assert_eq!(store.commit(), Ok(missing));
@@ -2045,6 +2047,7 @@ fn a_torrent_behind_a_wrong_row_is_found() {
         store.delete(hash);
         let gone = Done {
             deleted: 1,
+            mended: 1,
             ..Done::default()
         };
         assert_eq!(store.commit(), Ok(gone));
@@ -2078,12 +2081,13 @@ fn a_torrent_behind_a_wrong_row_is_found() {
 
 /// Has a store forget that it has this torrent: its rows and the sums beside them are lost.
 pub(super) fn hide(ram: &Ram, r: &Record) {
+    lose(ram, &both(&r.hashes).collect::<Vec<_>>());
+    sums_anew(ram);
+}
+
+/// Has the sums fit whatever rows there are.
+fn sums_anew(ram: &Ram) {
     change(ram, |tx| {
-        let mut hashes = tx.open_table(HASHES).unwrap();
-        for hash in both(&r.hashes) {
-            assert!(hashes.remove(&hash.0).unwrap().is_some());
-        }
-        drop(hashes);
         tx.delete_table(TALLY).unwrap();
         tally::begin(tx).unwrap();
     });
@@ -2123,7 +2127,7 @@ fn a_torrent_whose_rows_got_lost_goes_by_its_hash() {
                 if met {
                     store.add(&r, ONCE, NOW + 5).unwrap();
                     let done = store.commit().unwrap();
-                    assert_eq!((done.added, done.sighted), (0, 1));
+                    assert_eq!((done.added, done.sighted, done.mended), (0, 1, 1));
                     let mut seen = model.clone();
                     seen.sight(one, ONCE, NOW + 5);
                     assert_eq!(all(&store.shelf()).unwrap(), seen);
@@ -2131,6 +2135,7 @@ fn a_torrent_whose_rows_got_lost_goes_by_its_hash() {
                 store.delete(by);
                 let gone = Done {
                     deleted: 1,
+                    mended: u32::from(!met),
                     ..Done::default()
                 };
                 assert_eq!(store.commit(), Ok(gone));
@@ -2201,9 +2206,135 @@ fn damage_in_the_pages_of_the_hashes_hides_no_torrent() {
             let s = store.shelf().snapshot().unwrap();
             let ids: Vec<_> = (0..MANY).filter(|n| !those.contains(n)).map(Id).collect();
             assert_eq!(s.ids(Id(0), usize::MAX), Ok(ids), "{n}");
+            // Nothing is left of the damage, so it is not mended again
+            for hash in known.keys() {
+                let mut near = InfoHash(*hash);
+                near.0[19] ^= 1;
+                store.delete(near);
+            }
+            store.commit().unwrap();
+            for n in 0..MANY {
+                store.delete(torrent(n).hashes.key());
+            }
+            let done = store.commit().unwrap();
+            assert_eq!((done.mended, done.missing), (0, those.len() as u32), "{n}");
         }
     }
     assert!(lost > 20, "{lost}");
+}
+
+/// A torrent whose hash begins with these two bytes.
+fn in_part(part: u16, n: u64) -> Record {
+    let mut hash = [0; 20];
+    hash[..2].copy_from_slice(&part.to_be_bytes());
+    hash[2..10].copy_from_slice(&Rng(n).next().to_be_bytes());
+    let mut r = testkit::record(&format!("Quill {n}.mkv"), 1 + n as u32);
+    r.hashes = Hashes::V1(InfoHash(hash));
+    r
+}
+
+/// The keys in a branch page say which way to a row. When one is wrong, a row that is there is not found, though all rows
+/// of its part are read and fit their sum.
+#[test]
+fn a_wrong_way_to_a_row_hides_no_torrent() {
+    const MANY: u64 = 900;
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..MANY).for_each(|n| store.add(&in_part(7, n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    drop(store);
+    let bytes = ram.bytes();
+    let known: BTreeSet<_> = (0..MANY).map(|n| in_part(7, n).hashes.key().0).collect();
+    let near = |key: &[u8]| known.iter().any(|k| k[..10] == key[..10]);
+    // The first byte of a branch page is 2
+    let places: Vec<_> = (0..bytes.len() - 20)
+        .filter(|at| bytes[at / 4096 * 4096] == 2 && bytes[*at] == 0 && bytes[at + 1] == 7)
+        .filter(|at| near(&bytes[*at..at + 20]))
+        .collect();
+    assert!(places.len() > 5, "{}", places.len());
+    let mut mended = 0;
+    for at in places {
+        for bit in [0x80, 0x10] {
+            let mut bad = bytes.clone();
+            bad[at + 2] ^= bit;
+            let mut store = open_at(&Ram::of(bad));
+            (0..MANY).for_each(|n| store.delete(in_part(7, n).hashes.key()));
+            let done = store.commit().unwrap();
+            assert_eq!((done.deleted, done.missing), (MANY as u32, 0));
+            mended += done.mended;
+        }
+    }
+    assert!(mended > 0);
+}
+
+/// Anybody can make many torrents of one part. Each that is new is held to the rows of the others, which are gone through
+/// once for all in a commit. All torrents are gone through only when something is wrong, and then once.
+#[test]
+fn a_hash_that_is_not_there_costs_little() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    let looks = |store: &mut Store| {
+        let before = tally::LOOKS.with(|n| n.get());
+        let done = store.commit().unwrap();
+        (tally::LOOKS.with(|n| n.get()) - before, done)
+    };
+    for from in [0, 200] {
+        (from..from + 200).for_each(|n| store.add(&in_part(7, n), ONCE, NOW).unwrap());
+        (400..500).for_each(|n| store.delete(in_part(7, n).hashes.key()));
+        let (looks, done) = looks(&mut store);
+        assert_eq!((looks, done.added, done.missing), (1, 200, 100));
+        assert_eq!(done.mended, 0);
+    }
+    // What is there costs none
+    (0..200).for_each(|n| store.delete(in_part(7, n).hashes.key()));
+    assert_eq!(looks(&mut store).0, 0);
+    drop(store);
+    let (gone, other) = (in_part(7, 300), in_part(8, 1));
+    lose(&ram, &[gone.hashes.key()]);
+    let mut store = open_at(&ram);
+    for r in [&in_part(7, 900), &other, &gone] {
+        store.add(r, ONCE, NOW).unwrap();
+    }
+    let (n, done) = looks(&mut store);
+    assert_eq!((n, done.mended, done.added, done.sighted), (1, 1, 2, 1));
+    store.delete(in_part(7, 901).hashes.key());
+    assert_eq!(looks(&mut store).1.mended, 0);
+}
+
+/// What a try that said it failed came to is told with the next one.
+#[test]
+fn numbers_of_two_commits_are_added() {
+    let each = |n| Done {
+        added: n,
+        sighted: 2 * n,
+        unknown: 3 * n,
+        deleted: 4 * n,
+        missing: 5 * n,
+        clashes: 6 * n,
+        damaged: 7 * n,
+        mended: 8 * n,
+    };
+    assert_eq!(each(1).and(each(10)), each(11));
+}
+
+/// The torrent is in hand when it is met again, so both its hashes lead to it afterwards, whatever was lost.
+#[test]
+fn a_hybrid_that_is_met_again_gets_both_rows() {
+    let (bytes, model) = sample();
+    let r = a_hybrid();
+    let [one, two] = [r.hashes.key(), r.hashes.other().unwrap()];
+    for lost in [one, two] {
+        let ram = Ram::of(bytes.clone());
+        lose(&ram, &[lost]);
+        sums_anew(&ram);
+        let mut store = open_at(&ram);
+        store.add(&r, ONCE, NOW + 5).unwrap();
+        let done = store.commit().unwrap();
+        assert_eq!((done.sighted, done.mended), (1, 0));
+        let mut seen = model.clone();
+        seen.sight(one, ONCE, NOW + 5);
+        assert_eq!(all(&store.shelf()).unwrap(), seen);
+    }
 }
 
 /// The sum can be damaged like the rows. Then the rows are right, and stay as they are.

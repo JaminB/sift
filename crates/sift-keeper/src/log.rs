@@ -74,6 +74,8 @@ pub enum Event {
     StoreUpgraded,
     /// Torrents, and numbers of sightings, that could not be read and are not in the new file.
     StoreLeftOut(u64, u64),
+    /// Rows that lead from hashes to torrents were damaged. Whoever commits says so when `Done::mended` does.
+    StoreMended,
     /// The crawler says so.
     Crawler(pipe::Event),
     /// The crawler said more than the log takes from it.
@@ -132,6 +134,9 @@ impl fmt::Display for Event {
             Event::StoreLeftOut(torrents, numbers) => write!(
                 f,
                 "store.redb was damaged: {torrents} torrents could not be read and are gone; for {numbers} others it is not known any more when they were seen"
+            ),
+            Event::StoreMended => f.write_str(
+                "store.redb was damaged: some torrents could not be found by their hash; that was put right",
             ),
             Event::StoreMade => f.write_str("a new store.redb was begun"),
             Event::StoreUpgraded => f.write_str(

@@ -24,7 +24,7 @@ const WITH_TALLY: u64 = 3;
 /// Rows in one commit of a copy.
 const TOGETHER: usize = 50_000;
 /// Rows that wait in memory to be sorted, of about 32 bytes each. Few in the tests, which would else never see a second lot.
-const IN_MEMORY: usize = if cfg!(test) { 50 } else { 1_000_000 };
+pub(super) const IN_MEMORY: usize = if cfg!(test) { 50 } else { 1_000_000 };
 
 fn create(backend: Box<dyn Backend>) -> Result<Database, Fault> {
     Ok(Database::builder()

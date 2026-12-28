@@ -63,7 +63,7 @@ fn past() -> Past<Shelf> {
         .copied()
         .collect();
     let denied = View::read(&set[..], &key()).unwrap();
-    Past::new(&key(), Shelf::default(), denied, Panel::new([1; 32]))
+    Past::new(&key(), Shelf::default(), denied, Panel::small())
 }
 
 fn budgets(lookups: u32) -> Budgets {

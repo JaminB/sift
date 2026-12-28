@@ -346,6 +346,7 @@ fn invented_hashes_raise_the_estimate_by_no_more_than_their_number() {
 fn the_panel_measured() {
     let (_, mut p) = days(&PLAIN, 24, 1);
     let start = std::time::Instant::now();
+    p.tell();
     p.end_hour();
     println!("the end of an hour takes {:?}", start.elapsed());
     for (name, w) in honest() {

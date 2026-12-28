@@ -214,6 +214,12 @@ impl Panel {
         panel
     }
 
+    /// For tests that are not about it: the end of an hour goes through the whole table, and without optimising that takes long.
+    #[cfg(test)]
+    pub(crate) fn small() -> Self {
+        Self::with([1; 32], SHARE, 1)
+    }
+
     /// Hashes in it, and how many of these are decided.
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (usize, usize) {
@@ -349,12 +355,15 @@ impl Panel {
             self.hour = hour - 1;
         }
         while self.hour < hour {
+            // Nobody can ask for those of the hours before
+            if self.hour + 1 == hour {
+                self.figures = Some(self.tell());
+            }
             self.end_hour();
         }
     }
 
     fn end_hour(&mut self) {
-        self.figures = Some(self.tell());
         self.rows.iter_mut().flatten().for_each(Followed::age);
         self.nets.fill(0);
         self.busy <<= 1;

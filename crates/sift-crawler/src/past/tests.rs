@@ -31,7 +31,7 @@ fn key() -> InstallKey {
 fn past_with(set: &Set) -> Past<Shelf> {
     let bytes: Vec<u8> = set.pieces(&key()).iter().flatten().copied().collect();
     let denied = View::read(&bytes[..], &key()).unwrap();
-    Past::new(&key(), Shelf::default(), denied, Panel::new([1; 32]))
+    Past::new(&key(), Shelf::default(), denied, Panel::small())
 }
 
 fn hash(n: u8) -> InfoHash {

@@ -62,6 +62,14 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::StoreMade,
         Event::StoreUpgraded,
         Event::StoreLeftOut(u64::MAX, u64::MAX),
+        Event::IndexMade(Why::None),
+        Event::IndexMade(Why::Damaged),
+        Event::IndexMade(Why::Other),
+        Event::IndexMade(Why::Fell),
+        Event::IndexNotSaved(io::ErrorKind::StorageFull),
+        Event::IndexSavedAgain,
+        Event::IndexOff,
+        Event::IndexCut(u64::MAX),
         Event::Crawler(pipe::Event::WayOutReady),
         Event::Crawler(pipe::Event::WayOutLost),
         Event::Crawler(pipe::Event::NoLandlock),
@@ -86,7 +94,7 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
     }
 }
 
-const FIELDS: [&str; 8] = [
+const FIELDS: [&str; 9] = [
     "Kept",
     "io::ErrorKind",
     "u64",
@@ -95,6 +103,7 @@ const FIELDS: [&str; 8] = [
     "Source",
     "Refused",
     "Sign",
+    "Why",
 ];
 
 /// What the fields of `Event` may be. Anything else could carry a name, an address or a hash into the log.

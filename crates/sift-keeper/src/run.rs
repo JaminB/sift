@@ -5,6 +5,7 @@ use crate::{
     crawler::{Crawler, Limits, Sink, Stopper},
     deny::{Deny, Key, Now},
     files::{self, Data, Kept, Loaded},
+    index::{self, Fall},
     log::{Event, Log},
     look::Looker,
     places::Places,
@@ -45,7 +46,8 @@ const LAST_WORDS: Duration = Duration::from_secs(1);
 /// Between two tries of the last commit.
 const PAUSE: Duration = Duration::from_millis(250);
 
-/// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9). For the start of `main`.
+/// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9) or in a thread of the
+/// search index that ends alone. For the start of `main`.
 ///
 /// The message is not shown, since it can quote a stored name or a key. The place in the source is.
 pub fn end_on_panic() {
@@ -53,11 +55,21 @@ pub fn end_on_panic() {
         if caught::excused() {
             return;
         }
+        let index = index::fell();
+        if index == Some(Fall::Alone) {
+            return;
+        }
         let at = info
             .location()
             .map(|at| format!(" at {}:{}", at.file(), at.line()));
         let at = at.unwrap_or_default();
         let _ = writeln!(io::stderr(), "sift: ended by a mistake in the program{at}");
+        if index == Some(Fall::All) {
+            let _ = writeln!(
+                io::stderr(),
+                "sift: it was in the search index, the folder index/. The next start makes a new one; no torrent is lost"
+            );
+        }
         process::exit(101);
     }));
 }

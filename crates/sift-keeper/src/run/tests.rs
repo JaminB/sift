@@ -458,7 +458,7 @@ fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
     // The next run knows it
     assert_eq!(watch(&[Sign::NoVpn], &over), [false]);
     // What the config says needs one look and no word
-    assert_eq!(watch(&[Sign::Tunnel, Sign::Vpn], &over), []);
+    assert!(watch(&[Sign::Tunnel, Sign::Vpn], &over).is_empty());
     let log = fs::read_to_string(dir.0.join("sift.log")).unwrap();
     assert_eq!(log.matches("sift go-on").count(), 2);
     assert!(log.contains("Sift's own tunnel"));

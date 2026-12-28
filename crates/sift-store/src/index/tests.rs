@@ -1,0 +1,1098 @@
+use super::*;
+use crate::records::{
+    Store,
+    tests::{NOW, ONCE, Ram, Rng, empty, file, open_at, torrent},
+};
+use sift_core::{
+    record::{File, Hashes},
+    testkit,
+};
+use sift_wire::id::InfoHash;
+use std::{collections::BTreeMap, io::Write, ops::Range};
+use tantivy::{
+    directory::{
+        AntiCallToken, CompositeFile, DirectoryLock, FileHandle, FileSlice, Lock, OwnedBytes,
+        TerminatingWrite, WatchCallback, WatchHandle, WritePtr, error::DeleteError,
+    },
+    termdict::TermDictionary,
+};
+
+type Files = BTreeMap<PathBuf, Vec<u8>>;
+
+/// A folder in memory. It knows what is durable, so its power can go at any moment, and it can fail or be full.
+#[derive(Clone, Default)]
+struct Folder(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    now: Files,
+    /// What stood there at the last sync, and what was done after it.
+    safe: Files,
+    since: Vec<(PathBuf, Option<Vec<u8>>)>,
+    steps: usize,
+    broken: Range<usize>,
+    kind: Option<io::ErrorKind>,
+    room: Option<usize>,
+    /// Files with this in their name make whoever reads them panic.
+    panics: Option<&'static str>,
+    /// Nothing can be deleted, as on Windows while another program holds a file.
+    held: bool,
+}
+
+impl fmt::Debug for Folder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Folder")
+    }
+}
+
+impl Folder {
+    fn of(files: Files) -> Self {
+        let folder = Self::default();
+        folder.with(|s| (s.now, s.safe) = (files.clone(), files));
+        folder
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn dir(&self) -> Box<dyn Directory> {
+        Box::new(self.clone())
+    }
+
+    fn files(&self) -> Files {
+        self.with(|s| s.now.clone())
+    }
+
+    fn step(&self) -> io::Result<()> {
+        self.with(|s| {
+            s.steps += 1;
+            if s.broken.contains(&s.steps) {
+                return Err(s.kind.unwrap_or(io::ErrorKind::Other).into());
+            }
+            Ok(())
+        })
+    }
+
+    fn put(&self, path: &Path, bytes: Vec<u8>) -> io::Result<()> {
+        self.step()?;
+        self.with(|s| {
+            let used: usize = s.now.values().map(Vec::len).sum();
+            if s.room.is_some_and(|room| used + bytes.len() > room) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            s.now.insert(path.to_owned(), bytes.clone());
+            s.since.push((path.to_owned(), Some(bytes)));
+            Ok(())
+        })
+    }
+
+    /// One way in which the disk can look after a power cut: of what was not synced any part can be there.
+    fn after_a_cut(&self, rng: &mut Rng) -> Self {
+        let files = self.with(|s| {
+            let mut out = s.safe.clone();
+            let share = rng.below(5);
+            for (path, bytes) in &s.since {
+                if rng.below(4) >= share {
+                    continue;
+                }
+                match bytes {
+                    None => drop(out.remove(path)),
+                    Some(bytes) => drop(out.insert(path.clone(), bytes.clone())),
+                }
+            }
+            out
+        });
+        Self::of(files)
+    }
+}
+
+/// What was written is there from `terminate` on, and before that as an empty file.
+struct Writing(Folder, PathBuf, Vec<u8>);
+
+impl Write for Writing {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.2.extend(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl TerminatingWrite for Writing {
+    fn terminate_ref(&mut self, _: AntiCallToken) -> io::Result<()> {
+        self.0.put(&self.1, std::mem::take(&mut self.2))
+    }
+}
+
+impl Directory for Folder {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let panics = self.with(|s| s.panics);
+        let name = path.to_str().unwrap();
+        assert!(!panics.is_some_and(|part| name.contains(part)), "planted");
+        Ok(Arc::new(OwnedBytes::new(self.atomic_read(path)?)))
+    }
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        self.step().map_err(|e| DeleteError::IoError {
+            io_error: Arc::new(e),
+            filepath: path.to_owned(),
+        })?;
+        if self.with(|s| s.held) {
+            return Err(DeleteError::IoError {
+                io_error: Arc::new(io::ErrorKind::PermissionDenied.into()),
+                filepath: path.to_owned(),
+            });
+        }
+        self.with(|s| {
+            s.since.push((path.to_owned(), None));
+            let gone = s.now.remove(path);
+            gone.ok_or(DeleteError::FileDoesNotExist(path.to_owned()))
+        })?;
+        Ok(())
+    }
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        Ok(self.with(|s| s.now.contains_key(path)))
+    }
+    fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        if self.with(|s| s.now.contains_key(path)) {
+            return Err(OpenWriteError::FileAlreadyExists(path.to_owned()));
+        }
+        let made = self.put(path, Vec::new());
+        made.map_err(|e| OpenWriteError::wrap_io_error(e, path.to_owned()))?;
+        let writing = Writing(self.clone(), path.to_owned(), Vec::new());
+        Ok(io::BufWriter::new(Box::new(writing)))
+    }
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        self.with(|s| s.now.get(path).cloned())
+            .ok_or(OpenReadError::FileDoesNotExist(path.to_owned()))
+    }
+    fn atomic_write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.put(path, bytes.to_vec())
+    }
+    fn sync_directory(&self) -> io::Result<()> {
+        self.step()?;
+        self.with(|s| {
+            s.safe = s.now.clone();
+            s.since.clear();
+        });
+        Ok(())
+    }
+    fn acquire_lock(&self, _: &Lock) -> Result<DirectoryLock, LockError> {
+        Ok(DirectoryLock::from(Box::new(())))
+    }
+    fn watch(&self, _: WatchCallback) -> tantivy::Result<WatchHandle> {
+        Ok(WatchHandle::empty())
+    }
+}
+
+fn on(_: Way) -> bool {
+    true
+}
+
+/// What the keeper does at a start: goes on with what is there, or begins anew. Says which.
+fn bring_up(folder: &mut Folder, shelf: &Shelf) -> (Index, Writer, bool) {
+    let try_it = || {
+        let needed = check(folder.dir())?;
+        folder.with(|s| s.now.retain(|path, _| needed.contains(path)));
+        let index = Index::open(folder.dir())?;
+        let mut writer = Writer::new(&index)?;
+        assert!(writer.follow(shelf, on)?.all);
+        Ok::<_, Fault>((index, writer))
+    };
+    match try_it() {
+        Ok((index, writer)) => (index, writer, true),
+        Err(e @ (Fault::Damaged | Fault::Behind)) => {
+            eprintln!("anew: {e} {:?}", check(folder.dir()).map(|a| a.len()));
+            *folder = Folder::default();
+            let (index, writer) = begin(folder, shelf);
+            (index, writer, false)
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn begin(folder: &Folder, shelf: &Shelf) -> (Index, Writer) {
+    let index = Index::make(folder.dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    assert!(writer.follow(shelf, on).unwrap().all);
+    (index, writer)
+}
+
+/// All that the index has, by id, with when it was last seen.
+fn has(index: &Index) -> Vec<(u64, u64)> {
+    let mut all = index
+        .look(|searcher, _| {
+            let mut all = Vec::new();
+            for segment in searcher.segment_readers() {
+                let ids = segment.fast_fields().u64("id")?;
+                let seen = segment.fast_fields().u64("seen")?;
+                let alive = segment.doc_ids_alive();
+                all.extend(alive.map(|d| (ids.first(d).unwrap(), seen.first(d).unwrap())));
+            }
+            Ok(all)
+        })
+        .unwrap();
+    all.sort_unstable();
+    all
+}
+
+/// The index has the torrents of the store, each once, and finds each by its words.
+fn agree(index: &Index, shelf: &Shelf) {
+    let snapshot = shelf.snapshot().unwrap();
+    let ids = snapshot.ids(Id(0), usize::MAX).unwrap();
+    let there = has(index);
+    assert_eq!(there.iter().map(|(id, _)| Id(*id)).collect::<Vec<_>>(), ids);
+    for (id, seen) in there {
+        let last = snapshot.seen(Id(id)).unwrap().unwrap().last;
+        assert!(last.abs_diff(seen) < SEEN_AGAIN);
+    }
+    for id in ids.iter().step_by(1 + ids.len() / 5) {
+        let name = snapshot.record(*id).unwrap().unwrap().name;
+        let found = index.find(&name, 10_000);
+        assert!(found.as_ref().is_ok_and(|f| f.contains(id)), "{found:?}");
+    }
+}
+
+fn store_of(torrents: Range<u64>) -> Store {
+    let mut store = open_at(&empty());
+    torrents.for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    store
+}
+
+fn hash(n: u64) -> InfoHash {
+    torrent(n).hashes.key()
+}
+
+fn named(name: &str, n: u8) -> Record {
+    let mut r = testkit::record(name, 1_000 + u32::from(n));
+    r.hashes = Hashes::V1(InfoHash([n; 20]));
+    r
+}
+
+fn with_files(name: &str, n: u8, paths: &[&str]) -> Record {
+    let files: Vec<File> = paths.iter().map(|p| file(p.to_string(), 100)).collect();
+    let mut r = testkit::torrent(name, files);
+    r.hashes = Hashes::V1(InfoHash([n; 20]));
+    r
+}
+
+fn store_with(records: &[Record]) -> Store {
+    let mut store = open_at(&empty());
+    for r in records {
+        store.add(r, ONCE, NOW).unwrap();
+    }
+    store.commit().unwrap();
+    store
+}
+
+fn find(index: &Index, text: &str) -> Vec<u64> {
+    let mut ids: Vec<_> = index.find(text, 100).unwrap().iter().map(|i| i.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn torrents_are_found_by_the_words_of_name_and_paths() {
+    let store = store_with(&[
+        named("Glass.Harbor.2021.1080p.mkv", 1),
+        with_files(
+            "Quill Press",
+            2,
+            &["Côte d'Azur/harbor.txt", "Côte d'Azur/夜の山.flac"],
+        ),
+        named("夜山 Orbit.iso", 3),
+    ]);
+    let (index, _writer) = begin(&Folder::default(), &store.shelf());
+    for (text, ids) in [
+        ("harbor", &[0, 1][..]),
+        ("GLASS harbor", &[0]),
+        ("glass quill", &[]),
+        ("cote azur", &[1]),
+        ("夜", &[1, 2]),
+        ("夜の", &[1]),
+        ("山", &[1, 2]),
+        ("orbit", &[2]),
+        ("orb", &[]),
+        (" - ", &[]),
+    ] {
+        assert_eq!(find(&index, text), ids, "{text}");
+    }
+    assert_eq!(index.find("harbor", 1).unwrap().len(), 1);
+    assert_eq!(index.find("harbor", 0).unwrap(), []);
+    assert_eq!(index.count().unwrap(), 3);
+}
+
+#[test]
+fn the_numbers_of_a_torrent_are_its_own() {
+    let mut r = with_files(
+        "Glass Harbor 2021 1080p",
+        1,
+        &["Glass Harbor.mkv", "setup.exe", "site.url"],
+    );
+    r.private = true;
+    let (risk, size) = (risk::risk(&r), r.derived.total);
+    assert!(risk.score() > 0);
+    let store = store_with(&[r, named("a", 2)]);
+    let (index, _writer) = begin(&Folder::default(), &store.shelf());
+    let read = |id: u64, name: &str| {
+        index
+            .look(|searcher, fields| {
+                let term = Term::from_field_u64(fields.id, id);
+                let query = TermQuery::new(term, IndexRecordOption::Basic);
+                let found = searcher.search(&query, &TopDocs::with_limit(2).order_by_score())?;
+                let [(_, at)] = found[..] else { panic!() };
+                let columns = searcher.segment_reader(at.segment_ord).fast_fields();
+                Ok(columns.u64(name)?.first(at.doc_id))
+            })
+            .unwrap()
+    };
+    let band = [Band::None, Band::Unusual, Band::Suspicious]
+        .iter()
+        .position(|b| *b == risk.band());
+    for (name, n) in [
+        ("id", 0),
+        ("size", size),
+        ("files", 3),
+        ("first", NOW),
+        ("seen", NOW),
+        ("kind", kind_number(Kind::Other)),
+        ("year", 2021),
+        ("resolution", 1080),
+        ("private", 1),
+        ("score", risk.score().into()),
+        ("band", band.unwrap() as u64),
+        ("code", RUNS_CODE | HAS_SHORTCUT),
+    ] {
+        if name != "kind" {
+            assert_eq!(read(0, name), Some(n), "{name}");
+        }
+    }
+    assert_eq!(read(1, "year"), None);
+    assert_eq!(read(1, "resolution"), None);
+    assert_eq!((read(1, "code"), read(1, "private")), (Some(0), Some(0)));
+    let ending = |end: &str| {
+        let count = index.look(|searcher, fields| {
+            searcher.doc_freq(&Term::from_field_text(fields.extensions, end))
+        });
+        count.unwrap()
+    };
+    assert_eq!((ending("mkv"), ending("zip")), (1, 0));
+}
+
+#[test]
+fn numbers_for_kinds_and_lines_stay() {
+    use Kind as K;
+    let kinds = [
+        K::Other,
+        K::Video,
+        K::Audio,
+        K::Book,
+        K::Software,
+        K::Archive,
+        K::Image,
+    ];
+    assert_eq!(kinds.map(kind_number), [0, 1, 2, 3, 4, 5, 6]);
+    use Resolution as R;
+    let all = [R::P480, R::P576, R::P720, R::P1080, R::P1440, R::P2160];
+    assert_eq!(all.map(lines), [480, 576, 720, 1080, 1440, 2160]);
+}
+
+#[test]
+fn as_many_path_words_as_may_be_and_no_more() {
+    let path = |n: usize| (0..n).map(|n| format!("w{n}/")).collect::<String>() + "w0";
+    let (fits, over) = (path(MOST_PATH_WORDS), path(MOST_PATH_WORDS + 1));
+    let (words, cut) = path_words([fits.as_str(), "w1/w2"].into_iter());
+    assert_eq!((words.split(' ').count(), cut), (MOST_PATH_WORDS, false));
+    let (words, cut) = path_words([over.as_str()].into_iter());
+    assert_eq!((words.split(' ').count(), cut), (MOST_PATH_WORDS, true));
+    // It says how many torrents that was
+    let long: Vec<String> = (0..5_000)
+        .map(|n| (0..8).map(|m| format!("v{} ", n * 8 + m)).collect())
+        .collect();
+    let long: Vec<&str> = long.iter().map(|p| p.trim()).collect();
+    let store = store_with(&[with_files("Long", 1, &long), named("Short", 2)]);
+    let index = Index::make(Folder::default().dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!((done.added, done.cut), (2, 1));
+    assert_eq!(find(&index, "long v5"), [0]);
+    assert!(find(&index, "v39999").is_empty());
+}
+
+#[test]
+fn hostile_names_do_no_harm() {
+    let names = [
+        "a".repeat(1_000),
+        "\u{202e}gpj.\u{200b}exe \u{0}\n meta.json ../../x".to_owned(),
+        "字".repeat(300),
+        "\u{301}\u{94d}".repeat(200),
+        "\u{fdfa}".repeat(80),
+        "x ".repeat(500),
+    ];
+    let records: Vec<_> = (1..).zip(&names).map(|(n, name)| named(name, n)).collect();
+    let mut store = open_at(&empty());
+    let taken: Vec<_> = records
+        .iter()
+        .map(|r| store.add(r, ONCE, NOW).is_ok())
+        .collect();
+    store.commit().unwrap();
+    assert!(taken.contains(&true));
+    let folder = Folder::default();
+    let (index, _writer) = begin(&folder, &store.shelf());
+    assert_eq!(
+        index.count().unwrap(),
+        taken.iter().filter(|t| **t).count() as u64
+    );
+    for path in folder.files().keys() {
+        let name = path.to_str().unwrap();
+        let own = |c: char| c.is_ascii_hexdigit() || c == '.';
+        let stem = name.split('.').next().unwrap();
+        assert!(stem.chars().all(own) || stem == "meta", "{name}");
+    }
+}
+
+#[test]
+fn it_follows_what_is_added_seen_and_deleted() {
+    let mut store = store_of(0..60);
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    agree(&index, &store.shelf());
+    let idle = writer.follow(&store.shelf(), |_| panic!()).unwrap();
+    assert_eq!((idle.mark, idle.all), (None, true));
+
+    let day = NOW + SEEN_AGAIN;
+    store.sight(hash(3), ONCE, day).unwrap();
+    store.sight(hash(4), ONCE, day - 1).unwrap();
+    store.delete(hash(5));
+    store.add(&torrent(60), ONCE, day).unwrap();
+    store.commit().unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!((done.added, done.changed, done.all), (1, 2, true));
+    agree(&index, &store.shelf());
+    let there = has(&index);
+    assert!(there.contains(&(3, day)) && there.contains(&(4, NOW)));
+    assert!(!there.iter().any(|(id, _)| *id == 5));
+
+    // The store forgets what the index has
+    store.indexed(done.mark.unwrap());
+    store.commit().unwrap();
+    let snapshot = store.shelf().snapshot().unwrap();
+    let left = snapshot.changed(&done.mark.unwrap(), None, 9).unwrap();
+    assert_eq!(left, Some(vec![]));
+    // And telling it is nothing new for the index, or the two would keep each other busy
+    assert_eq!(writer.follow(&store.shelf(), on).unwrap().mark, None);
+}
+
+/// A search that began goes on with what it saw.
+#[test]
+fn whoever_searches_does_not_wait_and_sees_one_state() {
+    let mut store = store_of(0..30);
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    let other = index.clone();
+    index
+        .look(|searcher, _| {
+            (0..30).for_each(|n| store.delete(hash(n)));
+            store.commit().unwrap();
+            writer.follow(&store.shelf(), on).unwrap();
+            writer.purge().unwrap();
+            assert_eq!(searcher.num_docs(), 30);
+            for segment in searcher.segment_readers() {
+                assert!(segment.fast_fields().u64("id")?.first(0).is_some());
+            }
+            assert_eq!(other.count(), Ok(0));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn told_to_stop_it_commits_and_goes_on_from_there() {
+    let mut store = store_of(0..100);
+    let folder = Folder::default();
+    let index = Index::make(folder.dir()).unwrap();
+    let mut n = 0;
+    let done = Writer::new(&index).unwrap().follow(&store.shelf(), |way| {
+        assert_eq!((way.next, way.end), (Id(n), Id(100)));
+        n += 1;
+        n <= 55
+    });
+    let done = done.unwrap();
+    assert_eq!((done.added, done.all), (55, false));
+    assert_eq!(done.mark.unwrap().next(), Id(55));
+    drop(index);
+    // The rest, and what changed meanwhile on both sides of where it stopped
+    store.delete(hash(10));
+    store.delete(hash(80));
+    store.commit().unwrap();
+    store.indexed(done.mark.unwrap());
+    store.commit().unwrap();
+    let index = Index::open(folder.dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!((done.added, done.changed), (44, 1));
+    agree(&index, &store.shelf());
+
+    // Among the changes too
+    (20..60).for_each(|n| store.delete(hash(n)));
+    store.commit().unwrap();
+    let mut n = 0;
+    let stop = |_| {
+        n += 1;
+        n <= 30
+    };
+    let done = writer.follow(&store.shelf(), stop).unwrap();
+    assert_eq!((done.changed, done.all, done.mark), (30, false, None));
+    assert_eq!(index.count().unwrap(), 68);
+    assert!(writer.follow(&store.shelf(), on).unwrap().all);
+    agree(&index, &store.shelf());
+}
+
+/// What the store does while the index follows it comes with this time or the next, and never not at all.
+#[test]
+fn a_store_that_goes_on_meanwhile_loses_nothing() {
+    let mut store = store_of(0..80);
+    let folder = Folder::default();
+    let index = Index::make(folder.dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    let shelf = store.shelf();
+    for round in 0..4 {
+        let mut rng = Rng(round);
+        let mut added = 80 + round * 100;
+        let done = writer.follow(&shelf, |_| {
+            match rng.below(6) {
+                0 => store.delete(hash(rng.below(added as usize) as u64)),
+                1 => {
+                    let at = NOW + (1 + round) * SEEN_AGAIN;
+                    store
+                        .sight(hash(rng.below(added as usize) as u64), ONCE, at)
+                        .unwrap();
+                }
+                2 if added < 180 + round * 100 => {
+                    store.add(&torrent(added), ONCE, NOW).unwrap();
+                    added += 1;
+                }
+                _ => return true,
+            }
+            store.commit().unwrap();
+            true
+        });
+        if let Some(mark) = done.unwrap().mark {
+            store.indexed(mark);
+        }
+        // Never one that the store does not have, but for those deleted since the last commit
+        store.commit().unwrap();
+        assert!(writer.follow(&shelf, on).unwrap().all);
+        agree(&index, &shelf);
+    }
+}
+
+#[test]
+fn killed_at_any_step_it_catches_up_and_never_begins_anew() {
+    let mut rng = Rng(7);
+    let mut anew = 0;
+    for stop in (1..200).step_by(7) {
+        let (ram, mut folder) = (empty(), Folder::default());
+        let mut store = open_at(&ram);
+        (0..50).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+        store.commit().unwrap();
+        let (index, writer) = begin(&folder, &store.shelf());
+        drop((index, writer));
+        (0..20).for_each(|n| store.delete(hash(n)));
+        (20..30).for_each(|n| store.sight(hash(n), ONCE, NOW + SEEN_AGAIN).unwrap());
+        (50..90).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+        store.commit().unwrap();
+
+        folder.with(|s| (s.steps, s.broken) = (0, stop..usize::MAX));
+        let index = Index::open(folder.dir()).unwrap();
+        let done = Writer::new(&index).and_then(|mut w| w.follow(&store.shelf(), on));
+        if let Ok(Followed {
+            mark: Some(mark), ..
+        }) = done
+        {
+            // Half of them die before the store hears of it
+            if rng.below(2) == 0 {
+                store.indexed(mark);
+                store.commit().unwrap();
+            }
+        }
+        drop(index);
+        let mut after = folder.after_a_cut(&mut rng);
+        let (index, _writer, kept) = bring_up(&mut after, &store.shelf());
+        agree(&index, &store.shelf());
+        anew += u32::from(!kept);
+        // Of a process that ended without the machine everything is there
+        folder.with(|s| s.broken = 0..0);
+        let (index, _writer, kept) = bring_up(&mut folder, &store.shelf());
+        agree(&index, &store.shelf());
+        assert!(kept, "{stop}");
+    }
+    assert_eq!(anew, 0);
+}
+
+#[test]
+fn a_missing_cut_or_changed_file_is_noticed_and_the_index_made_anew() {
+    let mut store = store_of(0..90);
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    store.delete(hash(1));
+    store.commit().unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    drop((index, writer));
+    let files = folder.files();
+    let mut rng = Rng(3);
+    let mut noticed = BTreeSet::new();
+    let needed = check(folder.dir()).unwrap();
+    for (path, bytes) in files.iter().filter(|(p, _)| needed.contains(*p)) {
+        let managed = path == Path::new(".managed.json");
+        // Behind each file Tantivy says which version of it wrote that, outside its checksum. Nothing follows from it
+        let find = |what: &str| {
+            let last = |w: &[u8]| w == what.as_bytes();
+            bytes.windows(what.len()).rposition(last)
+        };
+        let version = match (find("\"version\""), find("\"crc\"")) {
+            (Some(from), Some(to)) if !is_list(path) => from..to,
+            _ => 0..0,
+        };
+        for way in 0..9 {
+            let mut bad = files.clone();
+            let bytes = bytes.clone();
+            let mut harmless = managed && way == 0;
+            match way {
+                0 => drop(bad.remove(path)),
+                1 => drop(bad.insert(path.clone(), Vec::new())),
+                2 => drop(bad.insert(path.clone(), bytes[..bytes.len() / 2].to_vec())),
+                3 => drop(bad.insert(path.clone(), bytes[..bytes.len() - 1].to_vec())),
+                4 => drop(bad.insert(path.clone(), vec![0; bytes.len()])),
+                _ => {
+                    let mut bytes = bytes;
+                    let at = rng.below(bytes.len());
+                    bytes[at] ^= 1 << rng.below(8);
+                    bad.insert(path.clone(), bytes);
+                    harmless = version.contains(&at);
+                }
+            }
+            let mut bad = Folder::of(bad);
+            let (index, _writer, kept) = bring_up(&mut bad, &store.shelf());
+            agree(&index, &store.shelf());
+            if !kept {
+                noticed.insert(path.extension().unwrap().to_owned());
+            }
+            // Without the list of what is there, nothing is missing but what it would have removed
+            assert!(!kept || harmless, "{} {way}", path.display());
+        }
+    }
+    for end in [
+        "idx",
+        "pos",
+        "term",
+        "fast",
+        "fieldnorm",
+        "store",
+        "del",
+        "json",
+    ] {
+        assert!(noticed.iter().any(|n| n == end), "{end}");
+    }
+}
+
+#[test]
+fn a_panic_of_tantivy_is_damage() {
+    let store = store_of(0..5);
+    let folder = Folder::default();
+    drop(begin(&folder, &store.shelf()));
+    folder.with(|s| s.panics = Some(".term"));
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| ()));
+    let (checked, opened) = (check(folder.dir()), Index::open(folder.dir()).err());
+    std::panic::set_hook(quiet);
+    assert_eq!(
+        (checked.err(), opened),
+        (Some(Fault::Damaged), Some(Fault::Damaged))
+    );
+    folder.with(|s| s.panics = None);
+    let index = Index::open(folder.dir()).unwrap();
+    let searched = index.look(|_, _| -> tantivy::Result<()> { panic!("planted") });
+    assert_eq!(searched, Err(Fault::Damaged));
+}
+
+#[test]
+fn a_full_disk_is_said_and_harms_nothing() {
+    let mut store = store_of(0..60);
+    let folder = Folder::default();
+    let (index, writer) = begin(&folder, &store.shelf());
+    let before = has(&index);
+    drop(writer);
+    (60..200).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.delete(hash(0));
+    store.commit().unwrap();
+    let used: usize = folder.files().values().map(Vec::len).sum();
+    for room in (0..20_000).step_by(2_500) {
+        folder.with(|s| s.room = Some(used + room));
+        let mut writer = Writer::new(&index).unwrap();
+        let fault = Fault::Io(io::ErrorKind::StorageFull);
+        assert_eq!(writer.follow(&store.shelf(), on), Err(fault), "{room}");
+        // Of no use any more, and says so
+        let gone = Fault::Io(io::ErrorKind::NotConnected);
+        assert_eq!(writer.follow(&store.shelf(), on), Err(gone));
+        if room == 0 {
+            assert_eq!(has(&index), before);
+        }
+    }
+    folder.with(|s| s.room = None);
+    check(folder.dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    agree(&index, &store.shelf());
+}
+
+#[test]
+fn an_index_of_another_time_or_store_is_made_anew() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..40).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    let (old_store, old_index) = (ram.bytes(), folder.files());
+    let made_anew = |files: &Files, store: &Store| {
+        let mut folder = Folder::of(files.clone());
+        let (index, _writer, kept) = bring_up(&mut folder, &store.shelf());
+        agree(&index, &store.shelf());
+        !kept
+    };
+    // The same store, and one that went on: no need
+    assert!(!made_anew(&old_index, &store));
+    store.delete(hash(3));
+    store.add(&torrent(40), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    assert!(!made_anew(&old_index, &store));
+
+    // Told, the store forgets that 3 went. An index from before can then not be helped
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    store.indexed(done.mark.unwrap());
+    store.commit().unwrap();
+    assert!(!made_anew(&folder.files(), &store));
+    assert!(made_anew(&old_index, &store));
+
+    // An older store than the index, and another one
+    assert!(made_anew(&folder.files(), &open_at(&Ram::of(old_store))));
+    drop((index, writer));
+    let other = Ram::default();
+    records::make(other.disk(), 78).unwrap();
+    let mut other = open_at(&other);
+    other.add(&torrent(5), ONCE, NOW).unwrap();
+    other.commit().unwrap();
+    assert!(made_anew(&folder.files(), &other));
+}
+
+/// Written anew, a store still knows what it no longer can tell.
+#[test]
+fn a_store_written_anew_knows_which_index_is_too_old() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..40).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    let old = folder.files();
+    store.delete(hash(3));
+    store.commit().unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    store.indexed(done.mark.unwrap());
+    store.commit().unwrap();
+    drop((store, index, writer));
+
+    let new = Ram::default();
+    records::renew(ram.disk(), new.disk()).unwrap();
+    let store = open_at(&new);
+    for (files, kept) in [(folder.files(), true), (old, false)] {
+        let mut folder = Folder::of(files);
+        let (index, _writer, was) = bring_up(&mut folder, &store.shelf());
+        assert_eq!(was, kept);
+        agree(&index, &store.shelf());
+    }
+}
+
+/// That number has no seal. When it is wrong the index is made anew once, and not after every change.
+#[test]
+fn a_wrong_number_of_forgotten_changes_does_not_last() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..20).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    let mut folder = Folder::default();
+    drop(begin(&folder, &store.shelf()));
+    drop(store);
+    records::tests::forget(&ram, u64::MAX);
+
+    let mut store = open_at(&ram);
+    let mut anew = 0;
+    for n in 0..5 {
+        store.delete(hash(n));
+        store.commit().unwrap();
+        let (index, _writer, kept) = bring_up(&mut folder, &store.shelf());
+        anew += u32::from(!kept);
+        agree(&index, &store.shelf());
+        store.indexed(store.shelf().snapshot().unwrap().mark().unwrap());
+        store.commit().unwrap();
+    }
+    assert_eq!(anew, 1);
+}
+
+#[test]
+fn a_label_is_read_only_as_it_is_written_now() {
+    let mark = store_of(0..3).shelf().snapshot().unwrap().mark().unwrap();
+    let good = label(&mark);
+    assert_eq!(read_label(&good), Some(mark));
+    let parts: Vec<_> = good.split(' ').collect();
+    for n in 0..3 {
+        let mut other = parts.clone();
+        let next = (other[n].parse::<u32>().unwrap() + 1).to_string();
+        other[n] = &next;
+        assert_eq!(read_label(&other.join(" ")), None);
+    }
+    for bad in [
+        "",
+        " ",
+        "x",
+        &good[1..],
+        &good[..good.len() - 1],
+        &good.to_uppercase(),
+    ] {
+        assert!(read_label(bad).is_none() || bad == good, "{bad}");
+    }
+    assert_eq!(read_label(&(good.clone() + " ")), None);
+}
+
+#[test]
+fn another_schema_is_no_index_of_this_sift() {
+    let mut b = Schema::builder();
+    b.add_u64_field("id", FAST);
+    let folder = Folder::default();
+    tantivy::Index::create(Sealed(folder.dir()), b.build(), IndexSettings::default()).unwrap();
+    assert_eq!(Index::open(folder.dir()).err(), Some(Fault::Behind));
+    assert_eq!(
+        Index::open(Folder::default().dir()).err(),
+        Some(Fault::Damaged)
+    );
+}
+
+/// Every word in every file that is there, whatever the lists of files say: a file of words is read by itself. Looking for
+/// the bytes of a word would prove nothing, since a dictionary keeps common letters in less than a byte.
+fn words_in(folder: &Folder) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    let fields = schema().1;
+    for (path, bytes) in folder.files() {
+        if path.extension().is_none_or(|end| end != "term") || bytes.is_empty() {
+            continue;
+        }
+        let (_, body) = Footer::extract_footer(FileSlice::from(bytes)).unwrap();
+        let parts = CompositeFile::open(&body).unwrap();
+        for field in [fields.name, fields.paths, fields.extensions] {
+            let Some(words) = parts.open_read(field) else {
+                continue;
+            };
+            let words = TermDictionary::open(words).unwrap();
+            let mut words = words.stream().unwrap();
+            while words.advance() {
+                all.insert(String::from_utf8(words.key().to_vec()).unwrap());
+            }
+        }
+    }
+    all
+}
+
+/// The same in the bytes themselves, for a word of letters that are not common: each stands there after the one that
+/// follows it, with a byte between them. But for the first and the last, which can share their place with other words.
+fn in_bytes(folder: &Folder, word: &str) -> bool {
+    let mut back: Vec<u8> = word.bytes().rev().skip(1).collect();
+    back.pop();
+    let files = folder.files();
+    files.values().any(|bytes| {
+        let last = bytes.len().saturating_sub(2 * back.len());
+        (0..last).any(|at| {
+            back.iter()
+                .enumerate()
+                .all(|(n, b)| bytes[at + 2 * n] == *b)
+        })
+    })
+}
+
+#[test]
+fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
+    const NAME: &str = "vorpalgrindle";
+    const PATH: &str = "фжщцэюъ";
+    let mut store = store_with(&[
+        with_files(NAME, 201, &[&format!("{PATH}/one.txt"), "two.txt"]),
+        named("Glass Harbor", 202),
+    ]);
+    (0..30).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    // More than one file has something of it
+    store
+        .sight(InfoHash([201; 20]), ONCE, NOW + SEEN_AGAIN)
+        .unwrap();
+    store.commit().unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    assert!(
+        [NAME, PATH]
+            .iter()
+            .all(|word| words_in(&folder).contains(*word))
+    );
+    assert!(in_bytes(&folder, PATH));
+
+    store.delete(InfoHash([201; 20]));
+    store.commit().unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!((find(&index, NAME), find(&index, PATH)), (vec![], vec![]));
+    // Not found any more, and still there to read
+    assert!(
+        [NAME, PATH]
+            .iter()
+            .all(|word| words_in(&folder).contains(*word))
+    );
+    assert!(in_bytes(&folder, PATH));
+
+    assert_eq!(writer.purge(), Ok(true));
+    let words = words_in(&folder);
+    assert!(![NAME, PATH].iter().any(|word| words.contains(*word)));
+    assert!(!in_bytes(&folder, PATH));
+    assert!(words.contains("glass"));
+    agree(&index, &store.shelf());
+    // It goes on after that
+    store.add(&torrent(77), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    assert_eq!(writer.follow(&store.shelf(), on).unwrap().added, 1);
+    agree(&index, &store.shelf());
+    // Also when nothing is left
+    (0..100).for_each(|n| store.delete(hash(n)));
+    store.delete(InfoHash([202; 20]));
+    store.commit().unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!(writer.purge(), Ok(true));
+    assert!(words_in(&folder).is_empty());
+}
+
+/// On Windows another program can hold an old file. The purge says that it is not done, and later that it is.
+#[test]
+fn a_purge_says_when_an_old_file_is_still_there() {
+    const NAME: &str = "vorpalgrindle";
+    let mut store = store_with(&[named(NAME, 201), named("Glass", 202)]);
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    folder.with(|s| s.held = true);
+    store.delete(InfoHash([201; 20]));
+    store.commit().unwrap();
+    writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!(writer.purge(), Ok(false));
+    assert!(words_in(&folder).contains(NAME));
+    assert_eq!(writer.swept(), Ok(false));
+    // It is found no more all the same
+    assert!(find(&index, NAME).is_empty());
+    folder.with(|s| s.held = false);
+    assert_eq!(writer.swept(), Ok(true));
+    assert!(!words_in(&folder).contains(NAME));
+}
+
+#[test]
+fn a_torrent_that_cannot_be_read_is_left_out() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..12).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    store.close();
+    records::testkit::spoil(ram.disk(), Id(4));
+    let store = open_at(&ram);
+    let index = Index::make(Folder::default().dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!((done.added, done.unreadable, done.all), (11, 1, true));
+    assert!(!has(&index).iter().any(|(id, _)| *id == 4));
+}
+
+#[test]
+fn a_store_that_is_closed_is_not_the_fault_of_the_index() {
+    let store = store_of(0..3);
+    let shelf = store.shelf();
+    let index = Index::make(Folder::default().dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    store.close();
+    let said = writer.follow(&shelf, on);
+    assert!(matches!(said, Err(Fault::Store(_))), "{said:?}");
+}
+
+#[test]
+fn text_waits_for_room() {
+    let room: Arc<Room> = Arc::default();
+    let large = room.take(WAITING * 3);
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let other = room.clone();
+        s.spawn(move || {
+            let taken = [other.take(WAITING), other.take(0)];
+            tell.send(()).unwrap();
+            drop(taken);
+        });
+        let soon = std::time::Duration::from_millis(50);
+        assert!(told.recv_timeout(soon).is_err());
+        drop(large);
+        told.recv().unwrap();
+    });
+    assert_eq!(*room.used.lock().unwrap(), 0);
+}
+
+#[test]
+fn no_fault_says_more_than_its_kind() {
+    let secret = "vorpalgrindle";
+    let io = || Arc::new(io::Error::new(io::ErrorKind::PermissionDenied, secret));
+    let denied = Fault::Io(io::ErrorKind::PermissionDenied);
+    let path = || PathBuf::from(secret);
+    for (e, fault) in [
+        (TantivyError::IoError(io()), denied),
+        (
+            TantivyError::LockFailure(LockError::IoError(io()), None),
+            denied,
+        ),
+        (
+            TantivyError::OpenWriteError(OpenWriteError::IoError {
+                io_error: io(),
+                filepath: path(),
+            }),
+            denied,
+        ),
+        (
+            TantivyError::OpenReadError(OpenReadError::IoError {
+                io_error: io(),
+                filepath: path(),
+            }),
+            denied,
+        ),
+        (
+            TantivyError::OpenReadError(OpenReadError::FileDoesNotExist(path())),
+            Fault::Damaged,
+        ),
+        (TantivyError::SchemaError(secret.into()), Fault::Damaged),
+        (
+            TantivyError::SystemError(secret.into()),
+            Fault::Io(io::ErrorKind::Other),
+        ),
+        (
+            TantivyError::LockFailure(LockError::LockBusy, Some(secret.into())),
+            Fault::Io(io::ErrorKind::Other),
+        ),
+    ] {
+        assert_eq!(Fault::from(e), fault);
+        assert!(!format!("{fault} {fault:?}").contains(secret));
+    }
+    assert_eq!(Fault::Behind.to_string(), "of another state of the store");
+    assert_eq!(
+        Fault::from(records::Fault::Newer).to_string(),
+        "the store: written by a newer Sift"
+    );
+    let store = store_of(0..1);
+    let (index, writer) = begin(&Folder::default(), &store.shelf());
+    assert_eq!(format!("{index:?} {writer:?}"), "Index Writer");
+}

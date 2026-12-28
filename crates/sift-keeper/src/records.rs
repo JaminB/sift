@@ -9,6 +9,7 @@ mod disk;
 use crate::{
     deny::Now,
     files::{self, Data, Error},
+    index::Indexer,
     log::Event,
     saving,
 };
@@ -137,7 +138,7 @@ pub struct Records {
     ahead: Arc<Mutex<Ahead>>,
     paths: Paths,
     /// The folder is held for as long as this lives.
-    _place: Arc<Data>,
+    place: Arc<Data>,
     /// Running time of the last commit, and whether it went wrong.
     tried: Duration,
     failed: bool,
@@ -199,7 +200,7 @@ impl Records {
             store: store.map_err(error)?,
             ahead,
             paths,
-            _place: place,
+            place,
             tried: now.running,
             failed: false,
             forget_old: false,
@@ -242,6 +243,11 @@ impl Records {
     /// The index has everything up to there.
     pub fn indexed(&mut self, mark: Mark) {
         self.store.indexed(mark);
+    }
+
+    /// Begins the search index beside the store, with a thread of its own.
+    pub fn index(&self) -> io::Result<Indexer> {
+        Indexer::start(self.place.clone(), self.shelf())
     }
 
     /// For those who read.

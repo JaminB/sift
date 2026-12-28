@@ -32,25 +32,70 @@ version = "0.5.2"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
+[[exemptions.aho-corasick]]
+version = "1.1.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, itself and for regex. It has unsafe code of its own."
+
 [[exemptions.arbitrary]]
 version = "1.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because libfuzzer-sys needs it. In fuzz/Cargo.lock only, never in Sift."
+
+[[exemptions.arc-swap]]
+version = "1.9.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, to hand a new state of the index to those who search. It has unsafe code of its own."
+
+[[exemptions.async-trait]]
+version = "0.1.95"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-common needs it, for reading without waiting, which Sift does not do. It runs while Sift is built."
+
+[[exemptions.autocfg]]
+version = "1.5.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the build script of num-traits needs it. It runs while Sift is built."
+
+[[exemptions.base64]]
+version = "0.23.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for values in JSON, which Sift has none of. It has unsafe code of its own."
 
 [[exemptions.bitflags]]
 version = "2.13.2"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
 
+[[exemptions.bitpacking]]
+version = "0.9.3"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy packs the lists of the index with it. Code for the vector instructions of the processor. It has unsafe code of its own."
+
 [[exemptions.blake2]]
 version = "0.10.6"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's handshake needs it, directly or through RustCrypto's other crates."
 
+[[exemptions.bon]]
+version = "3.11.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for the options of its writer."
+
+[[exemptions.bon-macros]]
+version = "3.11.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because bon needs it. It runs while Sift is built. It has unsafe code of its own."
+
 [[exemptions.boringtun]]
 version = "0.7.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us; its noise module and timers were read while the tunnel was written, the rest was not. Exempted because it is the WireGuard protocol that SPEC 13 names."
+
+[[exemptions.bumpalo]]
+version = "3.20.4"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
 
 [[exemptions.byteorder]]
 version = "1.5.1"
@@ -66,6 +111,11 @@ notes = "Not audited by Sift. Part of tokio's own tree; Mozilla and the Bytecode
 version = "1.16.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because ring's C and assembly are built with it. It runs while Sift is built and starts the compiler of the system."
+
+[[exemptions.census]]
+version = "0.4.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, to know which files are still in use."
 
 [[exemptions.cfg_aliases]]
 version = "0.2.2"
@@ -87,6 +137,36 @@ version = "0.2.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. Google audited all of 0.2.8, but only as safe to run; Bytecode Alliance audited the changes from there to this version as safe to deploy."
 
+[[exemptions.crc32fast]]
+version = "1.5.6"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy puts its checksum behind each file, and Sift holds the files to it before they are used. Its build script was read: it asks the compiler for its version. It has unsafe code of its own."
+
+[[exemptions.crossbeam-channel]]
+version = "0.5.17"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy hands torrents to its thread with it. It has unsafe code of its own."
+
+[[exemptions.crossbeam-deque]]
+version = "0.8.8"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rayon-core needs it. Its build script was read: it looks at the name of the target. It has unsafe code of its own."
+
+[[exemptions.crossbeam-epoch]]
+version = "0.9.21"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because crossbeam-deque needs it. Its build script was read: it looks at the name of the target. It has unsafe code of its own."
+
+[[exemptions.crossbeam-utils]]
+version = "0.8.23"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the other crossbeam crates and rayon-core need it. Its build script was read: it looks at the name of the target. It has unsafe code of its own."
+
+[[exemptions.crunchy]]
+version = "0.2.4"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because bitpacking needs it. A macro that writes a loop out. Its build script was read: it writes the macro into the build folder."
+
 [[exemptions.curve25519-dalek]]
 version = "4.1.3"
 criteria = "safe-to-deploy"
@@ -96,6 +176,26 @@ notes = "Not audited by us and not read; exempted because boringtun makes the ke
 version = "0.1.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because curve25519-dalek needs it for its faster code on x86-64. It runs while Sift is built."
+
+[[exemptions.darling]]
+version = "0.24.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because bon-macros needs it. It runs while Sift is built."
+
+[[exemptions.darling_core]]
+version = "0.24.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because darling needs it. It runs while Sift is built."
+
+[[exemptions.darling_macro]]
+version = "0.24.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because darling needs it. It runs while Sift is built."
+
+[[exemptions.datasketches]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for counts in aggregations, which Sift does not ask for."
 
 [[exemptions.defmt]]
 version = "1.2.0"
@@ -112,15 +212,80 @@ version = "1.1.0"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of crates below the tunnel that Sift does not turn on, so it is not built."
 
+[[exemptions.deranged]]
+version = "0.5.9"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because time needs it. It has unsafe code of its own."
+
 [[exemptions.digest]]
 version = "0.10.7"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. The imported audits end at 0.10.6 and start from a version nobody audited."
 
+[[exemptions.downcast-rs]]
+version = "2.0.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, itself and for its columns."
+
+[[exemptions.either]]
+version = "1.19.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because itertools and rayon need it."
+
+[[exemptions.erased-serde]]
+version = "0.4.12"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because typetag needs it. Its build script was read: it asks the compiler for its version. It has unsafe code of its own."
+
+[[exemptions.fastdivide]]
+version = "0.4.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, itself and for its columns."
+
+[[exemptions.fastrand]]
+version = "2.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tempfile needs it, for names of temporary files, which Sift does not make with it."
+
 [[exemptions.find-msvc-tools]]
 version = "0.1.18"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because ring's C and assembly are built with it. It runs while Sift is built and starts the compiler of the system."
+
+[[exemptions.fnv]]
+version = "1.0.7"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy and its query grammar need it."
+
+[[exemptions.foldhash]]
+version = "0.2.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because hashbrown needs it. It has unsafe code of its own."
+
+[[exemptions.fs4]]
+version = "0.13.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it with its feature mmap, for lock files, which Sift does not make. It has unsafe code of its own."
+
+[[exemptions.futures-core]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because futures-util needs it. It has unsafe code of its own."
+
+[[exemptions.futures-macro]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because futures-util needs it. It runs while Sift is built."
+
+[[exemptions.futures-task]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because futures-util needs it. It has unsafe code of its own."
+
+[[exemptions.futures-util]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-sstable needs it. It has unsafe code of its own."
 
 [[exemptions.generic-array]]
 version = "0.14.7"
@@ -132,15 +297,45 @@ version = "0.2.17"
 criteria = "safe-to-deploy"
 notes = "Not audited. Exempted because it asks the system for random numbers, for boringtun's keys and for Sift's ports. Sift is built with the copy in third-party/getrandom: its src/windows.rs was written for Sift, and every other file is as published and was not audited by us. The fuzz targets are built with the published one."
 
+[[exemptions.getrandom]]
+version = "0.3.4"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the names of the files of the index are random (uuid, rand, tempfile). It asks the system with the same call as the copy of 0.2 in third-party/getrandom, which boringtun and ring go on using. Its build script was read: it looks at the target and the version of the compiler. It has unsafe code of its own."
+
+[[exemptions.getrandom]]
+version = "0.4.4"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the names of the files of the index are random (uuid, rand, tempfile). It asks the system with the same call as the copy of 0.2 in third-party/getrandom, which boringtun and ring go on using. Its build script was read: it looks at the target and the version of the compiler. It has unsafe code of its own."
+
 [[exemptions.hash32]]
 version = "0.3.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
 
+[[exemptions.hashbrown]]
+version = "0.17.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because lru needs it. It has unsafe code of its own."
+
 [[exemptions.heapless]]
 version = "0.9.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
+
+[[exemptions.htmlescape]]
+version = "0.3.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for snippets, which Sift does not make."
+
+[[exemptions.ident_case]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because darling_core and bon-macros need it. It runs while Sift is built."
+
+[[exemptions.inventory]]
+version = "0.3.29"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because typetag needs it. It puts code before main, which notes types in a list, in the keeper and in the crawler. It has unsafe code of its own."
 
 [[exemptions.ip_network]]
 version = "0.4.1"
@@ -157,10 +352,30 @@ version = "0.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
 
+[[exemptions.itertools]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, itself and for its columns. It has unsafe code of its own."
+
+[[exemptions.itoa]]
+version = "1.0.19"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because serde_json needs it. It has unsafe code of its own."
+
 [[exemptions.jobserver]]
 version = "0.1.32"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because cc needs it to build libfuzzer-sys. In fuzz/Cargo.lock only, never in Sift."
+
+[[exemptions.js-sys]]
+version = "0.3.108"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.levenshtein_automata]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for words with an error in them."
 
 [[exemptions.libc]]
 version = "0.2.192"
@@ -172,10 +387,45 @@ version = "0.4.13"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because the fuzz targets run on it. It brings LLVM's libFuzzer and builds it. In fuzz/Cargo.lock only, never in Sift."
 
+[[exemptions.linux-raw-sys]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rustix needs it. Names and numbers of the kernel. On Linux only. It has unsafe code of its own."
+
 [[exemptions.lock_api]]
 version = "0.4.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's locks need it. Mozilla and the Bytecode Alliance trust the publisher of most of these, or audited earlier versions."
+
+[[exemptions.log]]
+version = "0.4.35"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it. Sift sets no logger, so what tantivy says goes nowhere. It has unsafe code of its own."
+
+[[exemptions.lru]]
+version = "0.18.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for texts it keeps, which Sift gives it none of. It has unsafe code of its own."
+
+[[exemptions.measure_time]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it."
+
+[[exemptions.memchr]]
+version = "2.8.4"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because aho-corasick, nom, regex and serde_json need it. It has unsafe code of its own."
+
+[[exemptions.memmap2]]
+version = "0.9.12"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy maps the files of the index with it. That a mapped file is not changed by another program nobody can promise: Sift holds the folder with its lock and the files are the owner's alone. It has unsafe code of its own."
+
+[[exemptions.minimal-lexical]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because nom needs it. It has unsafe code of its own."
 
 [[exemptions.miniz_oxide]]
 version = "0.9.1"
@@ -192,15 +442,50 @@ version = "0.3.2"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because only tests build it: the clock of boringtun, so that they can jump."
 
+[[exemptions.murmurhash32]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-stacker needs it."
+
 [[exemptions.nix]]
 version = "0.31.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
 
+[[exemptions.nom]]
+version = "7.1.3"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy's query grammar needs it, which Sift does not use. It has unsafe code of its own."
+
+[[exemptions.num-conv]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because time needs it."
+
+[[exemptions.num-traits]]
+version = "0.2.19"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because ordered-float needs it. Its build script was read: it has the compiler try one line."
+
 [[exemptions.once_cell]]
 version = "1.21.4"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because rustls needs it. It holds unsafe code."
+
+[[exemptions.oneshot]]
+version = "0.1.13"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy waits for its threads with it. It has unsafe code of its own."
+
+[[exemptions.ordered-float]]
+version = "5.5.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy's query grammar needs it, which Sift does not use. It has unsafe code of its own."
+
+[[exemptions.ownedbytes]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-common needs it. It holds the bytes of a mapped file."
 
 [[exemptions.parking_lot]]
 version = "0.12.5"
@@ -227,10 +512,60 @@ version = "1.15.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun needs it whatever its features are, for parts that Sift does not use, or uses little of."
 
+[[exemptions.powerfmt]]
+version = "0.2.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because time needs it. It has unsafe code of its own."
+
+[[exemptions.ppv-lite86]]
+version = "0.2.21"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rand_chacha needs it. It has unsafe code of its own."
+
+[[exemptions.prettyplease]]
+version = "0.3.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because bon-macros needs it. It runs while Sift is built. Its build script was read: it looks at its own version. It has unsafe code of its own."
+
 [[exemptions.proc-macro2]]
 version = "1.0.109"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
+
+[[exemptions.r-efi]]
+version = "5.3.0"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.r-efi]]
+version = "7.2.0"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.rand]]
+version = "0.9.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-columnar needs it. It has unsafe code of its own."
+
+[[exemptions.rand_chacha]]
+version = "0.9.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rand needs it."
+
+[[exemptions.rand_core]]
+version = "0.9.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rand needs it. The 0.6 line beside it is the one of the tunnel."
+
+[[exemptions.rayon]]
+version = "1.12.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy's threads for merging come from it. It has unsafe code of its own."
+
+[[exemptions.rayon-core]]
+version = "1.13.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because rayon needs it. Its build script was read: it does nothing. It has unsafe code of its own."
 
 [[exemptions.redb]]
 version = "5.0.1"
@@ -242,10 +577,35 @@ version = "0.5.18"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun's locks need it. Mozilla and the Bytecode Alliance trust the publisher of most of these, or audited earlier versions."
 
+[[exemptions.regex]]
+version = "1.13.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for a tokeniser that Sift does not use."
+
+[[exemptions.regex-automata]]
+version = "0.4.19"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because regex needs it. It has unsafe code of its own."
+
+[[exemptions.regex-syntax]]
+version = "0.8.12"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because regex and tantivy-fst need it."
+
 [[exemptions.ring]]
 version = "0.17.14"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun seals and opens packets with it, and Sift checks the signature of a rule set with it. It holds C and assembly. Mozilla and the Bytecode Alliance trust its publisher or audited an earlier version."
+
+[[exemptions.rustc-hash]]
+version = "2.1.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it."
+
+[[exemptions.rustix]]
+version = "1.1.7"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because fs4 and tempfile need it, below which nothing of it is called by Sift. Not on Windows. Its build script was read: it looks at the target and has the compiler try a few lines. It has unsafe code of its own."
 
 [[exemptions.rustls]]
 version = "0.23.49"
@@ -262,6 +622,11 @@ version = "0.103.17"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because rustls checks certificates with it. It holds no unsafe code, by a search."
 
+[[exemptions.rustversion]]
+version = "1.0.23"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because arc-swap and inventory need it. It runs while Sift is built. Its build script was read: it asks the compiler for its version and writes that into the build folder."
+
 [[exemptions.scopeguard]]
 version = "1.2.0"
 criteria = "safe-to-deploy"
@@ -275,17 +640,27 @@ notes = "Not audited by us; exempted because the Linux sandbox needs it. While c
 [[exemptions.serde]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of crates below the tunnel that Sift does not turn on, so it is not built."
+notes = "Not audited by us and not read; exempted because tantivy reads and writes its lists of files with it. The rest of the tree does without."
+
+[[exemptions.serde-tuple-vec-map]]
+version = "1.0.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it."
 
 [[exemptions.serde_core]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of the TOML parser that Sift does not turn on, so it is not built."
+notes = "Not audited by us and not read; exempted because serde and serde_json need it, below tantivy."
 
 [[exemptions.serde_derive]]
 version = "1.0.230"
 criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of the TOML parser that Sift does not turn on, so it is not built."
+notes = "Not audited by us and not read; exempted because tantivy needs it, through serde. It runs while Sift is built."
+
+[[exemptions.serde_json]]
+version = "1.0.157"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy reads and writes its two lists of files with it. Its build script was read: it writes two lines of code with its version into the build folder. It has unsafe code of its own."
 
 [[exemptions.serde_spanned]]
 version = "1.1.3"
@@ -296,6 +671,16 @@ notes = "Not audited; exempted because it reads only sift.toml, the owner's own 
 version = "1.4.9"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because tokio's signal handling is built on it on Unix. Mozilla audited 1.4.8, but only as safe to run, and nobody we import this version."
+
+[[exemptions.sketches-ddsketch]]
+version = "0.4.2"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for aggregations, which Sift does not ask for."
+
+[[exemptions.slab]]
+version = "0.4.12"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because futures-util needs it. It has unsafe code of its own."
 
 [[exemptions.smallvec]]
 version = "1.16.7"
@@ -317,6 +702,11 @@ version = "1.2.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because smoltcp needs it, or tokio's tree or that of boringtun does."
 
+[[exemptions.strsim]]
+version = "0.11.1"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because darling_core needs it. It runs while Sift is built."
+
 [[exemptions.syn]]
 version = "2.0.119"
 criteria = "safe-to-deploy"
@@ -327,15 +717,85 @@ version = "3.0.10"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
 
+[[exemptions.tantivy]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us. Read was what the index of SPEC 8.6 rests on: how its writer, its threads, its merges, its commits and its clean-up of files work, what it writes and what it does after an error or a panic. How it packs and searches was not read. Exempted because it is the search index that SPEC 8.6 names. It has unsafe code of its own."
+
+[[exemptions.tantivy-bitpacker]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy and its columns need it. It has unsafe code of its own."
+
+[[exemptions.tantivy-columnar]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy keeps the numbers of the index with it. It has unsafe code of its own."
+
+[[exemptions.tantivy-common]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because all crates of tantivy need it. It has unsafe code of its own."
+
+[[exemptions.tantivy-fst]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy keeps the words of the index with it."
+
+[[exemptions.tantivy-query-grammar]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for a query language that Sift does not use."
+
+[[exemptions.tantivy-sstable]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-columnar needs it. Its feature with zstd, which is C, is off."
+
+[[exemptions.tantivy-stacker]]
+version = "0.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy gathers words in memory with it. It has unsafe code of its own."
+
+[[exemptions.tantivy-tokenizer-api]]
+version = "0.7.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it."
+
+[[exemptions.tempfile]]
+version = "3.27.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it with its feature mmap, for temporary files, which Sift makes itself. It has unsafe code of its own."
+
 [[exemptions.thiserror]]
 version = "2.0.24"
 criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of crates below the tunnel that Sift does not turn on, so it is not built."
+notes = "Not audited by us and not read; exempted because tantivy needs it, for its errors."
 
 [[exemptions.thiserror-impl]]
 version = "2.0.24"
 criteria = "safe-to-deploy"
-notes = "Not audited; exempted because it stands in the lock file only: an optional dependency of crates below the tunnel that Sift does not turn on, so it is not built."
+notes = "Not audited by us and not read; exempted because thiserror needs it. It runs while Sift is built."
+
+[[exemptions.time]]
+version = "0.3.55"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, for dates, which Sift gives it as numbers. It has unsafe code of its own."
+
+[[exemptions.time-core]]
+version = "0.1.9"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because time needs it."
+
+[[exemptions.time-macros]]
+version = "0.2.32"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.tinyvec]]
+version = "1.13.3"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because unicode-normalization needs it."
 
 [[exemptions.tokio]]
 version = "1.55.0"
@@ -372,25 +832,100 @@ version = "0.1.37"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun writes its log through it. Sift installs nothing that would read that log."
 
+[[exemptions.typeid]]
+version = "1.0.3"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because erased-serde needs it. Its build script was read: it asks the compiler for its version."
+
 [[exemptions.typenum]]
 version = "1.20.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because sha1 and sha2 of RustCrypto need it. It is type-level numbers; the imported audits cover only changes."
+
+[[exemptions.typetag]]
+version = "0.2.23"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it, to write down the settings of tokenisers. Its build script was read: it writes a line of code with its version into the build folder."
+
+[[exemptions.typetag-impl]]
+version = "0.2.23"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because typetag needs it. It runs while Sift is built."
 
 [[exemptions.unicode-ident]]
 version = "1.0.27"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because macros in the tree of boringtun (of tracing, zeroize and curve25519-dalek) read source with it. It runs while Sift is built."
 
+[[exemptions.unicode-normalization]]
+version = "0.1.26"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because the words of the index are made with it (SPEC 8.6), and only those: the filter has tables of its own. It has unsafe code of its own."
+
+[[exemptions.unwrap-infallible]]
+version = "1.0.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy needs it."
+
+[[exemptions.utf8-ranges]]
+version = "1.0.5"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy-fst needs it."
+
+[[exemptions.uuid]]
+version = "1.30.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy names the files of the index with it. It has unsafe code of its own."
+
 [[exemptions.wasi]]
 version = "0.11.1+wasi-snapshot-preview1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because it stands in the lock file only: mio needs it on WebAssembly, which Sift is not built for."
 
+[[exemptions.wasip2]]
+version = "1.0.4+wasi-0.2.12"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.wasm-bindgen]]
+version = "0.2.131"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.wasm-bindgen-macro]]
+version = "0.2.131"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.wasm-bindgen-macro-support]]
+version = "0.2.131"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.wasm-bindgen-shared]]
+version = "0.2.131"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
 [[exemptions.webpki-roots]]
 version = "1.0.12"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not compared with the list of Mozilla it says it is made from; exempted because the crawler can read no file and so needs its certificate authorities built in. It is data only and forbids unsafe code."
+
+[[exemptions.winapi]]
+version = "0.3.9"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because tantivy names it for Windows. No line of its source uses it. Its build script was read: it names the system libraries that belong to the chosen parts. It has unsafe code of its own."
+
+[[exemptions.winapi-i686-pc-windows-gnu]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
+[[exemptions.winapi-x86_64-pc-windows-gnu]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
 
 [[exemptions.windows-link]]
 version = "0.101.0"
@@ -401,6 +936,11 @@ notes = "Read by Claude, not certified: one macro that declares Windows function
 version = "0.52.0"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it is Microsoft's own binding to the Windows API: declarations, no logic. Only ring on Windows for ARM needs this version."
+
+[[exemptions.windows-sys]]
+version = "0.59.0"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because fs4 and rustix need it. Declarations of Windows functions. On Windows only. It has unsafe code of its own."
 
 [[exemptions.windows-sys]]
 version = "0.61.2"
@@ -457,10 +997,25 @@ version = "1.0.5"
 criteria = "safe-to-deploy"
 notes = "Not audited; exempted because it reads only sift.toml, the owner's own file, and it is the TOML parser cargo itself uses."
 
+[[exemptions.wit-bindgen]]
+version = "0.57.1"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
+
 [[exemptions.x25519-dalek]]
 version = "2.0.1"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because boringtun makes the keys of a session with it. It is the usual implementation of X25519 in Rust."
+
+[[exemptions.zerocopy]]
+version = "0.8.66"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because ppv-lite86 needs it. Its build script was read: it asks the compiler for its version and reads its own Cargo.toml. It has unsafe code of its own."
+
+[[exemptions.zerocopy-derive]]
+version = "0.8.66"
+criteria = "safe-to-deploy"
+notes = "Not audited; exempted because it stands in the lock file only: an optional dependency, or one for another system, of crates below the search index. It is not built."
 
 [[exemptions.zeroize]]
 version = "1.9.2"
@@ -471,3 +1026,8 @@ notes = "Not audited by us and not read; exempted because x25519-dalek and borin
 version = "1.5.0"
 criteria = "safe-to-deploy"
 notes = "Not audited by us and not read; exempted because x25519-dalek and boringtun wipe keys with it."
+
+[[exemptions.zmij]]
+version = "1.0.23"
+criteria = "safe-to-deploy"
+notes = "Not audited by us and not read; exempted because serde_json needs it, to write numbers with a point. Its build script was read: it asks the compiler for its version. It has unsafe code of its own."

@@ -9,9 +9,9 @@ use sift_core::{
 use std::sync::{Arc, Mutex};
 
 /// 2027, in seconds.
-pub(super) const NOW: u64 = 1_800_000_000;
+pub(crate) const NOW: u64 = 1_800_000_000;
 
-pub(super) struct Rng(pub u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     pub fn next(&mut self) -> u64 {
@@ -28,7 +28,7 @@ impl Rng {
 
 /// A disk in memory. It knows what was synced, so its power can go at any moment, and it can fail.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Ram(Arc<Mutex<State>>);
+pub(crate) struct Ram(Arc<Mutex<State>>);
 
 #[derive(Debug, Default)]
 struct State {
@@ -185,17 +185,17 @@ impl Backend for Ram {
     }
 }
 
-pub(super) fn empty() -> Ram {
+pub(crate) fn empty() -> Ram {
     let ram = Ram::default();
     make(ram.disk(), 77).unwrap();
     ram
 }
 
-pub(super) fn open_at(ram: &Ram) -> Store {
+pub(crate) fn open_at(ram: &Ram) -> Store {
     Store::open(ram.opener()).unwrap()
 }
 
-pub(super) const ONCE: Sighting = Sighting {
+pub(crate) const ONCE: Sighting = Sighting {
     times: 1,
     nodes: 1,
     peers: None,
@@ -215,7 +215,7 @@ const WORDS: [&str; 10] = [
 ];
 const PIECE: u64 = 16_384;
 
-fn file(path: String, length: u64) -> File {
+pub(crate) fn file(path: String, length: u64) -> File {
     File {
         path,
         length,
@@ -227,7 +227,7 @@ fn file(path: String, length: u64) -> File {
 
 /// An invented torrent, another for each `n`: of each kind, with one file or some, and with identities that few others
 /// share.
-pub(super) fn torrent(n: u64) -> Record {
+pub(crate) fn torrent(n: u64) -> Record {
     let mut rng = Rng(n);
     let mut word = || WORDS[rng.below(WORDS.len())];
     let name = format!("{} {} {}", word(), word(), word());
@@ -1031,7 +1031,7 @@ fn a_family_is_what_claims_the_same_main_file() {
     // The mixed one is of the family of the v1 torrent whose bytes it brings, and of no hybrid
     assert_eq!(family(4), [3, 5]);
     assert_eq!(family(5), [4]);
-    assert_eq!(family(99), []);
+    assert!(family(99).is_empty());
     // Claims are counted whoever makes them, and say where it is the main file
     let claims = snapshot.claims(&Print::V2([1; 16]), 99).unwrap();
     let claims: Vec<_> = claims.iter().map(|c| (c.id.0, c.main)).collect();
@@ -1356,6 +1356,18 @@ fn a_check_finds_all_damage_that_matters() {
         }
     }
     assert!(refused > 100, "{refused}");
+}
+
+/// As damage could have it: these changes were forgotten.
+pub(crate) fn forget(ram: &Ram, changes: u64) {
+    let db = open(ram.disk()).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(META)
+        .unwrap()
+        .insert(META_FORGOTTEN, changes)
+        .unwrap();
+    tx.commit().unwrap();
+    db.close().unwrap();
 }
 
 #[test]

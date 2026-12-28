@@ -236,7 +236,7 @@ fn a_file_that_the_disk_does_not_give_is_damaged_in_the_end() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     }
     assert_eq!((w.step(), w.step()), (PACE, PACE));
     assert_eq!(w.step(), Duration::ZERO);

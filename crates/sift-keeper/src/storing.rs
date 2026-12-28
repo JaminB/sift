@@ -9,9 +9,9 @@
 //! crawler waits: nothing that passed the filter is thrown away while Sift runs. The one exception is a Sift that ends: it
 //! waits for no room, and what is left out is met again.
 //!
-//! No line in the log says what came of a torrent, and what the store counts is told to nobody.
+//! No line in the log says what came of a torrent. Of what the store counts only this is told: that it had to put damage right.
 
-use crate::records::{Not, Sighting};
+use crate::records::{Done, Not, Sighting};
 use crate::{
     deny::Now,
     files::{self, Data, Kept},
@@ -299,9 +299,12 @@ impl<A: Around> Work<A> {
         while give(&mut self.writer.records) == Err(Not::Full) {
             let now = self.writer.around.now();
             // It is given again right away also if there is still no room: then this waits
-            let Err(e) = self.writer.records.commit(now) else {
-                self.after(Ok(()), now);
-                continue;
+            let e = match self.writer.records.commit(now) {
+                Ok(done) => {
+                    self.committed(done, now);
+                    continue;
+                }
+                Err(e) => e,
             };
             if !self.after(Err(e.clone()), now) {
                 return false;
@@ -324,9 +327,9 @@ impl<A: Around> Work<A> {
         let now = self.writer.around.now();
         let go_on = match self.writer.records.tick(now) {
             Ok(None) => true,
-            Ok(Some(_)) => {
+            Ok(Some(done)) => {
                 // Here the search index will read on from where it was (issue #36)
-                self.after(Ok(()), now)
+                self.committed(done, now)
             }
             Err(e) => self.after(Err(e), now),
         };
@@ -335,6 +338,14 @@ impl<A: Around> Work<A> {
             self.save_nodes(now);
         }
         go_on
+    }
+
+    /// After each commit that went well, wherever it was done.
+    fn committed(&mut self, done: Done, now: Now) -> bool {
+        if done.mended > 0 {
+            self.writer.around.log(Event::StoreMended);
+        }
+        self.after(Ok(()), now)
     }
 
     /// After each try to save the store. False when it has gone wrong for too long (SPEC 4.9).
@@ -354,7 +365,7 @@ impl<A: Around> Work<A> {
 
     /// The last commit, and what was found last. The store first: the node cache can be written again by the next run.
     fn last(&mut self, end: Instant) {
-        self.commit_by(end, |records, now| records.commit(now).map(|_| ()));
+        self.commit_by(end, |records, now| records.commit(now));
         if self.nodes.is_some() {
             self.save_nodes(self.writer.around.now());
         }
@@ -364,13 +375,16 @@ impl<A: Around> Work<A> {
     fn commit_by(
         &mut self,
         end: Instant,
-        mut commit: impl FnMut(&mut Records, Now) -> Result<(), files::Error>,
+        mut commit: impl FnMut(&mut Records, Now) -> Result<Done, files::Error>,
     ) {
         loop {
             let now = self.writer.around.now();
-            let Err(e) = commit(&mut self.writer.records, now) else {
-                self.after(Ok(()), now);
-                break;
+            let e = match commit(&mut self.writer.records, now) {
+                Ok(done) => {
+                    self.committed(done, now);
+                    break;
+                }
+                Err(e) => e,
             };
             self.after(Err(e.clone()), now);
             if Instant::now() + MOMENT > end {

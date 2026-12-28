@@ -1,6 +1,7 @@
 //! For tests, here and of the keeper: a store of an older Sift, and one that is damaged.
 
-use super::{Backend, Id, LISTS, Peers, Seen, open, renew::make_as};
+use super::{Backend, HASHES, Id, LISTS, Peers, Seen, open, renew::make_as};
+use sift_wire::id::InfoHash;
 
 #[cfg(not(any(test, debug_assertions)))]
 compile_error!("`testkit` is for tests");
@@ -43,6 +44,19 @@ pub fn spoil(backend: Box<dyn Backend>, id: Id) {
         let mut lists = tx.open_table(LISTS).expect("a store");
         let row = &b"no list"[..];
         lists.insert(id.0, row).expect("a file that can be written");
+    }
+    tx.commit().expect("a file that can be written");
+    db.close().expect("a file that can be written");
+}
+
+/// Takes the row away that leads from this hash to its torrent. The sum beside it stays, so the store can notice.
+pub fn lose(backend: Box<dyn Backend>, hash: InfoHash) {
+    let db = open(backend).expect("a store");
+    let tx = db.begin_write().expect("a file that can be written");
+    {
+        let mut hashes = tx.open_table(HASHES).expect("a store");
+        let row = hashes.remove(&hash.0).expect("a file that can be written");
+        assert!(row.is_some(), "a hash that is stored");
     }
     tx.commit().expect("a file that can be written");
     db.close().expect("a file that can be written");

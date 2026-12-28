@@ -14,12 +14,10 @@ use crate::{
 };
 use disk::{Ahead, Disk, PATIENT, SOON};
 use sift_core::record::Record;
-pub use sift_store::records::{Not, Sighting};
+pub use sift_store::records::{Done, Not, Sighting};
 use sift_store::{
     known::Known,
-    records::{
-        Backend, Done, Fault, FileBackend, Id, Left, Mark, Opener, Shelf, Store, make, renew,
-    },
+    records::{Backend, Fault, FileBackend, Id, Left, Mark, Opener, Shelf, Store, make, renew},
 };
 use sift_sys::owner_only;
 use sift_wire::id::InfoHash;
@@ -362,4 +360,4 @@ fn nanos(now: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

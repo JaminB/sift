@@ -799,6 +799,9 @@ find what is done to many torrents without care.
 | Too small for a film | 15 | the name says 720 lines or more, and all video in it is under 2 MiB | subtitles alone; a packed film with a sample beside it |
 | Two names that disagree | 60, else 10 | a torrent can give a path as `path` and `path.utf-8`, and its own name likewise; by one of the two the file runs code or is a shortcut, by the other not, or it is of another kind. 10 if the worse of the two is a library or a link | names that differ in anything else, as those in old encodings do |
 | Hashes that contradict each other | 40 | the halves of a hybrid differ (5.1); no honest program makes that | |
+| One program under many titles | 60 | a campaign (5.3) | |
+| A program that others give titles of media | 1, or 0 where that would make 40 | the plain signal of 5.3 | |
+| The odd one out of its title | 40 | see 5.3 | |
 | Known file hash in an imported set | the band "known bad" | the two cases of 5.1 | |
 | Uploader-claimed hash (`md5sum`, `sha1`, `ed2k`) in an imported set | decided with the import (#52) | a claim, weak either way | |
 
@@ -829,7 +832,7 @@ torrents is [UNK] until the first live run (#43).
 differ, and for the torrent's name and each path whether a mark for direction, one that hides the ending, or a control character was taken
 out of it. For each file it also has what kind the other spelling of its name would make it. Only the crawler sees those,
 so it has to say; the keeper checks only that they can go with the cleaned name. Everything
-else the keeper works out from the record, and no signal, score or label comes over the pipe. A torrent's page works
+else the keeper works out from the record and, for 5.3, from the others in the store, and no signal, score or label comes over the pipe. A torrent's page works
 them out when it is shown. Searching and sorting need them at hand, so the index holds a copy (`risk`, `code`) with the number
 of the rules it was made by (`RULES` in `risk.rs`); when that is an older one, the index's copy is made again from the store. So
 a better rule needs no new crawl. Not kept: which characters that show nothing were left out, and where the marks stood.
@@ -843,27 +846,143 @@ after each import.
 
 ### 5.3 Signals across torrents
 
-The keeper holds `identity -> torrents` for files that can run code, and applies three rules at every write.
-Each also re-marks copies already stored.
+The keeper counts each stored torrent in a few groups (table `crowd`, 8.6): one for each program it claims, by identity
+(5.1), and one for its title. Three rules read them. The rules are in `crowd.rs` in `sift-core`; the store only counts rows.
 
 1. **Campaign.** One program under many titles: the same identity is the main payload (the largest file, or
-   at least half the bytes) of at least 5 stored torrents with at least 5 different titles that name media (a
-   film, a show, an album, a book). Every torrent that carries it under a media title is marked together, and so
-   is each later one. A torrent with that program under a title that does not name media gets the signal "the same
-   program is in N torrents under other titles" and no more than "unusual": otherwise anyone could smear a
-   genuine program by publishing it again as five films. The cost: one bad program spread under many software
-   titles is pointed out, not marked suspicious.
-2. **A warning spreads only by the flagged file itself.** A torrent takes a campaign or known-bad mark only
-   by claiming that exact file (identity, or a known hash), and not by a v2 identity alone where 5.1 finds a contradiction. Never by a similar name, a similar size, a
+   at least half the bytes) of stored torrents with at least 5 different titles that name media (a film, a show, an
+   album, a book), which are then at least 5 torrents. Every torrent that carries it under a media title is marked
+   together, and so is each later one. A torrent with that program under a title that does not name media gets a plain
+   signal, "at least 5 torrents that are called like different films, shows, music or books claim this program as their
+   main file", and that never makes it more than "unusual": otherwise anyone could smear a genuine program by publishing it
+   again as five films. The cost: one bad program spread under many software titles is not pointed out at all.
+2. **A warning spreads only by the flagged file itself.** A torrent takes a campaign mark only by claiming that exact file
+   by its identity, and later a known-bad mark by that or a known hash (#52). Never by a similar name, a similar size, a
    shared title, or by sharing some other file with a marked torrent. So adding a harmless file to a flagged
    torrent marks nothing else, and a fake built around a flagged file marks only the fake. **Common files:**
    an identity found in more than 20 stored torrents where it is not the main payload (a runtime shipped with
-   many programs) marks only the torrents where it is the main payload; the others show a signal and are not
+   many programs) marks only the torrents where it is the main payload; the others show the plain signal and are not
    hidden. So nobody can shield a bad program by packing it into many other torrents. The cost is stated:
    something bad that is bundled that widely is pointed out, not hidden.
-3. **Odd one out.** Among at least 5 stored torrents of one media title (7), a torrent that holds a program, script
-   or encrypted archive when at least four fifths of the others hold none. Fewer than 5 copies: no comparison.
-   A different size, quality or format alone is never odd.
+3. **Odd one out.** Among at least 5 stored torrents of one media title (7), a torrent that holds something to start or
+   archives with a password file when at least four fifths of the others hold none. Fewer than 5 copies: no comparison.
+   A different size, quality or format alone is never odd. In effect it lifts "something to start beside media" (5.2) from
+   unusual to suspicious: the rest is suspicious by itself.
+
+**What counts.** *A program* here is what a person would start, as "something to start beside media" has it (5.2): not
+scripts that open in an editor, libraries, links, documents with macros, `autorun.inf`, or the programs of a Blu-ray
+disc. Many honest torrents share those, and else five small torrents would turn a file of theirs against all of them. *A title names
+media* by the strict rule of 5.2, applied to the torrent's own name, not by the guesses of 7. The title is what the guesses
+find in that name alone: with the name of the largest file, which 7 falls back on, any films with an `a.exe` would
+be called "a". It is read as what the name says, not as what lies in the torrent: with an episode ("S01E02"), lines, a video codec or a source in it as
+the name of a film or show, and else as one of music or a book. So a program that is called like an episode has the title of that series.
+Two titles are different when their keys are (7): another year, season or quality is no other title. Where a name of
+media has no title in it ("1080p Glass Harbor 2011 BluRay"), the whole name counts as one for a campaign, since such names
+can still be told apart. For the odd one out it counts as none: nobody knows whether two torrents called "1080p BluRay 2011" are of one film. A file is a program by the names it has in the
+torrent at hand, so a film is not marked when others call its bytes a program.
+
+**Hybrids** (5.1). By a v1 identity a hybrid is one of all that have it. By a v2 identity, one that shows its whole v1 half
+could be contradicted by another, so it takes a mark only from torrents that nobody can contradict: those that are v2
+alone, and hybrids that do not show it, since their file ends within a piece. Its own claim counts for these in turn. That
+finds less than it could: a campaign of two v2 torrents and three such hybrids with one v1 half marks no hybrid. The torrents of a hybrid's
+two halves are never added up, so it joins no two others. But a program that is common by one half is common, since
+whoever shares that half cannot contradict the hybrid there. When several files of a torrent are the same program, that goes for
+all of them, or their order would decide.
+
+**Marks follow the facts.** No mark is stored. Each is worked out from the rows of the torrents that are there now, whenever
+a torrent is shown or indexed. So one commit marks a million copies by writing one torrent, and nothing can be left half
+marked by a kill.
+
+* *A torrent is deleted:* what rested on it goes. When a campaign has 4 titles left, the marks of those are taken back.
+  Otherwise a warning would stand whose reason nobody can look at, which no new file could make again, and which kept
+  something of a torrent that was purged. The cost: whoever deletes four fakes and keeps the fifth has it without this mark.
+  Its own signals stay, and a fake whose main file is a program under a film's name is suspicious by those alone.
+* *A torrent is seen again, or met again:* nothing changes. One torrent counts once.
+* *The store is written anew:* the rows are held against the torrents, and made again when they differ. Then nobody
+  knows whose marks were wrong, so the index is built anew.
+* *A better rule* for names, or for what is started, changes the rows: it needs a new schema (8.8).
+
+**What a write costs is bounded, whatever strangers send.** A torrent is counted in at most 3 groups for each of the 64 files that keep
+identities, and one for its title. For a program at most 5 titles and 21 other rows are looked at, whatever number
+there is; for a title at most 1,000 torrents that hold something and 1,000 that do not. Beyond that the odd one out
+finds less, never more: a title with 252 or more torrents that hold something has no odd one, however many hold nothing.
+
+**The index hears of it, at once or in a round.** It has a copy of the signals (5.2), so when a verdict changes, the torrents that can
+have other marks by that have to be indexed again. A commit looks for them in up to 1,000 rows of `crowd` and puts them on the list for the index.
+When it would take more, a round begins: with each commit the next 2,000 torrents of the store, by id, go on the list,
+whether their marks changed or not. More changes on the way have it go round once more. A program that becomes common changes few marks, so of that only
+those hear that are called like media, and, where there is no campaign, only the hybrids among them.
+
+No list of the groups that changed is kept. It would have no end (60 commits, each of 50 hybrids with 64 programs, left 12,479 groups in
+one), somebody would have to go last in it, and it would hold digests of programs and titles whose torrents are gone (4.5). A round is one number.
+
+What that costs, and what a gang can do with it: whoever makes enough verdicts change once in each round keeps the rounds going for ever, since one
+change too many for a commit has the round go round once more. Five torrents are enough that make a campaign of a program 1,100 stored torrents have, or 21 hybrids
+named as media with 64 programs each. Then an index reads about 2,000 torrents every 10 s, about 17 million a day, and with changes in each commit
+as well up to 3,000. It writes only those whose score or band is another than the one it has.
+For 3,000 that is about 0.25 s of its time in 10 s when none is another and 0.8 s when all are [EST from the numbers below], and never more. The marks of others still arrive: each torrent is told of before two rounds are over.
+That holds while fewer than 2,000 new torrents arrive with each commit. They get the highest ids, so with more, about 200 a second,
+a round does not end while that lasts, and a torrent it has passed is not told of again until it does. The budget of the crawl gives about 5 a second. A round takes 500 commits with 1 M torrents, about an hour and a half, and 5,000 with 10 M,
+about 14 hours. Without a gang, too, a campaign with more than 1,000 stored copies takes a round. Until then results are ranked by the
+old copy; what a torrent's page shows is right at once. Where no index reads the list, it comes to one row of 16 bytes for each torrent,
+which `store.max_gb` does not count.
+
+**Measured** with 1 M invented torrents (`bench/src/crowd.rs`; one run with and one without the marks, one after the other on
+the same machine, about 10% busy at the start of each): the rows take 32 bytes a torrent. A commit of 50 torrents and 200
+sightings took 63 ms instead of 57. The worst torrents found, with 64 programs that are each a campaign, took 98 ms for 50
+instead of 29. For a title that 3,000 torrents have it was 18 ms instead of 8. The signals of a
+torrent took 0.07 ms, reading it included, and 0.5 ms for the worst.
+
+What a hybrid finds common by its other half was added after that run. A verdict without a campaign then takes up to 21 rows
+more. With 100,000 torrents, two runs each on a busier machine, 50 torrents of 64 programs took 78 and 83 ms, and 61 before; the
+signals of the worst torrent 0.8 ms, and 0.7 before; a usual commit 49 and 59 ms, and 43 and 56 before. In these runs single
+commits took up to 25 s, on a busy disk. In the run where the length of the file was printed, two such commits came
+when redb doubled its file, as 8.6 has it. The rows of 5.3 bring that moment nearer.
+
+The rounds were put in place of a list of groups after that. With 100,000 torrents, two runs each of before and after in turn on a busy machine, no
+commit became slower that these runs could show. A commit that turned 100,000 stored copies into a campaign, in a store of 208,000,
+took 7 ms, and 103 more of 4 to 5 ms each ended the round; no index was there to read the list.
+
+**What the index makes of it**, measured for #36 (`bench/src/rounds.rs`): 99,562 invented torrents with 33 files each on average, of which 98,932 claim one of
+two programs, so that one film more or less changes the marks of them all. The store commits three times, then the index follows, as every 30 s. One run on
+2 cores at lowest priority, the machine 55% busy before and 27% after:
+
+| Each time the index follows | Told of | Written anew | Time: middle / longest | For one told of, by the middle | Folder at most, bytes a torrent |
+| --- | --- | --- | --- | --- | --- |
+| A crawl, no round | 308 | 0 | 0.09 / 0.13 s | 0.28 ms | 337 |
+| A round that changes no mark | 5,985 | 0 | 0.45 / 0.49 s | 0.08 ms | 294 |
+| The same and a crawl | 6,459 | 0 | 0.63 / 2.6 s | 0.10 ms | 296 |
+| A round that changes all, eight in a row | 5,763 | 5,450 | 1.1 to 1.7 / 23 s | 0.19 to 0.29 ms | 628 |
+| The same, about 830 more at once in each commit, and a crawl, four in a row | 7,300 | 6,286 | 1.6 to 1.8 / 22 s | 0.22 to 0.24 ms | 626 |
+
+The index had 298 bytes a torrent before and 301 after these twelve rounds, once nothing was merged any more, so it does not grow with them. In between it had up to twice as much, about what it has while it
+is made (8.6). At the end the score of each torrent in it was the one the store gave. In nine of the twelve rounds the longest time was between 6 and 23 s. That was most likely the disk: while the last rounds
+ran, a sync of 4 KB by another program in the same folder took 12 and 13 s too, and none took half a second in the 100 s after the end.
+
+**What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
+
+* *Have an honest torrent marked:* not one whose title does not name media. But a film that honestly has a program beside it
+  is marked when somebody publishes that program under five film titles (unless more than 20 torrents
+  have it beside something), or four more torrents of the film without one. It was "unusual" already.
+  It can happen without a gang, too: names that begin with the same word that says nothing count as one title ("Disc 1 2011 [FLAC]", "Disc 1 2012 [FLAC]",
+  or "Movies 2011 ..."), so among enough of them an honest one with a program beside it can be the odd one out.
+* *Keep its own from being marked:* begin each name with the same word that says nothing ("Movies 2011 1080p BluRay Marble" is called "Movies"), so that all have one title; claim a common program in the other half of a hybrid, for one that lies beside a film; claim it in a second file
+  with the same v2 root, for a program beside a film whose campaign is known only from torrents with v2 alone; change one byte of the program for each title; cut it at another piece length; use names that
+  do not look like releases; add a larger file; pack the program beside something in 21 torrents, which frees those that have it beside a film,
+  not those that are it; or publish enough torrents of a title with programs that none is odd, each of which is then "unusual".
+* *Look like more titles than there are:* one film written in several ways ("Glass Harbor", "Glass Harbour", "NEW Glass Harbor") counts as several. So
+  a program needs no five films to become a campaign, only five names. It has to be the main file of torrents named as media all the same.
+* *Slow Sift down:* see above.
+
+**What the titles get wrong.** Fakes named as episodes of one series count as one title, however many there are, so they make no campaign by themselves.
+Two different episodes also count as two copies of one title for the odd one out. A season without any mark of a picture stays in the title
+("Mara Vell S24 2011 [FLAC]"), since there it can be a model or a number. Albums of one singer written "Singer - 1999 - Album" are one title
+when the name has the mark of a picture as well (a concert "1080p BluRay"). A program's version can look like an episode ("1.2x64"): in a name that has
+the marks of a film too, the title ends before it. That joins programs whose names are the same up to there, so it can hide a campaign and makes none.
+An honest game named like an episode can be the odd one out among the films of that series. Most names of programs do not name media (5.2) and have no title at all.
+
+So a mark says what was seen. That there is none says nothing, and no word says that somebody looked and found nothing. How
+often each rule is right, or wrong, on real torrents is [UNK] until the first live run (#43).
 
 ### 5.4 What is shown
 
@@ -1341,7 +1460,7 @@ them must treat them as text.
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
 | title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API. Seasons only for video. Years from 1900 to 2035, since a later number is mostly part of a title ("Orbit 2077 1080p") |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
-| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) |
+| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) and, for 5.3, from the rows of the others in the store |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
 | first seen, last seen, times sampled, distinct sampling nodes | observed | yes | Distinct nodes are told apart by address, in memory, until the torrent is fetched, and up to 16. After that a sighting only counts as sampled once more: to tell its node from earlier ones would take an address kept with the torrent (10.1) |
 | peers returned by `get_peers` | observed | a count only, with time | how many addresses one node named, 50 at most in practice. A claim of that node and no count of the swarm. There are no estimates of seeders and leechers (8.3, H2) |
@@ -1394,6 +1513,10 @@ attempts a second. At the first author's 2% success that is 1.4 torrents a secon
 6.7. So the 4.7 a second below need 6.7% of connects to succeed (4.7 / 70), and the choice of peer matters more than
 anything else in this section.
 
+The model holds in the simulator within a tenth, which a test checks: with 83 dead peers of 100 and a fixed wait of 2 s it had 74.6 attempts a second,
+where the model gives 70.8 for the 81% that did not connect. With H12 (8.3) the wait is shorter, and the same 128 connections made 164 to 168 a second there
+[simulated]; that number follows from the simulator's round trips and dead peers, which are made up.
+
 **The UDP budget binds first at defaults.** A budget of 200 queries a second gives about 190 in the mean, since the send rate
 has slower rounds (H4, 8.4; simulated). Per resolved torrent Sift sends about `1.1 / y` queries (one `get_peers` and a
 share of a sample query per candidate), where `y` is the share of candidates that end up resolved: 40 needs `y` of
@@ -1404,7 +1527,7 @@ one most likely to be missed. The ceilings at the defaults [EST]:
 | --- | --- | --- |
 | Queries a second | about 190 | the budget and its slower rounds |
 | New hashes asked about a second | about 170 | 190 / 1.1 |
-| Connections tried a second | about 70 | the slot model above |
+| Connections tried a second | about 70 with a fixed wait of 2 s, more with H12 | the slot model above |
 | Info dicts a second | about 4.7 | 190 / 40, which is 2.75% of 170 |
 
 They do not all hold at once. To ask 1,835,008 nodes in six hours takes 85 of the 190 queries, which leaves 105 for
@@ -1428,7 +1551,7 @@ first and about 11 s at most from the second at 0.3 s a round trip [EST, from th
 | A discover | `sample_infohashes` walk, one RPC per node (the target does not change the samples, so each RPC both samples and walks [SPEC]) | candidates, 50,000, and 128 of one /24 | the /16 with the most loses its worst |
 | B dedupe | what waits, is asked about or is fetched; do-not-fetch set, stored-hash filter, retry filter | to C | n/a |
 | C peer-find | `get_peers` to the sampling node; budgeted lookup as fallback, 4,096 of which wait | ranked, 5,000 with the questions under way | C asks nobody until one is fetched, so none is dropped |
-| D rank | order by expected success | to E | n/a |
+| D rank | order by expected success: which torrent (below), and which of its peers (H3) | to E | n/a |
 | E fetch | connect, handshakes, size check, pieces, hash check | verified dicts, 256 | fetch workers wait |
 | F parse, filter, derive | CPU pool | records, 1,024 | F waits |
 | G write | single writer, group commit | n/a | n/a |
@@ -1609,8 +1732,42 @@ What is left:
 * A turn for each /16 also means that an honest network with many nodes is asked less about each of them than a small one.
 * **Barring a torrent.** Two failed rounds bar a torrent for a day (4.4). For that, everybody who sampled it before the round ended has to lie, or the four places have to be taken by
   networks that have less waiting than the honest ones. 240 hosts, a /16 each, that give nothing but 2,000 torrents that exist, barred up to 11 of them in
-  30 minutes (up to 6 when a round was forgotten after a failed fetch), and 24 and 32 in an hour; it was 278 to 839 of them when a lie was enough. 60 hosts with 500 torrents barred up to 6, and 3,600 hosts with 20,000 up to 27. Torrents that only the gang has sampled so far are among these: nobody else could be asked. It can be repeated, and a later sighting by
+  30 minutes (up to 6 when a round was forgotten after a failed fetch), and 24 and 32 in an hour; it was 278 to 839 of them when a lie was enough (measured before stage E, with fetches that only failed or succeeded). 60 hosts with 500 torrents barred up to 6, and 3,600 hosts with 20,000 up to 27. Torrents that only the gang has sampled so far are among these: nobody else could be asked. It can be repeated, and a later sighting by
   an honest node helps only after the day is over.
+
+**Stages D and E: which peer, and the workers.** There is one worker for each connection of the budget (128), and it has one connection at a time. It takes
+a torrent only when it has nothing to do, and tries its peers one after the other until one gives the dict.
+
+* **The order of the peers.** First whoever gave a dict the last time, then whoever gave one and has failed once since, then those nobody knows, then those that connected and gave none, then those that
+  did not connect within a shortened wait, then those that did not connect at all. Among equals the order in which the node named them stays. Only what a connection of Sift's own showed counts. After a dict
+  one miss is forgiven: a good peer that somebody names for an invented torrent cannot give it, and falls behind only the other good ones; the second miss in a row puts it where its last connection does.
+  So naming good peers for invented torrents does spoil them, two torrents for each peer, until they give a dict again, and a gang's own peer wastes two connections for each good dict it gives.
+* **What is remembered:** 500,000 peers by address and port, in 4 MB of memory and never on disk, with no word of any torrent. A /24 has 8 places, under a key made
+  per run. When they are taken, the oldest of those of least use goes, and one of less use than all of them is not taken in. So invented peers push out nobody who gave something.
+* **The wait for a connection** is four times the median of the successful ones, from 0.4 to 2 s (H12). Each /16 has one voice in that median, its latest, and the last 256 of them count;
+  below 32 the wait is 2 s. One attempt in 16 always waits 2 s, and the median of the last 17
+  /16 networks that connected in such an attempt counts too: the longer of the two medians decides. So Sift notices that its way out became slower, since whoever connects after the usual wait is heard only there.
+  With round trips that went from 80 to 800 ms the wait was right again after 7 to 9 s when busy and 13 to 15 s when not [simulated]; it takes 9 such connections, about 1,600 attempts when 9% succeed.
+  A gang in many networks can bring the wait down to 0.4 s and no further, and only while the full attempts agree. With most of the 17 it can hold it at 2 s, which costs what H12 gains and no more.
+  After a loss of the way out it begins anew, also when no worker had a torrent at that moment.
+* **What counts as failed** (4.4): a peer that was named had its chance and gave nothing, and none was left out. A silence is a chance only if somebody else, peer or node, answered
+  after the attempt began. The round goes on to the next node that sampled the hash.
+* **Not to be had** is something else: a peer rests because of another torrent or another port of its address, cannot be reached from here, Sift had no room, or the torrent's time was over. Nothing is known against the
+  torrent then. The next node that sampled it is asked too, or whoever is asked first could keep the others from being asked by naming one such peer. It is no failed round unless a fetch failed in it. Otherwise whoever names a good peer
+  for made-up torrents would bar the ones it has. After two such rounds within an hour the hash is let alone for one, in memory only and for 65,536 hashes, so that nobody makes Sift ask about it without end; one that only a
+  stranger asked for (6.8) is not among them. A torrent waits 5 s at most for a peer that rests.
+* **A silence after a shortened wait** (H12) may only mean a slow peer. The peer rests as after any silence, but keeps a better place than one that was silent for 2 s. For the torrent it can be the first failed round, which bars nothing;
+  in the round after a failed one every peer gets 2 s, and only that one can bar it.
+* **Given up** is only what Sift ended itself: it stopped, the way out was lost, or a peer was silent while nobody else answered. No other node is asked then, and it counts against nobody.
+* **A torrent has 30 s.** After that no further peer is tried; the one under way has its own 15 s, so a worker is held for 45 s at most. Without a limit 32 peers that send a piece every 2.9 s held one for 480 s.
+  In the simulator limits of 10, 20, 30 and 60 s and none gave 9.5 to 9.7, 9.9 to 10.1, 9.8 to 10.3, 9.9 to 10.1 and 9.9 to 10.1 dicts a second when busy, and 2.3 each when not. So from 20 s on it costs nothing there, and 30 s leaves time for two slow peers.
+* **A lost way out, or the end of the run,** closes every connection at once. Their torrents are given up, and it counts against neither them nor the peers.
+* **Memory first.** The room for a dict is taken once its size is known and before a piece is asked for. Without room for 3 s the torrent is let go as not to be had, and its other peers are not tried: they would find no room either.
+  Dicts over 512 KiB have half of the budget (8.4), so 8 connections that promise 4 MiB each fill it, for 15 s at most each. A gang that always has 8 such peers under way, about 40 addresses, can keep large dicts out. Small ones it
+  cannot, and those are nearly all.
+* **The dict** is compared with its hash as a whole before anything else looks at it. Then it waits for the filter in memory that is wiped (4.1), with its worker, if
+  256 wait already.
+* Of a dict that the filter refuses, the reputation of its peer hears nothing: that would be a trace of the refusal beside an address.
 
 ### 8.3 Scheduling hypotheses
 
@@ -1621,16 +1778,16 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 | --- | --- | --- |
 | H1 | Asking the node that sampled hash H for its peers first finds peers in 1 RPC instead of a lookup, and tells fewer nodes | UDP packets per torrent with peers found, H1 on and off. **Simulated: 1.7 questions with it and 3.9 without among 60,000 nodes** (below) |
 | H2 | Ranking by peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order. The part of BEP 33 is decided: no second question with `scrape=1` (below) |
-| H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without |
+| H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without. **Simulated: with H12, 7% to 11% more dicts a second when more torrents wait than there are workers, and 14% to 15% fewer connections for the same dicts when not. Without H12 the gain when busy is weak** (below) |
 | H4 | Additive-increase, multiplicative-decrease on the answered ratio finds the path's limit without a hand-set rate | answered ratio over a 1 h run; no collapse like the conntrack exhaustion one author reports at 500 q/s [SELF] |
-| H5 | A second peer is worth starting only if the first has not connected within the usual connect time, and the loser is closed at once (one author measured 4 at once as 6.2% worse than 2 [SELF]) | torrents per connect: one, two at once, two staggered |
-| H6 | Refusing on the advertised `metadata_size` before fetching saves most oversize cost | bytes fetched and discarded |
+| H5 | A second peer is worth starting only if the first has not connected within the usual connect time, and the loser is closed at once (one author measured 4 at once as 6.2% worse than 2 [SELF]) | torrents per connect: one, two at once, two staggered. **Simulated: 0% to 3% more dicts when busy, none when not. Not built** (below) |
+| H6 | Refusing on the advertised `metadata_size` before fetching saves most oversize cost | bytes fetched and discarded. **Simulated: 2.5 to 5.1 times as many without it** (below) |
 | H7 | Supporting encrypted peer connections raises handshake success | handshake failures by cause; decided before any work on it |
 | H8 | A different allocator bounds RSS growth of the kind one author saw (166% from glibc arenas [SELF]) | RSS over 24 h per allocator |
-| H9 | A peer whose address and port are also a DHT node that answered Sift accepts TCP far more often than others: it was reachable unasked over UDP, and many clients use one port for both. Costs no packet; held in memory only | connect success for such peers against the rest |
+| H9 | A peer whose address and port are also a DHT node that answered Sift accepts TCP far more often than others: it was reachable unasked over UDP, and many clients use one port for both. Costs no packet; held in memory only | connect success for such peers against the rest. **Not built**: the simulator cannot say whether it is true (below) |
 | H10 | When more nodes may be asked than the budget allows, asking first where the last answers held the most hashes not seen before (per node, and per 12-bit prefix for nodes not yet asked) finds more new hashes per query than arrival order | new hashes per query, both orders, at 25 and 200 queries a second. **Simulated: 0.4 to 1% more at 25 and 0.9 to 1.5% at 200 when each node is asked once, 0.7% and 2.8% when nodes are asked again.** Not worth remembering every hash for, so arrival order stays. The simulator's hashes are spread evenly; a real DHT may differ |
 | H11 | An honest node's samples lie near its own id (about 20 shared leading bits in a network of millions). A node whose samples do not is inventing or relaying them; hashes heard only from such nodes go to the back of the queue | share of such nodes; resolved share of their hashes against the rest |
-| H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s |
+| H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s. **Simulated: 2.4 to 2.6 times the dicts a second when busy, 2% fewer torrents when not** (below) |
 
 **H1, measured** in the simulator, 10 minutes at up to 200 queries a second, the mean of three seeds: `get_peers` that arrived and were about hashes that exist, for each
 torrent of which a peer was found that has it. One torrent in eight has no peers at all, so 1.14 would be the best.
@@ -1657,6 +1814,39 @@ sample hashes they have no peers of, a lookup is worth more. They compare two cr
   the fetch; it is never asked for again (8.8), so it would be shown for months; and anybody can make it any number for his own torrent. A list sorted by it would put the liars first.
 
 So there are no seeder and leecher fields, and nothing sorts, filters or prunes by them. How many peers were named (7) comes for nothing and is shown as that.
+
+**H3, H5, H6, H9 and H12, measured** in the simulator with the crawler's own workers, 128 connections and seeds 1 to 5, from the lowest to the highest of them.
+
+*Busy:* 4,000 nodes, 40,000 torrents, 100,000 peers; fetching begins after 240 s, when 5,000 torrents wait, and that queue stays full; 5 minutes are counted, from the 300th second on.
+
+| | Attempts a second | Dicts a second | Attempts per dict | Connected |
+| --- | --- | --- | --- | --- |
+| neither | 71 to 72 | 3.62 to 3.87 | 18.5 to 19.7 | 8.5 to 9.0% |
+| H3 | 71 | 3.74 to 4.11 | 17.4 to 18.9 | 8.1 to 8.9% |
+| H12 | 165 to 168 | 8.61 to 9.45 | 17.7 to 19.4 | 8.4 to 9.3% |
+| both | 164 to 168 | 9.53 to 10.52 | 16.0 to 17.5 | 8.2 to 8.9% |
+
+*Not busy:* 2,000 nodes that all tell the truth or are silent, 4,000 torrents, 10,000 peers; everything found is fetched at once; 15 minutes.
+
+| | Attempts a second | Dicts a second | Attempts per dict | Seconds a torrent takes, 9 of 10 |
+| --- | --- | --- | --- | --- |
+| neither | 9.8 to 10.0 | 2.32 to 2.46 | 4.0 to 4.3 | 9.1 to 10.1 |
+| H3 | 8.0 to 8.6 | 2.32 to 2.45 | 3.3 to 3.7 | 4.9 to 5.4 |
+| H12 | 9.8 to 10.1 | 2.28 to 2.41 | 4.1 to 4.5 | 4.8 to 5.4 |
+| both | 8.3 to 8.7 | 2.28 to 2.41 | 3.4 to 3.8 | 2.7 to 3.0 |
+
+* **H12 pays most.** The price is peers that take longer than the wait.
+* **When the way out becomes slower** without a loss, from 80 to 800 ms a round trip, Sift gave 3.5 to 3.7 dicts a second when busy, against 3.4 to 3.7 where it was slow from the start, and 2.2 against 2.3 when not (seeds 1 to 3).
+* **H3 alone is weak when busy:** 3% to 7% more dicts seed by seed, less than the seeds differ among themselves. With H12 it is 7% to 11%. It pays more the more often the same peers come up: with 5,000 peers, 4,000 torrents and no H12
+  it was 31% to 43%. With H12 nearly all that was found there was fetched in time, and H3 changed the number of dicts by 2% less to 1% more.
+* **H5 was dropped.** A second peer needs a connection of its own. When busy that is one less for another torrent: 64 torrents with a second peer after half the wait
+  had 9.5 to 9.7 dicts a second and with two at once 9.5 to 9.8, against 10.3 to 10.5 for 128 torrents with one each. Only with connections that nobody else needed at that moment was it 0% to 3% better. These figures and those of H9 are from before the wait had its fair voices (8.2) and a kept hybrid was stored under both of its hashes, so they compare only with each other. When not busy, a second peer took 9 of 10 torrents from 2.6 s to 1.7 s, but brought
+  no more dicts, and two at once brought 12% to 13% fewer with a fifth more attempts. A second sooner is worth nothing to a crawler, and it tells one more peer. (Seeds 1 to 3, as for H9; both were built for this and taken out again.)
+* **H6** cut what was fetched for nothing from 40 to 89 MB down to 12 to 25 MB in 15 minutes. "Without" means a limit of 16 MiB, with which dicts over 4 MiB count as fetched for nothing.
+* **H9 was dropped until there is a real number.** With a 50th of the peers being nodes too it brought 0% to 3% more dicts, and with a quarter of them, up more often than others or not, 2% fewer to 3% more.
+  Whether a real node's peer accepts connections more often only the first live run can tell (#43).
+
+What these numbers cannot tell: the kinds of peers and their shares, the round trips and how often a peer has more than one torrent are made up. They compare two ways of doing it and predict no yield.
 
 Considered and rejected:
 
@@ -1733,8 +1923,8 @@ limit of 100 a second, 5.5% instead of 3% at 300, and 29% instead of 19% at 15, 
 for 20 s at every excess loses 48% instead of 31% [simulated, all of them].
 
 **Metadata in flight** is counted from the promised size, before the first piece is asked for, until the dict is parsed. Dicts
-over 512 KiB get half of the budget at most (one alone may have more), so 16 peers that promise 4 MiB and send nothing
-cannot hold up the others.
+over 512 KiB get half of the budget at most (one alone may have more), so peers that promise 4 MiB and send nothing
+cannot hold up the small ones. They can hold up the large ones (8.2).
 
 H1 depends on the per-address limit: a node that returns 20 samples is asked about them over at least 40 s, never in
 a burst. A flat few-a-minute limit would push most hashes to the lookup fallback, which costs more packets and
@@ -1746,29 +1936,93 @@ Published: about 1.3 to 1.5 torrents/s at 150 queries/s, so roughly 100 queries 
 EST]; about 7/s at about 250 lookups/s with about 2 GB of memory [SELF]; 100 to 1,000 a minute with about
 1.3 GB (bitmagnet's docs). None was measured under the same conditions as another.
 
-**The panel.** To know what it has not seen, the crawler follows every hash whose keyed hash (key made per
-run) falls in one sixty-fourth of the space: first sampled when, how often, and whether resolved. Memory
-only, about 5 MB for 20 million live hashes [EST]. From it:
+**The panel.** To know what it has not seen, the crawler follows every hash whose keyed hash falls in one sixty-fourth of the space: first sampled
+when, its latest three sightings by the hour, and whether it was decided. A hash that is not sampled for a day is forgotten. The key is made for each run and nobody is told, or somebody could invent hashes
+that are all followed. Memory only: a table of 5 MB, 12 bytes for a hash, and 128 KiB for the limit per /16. It took 388,081 hashes, which is 24.8 million, before one found no room [measured].
+Then half as many are followed from there on, the old ones as the new, and every number counts double. That is not taken back in the run. The numbers are made at the end of each hour,
+over the last 24, in 3 to 4 ms, and stay the same until the next. The first figure comes after one hour. Which hashes fall in the sixty-fourth is chance, and moves every number: one standard deviation is 0.18%
+with 312,500 followed (20 million) and 4% with 720 (46,000). Every end of a torrent goes through the same place that shows the panel what was sampled (stage B, 8.2), so no crawl can leave it out.
 
-* **Live hashes, at least** = 64 x (S + f1^2 / (2 x f2)): S panel hashes seen in 24 hours, f1 seen once, f2
-  twice (Chao's estimator). Biases, shown beside the number: a lower bound when some hashes are easier to
-  sample; pushed up by hashes that come and go within the window, and by invented ones (H11); it counts what
-  BEP 51 nodes can show, not the whole DHT.
-* **Coverage** = hashes seen / that estimate. **Resolved share** = of panel hashes first seen a day ago, the
-  share whose info dict was fetched and decided. **Time to searchable** = first sample to index commit.
+**What counts as a sighting.** Chao's estimate takes each for a draw of its own. So one answer counts once for a hash, and with its first 20 hashes; a node counts once in
+6 hours, since until then it gives the same samples again (the walk's own rule, 8.2); and a /16 has 32 answers an hour that count; one that gives no hash does not use one up. A hash that comes only in answers that do not count is
+not in the panel, so in a DHT with very crowded /16 networks the numbers are too low. A node that is asked again after 6 hours counts again. To tell it from others would take an address kept with the hash (10.1).
 
-"Resolved" counts kept and declined torrents as one number, so the filter never makes Sift look slow and no
-count names a reason.
+* **Live hashes, at least** = 64 x (S + 3/4 x f1^2 / (2 x f2')): S panel hashes seen in 24 hours, f1 seen once, f2 twice, and f2' = (sqrt(f2) + sqrt(3))^2, the most f2 may have been but
+  for chance, which also makes `f2 = 0` no special case. The 3/4 is for draws that are not independent: a hash is announced to 8 nodes and not to very many, and then the plain formula gives
+  up to 8/7 of the unseen ones. With 3/4 it stays under them as long as 4 or more hold each.
+* **Two numbers are given.** The higher is this one. The lower is the least that the same formula gives for the last 6, 12 and 24 hours in which anything was sampled, but never under S. Hours of an outage are left out,
+  or the lower number would be S after each. Both are lower bounds. Far apart they say that hashes were seen once that nobody else knows, which is what invented ones look like, or that many come and go. **Close together they say
+  nothing**: where nodes repeat themselves both are far too low and the same (below).
+* **Coverage, at most** = S / the higher of the two. As there are at least that many hashes, the share that was seen is this or less, unless hashes were invented, which push it down. It is not given for the lower number: that is often S itself, and
+  would say 100%.
+* **Decided share** = of the panel hashes that were sampled in the last 24 hours and first sampled before that, those whose info dict was fetched and decided by now, or before this run. These are all that Sift has known for a day and that are still
+  there: 295,000 of 312,500 from the second day on, and as many after 96 hours [simulated: the first world below]. Those first sampled just one day ago would be few from the third day on, and mostly hashes that hardly any node holds. Left out are hashes
+  that come and are gone within a day, and those that Sift meets less than once a day.
+* **Time until decided**: within how many seconds half and 95% of the torrents were decided that were decided in the last 24 hours, in steps, from their first sample. Those that are not decided are not in it. The crawler does not see the commit of the index, so this ends when the filter has spoken. **Time to
+  searchable** goes on to the commit, and only the keeper can measure it, for the torrents it stores: the crawler has to send with each record how many seconds ago the hash was first sampled (#24, #42).
+
+It counts what BEP 51 nodes can show, not the whole DHT, and every hash that was there at some time in the 24 hours, not only those that still are.
+
+**How near it is** [simulated: a model without packets, 20 million live hashes, 2 million nodes of which 60% give samples, 85 questions a second, 8 nodes for a hash and nothing invented, but for what a row
+says]. As parts of all hashes that were there at some time in the 24 hours, or in the 2:
+
+| World | Seen, 24 h | Estimate, 24 h | Plain formula, 24 h | Estimate, 2 h | Plain formula, 2 h |
+| --- | --- | --- | --- | --- | --- |
+| as above, three seeds for 24 h | 0.99 | 0.99 to 1.00 | 1.00 | 0.91 | 1.10 |
+| all nodes give samples, 200 questions a second | 1.00 | 1.00 | 1.00 | 0.92 | 1.06 |
+| 200,000 nodes | 0.41 | 0.80 to 0.82 | 0.97 | 0.73 | 1.16 |
+| 200,000 nodes, all give samples, 4 for a hash | 0.59 | 0.89 to 0.90 | 1.01 | 0.88 | 1.30 |
+| 1 to 8 nodes for a hash | 0.89 | 0.89 to 0.91 | 0.92 | 0.79 | 0.95 |
+| a node gives the same samples each time | 0.78 | 0.78 | 0.78 | 0.89 | 1.08 |
+| a fifth of the hashes replaced in a day | 0.93 | 0.93 to 0.96 | 0.97 | 0.88 | 1.07 |
+| all replaced in a day | 0.78 | 0.78 to 0.87 | 0.90 | 0.84 | 1.03 |
+| 200,000 nodes, 1 to 8 for a hash | 0.38 | 0.66 to 0.69 | 0.80 | 0.63 | 0.99 |
+| 200,000 nodes, all replaced in a day | 0.22 | 0.45 to 0.57 | 0.70 | 0.65 | 1.03 |
+| 1,000,000 nodes, the same samples each time | 0.51 | 0.51 | 0.51 | 0.85 | 1.11 |
+| 500,000 nodes, the same samples each time | 0.30 | 0.30 | 0.30 | 0.82 | 1.15 |
+| 200,000 nodes, the same samples each time | 0.13 | 0.13 | 0.13 | 0.78 | 1.26 |
+
+In these worlds both numbers stayed under the truth, measured by the hashes that are followed, but for less than one part in a thousand when practically all were seen, which the rounding down takes away again. The chance in which are followed (above) comes
+on top. **How far under the truth they are depends on the world, and there is no factor that holds for all**: after a day the truth was from 1.0 to 1.3 times the lower number in the first eight rows, 1.5 times with 200,000 nodes and 1 to 8 for a hash, 2.2 times
+with 200,000 nodes and all hashes replaced, and 2.0, 3.4 and 7.7 times where 1,000,000, 500,000 and 200,000 nodes give the same samples each time (in models of a twentieth of the size up to 8.1 and, with the hashes replaced, 2.7). In those three the two numbers agree, so nothing
+in the panel shows it: a hash that its nodes never give is unseen for good, and those that are given are seen often. BEP 51 asks for a random choice, but how many nodes make one is [UNK]. The plain formula goes up to 30% over the truth in the first hours. With all hashes replaced
+in a day half of them are gone at its end, and the lower number is 1.6 times those that still are. In the packet simulator, with 1,400 honest nodes and 46,008 hashes, all of them followed and without the limit per /16, whose
+nodes there are of a few /16, it was 0.85 after an hour and 0.85 to 0.95 after 13.
+
+**Invented hashes.** They cost nothing and each is sampled once, so they raise f1, and the plain formula goes by its square. That is worst when Sift does best: after a day in which most hashes were seen often, few
+were seen twice. In 6 hours many were, so the lower number is raised only by about as many as were given. The same model for 24 hours, the gang giving 20 hashes with each answer; first as above, then with all honest nodes giving samples:
+
+| Hostile nodes | Lower | Higher | Plain formula |
+| --- | --- | --- | --- |
+| none | 0.99; 1.00 | 1.00; 1.00 | 1.00; 1.00 |
+| 3,600 in 240 /16 | 1.00; 1.01 | 1.01; 1.02 | 1.02; 1.03 |
+| 14,400 in 240 /16 | 1.04; 1.06 | 1.09; 1.34 | 1.10; 1.48 |
+| 240 whole /16 | 1.17; 1.18 | 1.40; 4.07 | 1.48; 5.41 |
+| 240 whole /16, each hash given twice | 1.08; 1.09 | 1.08; 1.09 | 1.08; 1.09 |
+| 216,000 in 3,600 /16 | 1.85; 1.87 | 5.41; 61.9 | 6.74; 93.2 |
+
+So "at least" holds against nobody who invents: the lower number is then at least the live hashes that were seen and the invented ones together. A /16 brings 15,360 a day at most, and 3,600 of them nearly double the
+number. The higher one is worth nothing as soon as it is far from the lower. Whoever gives real hashes twice makes both lower.
+
+**Kept and refused are one number.** The panel is not told which it was, and a source scan keeps it so. But the number of stored torrents is no secret, and with the exact share of the decided ones the
+rest would be the refused. So the share is told only as 2, 5 or 10 with zeros behind it, in a thousand, after it was multiplied by a factor between 0.8 and 1.25 that is drawn for each run and told
+nobody: the true one is between half of it and twice as much. Under that it is told only as "less than 2 in a thousand". Without the factor it would be known exactly in the hour in which it goes from one step to the next. Nothing is told of fewer than 50 decided
+ones, nor of up to 78, by the same factor, and the numbers of hashes have two digits. A hybrid is known by both hashes, whether it was kept or refused; with one of them for the kept, the share would have been twice as high for the refused.
+
+What is left: the factor only hides the share within a run. Whoever sees the figures of 20 runs, by restarting Sift, narrows it to some 7% if the share stays the same meanwhile, and with 100 to some 3% [simulated]. Whoever floods the panel with torrents that are known to be kept knows
+the true share they bring, and can find the factor of that run from the steps. Within one run two changes of step say how the sum of both grew. Nothing is told for a
+part of the hashes, such as those with one prefix. While the do-not-fetch set is full (4.4), a refused torrent that the panel meets anew counts as not decided, since the retry filter does not tell refused from failed;
+the share is a little too low then.
 
 Targets for milestone M3, to be measured, not promised. Draft 3's "at most 4 connects per torrent" is
 withdrawn: it needed 25% success where the best published figure is 9.6%.
 
 | Measure | Target |
 | --- | --- |
-| Coverage after 24 h, and resolved share after 24 h | none yet: M3 sets the baseline, and a target follows |
+| Coverage after 24 h (at most), and decided share after 24 h | none yet: M3 sets the baseline, and a target follows |
 | Time to searchable | half within 2 minutes, 95% within 30 |
 | UDP packets sent per torrent resolved | at most 40 |
-| TCP connects per torrent resolved | at most 10; at most 4 if H2, H3 and H9 hold |
+| TCP connects per torrent resolved | at most 10; at most 4 if H2 and H3 hold |
 | Torrents resolved per second, steady, at default budgets (reported, not the goal) | about 4.7 if 2.75% of candidates resolve, which is the ceiling of 8.1 [EST] |
 | Resident memory after 24 h, both processes together | at most 256 MiB |
 | Search, selective query, 10 M torrents | p50 under 20 ms |
@@ -1841,11 +2095,11 @@ power cut.
   each new torrent was as the steps that were told had left it, and the tables and the index agreed for all torrents.
   The index learns of new torrents by the id it has come to, so an id must never be used again.
 
-**The tables** of `store.redb` (schema 1):
+**The tables** of `store.redb` (schema 2):
 
 | Table | From | To |
 | --- | --- | --- |
-| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use |
+| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use, up to which change the rows of `changed` were let go, how far a round is (5.3) |
 | `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
 | `records` | id | the record without its files |
 | `lists` | id | the files, packed with deflate, or as they are where that gains nothing |
@@ -1853,6 +2107,7 @@ power cut.
 | `titles` | title key and id | |
 | `prints` | kind of identity, its first 128 bits and id (5.1) | whether it is the torrent's main file |
 | `changed` | id | the number of the last change, until the index has it |
+| `crowd` | a group (an identity of a program, or a title), what the torrent is in it, 8 bytes more (of its title key where titles are counted; whether it can be marked, where the program lies beside something), and id (5.3) | |
 
 * **What gets in** is a record, which only the filter's yes makes and the pipe checks once more, and beside it a sighting,
   which is three small numbers: in how many answers, from how many different nodes (up to 16, and none once it is stored, see 7), and how many peers one node named. No type here has room for an address, and nothing about a refusal has a table. This
@@ -1885,8 +2140,8 @@ power cut.
   found, not as deleted. The torrent is still found by its title or its place in the list, and met again it is stored a second
   time, until a new file makes the rows anew. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
 * **A new file** (an upgrade, `sift compact`) leaves out what cannot be read, says how many, and tells the index. The
-  number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. In that file
-  the tables that lead to torrents are held against the torrents, and made anew when they differ.
+  number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. The tables
+  that lead to torrents are held against the torrents before a row of them is written, and made anew when they differ, so nothing of a deleted torrent gets into the new file.
 * **A file damaged beyond that** (a page, a table that is missing) is refused, not repaired: there is nothing to repair it from. redb checks the checksums of its pages only when it
   is told to read the whole file, which Sift does before it writes one anew, and not at each start. Of 1,500 places changed in a small
   file 1,205 did not matter and 295 were refused, of which 63 were panics of redb (4.9). No wrong record came out, and
@@ -1912,8 +2167,9 @@ torrent in use, 100,000 invented torrents), about 0.6 GB with 10 M [EST]. It is 
 wrote; miniz_oxide is in Rust alone, without `unsafe`. #35 has the table.
 
 **The index** (#36) asks from a mark it keeps in its own commits: which store, the first id and the first change it does not
-have. The store tells it what was seen again or deleted since, and new torrents are those from that id on. When the index has
-committed it says so, and those rows go. A mark of another store, or of a later state than this one, says that the index
+have. The store tells it what was seen again or deleted since, or may have other marks (5.3), and new torrents are those from that id on. When the index has
+committed it says so, and those rows go. It reads each torrent it is told of and writes it anew only when its score, its band or when it was first seen is another, or it was last
+seen a day later than the index has it. A round (5.3) tells it of all, and most are as they were. A mark of another store, or of a later state than this one, says that the index
 has to be built anew. One document per torrent: the name with positions (phrase queries), path tokens without positions,
 and fast fields for size, counts, dates, type and risk. The index is derived and can be rebuilt (`sift reindex`).
 
@@ -1973,7 +2229,7 @@ A new index with 10 M takes an hour or more [EST].
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
 keeper makes it at each start with a new random salt and keeps no copy. Measured, it takes 0.8% of the hashes that are not
 stored for stored ones when it is full, 0.3% right after a start with 10 M, and 1.6% with a second full part. Such a torrent is not fetched in that run; the
-next has another salt. A deleted torrent stays in it until the next start.
+next has another salt. A deleted torrent stays in it until the next start. What is kept during a run is added with both hashes a torrent can be found under, whatever kind it is, so it takes two places.
 
 Bytes per torrent, measured in #34 with 1 M invented torrents of 33 files on average (950,660,089 files in 28,606,694
 torrents [PAPER]) and lists compressed by zstd with a trained dictionary:
@@ -1996,7 +2252,7 @@ the files, and 12 M if only what is in use counts [EST]; Sift's own store, below
 With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 100,000 torrents took 1,193
 bytes each in redb: lists 772, records 181, identities 116, sightings 42, hashes 41, title keys 37. The start after a kill
 took 20 ms, a commit of 50 torrents and 200 sightings 42 ms, and a record was read in under 0.1 ms. With zstd it was 1,133
-with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. With the 266 of Sift's own index, 10 M torrents take about 14.5 GB in use, and
+with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. The rows of 5.3 came later and add 32. With the 266 of Sift's own index, 10 M torrents take about 15 GB in use, and
 the 20 GB of `store.max_gb` hold about 13 M [EST], with some room for what a merge writes before it removes the old files.
 
 What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little
@@ -2013,8 +2269,8 @@ of which fetching stops (8.8), and how fast it fills is limited by the budgets o
 For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports about 215 bytes per torrent
 for names only [SELF].
 
-Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates, lookups and ranked torrents with their peers 39 MB when all are full (41 MB were measured on Windows with twice as many of the last), and nodes that did not answer 3 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; the index 64 MiB, of which 32 are what Tantivy gathers, 4 the text that waits for it and the rest a merge (with the store both took 111 MiB at 1 M, measured); retry
+Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates, lookups and ranked torrents with their peers 39 MB when all are full (41 MB were measured on Windows with twice as many of the last), nodes that did not answer 3 MB, and hashes let alone for an hour 3 MB; peer reputation 500,000 x 8 B
+= 4 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; the index 64 MiB, of which 32 are what Tantivy gathers, 4 the text that waits for it and the rest a merge (with the store both took 111 MiB at 1 M, measured); retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
 why there is none.
@@ -2023,13 +2279,13 @@ Both processes together, with every queue and budget full [EST]:
 
 | Torrents stored | Refused | Memory |
 | --- | --- | --- |
-| few | few | about 305 MB |
-| 10 M | few | about 320 MB |
-| 10 M | 10 M | about 380 MB |
-| 10 M | a full set | about 435 MB |
+| few | few | about 300 MB |
+| 10 M | few | about 315 MB |
+| 10 M | 10 M | about 375 MB |
+| 10 M | a full set | about 430 MB |
 
 256 MiB are 268 MB, so no row is under them. **256 MiB stays the target for the first day**, and it holds only while the
-index writer, the dicts in flight or the queues are about 40 MB below their limits together. With 10 M torrents the target is 440 MB. M3
+index writer, the dicts in flight or the queues are about 30 MB below their limits together. With 10 M torrents the target is 440 MB. M3
 measures both. The store itself does not grow in memory with the number of torrents: the
 process of the benchmark had 54 to 62 MiB with 100,000 torrents and 85 with 1 M, of which 19 were its own list of hashes.
 
@@ -2195,7 +2451,7 @@ holds what must be true of it.
 | `num` in `sample_infohashes` answers | histogram in powers of two | dune |
 | `v` tag in answers | count per known client, the rest as "other" | species |
 | shared leading bits between a sampling node's id and each panel hash it returned | histogram, 0 to 32 bits | reach (replaces echo) |
-| panel counts (8.5) | seen once, seen again, estimated unseen with its range; per 8-bit hash prefix | the unseen |
+| panel counts (8.5) | seen once, seen again, the unseen at least, in two numbers; never per prefix, since nothing of the panel is told for a part of the hashes | the unseen |
 | hour of each answer and its /12 block | share of each block's answers per hour of the day, 4,096 x 24 | the turning |
 | whether a node heard before still answers | counts by age, from the interval table | half-life |
 | steps of fallback lookups | distance at each step, of the latest 100, target not kept | well |
@@ -2213,7 +2469,7 @@ A named node that Sift never contacted is counted apart from one that answered: 
   itself, are invisible to it. One open implementation fits the distances of a lookup's 20 closest nodes by least
   squares and tests itself to within 20% on a simulated network (the mainline crate's source). If fallback lookups
   prove too few for a stable figure, the tide is dropped, not fed with extra lookups.
-* **The unseen** is the panel's estimate (8.5), drawn with its range and its biases in words. It is a count of
+* **The unseen** is the panel's estimate (8.5), drawn with both numbers, the words "at least" and its biases. Two numbers that agree are no sign that it is right. It is a count of
   hashes heard, kept or not, and marks none of them.
 * **Reach** [HYP, H11]. Kademlia stores a hash on the nodes nearest to it, so the shared leading bits between a
   node and the hashes it returns should pile up near one value. A second pile near zero would be nodes holding what
@@ -2380,13 +2636,23 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Questions about peers to one /16 | 256 a minute | waits |
 | Named nodes that did not answer a lookup | 131,072, for an hour each | only samplers are asked |
 | Hashes known only from strangers' questions (6.8) | 256 at once, 4,096 a day, each looked up once a day | left out |
+| Hashes the panel follows (8.5) | places for 416,640 of 12 bytes, in rows of 32, one hash in 64 at first | half as many are followed, and each counts double |
+| Answers of one /16 that count for the panel / hashes of one answer | 32 an hour / 20 | not in the panel |
+| Decided hashes in the panel before anything is told of them | 50 to 79, by the factor of the run | "too few to say" |
 | Torrents that wait to be fetched, with the questions under way | 5,000 | nobody is asked about peers until one is fetched |
 | A hash given again in one answer | counts once | the rest ignored |
 | Peers kept of a torrent / of one address / addresses of one /24 | 32 / 4 / 4 | rest ignored |
 | `nodes` used per response | 16 | rest ignored |
 | `samples` used per response | 100 | rest ignored |
 | KRPC timeout | 2 s | counted unanswered |
-| TCP connect / handshake / piece stall / whole fetch | 2 s / 5 s, both handshakes together / 3 s without a whole new piece / 15 s | closed |
+| TCP connect / handshake / piece stall / whole fetch | 0.4 to 2 s (H12, 8.3) / 5 s, both handshakes together / 3 s without a whole new piece / 15 s | closed |
+| Successful connections that set the wait | the last of each of 256 networks of /16, and at least 32 of them | the oldest goes; below 32 the wait is 2 s |
+| Successful connections of attempts that waited 2 s, which can only make the wait longer | the last of each of 17 networks of /16 | the oldest goes |
+| Peers whose last connection is remembered | 500,000 in memory, 8 of one /24 | the oldest of least use goes, or the new one is left out (8.2) |
+| A torrent whose peers rest / a dict that finds no room | 5 s / 3 s | the next node that sampled it is asked; counts against nobody |
+| All fetches of one torrent | 30 s, and the peer under way its own 15 s | no further peer is tried; the next node that sampled it is asked; counts against nobody |
+| Hashes let alone because their peers were not to be had in two rounds within an hour | 65,536, for 1 hour | not remembered, so asked about again |
+| Dicts with the right hash that wait for the filter | 256 | the workers wait; at the end of a run 2 s |
 | Info dict size | 4 MiB (configurable to 16 MiB) | connection closed before anything is asked; the size is the peer's claim, so it counts as a failed round (retry filter, 4.4) and not for the do-not-fetch set |
 | One peer: its extended handshake / bytes nobody asked for (other messages, repeated pieces) | 16 KiB / 1 MiB in all | closed |
 | Bencode depth, info dict / DHT packet | 64 / 8 | refused |
@@ -2423,6 +2689,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Work of the filter on one torrent (4.2) | 2,000 million steps | refused |
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
+| Rows looked at for one verdict (5.3): a program / a title | 5 titles and 21 others / 1,000 torrents that hold something and 1,000 that do not | the rest is not counted, which can only take a mark away |
+| Work for the index in one commit because of others (5.3): rows looked at / torrents of a round | 1,000 / 2,000 | a round over all torrents, which goes on with the next commit |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |
@@ -2464,11 +2732,12 @@ loopback, so an accidental public send fails the build.
 * **Malware:** file identity from generated v1 and v2 torrents (same file, another name: equal; another piece
   length: different in v1; the last piece with padding and without; names and orders by chance; the 64 that are kept; a
   hybrid with the root of one file and the pieces of another).
-  Each rule of 5.3 at and below its threshold, and re-marking of stored copies. Cases that
+  Each rule of 5.3 at and below its threshold, and re-marking of stored copies: after a deletion, in a new file, and with a kill
+  or a power cut at each step, all marks are what the torrents that are there say, and an index that follows ends with the same. Cases that
   must **not** be marked: a runtime shipped inside 50 programs; one film under five titles; a genuine program
   published again under five film titles (the copies are marked, the original is not); a program torrent with no
   other sign; a program whose title five video torrents copy; four copies with one odd; a smaller copy among larger ones; a torrent sharing a harmless
-  file, a name or a size with a marked one. Each signal of 5.2 firing, and the smallest change after which it does not; the table
+  file, a name or a size with a marked one; discs and courses whose shared files others publish under film titles; hybrids that contradict each other. Each signal of 5.2 firing, and the smallest change after which it does not; the table
   of honest torrents with every signal they get. The labels on every ending of the list; a gated magnet refused without
   `ack`; the hidden count; no output containing "safe".
 * **Processes:** the pipe's types cannot carry a string from a refused torrent (a compile-time test); on
@@ -2548,8 +2817,9 @@ loopback, so an accidental public send fails the build.
   sending stops within the stated time in the simulator. Each way in which a proxy fails (6.4) stops all sending and is told,
   shown with real sockets and shorter times. In `wireguard` mode the outer socket's bytes are
   recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
-* **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
-  factor of it; with invented hashes injected it rises, and the test records by how much.
+* **The panel:** in the simulator, and in models of days without packets, also when hashes come and go, the estimate stays under the truth; how far under is recorded for each
+  world, also for nodes that repeat themselves; with invented hashes injected it rises, and the test records by how much. The same crawl with everything kept and with everything refused gives the same figures, hour by hour, and none
+  changes within an hour.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, rule
   sources, query parser, config, manifest, the answers of a name server, of a proxy and of a web server, the WireGuard config, datagrams from outside to the tunnel's
@@ -2564,7 +2834,8 @@ loopback, so an accidental public send fails the build.
   disk. And on a real one: a keeper killed again and again while it adds, sights and deletes. Each time all torrents and all their
   numbers are held against a model, so that one sighting too few or too many shows.
 * **The index** in the same way, against the store as its model: cut off after each step, its files damaged, a full disk, a store that is
-  older, another one, or written anew (8.6). After each, the ids in both have to be the same.
+  older, another one, or written anew (8.6). After each, the ids in both have to be the same, and so the score and the band of each torrent. For the marks of others (5.3)
+  that is tried with torrents by chance that come and go, while the index stops in the middle, starts again and is purged.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
@@ -2725,7 +2996,9 @@ a minute.
 * Any sandbox on macOS; the one on Windows with a socket to another machine, and the one on Linux with a whole crawl (3).
 * How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
   from bytes, by the BEPs; none was compared with a torrent that another program made.
-* `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
+* `Ns`, `D`, `y` and every figure derived from them in 8.1.
+* That the panel's estimate (8.5) stays under the truth on the real DHT, and how near it is there. It does in models with 1 to 8 nodes for each hash, and there it was as low as an eighth of it when nodes always give the same samples. If most hashes were held by fewer than 4
+  nodes it could go over. How crowded real /16 networks are, and so how many answers its limit leaves out, is [UNK].
 * That bitmagnet's glob entries all compile. The compiler takes its whole syntax but `+`, and refuses what it cannot say
   exactly (4.3); whether an entry of the real list needs that shows only in the private repository.
 * That Sift's HTTPS works with the hosts it names. Their redirects, headers and answers to "if newer" were looked at with curl on 2026-12-27; no Sift has asked

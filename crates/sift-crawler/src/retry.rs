@@ -100,6 +100,14 @@ impl Retry {
         self.may(place(mark), now)
     }
 
+    /// Whether a failed round of it is remembered.
+    pub fn knows(&self, mark: &Mark, now: Duration) -> bool {
+        let (rows, tag) = place(mark);
+        let hour = self.hour(now);
+        let mut all = rows.iter().flat_map(|r| &self.rows[*r]);
+        hour.is_some_and(|hour| all.any(|f| f.is(tag, hour)))
+    }
+
     /// Counts a failed round.
     pub fn failed(&mut self, mark: &Mark, now: Duration) {
         self.count(place(mark), now);

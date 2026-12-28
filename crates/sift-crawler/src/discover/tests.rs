@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     budget::Budgets,
     open::{Heard, Open},
+    panel::Panel,
 };
 use sift_core::pipe::Budget;
 use sift_net::{
@@ -38,6 +39,7 @@ struct Walk<O = Arrival> {
     open: Open<Step>,
     rng: Rng,
     log: Log,
+    panel: Panel,
 }
 
 #[derive(Default)]
@@ -76,6 +78,7 @@ impl<O: Order> Walk<O> {
             open: Open::new(NodeId(rng.bytes())),
             rng,
             log: Log::default(),
+            panel: Panel::of_every_hash(),
         }
     }
 
@@ -125,6 +128,9 @@ impl<O: Order> Walk<O> {
                     let found = self
                         .d
                         .answered(&asked, answer, &mut self.q, now, &mut random);
+                    if let Some(found) = &found {
+                        self.panel.sampled(found, now, |_| false);
+                    }
                     let hashes = found.into_iter().flat_map(|f| f.samples.hashes);
                     self.log.hashes.extend(hashes);
                 }
@@ -181,6 +187,34 @@ fn a_sweep_finds_the_share_that_the_model_gives() {
         assert!(good as f64 > 0.99 * truth.sampling as f64);
         // From the questions that curious nodes ask
         assert!(log.harvest > 0);
+    }
+}
+
+/// SPEC 8.5, over the whole way: packets, the walk, and what a node counts for. The nodes change their samples every six hours.
+#[test]
+fn the_panel_stays_under_the_truth() {
+    use NodeKind as N;
+    for hours in [1, 7] {
+        let dht = Dht::new(Config {
+            nodes: 2000,
+            torrents: 40_000,
+            peers: 100,
+            both: 0,
+            node_mix: vec![(N::Honest, 700), (N::Silent, 300)],
+            ..Config::default()
+        });
+        let truth = dht.truth(1 << 20).hashes.len() as f64;
+        let w = run(async {
+            let sim = Sim::new(5, Link::default(), dht.clone());
+            let mut w = Walk::new(Arrival, 200, 5).bootstrap(&dht);
+            assert!(w.go(&sim, hours * 3600 * SEC).await);
+            w
+        });
+        let found = w.log.real(&dht) as f64 / truth;
+        let [least, most] = w.panel.live().map(|l| l / truth);
+        println!("{hours} h, {truth} hashes: found {found:.3}, estimate {least:.3} to {most:.3}");
+        assert!(found <= least && least <= most && most < 1.0);
+        assert!(least > 0.75, "{least}");
     }
 }
 

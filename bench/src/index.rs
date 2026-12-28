@@ -25,7 +25,7 @@ use tantivy::{
 };
 
 /// What this process has for itself alone, in MiB: files that are mapped are not in it.
-fn own_memory() -> f64 {
+pub fn own_memory() -> f64 {
     let mut s = sysinfo::System::new();
     let own = sysinfo::get_current_pid().expect("a process");
     s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[own]), true);
@@ -33,7 +33,7 @@ fn own_memory() -> f64 {
 }
 
 /// The most of it, and of the bytes in the folder, while this works.
-fn watched<T>(dir: &Path, work: impl FnOnce() -> T) -> (T, f64, u64) {
+pub fn watched<T>(dir: &Path, work: impl FnOnce() -> T) -> (T, f64, u64) {
     let (done, memory, bytes) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
     /// Also when the work panics, or the process would never end.
     struct End<'a>(&'a AtomicBool);
@@ -57,7 +57,7 @@ fn watched<T>(dir: &Path, work: impl FnOnce() -> T) -> (T, f64, u64) {
     })
 }
 
-fn open_store(at: &Path) -> R<Store> {
+pub fn open_store(at: &Path) -> R<Store> {
     let at = at.to_owned();
     let open = move || {
         let file = std::fs::File::options().read(true).write(true).open(&at)?;
@@ -83,7 +83,7 @@ fn fill(o: &Options, at: &Path, shape: &Shape) -> R<Store> {
     Ok(store)
 }
 
-fn mapped(dir: &Path) -> R<Box<MmapDirectory>> {
+pub fn mapped(dir: &Path) -> R<Box<MmapDirectory>> {
     Ok(Box::new(MmapDirectory::open(dir)?))
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::records::{
     Store,
+    crowd::tests::{apply, film, made, truth, turmoil},
     tests::{NOW, ONCE, Ram, Rng, empty, file, open_at, torrent},
 };
 use sift_core::{
@@ -243,9 +244,14 @@ fn agree(index: &Index, shelf: &Shelf) {
     let ids = snapshot.ids(Id(0), usize::MAX).unwrap();
     let there = has(index);
     assert_eq!(there.iter().map(|(id, _)| Id(*id)).collect::<Vec<_>>(), ids);
-    for (id, seen) in there {
-        let last = snapshot.seen(Id(id)).unwrap().unwrap().last;
-        assert!(last.abs_diff(seen) < SEEN_AGAIN);
+    let copies = index.look(|searcher, _| {
+        let all = ids.iter().map(|id| index.moving(searcher, *id));
+        all.collect::<tantivy::Result<Vec<_>>>()
+    });
+    for (id, copy) in ids.iter().zip(copies.unwrap()) {
+        let risk = snapshot.risk(*id).unwrap().unwrap();
+        let now = Moving::of(&risk, snapshot.seen(*id).unwrap());
+        assert!(copy.unwrap().will_do_for(&now), "{id:?} {copy:?} {now:?}");
     }
     for id in ids.iter().step_by(1 + ids.len() / 5) {
         let name = snapshot.record(*id).unwrap().unwrap().name;
@@ -1105,6 +1111,27 @@ fn a_torrent_that_cannot_be_read_is_left_out() {
     assert!(!has(&index).iter().any(|(id, _)| *id == 4));
 }
 
+/// The same for one that the index has already, once the store names it. It is not searched for what nobody can show.
+#[test]
+fn a_torrent_that_cannot_be_read_any_more_goes() {
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..12).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    store.close();
+    records::testkit::spoil(ram.disk(), Id(4));
+    let mut store = open_at(&ram);
+    for changed in [1, 0] {
+        store.sight(hash(4), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+        let done = writer.follow(&store.shelf(), on).unwrap();
+        assert_eq!((done.changed, done.unreadable), (changed, 1));
+        assert!(!has(&index).iter().any(|(id, _)| *id == 4));
+        assert_eq!(index.count(), Ok(11));
+    }
+}
+
 #[test]
 fn a_store_that_is_closed_is_not_the_fault_of_the_index() {
     let store = store_of(0..3);
@@ -1202,4 +1229,294 @@ fn no_fault_says_more_than_its_kind() {
     let store = store_of(0..1);
     let (index, writer) = begin(&Folder::default(), &store.shelf());
     assert_eq!(format!("{index:?} {writer:?}"), "Index Writer");
+}
+
+// The signals across torrents (SPEC 5.3): those of a torrent change by others that come and go, and the store tells of it at
+// once or in a round.
+
+/// The score and the band of each torrent in the index.
+fn copies(index: &Index) -> BTreeMap<u64, (u64, u64)> {
+    let all = index.look(|searcher, _| {
+        let mut all = BTreeMap::new();
+        for segment in searcher.segment_readers() {
+            let column = |name| segment.fast_fields().u64(name);
+            let (id, score, band) = (column("id")?, column("score")?, column("band")?);
+            for doc in segment.doc_ids_alive() {
+                let of = |c: &tantivy::fastfield::Column<u64>| c.first(doc).unwrap();
+                assert_eq!(all.insert(of(&id), (of(&score), of(&band))), None);
+            }
+        }
+        Ok(all)
+    });
+    all.unwrap()
+}
+
+/// The same from the torrents of the store, without its rows.
+fn right(store: &Store) -> BTreeMap<u64, (u64, u64)> {
+    let numbers = |risk| {
+        let m = Moving::of(risk, None);
+        (m.score, m.band)
+    };
+    let all = truth(store);
+    all.iter().map(|(id, risk)| (*id, numbers(risk))).collect()
+}
+
+/// As in the keeper: the store commits, the index follows, and the store forgets what that has.
+fn turn(store: &mut Store, writer: &mut Writer) -> Followed {
+    store.commit().unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert!(done.all);
+    if let Some(mark) = done.mark {
+        store.indexed(mark);
+    }
+    done
+}
+
+/// Until the store has no more to tell. How many turns that took, and how many torrents were indexed anew.
+fn settle(store: &mut Store, writer: &mut Writer) -> (u64, u64) {
+    let (mut turns, mut changed) = (1, turn(store, writer).changed);
+    // What an index says it has waits for a commit as well
+    while store.waits() {
+        changed += turn(store, writer).changed;
+        turns += 1;
+        assert!(turns < 1_000);
+    }
+    (turns, changed)
+}
+
+fn told(store: &Store, mark: &Mark) -> usize {
+    let snapshot = store.shelf().snapshot().unwrap();
+    snapshot
+        .changed(mark, None, usize::MAX)
+        .unwrap()
+        .unwrap()
+        .len()
+}
+
+/// Copies of a program are stored first. Four films with it are no campaign, with the fifth all copies have another mark,
+/// and without it they have the first one again.
+#[test]
+fn a_campaign_reaches_the_torrents_that_were_there_first_and_leaves_them_again() {
+    // Few of them are told of with the commit, many in a round of several
+    for (copies_of_it, in_a_round) in [(9, false), (100, true)] {
+        let mut store = open_at(&empty());
+        for n in 0..copies_of_it {
+            let r = made(n, "Quill 2.1", Some(77), 0);
+            store.add(&r, ONCE, NOW).unwrap();
+        }
+        // Others with programs of their own, whose marks stay
+        (0..50).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+        let fake = |n: u32| (made(1_000 + n, &film(n as usize), Some(77), 0), true);
+        (0..4).for_each(|n| apply(&mut store, &fake(n)));
+        store.commit().unwrap();
+        let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+        settle(&mut store, &mut writer);
+        let before = copies(&index);
+        assert_eq!(before, right(&store));
+
+        apply(&mut store, &fake(4));
+        store.commit().unwrap();
+        assert_eq!(store.waits(), in_a_round);
+        let (turns, changed) = settle(&mut store, &mut writer);
+        assert_eq!(turns > 4, in_a_round, "{turns}");
+        let marked = copies(&index);
+        assert_eq!(marked, right(&store));
+        for id in 0..u64::from(copies_of_it) {
+            assert!(marked[&id].0 > before[&id].0, "{id}");
+        }
+        // Those copies and the four, and nobody whose marks stayed
+        assert_eq!(changed, u64::from(copies_of_it) + 4);
+        for id in (0..before.len() as u64).skip(copies_of_it as usize) {
+            let fake = before[&id].0 > 0;
+            assert_eq!(marked[&id] != before[&id], fake, "{id}");
+        }
+
+        store.delete(fake(4).0.hashes.key());
+        store.delete(hash(3));
+        settle(&mut store, &mut writer);
+        let after = copies(&index);
+        assert_eq!(after, right(&store));
+        assert_eq!(after.len(), before.len() - 1);
+        assert!(after.iter().all(|(id, copy)| before[id] == *copy));
+        agree(&index, &store.shelf());
+    }
+}
+
+/// A torrent that goes while a round is on, before the round has come to it or after, is gone from the index with the next
+/// commit, and from its files with the purge, which does not wait for the round.
+#[test]
+fn what_is_deleted_during_a_round_goes_at_once() {
+    let mut store = open_at(&empty());
+    for n in 0..150 {
+        let name = match n {
+            1 => "vorpalgrindle",
+            140 => "quazzlemire",
+            _ => "Quill 2.1",
+        };
+        let r = made(n, name, Some(77), 0);
+        store.add(&r, ONCE, NOW).unwrap();
+    }
+    for n in 0..5 {
+        let r = made(1_000 + n, &film(n as usize), Some(77), 0);
+        store.add(&r, ONCE, NOW).unwrap();
+    }
+    let folder = Folder::default();
+    let index = Index::make(folder.dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    turn(&mut store, &mut writer);
+    turn(&mut store, &mut writer);
+    assert!(words_in(&folder).contains("quazzlemire"));
+    for n in [1, 140] {
+        store.delete(made(n, "", None, 0).hashes.key());
+    }
+    turn(&mut store, &mut writer);
+    let there = copies(&index);
+    assert!(!there.contains_key(&1) && !there.contains_key(&140));
+    assert_eq!(index.count(), Ok(153));
+    assert_eq!(writer.purge(), Ok(true));
+    let words = words_in(&folder);
+    assert!(!words.contains("vorpalgrindle") && !words.contains("quazzlemire"));
+    // The round was not over
+    store.commit().unwrap();
+    assert!(store.waits());
+    settle(&mut store, &mut writer);
+    assert_eq!(copies(&index), right(&store));
+}
+
+/// A gang keeps the rounds going for ever. Where a round comes by and no mark is another, nothing is written, and the list
+/// of the store stays short.
+#[test]
+fn a_round_that_changes_nothing_writes_no_torrent() {
+    let mut store = open_at(&empty());
+    for n in 0..60 {
+        let r = made(n, "Quill 2.1", Some(77), 0);
+        store.add(&r, ONCE, NOW).unwrap();
+    }
+    (0..40).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    let five = |there| (made(1_004, &film(4), Some(77), 0), there);
+    (0..4).for_each(|n| {
+        apply(
+            &mut store,
+            &(made(1_000 + n, &film(n as usize), Some(77), 0), true),
+        )
+    });
+    store.commit().unwrap();
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    settle(&mut store, &mut writer);
+    // It comes and goes in one commit: a verdict that is as it was, and a round all the same
+    let mut told_of = 0;
+    for _ in 0..30 {
+        let was = files(&index.index).unwrap();
+        apply(&mut store, &five(true));
+        apply(&mut store, &five(false));
+        let mark = store.shelf().snapshot().unwrap().mark().unwrap();
+        store.commit().unwrap();
+        let told = told(&store, &mark);
+        assert!(told > 0 && told <= 24 + 20, "{told}");
+        told_of += told;
+        assert_eq!(turn(&mut store, &mut writer).changed, 0);
+        assert_eq!(files(&index.index).unwrap(), was);
+    }
+    assert!(told_of > 200, "{told_of}");
+    settle(&mut store, &mut writer);
+    assert_eq!(copies(&index), right(&store));
+}
+
+/// Work by chance on few titles and programs. The index looks now and then, is told to stop in the middle, dies and comes
+/// back from its files, while the store goes on, forgets and is written anew.
+#[test]
+fn after_any_work_the_index_says_what_the_store_does() {
+    let (mut changed, mut stopped, mut compared) = (0, 0, 0);
+    for seed in 1..9 {
+        let mut ram = empty();
+        let mut store = open_at(&ram);
+        let mut folder = Folder::default();
+        let (mut index, mut writer) = begin(&folder, &store.shelf());
+        let mut rng = Rng(seed + 90);
+        for step in turmoil(seed, 400) {
+            apply(&mut store, &step);
+            if rng.below(4) == 0 {
+                store.commit().unwrap();
+            }
+            match rng.below(60) {
+                0..5 => {
+                    let mut left = rng.below(60);
+                    let shelf = store.shelf();
+                    let done = writer.follow(&shelf, |_| {
+                        // The store does not wait for the index
+                        if rng.below(20) == 0 {
+                            store.commit().unwrap();
+                        }
+                        left = left.saturating_sub(1);
+                        left > 0
+                    });
+                    let done = done.unwrap();
+                    changed += done.changed;
+                    stopped += u32::from(!done.all);
+                    if let Some(mark) = done.mark {
+                        store.indexed(mark);
+                    }
+                }
+                5 => {
+                    drop((index, writer));
+                    let was;
+                    (index, writer, was) = bring_up(&mut folder, &store.shelf());
+                    assert!(was);
+                }
+                6 => {
+                    store.commit().unwrap();
+                    drop(store);
+                    let new = Ram::default();
+                    records::renew(ram.disk(), new.disk()).unwrap();
+                    ram = new;
+                    store = open_at(&ram);
+                    // The one before read another file
+                    writer.follow(&store.shelf(), on).unwrap();
+                }
+                7 => assert_eq!(writer.purge(), Ok(true)),
+                8 => {
+                    settle(&mut store, &mut writer);
+                    let copies = copies(&index);
+                    assert_eq!(copies, right(&store));
+                    compared += copies.values().filter(|copy| copy.0 > 0).count();
+                }
+                _ => {}
+            }
+        }
+        settle(&mut store, &mut writer);
+        assert_eq!(copies(&index), right(&store));
+        agree(&index, &store.shelf());
+    }
+    assert!(
+        changed > 300 && stopped > 20 && compared > 500,
+        "{changed} {stopped} {compared}"
+    );
+}
+
+/// A sighting that says nothing new does not hide that a mark is another one.
+#[test]
+fn any_number_that_moved_has_a_torrent_indexed_again() {
+    let old = Moving {
+        first: NOW,
+        last: NOW,
+        score: 3,
+        band: 1,
+    };
+    let later = |last| Moving { last, ..old };
+    for same in [
+        old,
+        later(NOW + SEEN_AGAIN - 1),
+        later(NOW + 1 - SEEN_AGAIN),
+    ] {
+        assert!(old.will_do_for(&same), "{same:?}");
+    }
+    #[rustfmt::skip]
+    let others = [
+        later(NOW + SEEN_AGAIN), later(NOW - SEEN_AGAIN), Moving { first: NOW - 1, ..old },
+        Moving { score: 4, ..old }, Moving { band: 2, ..old },
+    ];
+    for other in others {
+        assert!(!old.will_do_for(&other), "{other:?}");
+    }
 }

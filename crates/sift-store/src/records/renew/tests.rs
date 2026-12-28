@@ -1,6 +1,6 @@
 use super::*;
 use crate::records::{
-    Id, Seen, Sighting,
+    Id, Sighting,
     tests::{Model, NOW, ONCE, Ram, all, empty, open_at, spoil, torrent},
 };
 use crate::records::{open, testkit::BEFORE};
@@ -32,95 +32,68 @@ fn store() -> Ram {
     ram
 }
 
-fn before(ram: &Ram) {
-    let db = open(ram.disk()).unwrap();
-    let tx = begin(&db).unwrap();
-    {
-        let mut table = tx.open_table(SEEN).unwrap();
-        let ids: Vec<_> = table
-            .iter()
-            .unwrap()
-            .map(|r| r.unwrap().0.value())
-            .collect();
-        for id in ids {
-            let seen = pack::open_seen(id, table.get(id).unwrap().unwrap().value()).unwrap();
-            let Seen {
-                first,
-                last,
-                times,
-                nodes,
-                peers,
-            } = seen;
-            let (count, at) = peers.map_or((0, 0), |p| (p.count, p.at));
-            let row = format!("{first} {last} {times} {nodes} {count} {at}");
-            table.insert(id, row.as_bytes()).unwrap();
-        }
-        tx.open_table(META)
-            .unwrap()
-            .insert(META_SCHEMA, BEFORE)
-            .unwrap();
-    }
-    tx.commit().unwrap();
-    db.close().unwrap();
-}
-
-/// Files as they were written on 2026-12-27, compressed. `made_anew` writes them, and is run once for each schema.
-const OLD: &[u8] = include_bytes!("tests/schema-0.redb.deflate");
-const FIRST: &[u8] = include_bytes!("tests/schema-1.redb.deflate");
+/// Files as they were written with each schema, compressed. The first two on 2026-12-27, the last by `made_anew`, which is
+/// run once for each schema.
+const OLDER: [&[u8]; 2] = [
+    include_bytes!("tests/schema-0.redb.deflate"),
+    include_bytes!("tests/schema-1.redb.deflate"),
+];
+const LAST: &[u8] = include_bytes!("tests/schema-2.redb.deflate");
 
 fn unpacked(fixture: &[u8]) -> Ram {
     Ram::of(miniz_oxide::inflate::decompress_to_vec(fixture).unwrap())
 }
 
 #[test]
-#[ignore = "writes the fixtures"]
+#[ignore = "writes the fixture"]
 fn made_anew() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/records/renew/tests");
-    let write = |name: &str, ram: &Ram| {
-        std::fs::write(
-            dir.join(name),
-            miniz_oxide::deflate::compress_to_vec(&ram.bytes(), 10),
-        )
-        .unwrap();
-    };
-    let ram = store();
-    write("schema-1.redb.deflate", &ram);
-    before(&ram);
-    write("schema-0.redb.deflate", &ram);
+    let to = format!(
+        "{}/src/records/renew/tests/schema-{SCHEMA}.redb.deflate",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let packed = miniz_oxide::deflate::compress_to_vec(&store().bytes(), 10);
+    std::fs::write(to, packed).unwrap();
 }
 
 /// Whoever changes the form of anything in the file finds out here, and has to raise the schema.
 #[test]
-fn a_file_of_the_first_schema_still_opens() {
-    assert_eq!(SCHEMA, 1);
-    assert_eq!(all(&open_at(&unpacked(FIRST)).shelf()).unwrap(), model());
+fn a_file_of_the_last_schema_still_opens() {
+    assert_eq!(SCHEMA, 2);
+    assert_eq!(all(&open_at(&unpacked(LAST)).shelf()).unwrap(), model());
 }
 
 #[test]
 fn a_file_of_an_older_schema_becomes_a_new_one() {
-    let old = unpacked(OLD);
-    assert_eq!(
-        crate::records::Store::open(old.opener()).err(),
-        Some(Fault::Older)
-    );
-    let new = Ram::default();
-    assert_eq!(renew(old.disk(), new.disk()), Ok(Left::default()));
-    let store = open_at(&new);
-    assert_eq!(all(&store.shelf()).unwrap(), model());
-    // An index goes on from where it was
-    let mark = store.shelf().snapshot().unwrap().mark().unwrap();
-    let was = open_at(&unpacked(FIRST))
-        .shelf()
-        .snapshot()
-        .unwrap()
-        .mark()
-        .unwrap();
-    assert_eq!(mark, was);
-    // And the old one is still what it was
-    assert_eq!(
-        crate::records::Store::open(old.opener()).err(),
-        Some(Fault::Older)
-    );
+    for old in OLDER {
+        let old = unpacked(old);
+        let older = || crate::records::Store::open(old.opener()).err();
+        assert_eq!(older(), Some(Fault::Older));
+        let new = Ram::default();
+        assert_eq!(renew(old.disk(), new.disk()), Ok(Left::default()));
+        let store = open_at(&new);
+        assert_eq!(all(&store.shelf()).unwrap(), model());
+        // An index goes on from where it was
+        let was = {
+            let db = open(old.disk()).unwrap();
+            let n = Numbers::read(&db.begin_read().unwrap()).unwrap();
+            [n.store, n.next, n.change]
+        };
+        let is = store.shelf().snapshot().unwrap().mark().unwrap();
+        assert_eq!([is.store, is.next, is.change], was);
+        // And the old one is still what it was
+        assert_eq!(older(), Some(Fault::Older));
+    }
+}
+
+/// An older store without any torrent has no rows that differ, and still becomes one that can be opened.
+#[test]
+fn an_empty_file_of_an_older_schema_becomes_a_new_one() {
+    for schema in [BEFORE, 1] {
+        let (old, new) = (Ram::default(), Ram::default());
+        make_as(old.disk(), 5, schema).unwrap();
+        assert_eq!(renew(old.disk(), new.disk()), Ok(Left::default()));
+        assert_eq!(all(&open_at(&new).shelf()).unwrap(), Model::default());
+    }
 }
 
 /// What cannot be read is left out and counted. The rest is whole, and so are the tables that lead to it.
@@ -312,6 +285,11 @@ fn each_side_table_is_held_against_the_torrents() {
         };
         prints.insert(&key, !main).unwrap();
     });
+    wrong(|tx| {
+        let mut crowd = tx.open_table(CROWD).unwrap();
+        crowd.insert(&with_id(&[1; 26], 3), ()).unwrap();
+    });
+    wrong(|tx| drop(tx.open_table(CROWD).unwrap().pop_last().unwrap()));
 }
 
 #[test]

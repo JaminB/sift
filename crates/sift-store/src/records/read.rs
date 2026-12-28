@@ -2,15 +2,19 @@
 
 use super::{
     CHANGED, Fault, HASHES, Id, LISTS, META, META_USED, Mark, Numbers, PRINTS, RECORDS, SEEN, Seen,
-    TITLES, forgotten, guarded, has, number, pack, readable,
+    TITLES,
+    crowd::{CROWD, Rows},
+    forgotten, guarded, has, number, pack, readable,
     renew::{Left, left},
     short, survived, with_id,
 };
 use crate::known::Known;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use sift_core::{
+    crowd,
     identity::{Print, contradict},
     record::{Hashes, Record},
+    risk::Risk,
 };
 use sift_wire::id::InfoHash;
 use std::{
@@ -192,9 +196,16 @@ impl Snapshot {
         self.read(|tx| record(&tx.open_table(RECORDS)?, &tx.open_table(LISTS)?, id.0))
     }
 
-    /// Whether there is one under this id, readable or not.
-    pub fn has(&self, id: Id) -> Result<bool, Fault> {
-        self.read(|tx| Ok(tx.open_table(RECORDS)?.get(id.0)?.is_some()))
+    /// The signals of a torrent, with those that the others in the store bring (SPEC 5.3): what is shown of it, and what an
+    /// index keeps a copy of. Worked out anew each time.
+    pub fn risk(&self, id: Id) -> Result<Option<Risk>, Fault> {
+        let record = self.record(id)?;
+        record.map(|r| self.risk_of(&r)).transpose()
+    }
+
+    /// The same for a record that was read already.
+    pub fn risk_of(&self, record: &Record) -> Result<Risk, Fault> {
+        self.read(|tx| crowd::risk(record, &Rows(&tx.open_table(CROWD)?)))
     }
 
     /// `None` also for a torrent whose numbers were damaged and left out of a new file, until it is seen again.
@@ -317,8 +328,9 @@ impl Snapshot {
         })
     }
 
-    /// The torrents behind `after` that an index with this mark has and that were seen again or deleted since, at most so
-    /// many. New ones it finds with [`ids`](Self::ids) from [`Mark::next`] on.
+    /// The torrents behind `after` that an index with this mark has and that were seen again, were deleted or may have other
+    /// marks since, at most so many. Of a change that concerns many torrents it hears over several commits. New ones it
+    /// finds with [`ids`](Self::ids) from [`Mark::next`] on.
     ///
     /// `None` when the index has to be built anew: it is not one of this store; it is ahead of it, since an older copy of
     /// the store was put back; or it is an older copy itself, and what changed after it was already forgotten.

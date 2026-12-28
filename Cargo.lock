@@ -1308,6 +1308,7 @@ dependencies = [
 name = "sift-crawler"
 version = "0.0.1"
 dependencies = [
+ "sha1",
  "sift-core",
  "sift-filter",
  "sift-net",

@@ -76,7 +76,7 @@ pub enum End {
     Dict,
     /// Without: a failed handshake, or anything after it.
     NoDict,
-    /// Sift ended it before it was decided: another peer was faster (H5), the way out was lost, a shutdown.
+    /// Sift ended it before it was decided: the way out was lost, there was no room for the dict, a shutdown.
     GivenUp,
 }
 
@@ -105,7 +105,7 @@ impl Dials {
     /// Whether this peer may be connected to for this torrent. If so, it is counted, and the connection has to be opened
     /// at once: the slot is the permission for exactly one.
     pub fn dial(&mut self, to: Contact, hash: &InfoHash, now: Duration) -> Result<Slot, No> {
-        self.settle(now);
+        self.take_in(now);
         if self.tried.has(to, hash) {
             return Err(No::Never);
         }
@@ -140,8 +140,9 @@ impl Dials {
         }))
     }
 
-    /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be.
-    fn settle(&mut self, now: Duration) {
+    /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be. [`dial`](Self::dial) does it
+    /// too, but may not be called for a while.
+    pub fn take_in(&mut self, now: Duration) {
         for Ended { to, hash, how } in std::mem::take(&mut *lock(&self.ended)) {
             self.open.remove(&ip(to));
             let pause = now.saturating_add(PAUSE);
@@ -169,8 +170,7 @@ impl Dials {
 }
 
 /// The permission for one connection, while it is not there yet. When it is dropped, no connection came about: it was
-/// refused, took too long, or Sift gave it up because another peer was faster (H5). That one is often dead, so all of them
-/// rest alike.
+/// refused, took too long, or was given up because the way out was lost. All of them rest alike.
 #[must_use = "the connection counts as failed when this is dropped"]
 pub struct Slot(Guard);
 

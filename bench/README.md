@@ -56,6 +56,9 @@ Each part is a process of its own.
 `index` measures Sift's own search index (issue #36): made out of a store, kept up with it, purged, and searched meanwhile
 (`src/index.rs`). It takes about 3 GB with a million torrents.
 
+`rounds` measures what the marks of others cost that index (SPEC 5.3): nearly all torrents claim one program, and a film that
+comes or goes changes the marks of them all (`src/rounds.rs`). In the end it compares each score with the store's.
+
 The torrents are invented, and `src/generate.rs` says what is assumed about them. What each engine was set to, and why, is
 at the top of `src/sqlite.rs` and `src/tantive.rs`.
 
@@ -75,3 +78,5 @@ at the top of `src/sqlite.rs` and `src/tantive.rs`.
 
 `cargo run --release --manifest-path bench/Cargo.toml -- store --torrents 100000 --floor 20` fills a store through
 `sift-store` as the keeper would, times commits, a start after a kill and a rewrite, and prints what each table takes.
+In between it times what marking across torrents costs (SPEC 5.3), with torrents made to make it slow (`src/crowd.rs`).
+`--compact no` leaves out the rewrite.

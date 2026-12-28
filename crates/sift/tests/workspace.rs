@@ -1054,7 +1054,7 @@ fn one_file_knows_boringtun() {
 /// index takes what it has from there and from nowhere else. The crawler has the crate too, for its copy of the
 /// do-not-fetch set, and must not get at the rest. A second way to redb or Tantivy would have no types that keep an address
 /// or a refused name out.
-const STORE: [(&str, &str); 9] = [
+const STORE: [(&str, &str); 10] = [
     ("sift-keeper/src/index.rs", "sift_store::index"),
     ("sift-keeper/src/index/disk.rs", "tantivy"),
     ("sift-keeper/src/records.rs", "sift_store::records"),
@@ -1062,6 +1062,7 @@ const STORE: [(&str, &str); 9] = [
     ("sift-store/src/index.rs", "tantivy"),
     ("sift-store/src/index/sealed.rs", "tantivy"),
     ("sift-store/src/records.rs", "redb"),
+    ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
 ];
@@ -1081,6 +1082,42 @@ fn only_the_keeper_has_the_record_store() {
     }
     found.sort();
     assert_eq!(found, STORE.map(|(f, w)| (f.to_owned(), w)));
+}
+
+/// The signals of one torrent alone leave out what others in the store show of it (SPEC 5.3). Whoever shows a torrent or
+/// indexes it asks the store (`Snapshot::risk`), or the warning would be missing without a trace.
+#[test]
+fn nobody_asks_for_the_signals_of_a_torrent_alone() {
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir) {
+            let own = name == "sift-core" || f.ends_with("tests/workspace.rs");
+            assert!(own || !asks_for_one_alone(&read(&f)), "{}", f.display());
+        }
+    }
+    for bad in [
+        "let r = risk::risk(&record);",
+        "use sift_core::risk::risk;",
+        "use sift_core::risk::{Band, risk};",
+        "sift_core::risk::risk(&r).score()",
+    ] {
+        assert!(asks_for_one_alone(bad), "{bad}");
+    }
+    for good in [
+        "snapshot.risk(id)?",
+        "use sift_core::risk::{Band, Risk};",
+        "crowd::risk(r, rows)",
+    ] {
+        assert!(!asks_for_one_alone(good), "{good}");
+    }
+}
+
+fn asks_for_one_alone(source: &str) -> bool {
+    let code = split(source).0;
+    let listed = code.split("risk::{").skip(1).any(|rest| {
+        let list = rest.split('}').next().unwrap_or_default();
+        list.split(',').any(|word| word.trim() == "risk")
+    });
+    listed || uses(&code, "risk::risk")
 }
 
 fn names_the_store(source: &str) -> Option<&'static str> {
@@ -2346,6 +2383,34 @@ fn testkit_in_the_program(manifest: &str) -> bool {
         })
 }
 
+/// SPEC 4.1: what a peer sent can be refused later, so every buffer of the fetch workers is wiped.
+#[test]
+fn what_a_peer_sent_is_read_into_wiped_memory() {
+    let source = read(&crates()["sift-crawler"].join("src/dicts.rs"));
+    assert!(source.contains("let mut buffer = Wiped::from(vec![0; READ]);"));
+    assert_eq!(unwiped(&source), None);
+    for bad in [
+        "let mut buffer = vec![0; READ];",
+        "let mut b = [0; 4096];",
+        "let mut b = [0u8; READ];",
+        "let b = Vec::with_capacity(READ);",
+        "let b: Vec<u8> = Vec::new();",
+        "let kept = dict.bytes().to_vec();",
+    ] {
+        assert!(unwiped(bad).is_some(), "{bad}");
+    }
+    assert_eq!(unwiped("/// A Vec::new()."), None);
+}
+
+/// The first line that makes a place for bytes which is not wiped.
+fn unwiped(source: &str) -> Option<&str> {
+    const MAKERS: [&str; 6] = ["vec![", "[0;", "[0u8;", "Vec::", "to_vec", "BytesMut"];
+    source
+        .lines()
+        .filter(|l| !l.trim().starts_with("//") && !l.contains("Wiped::from("))
+        .find(|l| MAKERS.iter().any(|m| l.contains(m)))
+}
+
 /// The tunnel config holds private keys, and a copy of a line in ordinary memory is not wiped.
 #[test]
 fn the_tunnel_config_is_read_without_copies() {
@@ -2396,6 +2461,36 @@ fn nothing_loosens_a_courtesy_limit() {
         let source = read(&src.join(file));
         assert_eq!(loosened(&source, budgets, reads), None, "{file}");
     }
+}
+
+/// Its numbers are shown beside those of the store, so what it knew of refusals could be worked out (SPEC 8.5).
+#[test]
+fn the_panel_is_not_told_what_was_refused() {
+    let source = read(&crates()["sift-crawler"].join("src/panel.rs"));
+    assert_eq!(tells_refusals(&source), None);
+    for bad in [
+        "pub fn ended(&mut self, hash: &InfoHash, end: End) {",
+        "End::Refused(_) => self.refused += 1,",
+        "use sift_core::mark::{InstallKey, Mark};",
+        "past: &Past<S>,",
+        "kept: bool,",
+        "match look { Look::Stored => 1, _ => 0 }",
+    ] {
+        assert!(tells_refusals(bad).is_some(), "{bad}");
+    }
+    assert_eq!(
+        tells_refusals("// The refused and the stored ones too"),
+        None
+    );
+}
+
+/// The first word outside the comments that would tell the two ends of a torrent apart.
+fn tells_refusals(source: &str) -> Option<&'static str> {
+    const WORDS: [&str; 11] = [
+        "End", "Kept", "Refused", "refused", "kept", "Mark", "Past", "Look", "Stored", "stored",
+        "View",
+    ];
+    names(&code(source), &WORDS)
 }
 
 /// The first line that could let a limit come from outside. `budgets` functions may take the budgets, and of them only

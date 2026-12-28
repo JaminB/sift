@@ -10,6 +10,10 @@ use sift_wire::{
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry},
     net::SocketAddrV4,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -20,6 +24,29 @@ pub struct Open<T> {
     waiting: HashMap<Tx, Waiting<T>>,
     /// The first sent is over first. Some of these were answered since.
     order: VecDeque<(Duration, Tx)>,
+    alive: Alive,
+}
+
+/// How often anybody answered, which shows that the way out is there. While that stands still, a silence says nothing about
+/// who is silent. The fetch workers cannot be made without the one of [`Open::alive`], which counts by itself, so nobody has
+/// to think of telling them.
+#[derive(Clone)]
+pub struct Alive(Arc<AtomicU64>);
+
+impl Alive {
+    pub(crate) fn count(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+
+    /// Somebody answered.
+    pub(crate) fn note(&self) {
+        self.0.fetch_add(1, Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alone() -> Self {
+        Self(Arc::default())
+    }
 }
 
 struct Waiting<T> {
@@ -76,7 +103,13 @@ impl<T> Open<T> {
             own,
             waiting: HashMap::new(),
             order: VecDeque::new(),
+            alive: Alive(Arc::default()),
         }
+    }
+
+    /// For [`Crew::new`](crate::dicts::Crew::new).
+    pub fn alive(&self) -> Alive {
+        self.alive.clone()
     }
 
     /// Counts a question that [`Queries::ask`](crate::queries::Queries::ask) allowed, and gives the packet, which has to be
@@ -129,6 +162,7 @@ impl<T> Open<T> {
         }
         let Waiting { asked, ticket, .. } = w.remove();
         pace.answered(ticket);
+        self.alive.note();
         Heard::Answer(asked, answer, packet.seen_as)
     }
 

@@ -20,6 +20,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync", "ti
 [dev-dependencies]
 sift-core = { path = "../sift-core", features = ["testkit"] }
 sift-net = { path = "../sift-net", features = ["sim"] }
+# The hashes of dicts that a test makes
+sha1 = { version = "0.10.6", default-features = false }
 tokio = { version = "1", features = ["net"] }
 
 [lints]

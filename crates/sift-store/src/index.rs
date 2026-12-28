@@ -28,7 +28,7 @@ use sift_core::{
     code::{self, Label},
     guess::{Kind, Resolution},
     record::Record,
-    risk::{self, Band},
+    risk::{self, Band, Risk},
 };
 use std::{
     collections::{BTreeSet, HashSet},
@@ -187,7 +187,8 @@ pub struct Fields {
     pub resolution: Field,
     /// 0 or 1.
     pub private: Field,
-    /// The score of [`risk::risk`] and its band, 0 to 2. A copy: what is shown is worked out from the record.
+    /// The score of [`Snapshot::risk_of`] and its band, 0 to 2. A copy: what is shown is worked out from what the store has
+    /// at that moment. This one follows when the store says that it may be another.
     pub score: Field,
     pub band: Field,
     /// [`RUNS_CODE`] and [`HAS_SHORTCUT`].
@@ -257,7 +258,55 @@ struct Made {
     cut: bool,
 }
 
-fn document(f: &Fields, id: Id, r: &Record, seen: Option<Seen>) -> Made {
+/// What the store has of a torrent.
+struct Torrent {
+    record: Record,
+    risk: Risk,
+    seen: Option<Seen>,
+}
+
+/// The numbers of a torrent in the index that can become others while it is stored. All the rest is its record, which never
+/// changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Moving {
+    first: u64,
+    last: u64,
+    score: u64,
+    band: u64,
+}
+
+impl Moving {
+    fn of(risk: &Risk, seen: Option<Seen>) -> Self {
+        Self {
+            first: seen.map_or(0, |s| s.first),
+            last: seen.map_or(0, |s| s.last),
+            score: risk.score().into(),
+            band: match risk.band() {
+                Band::None => 0,
+                Band::Unusual => 1,
+                Band::Suspicious => 2,
+            },
+        }
+    }
+
+    /// Whether the index can keep this for what the store says now.
+    fn will_do_for(&self, now: &Self) -> bool {
+        let last = now.last;
+        *self
+            == Self {
+                last: self.last,
+                ..*now
+            }
+            && last.abs_diff(self.last) < SEEN_AGAIN
+    }
+}
+
+fn document(f: &Fields, id: Id, torrent: &Torrent) -> Made {
+    let Torrent {
+        record: r,
+        risk,
+        seen,
+    } = torrent;
     let mut doc = TantivyDocument::new();
     let mut name = String::new();
     words::words(&r.name, |word| {
@@ -279,12 +328,7 @@ fn document(f: &Fields, id: Id, r: &Record, seen: Option<Seen>) -> Made {
     doc.add_text(f.paths, paths);
     doc.add_text(f.extensions, endings);
 
-    let risk = risk::risk(r);
-    let band = match risk.band() {
-        Band::None => 0,
-        Band::Unusual => 1,
-        Band::Suspicious => 2,
-    };
+    let moving = Moving::of(risk, *seen);
     let code = code::kinds(&r.files).iter().fold(0, |all, kind| {
         all | match kind.code.label() {
             Label::RunsCode => RUNS_CODE,
@@ -295,12 +339,12 @@ fn document(f: &Fields, id: Id, r: &Record, seen: Option<Seen>) -> Made {
         (f.id, id.0),
         (f.size, r.derived.total),
         (f.files, r.files.len() as u64),
-        (f.first, seen.map_or(0, |s| s.first)),
-        (f.seen, seen.map_or(0, |s| s.last)),
+        (f.first, moving.first),
+        (f.seen, moving.last),
         (f.kind, kind_number(r.derived.guesses.kind)),
         (f.private, r.private.into()),
-        (f.score, risk.score().into()),
-        (f.band, band),
+        (f.score, moving.score),
+        (f.band, moving.band),
         (f.code, code),
     ] {
         doc.add_u64(field, n);
@@ -540,8 +584,8 @@ impl Index {
         })
     }
 
-    /// When the index says that this torrent was first and last seen, if it has it.
-    fn seen(&self, searcher: &Searcher, id: Id) -> tantivy::Result<Option<(u64, u64)>> {
+    /// What the index says of this torrent, if it has it.
+    fn moving(&self, searcher: &Searcher, id: Id) -> tantivy::Result<Option<Moving>> {
         let term = Term::from_field_u64(self.fields.id, id.0);
         for segment in searcher.segment_readers() {
             let postings = segment
@@ -553,11 +597,18 @@ impl Index {
             use tantivy::DocSet;
             while postings.doc() != tantivy::TERMINATED {
                 if !segment.is_deleted(postings.doc()) {
+                    let doc = postings.doc();
+                    // Each has all of them. Without one it is indexed anew
                     let at = |name| {
-                        let times = segment.fast_fields().u64(name)?;
-                        Ok::<_, TantivyError>(times.first(postings.doc()))
+                        let column = segment.fast_fields().u64(name)?;
+                        Ok::<_, TantivyError>(column.first(doc).unwrap_or(u64::MAX))
                     };
-                    return Ok(at("first")?.zip(at("seen")?));
+                    return Ok(Some(Moving {
+                        first: at("first")?,
+                        last: at("seen")?,
+                        score: at("score")?,
+                        band: at("band")?,
+                    }));
                 }
                 postings.advance();
             }
@@ -788,7 +839,10 @@ impl Writer {
                     done.mark = Some(now.before(id));
                     return Ok(done);
                 }
-                done.added += u64::from(self.add(&snapshot, id, &mut done)?);
+                if let Some(torrent) = torrent(&snapshot, id, &mut done)? {
+                    self.add(id, &torrent, &mut done)?;
+                    done.added += 1;
+                }
                 next = Id(id.0.saturating_add(1));
                 together += 1;
             }
@@ -803,8 +857,8 @@ impl Writer {
         Ok(done)
     }
 
-    /// What it has and what was seen again or deleted since. `false` when it was told to stop. Commits in between say
-    /// `since`, as if nothing were done.
+    /// What it has and what was seen again, was deleted or may have other marks since. `false` when it was told to stop.
+    /// Commits in between say `since`, as if nothing were done: what was done is seen to be right the next time.
     fn changed(
         &mut self,
         shelf: &Shelf,
@@ -844,7 +898,8 @@ impl Writer {
         }
     }
 
-    /// Brings a torrent up to date that the index has. `false` when there was no need to.
+    /// Brings a torrent up to date that the index has. `false` when there was no need to: the store tells of all whose marks
+    /// may be others, and in a round (`crowd.rs`) that is every torrent, of which few did change.
     fn renew(
         &mut self,
         from: &Snapshot,
@@ -852,34 +907,24 @@ impl Writer {
         id: Id,
         done: &mut Followed,
     ) -> Result<bool, Fault> {
-        // A record never changes. So if it is there, only the numbers of when it was seen can have
-        let there = from.has(id)?;
-        if there
-            && let Some((first, last)) = self.index.seen(searcher, id)?
-            && let Some(seen) = readable(from.seen(id))?.flatten()
-            && seen.first == first
-            && seen.last.abs_diff(last) < SEEN_AGAIN
-        {
+        let now = torrent(from, id, done)?;
+        let good = match (self.index.moving(searcher, id)?, &now) {
+            (Some(has), Some(now)) => has.will_do_for(&Moving::of(&now.risk, now.seen)),
+            (has, now) => has.is_none() && now.is_none(),
+        };
+        if good {
             return Ok(false);
         }
         let term = Term::from_field_u64(self.index.fields.id, id.0);
         self.writer()?.delete_term(term);
-        if there {
-            self.add(from, id, done)?;
+        if let Some(now) = now {
+            self.add(id, &now, done)?;
         }
         Ok(true)
     }
 
-    fn add(&mut self, from: &Snapshot, id: Id, done: &mut Followed) -> Result<bool, Fault> {
-        let Some(record) = readable(from.record(id))? else {
-            done.unreadable += 1;
-            return Ok(false);
-        };
-        let Some(record) = record else {
-            return Ok(false);
-        };
-        let seen = readable(from.seen(id))?.flatten();
-        let made = document(&self.index.fields, id, &record, seen);
+    fn add(&mut self, id: Id, torrent: &Torrent, done: &mut Followed) -> Result<(), Fault> {
+        let made = document(&self.index.fields, id, torrent);
         done.cut += u64::from(made.cut);
         let room = self.room.take(made.bytes);
         let writer = self.writer()?;
@@ -888,7 +933,7 @@ impl Writer {
             let why = writer.prepare_commit().err().map(Fault::from);
             return Err(why.unwrap_or(Fault::Io(io::ErrorKind::Other)));
         }
-        Ok(true)
+        Ok(())
     }
 
     fn commit(&mut self, mark: Mark) -> Result<(), Fault> {
@@ -938,6 +983,23 @@ impl Writer {
         let there = self.own.directory().list_managed_files();
         Ok(there.iter().all(|f| needed.contains(f)))
     }
+}
+
+/// `None` when it is not there, or cannot be read, which is counted. Signals that cannot be worked out are trouble of the
+/// whole store and no reason to leave a mark out.
+fn torrent(from: &Snapshot, id: Id, done: &mut Followed) -> Result<Option<Torrent>, Fault> {
+    let Some(record) = readable(from.record(id))? else {
+        done.unreadable += 1;
+        return Ok(None);
+    };
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    Ok(Some(Torrent {
+        risk: from.risk_of(&record)?,
+        seen: readable(from.seen(id))?.flatten(),
+        record,
+    }))
 }
 
 /// What a read of the store gave, with `None` for something damaged: that one is left out, and the others go on.

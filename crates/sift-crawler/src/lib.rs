@@ -7,16 +7,20 @@
 pub mod budget;
 pub mod courtesy;
 pub mod dial;
+pub mod dicts;
 pub mod discover;
 pub mod fetch;
 pub mod open;
 pub mod pace;
+pub mod panel;
 pub mod past;
 pub mod peers;
 pub mod pipe;
 pub mod queries;
+pub mod repute;
 pub mod retry;
 pub mod turn;
+pub mod usual;
 pub mod way_out;
 mod window;
 

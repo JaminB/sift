@@ -87,12 +87,12 @@ fn each_end_has_its_rest() {
         // Another node or peer behind the same router
         assert!(d.dial(at("80.1.1.1:1001"), &OTHER, 6 * SEC).is_ok());
         let until = until + 2 * SEC;
-        d.settle(6 * SEC);
+        d.take_in(6 * SEC);
         let hash = d
             .dial(c, &HASH, until)
             .map(|s| s.connected().end(End::Dict));
         assert_eq!(hash.err(), (!again).then_some(No::Never), "{how:?}");
-        d.settle(until);
+        d.take_in(until);
         assert!(d.dial(c, &OTHER, until + SEC).is_ok(), "{how:?}");
     }
 }
@@ -104,11 +104,11 @@ fn a_failed_handshake_bars_its_place_for_that_hash() {
         .unwrap()
         .connected()
         .end(End::NoDict);
-    d.settle(SEC);
+    d.take_in(SEC);
     let late = 86_400 * SEC;
     assert_eq!(no(d.dial(at("80.1.1.1:1004"), &HASH, late)), No::Never);
     assert!(d.dial(at("80.1.1.1:1004"), &OTHER, late).is_ok());
-    d.settle(late);
+    d.take_in(late);
     // The peer that is there, when somebody named another port of it first
     assert!(d.dial(at("80.1.1.1:7"), &HASH, late + 2 * SEC).is_ok());
     assert!(d.dial(at("80.1.1.2:7"), &HASH, late).is_ok());
@@ -146,7 +146,7 @@ fn a_network_gets_eight_connections_a_second() {
     }
     assert!(times.windows(9).all(|w| w[8] - w[0] >= SEC));
     assert!((70..=80).contains(&times.len()), "{}", times.len());
-    d.settle(100 * SEC);
+    d.take_in(100 * SEC);
     assert!(d.nets.is_empty() && d.leaving.is_empty());
 }
 
@@ -175,9 +175,9 @@ fn a_network_has_eight_and_the_budget_is_the_owners() {
     assert!(gone.is_err());
     assert!(d.dial(at("80.1.3.1:1"), &HASH, SEC).is_ok());
     open.clear();
-    d.settle(3 * SEC);
+    d.take_in(3 * SEC);
     assert!(d.open.is_empty());
-    d.settle(4 * SEC);
+    d.take_in(4 * SEC);
     assert!(d.nets.is_empty() && d.leaving.is_empty());
 }
 
@@ -298,7 +298,7 @@ fn any_sequence_gives_what_a_slow_and_simple_model_gives() {
                     Some(how) => slot.connected().end(how),
                     None => drop(slot),
                 }
-                d.settle(now);
+                d.take_in(now);
                 past[n].ended = Some((now, how));
                 continue;
             }

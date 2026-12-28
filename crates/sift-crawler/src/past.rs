@@ -44,6 +44,12 @@ pub enum End {
     Failed,
     /// Sift stopped, or the way out was lost. That says nothing about the torrent.
     GivenUp,
+    /// It was not to be had from the peers that were named, and nothing is known against it: one rests because of another
+    /// torrent or cannot be reached from here, or Sift had no room.
+    Unreached,
+    /// No peer gave it, but one was silent in a wait that was cut short (SPEC 8.3, H12). That can be the first failed round of
+    /// a torrent, which bars nothing, and never the second: see [`Past::tried`].
+    Late,
 }
 
 impl End {
@@ -86,6 +92,12 @@ impl<S: Stored> Past<S> {
         }
     }
 
+    /// Whether a round of it failed before. Then its peers get the longest wait: a torrent is barred only when it failed with
+    /// that too.
+    pub fn tried(&self, hash: &InfoHash, now: Duration) -> bool {
+        self.retry.knows(&Mark::of(&self.key, hash), now)
+    }
+
     /// Shows the panel all that a node sampled, the stored and the refused ones too.
     ///
     /// Whether a hash was kept or refused before it learns as one answer. While the do-not-fetch set is full, one that was refused
@@ -122,8 +134,12 @@ impl<S: Stored> Past<S> {
                     }
                 }
             }
-            End::GivenUp if !asked => {}
-            End::Failed | End::GivenUp => self.retry.failed(&Mark::of(&self.key, hash), now),
+            End::GivenUp | End::Unreached if !asked => {}
+            // In the round after a failed one nobody is cut short, so this was a peer that still rests
+            End::Late if self.tried(hash, now) => {}
+            End::Failed | End::GivenUp | End::Unreached | End::Late => {
+                self.retry.failed(&Mark::of(&self.key, hash), now)
+            }
         }
     }
 

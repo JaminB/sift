@@ -188,3 +188,22 @@ fn a_lost_way_out_leaves_nothing_open() {
     assert!(matches!(b.hear(A, &answer(1)), Heard::Nothing));
     assert!(b.open.late(9 * SEC).is_none());
 }
+
+/// The fetch workers take this for the sign that the way out is there, so only an answer may be one.
+#[test]
+fn an_answer_is_a_sign_of_life_and_a_strangers_packet_is_none() {
+    let mut b = Bench::new();
+    let alive = b.open.alive();
+    b.ask(A, 5, SEC);
+    b.ask(B, 5, SEC);
+    let question = Query::GetPeers { info_hash: HASH }.encode(&OWN, Tx([1; 4]));
+    for (from, packet) in [(A, question), (B, answer(1)), (A, answer(9)), (A, vec![1])] {
+        b.hear(from, &packet);
+    }
+    assert_eq!(alive.count(), 0);
+    b.hear(A, &answer(1));
+    assert_eq!(alive.count(), 1);
+    // A refusal is an answer too
+    b.hear(B, b"d1:eli204e2:Noe1:t4:\x02\0\0\x001:y1:ee");
+    assert_eq!(alive.count(), 2);
+}

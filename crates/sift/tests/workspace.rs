@@ -2346,6 +2346,34 @@ fn testkit_in_the_program(manifest: &str) -> bool {
         })
 }
 
+/// SPEC 4.1: what a peer sent can be refused later, so every buffer of the fetch workers is wiped.
+#[test]
+fn what_a_peer_sent_is_read_into_wiped_memory() {
+    let source = read(&crates()["sift-crawler"].join("src/dicts.rs"));
+    assert!(source.contains("let mut buffer = Wiped::from(vec![0; READ]);"));
+    assert_eq!(unwiped(&source), None);
+    for bad in [
+        "let mut buffer = vec![0; READ];",
+        "let mut b = [0; 4096];",
+        "let mut b = [0u8; READ];",
+        "let b = Vec::with_capacity(READ);",
+        "let b: Vec<u8> = Vec::new();",
+        "let kept = dict.bytes().to_vec();",
+    ] {
+        assert!(unwiped(bad).is_some(), "{bad}");
+    }
+    assert_eq!(unwiped("/// A Vec::new()."), None);
+}
+
+/// The first line that makes a place for bytes which is not wiped.
+fn unwiped(source: &str) -> Option<&str> {
+    const MAKERS: [&str; 6] = ["vec![", "[0;", "[0u8;", "Vec::", "to_vec", "BytesMut"];
+    source
+        .lines()
+        .filter(|l| !l.trim().starts_with("//") && !l.contains("Wiped::from("))
+        .find(|l| MAKERS.iter().any(|m| l.contains(m)))
+}
+
 /// The tunnel config holds private keys, and a copy of a line in ordinary memory is not wiped.
 #[test]
 fn the_tunnel_config_is_read_without_copies() {

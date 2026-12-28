@@ -128,6 +128,7 @@ struct Bench {
     way: Arc<Fake>,
     crew: Crew<Fake>,
     queue: mpsc::Receiver<Fetched>,
+    alive: Alive,
 }
 
 impl Bench {
@@ -145,8 +146,20 @@ impl Bench {
         way.gate.set(State::Ready);
         let budgets = Budgets::new(&budget).unwrap();
         let mut rng = Rng::new(1);
-        let (crew, queue) = Crew::with(way.clone(), &budgets, move || rng.bytes(), tries);
-        Self { way, crew, queue }
+        let alive = Alive::alone();
+        let (crew, queue) = Crew::with(
+            way.clone(),
+            &budgets,
+            alive.clone(),
+            move || rng.bytes(),
+            tries,
+        );
+        Self {
+            way,
+            crew,
+            queue,
+            alive,
+        }
     }
 
     fn peer(&self, c: Contact, does: Peer) {
@@ -155,12 +168,17 @@ impl Bench {
 
     /// Gives a worker this torrent.
     async fn fetch(&self, hash: InfoHash, peers: &[Contact]) -> Ended {
+        self.fetch_so(hash, peers, false).await
+    }
+
+    async fn fetch_so(&self, hash: InfoHash, peers: &[Contact], patient: bool) -> Ended {
         let (claim, ended) = Claim::alone(hash);
         let torrent = Torrent {
             hash,
             peers: peers.to_vec(),
             seen: 7,
             sampled: 3,
+            patient,
             claim,
         };
         let worker = timeout(SEC, self.crew.idle())
@@ -181,10 +199,10 @@ impl Bench {
     }
 
     fn hear_all_the_time(&self) {
-        let crew = self.crew.clone();
+        let alive = self.alive.clone();
         tokio::spawn(async move {
             loop {
-                crew.heard();
+                alive.note();
                 sleep(100 * MS).await;
             }
         });
@@ -283,7 +301,10 @@ fn good(hash: &InfoHash, dict: &[u8]) -> Peer {
 #[test]
 fn the_limits_are_those_of_the_spec() {
     assert_eq!((HANDSHAKES, STALL, WHOLE), (5 * SEC, 3 * SEC, 15 * SEC));
-    assert_eq!((VERIFIED, PATIENCE, CLOSING), (256, 5 * SEC, 2 * SEC));
+    assert_eq!(
+        (VERIFIED, PATIENCE, TORRENT, CLOSING),
+        (256, 5 * SEC, 30 * SEC, 2 * SEC)
+    );
 }
 
 #[test]
@@ -418,17 +439,17 @@ fn every_end_has_its_verdict() {
     let dead = |cause| failed(cause, Last::Dead, long);
     let nothing = |cause| failed(cause, Last::Nothing, short);
     // This machine's own trouble, which counts against nobody. The place rests all the same: a packet may have left
-    let ours = (End::GivenUp, Cause::NoWord, None, long);
+    let ours = |end| (end, Cause::NoWord, None, long);
     for (does, (end, cause, last, rest)) in [
         (Peer::Dead, dead(Cause::Silent)),
         (Peer::Fails(ConnectionRefused), dead(Cause::Refused)),
         (Peer::Fails(HostUnreachable), dead(Cause::Silent)),
         (Peer::Fails(TimedOut), dead(Cause::Silent)),
         (Peer::Fails(Other), dead(Cause::Silent)),
-        (Peer::Fails(NetworkUnreachable), ours),
-        (Peer::Fails(NetworkDown), ours),
-        (Peer::Fails(PermissionDenied), ours),
-        (Peer::Fails(AddrInUse), ours),
+        (Peer::Fails(NetworkUnreachable), ours(End::Unreached)),
+        (Peer::Fails(NetworkDown), ours(End::GivenUp)),
+        (Peer::Fails(PermissionDenied), ours(End::Unreached)),
+        (Peer::Fails(AddrInUse), ours(End::Unreached)),
         (up(vec![Close]), nothing(Cause::HungUp)),
         (up(vec![Say(vec![7; 96])]), nothing(Cause::Foreign)),
         (
@@ -565,16 +586,18 @@ fn the_first_dict_ends_it() {
 fn a_silence_counts_only_while_others_are_heard() {
     for (heard_after, end, last) in [
         (None, End::GivenUp, None),
-        (Some(0), End::GivenUp, None),
+        (Some(1), End::Failed, Some(Last::Dead)),
         (Some(1900), End::Failed, Some(Last::Dead)),
     ] {
         go(async {
             let b = Bench::new();
+            // Before it began says nothing
+            b.alive.note();
             let ended = b.fetch(InfoHash([1; 20]), &[peer(1)]).await;
             sleep(Duration::ZERO).await;
             if let Some(ms) = heard_after {
                 sleep(ms * MS).await;
-                b.crew.heard();
+                b.alive.note();
             }
             let (how, at) = b.end(&ended).await;
             assert_eq!(how, end);
@@ -601,10 +624,10 @@ fn a_peer_that_rests_for_another_torrent_says_nothing_about_this_one() {
             let ended = b.fetch(made_up, &[named]).await;
             assert_eq!(b.end(&ended).await.0, End::Failed);
             let ended = b.fetch(hash, &[good_one]).await;
-            assert_eq!(b.end(&ended).await.0, End::GivenUp, "{rest}");
+            assert_eq!(b.end(&ended).await.0, End::Unreached, "{rest}");
             // Beside one that failed too: whoever has it was not asked
             let ended = b.fetch(hash, &[good_one, peer(1000 + rest)]).await;
-            assert_eq!(b.end(&ended).await.0, End::GivenUp, "{rest}");
+            assert_eq!(b.end(&ended).await.0, End::Unreached, "{rest}");
             sleep(u32::from(rest) * SEC + SEC).await;
         }
         b.peer(good_one, good(&hash, &dict));
@@ -655,7 +678,7 @@ fn an_address_that_is_busy_for_a_moment_is_waited_for() {
             b.fetch(first, &[port(0)]).await;
             let ended = b.fetch(second, &[port(1)]).await;
             if !waits {
-                assert_eq!(b.end(&ended).await.0, End::GivenUp);
+                assert_eq!(b.end(&ended).await.0, End::Unreached);
                 return;
             }
             for dict in [&one, &two] {
@@ -684,7 +707,7 @@ fn a_loss_gives_up_everything_and_counts_against_nobody() {
                 ended.push(b.fetch(hash, &[peer(n), peer(50 + n)]).await);
             }
             sleep(SEC).await;
-            (0..64).for_each(|n| lock(&b.crew.0.inner).usual.heard(n, 10 * MS));
+            (0..64).for_each(|n| lock(&b.crew.0.inner).usual.heard(n, 10 * MS, MOST));
             b.way.gate.set(State::Lost);
             if comes_back {
                 b.way.gate.set(State::Ready);
@@ -703,7 +726,6 @@ fn a_loss_gives_up_everything_and_counts_against_nobody() {
             // Those that had connected rest for a minute, and nobody had his chance at this torrent
             let now = b.crew.0.now();
             assert!(matches!(b.may_dial(peer(3)), Err(No::Rest(t)) if t <= now + 61 * SEC));
-            assert_eq!(lock(&b.crew.0.inner).usual.wait(), MOST);
             assert_eq!(b.crew.0.metadata.used(), 0);
             // And nobody takes a torrent before it is back
             let idle = timeout(9 * SEC, b.crew.idle()).await;
@@ -854,7 +876,7 @@ fn a_dict_waits_for_room_and_is_given_up_without_blame() {
                 assert!(b.dials()[0].2 > said, "asked for before there was room");
                 return;
             }
-            assert_eq!(b.end(&ended).await.0, End::GivenUp);
+            assert_eq!(b.end(&ended).await.0, End::Unreached);
             assert_eq!(b.ended(Cause::NoRoom), 1);
             assert_eq!(b.last(peer(1)), None);
             let now = b.crew.0.now();
@@ -875,7 +897,7 @@ fn a_gang_cannot_make_the_wait_shorter_than_its_bound() {
         let b = Bench::new();
         b.hear_all_the_time();
         for n in 0..300 {
-            lock(&b.crew.0.inner).usual.heard(n, Duration::ZERO);
+            lock(&b.crew.0.inner).usual.heard(n, Duration::ZERO, MOST);
         }
         for n in 0..32 {
             b.fetch(InfoHash([n; 20]), &[peer(n.into())]).await;
@@ -888,9 +910,9 @@ fn a_gang_cannot_make_the_wait_shorter_than_its_bound() {
     });
 }
 
-/// A gang whose peers give good dicts of its own torrents and nothing of others: each wasted connection costs it one.
+/// A gang whose peers give good dicts of its own torrents and nothing of others: two wasted connections cost it one.
 #[test]
-fn a_dict_buys_one_place_at_the_front() {
+fn a_dict_buys_two_places_at_the_front() {
     go(async {
         let mut b = Bench::new();
         b.hear_all_the_time();
@@ -916,7 +938,7 @@ fn a_dict_buys_one_place_at_the_front() {
                 sleep(61 * SEC).await;
             }
         }
-        assert_eq!(wasted, 3);
+        assert_eq!(wasted, 6);
     });
 }
 
@@ -979,11 +1001,12 @@ fn a_whole_network_has_one_voice_in_the_wait() {
     }
 }
 
-/// A refusal is an answer: the way out is there, so the silence of another peer is its own.
+/// A refusal is an answer, and so is a connection: the way out is there, so the silence of another peer is its own.
 #[test]
-fn a_refusal_shows_that_the_way_out_is_there() {
+fn a_refusal_or_a_connection_shows_that_the_way_out_is_there() {
     for (does, end) in [
         (Peer::Fails(io::ErrorKind::ConnectionRefused), End::Failed),
+        (Peer::Up(100 * MS, vec![]), End::Failed),
         (Peer::Dead, End::GivenUp),
     ] {
         go(async {
@@ -1030,4 +1053,254 @@ fn time_spent_with_one_peer_is_not_taken_from_the_wait_for_the_next() {
         assert_eq!(b.queue.recv().await.unwrap().dict.bytes(), two);
         assert_eq!(b.dials().len(), 3);
     });
+}
+
+/// Who is not there after a shortened wait (H12) may only be slow, so that says less about him and about the torrent.
+#[test]
+fn a_silence_after_a_shorter_wait_is_no_failure() {
+    for (voices, cause, last, end) in [
+        (0, Cause::Silent, Last::Dead, End::Failed),
+        (40, Cause::Late, Last::Late, End::Late),
+    ] {
+        go(async {
+            let b = Bench::new();
+            b.hear_all_the_time();
+            (0..voices).for_each(|n| lock(&b.crew.0.inner).usual.heard(n, 10 * MS, MOST));
+            b.peer(peer(1), Peer::Up(2500 * MS, vec![]));
+            for hash in [1, 2] {
+                // The second finds him at rest, for the same reason
+                let ended = b.fetch(InfoHash([hash; 20]), &[peer(1)]).await;
+                assert_eq!(b.end(&ended).await.0, end, "{cause:?}");
+            }
+            assert_eq!(b.ended(cause), 1);
+            assert_eq!(b.last(peer(1)), Some(last));
+            // Beside one that had nothing it stays open
+            b.peer(peer(2), Peer::Up(10 * MS, vec![Close]));
+            let ended = b.fetch(InfoHash([3; 20]), &[peer(2), peer(3)]).await;
+            assert_eq!(b.end(&ended).await.0, end, "{cause:?}");
+        });
+    }
+}
+
+/// While nobody answers, a peer that then refuses does not make up for one whose silence was not his.
+#[test]
+fn a_silence_in_which_nobody_was_heard_is_not_forgotten_beside_a_failure() {
+    go(async {
+        let b = Bench::new();
+        b.peer(peer(2), Peer::Fails(io::ErrorKind::ConnectionRefused));
+        let ended = b.fetch(InfoHash([1; 20]), &[1, 2].map(peer)).await;
+        assert_eq!(b.end(&ended).await.0, End::GivenUp);
+        assert_eq!((b.ended(Cause::NoWord), b.ended(Cause::Refused)), (1, 1));
+    });
+}
+
+#[test]
+fn a_torrent_of_which_nobody_was_tried_has_not_failed() {
+    go(async {
+        let b = Bench::new();
+        let ended = b.fetch(InfoHash([1; 20]), &[]).await;
+        assert_eq!(b.end(&ended).await.0, End::Unreached);
+        assert_eq!(b.crew.tally().failed, 0);
+    });
+}
+
+/// SPEC 13: no further peer after 30 s, so that nobody can keep a worker with a list of slow peers.
+#[test]
+fn after_30_s_no_further_peer_is_tried() {
+    let (hash, dict) = dict(8 << 14);
+    let slow = || Peer::Up(100 * MS, serves(&hash, &dict, 1700 * MS));
+    for (first, tried) in [(9800, true), (10_000, false)] {
+        go(async {
+            let mut b = Bench::new();
+            b.hear_all_the_time();
+            let hangs = |ms| Peer::Up(100 * MS, vec![Say(handshake(&hash)), Wait(ms * MS), Close]);
+            for n in 1..=6 {
+                b.peer(peer(n), hangs(4900));
+            }
+            // The six make 30 s, or a little less
+            b.peer(peer(6), hangs(first - 5100));
+            b.peer(peer(7), slow());
+            let ended = b.fetch(hash, &[1, 2, 3, 4, 5, 6, 7].map(peer)).await;
+            if tried {
+                // And that one has all its time
+                assert_eq!(b.queue.recv().await.unwrap().dict.bytes(), dict);
+                assert!(b.way.start.elapsed() > 40 * SEC);
+                return;
+            }
+            let (end, at) = b.end(&ended).await;
+            // Who has it was not asked
+            assert_eq!(end, End::Unreached);
+            assert!(at >= 30 * SEC && at < 30 * SEC + 10 * MS, "{at:?}");
+            assert_eq!(b.dials().len(), 6);
+        });
+    }
+}
+
+/// 32 peers that send a piece just in time. It was eight minutes.
+#[test]
+fn a_list_of_slow_peers_holds_a_worker_for_45_s_at_most() {
+    go(async {
+        let b = Bench::new();
+        b.hear_all_the_time();
+        let (hash, dict) = dict(4 << 20);
+        let all: Vec<_> = (0..32).map(peer).collect();
+        for c in &all {
+            b.peer(*c, Peer::Up(100 * MS, serves(&hash, &dict, 2900 * MS)));
+        }
+        let ended = b.fetch(hash, &all).await;
+        let (end, at) = b.end(&ended).await;
+        assert_eq!(end, End::Unreached);
+        assert!(at <= TORRENT + WHOLE, "{at:?}");
+        assert_eq!(b.crew.0.metadata.used(), 0);
+    });
+}
+
+/// Every peer of a torrent has the same dict, so when there is no room for it the others are not bothered.
+#[test]
+fn for_want_of_room_one_peer_is_connected_to_and_not_all() {
+    go(async {
+        let b = Bench::new();
+        b.hear_all_the_time();
+        let (hash, dict) = dict(600_000);
+        let all: Vec<_> = (0..10).map(peer).collect();
+        all.iter().for_each(|c| b.peer(*c, good(&hash, &dict)));
+        // Half of the memory is for dicts of this size
+        let large = || b.crew.0.metadata.hold(4 << 20).ok();
+        let taken: Vec<_> = std::iter::from_fn(large).collect();
+        assert_eq!(taken.len(), 8);
+        let ended = b.fetch(hash, &all).await;
+        assert_eq!(b.end(&ended).await.0, End::Unreached);
+        assert_eq!(b.dials().len(), 1);
+    });
+}
+
+/// The time for a piece begins anew when there is room.
+#[test]
+fn who_waited_for_room_has_the_whole_time_for_a_piece() {
+    go(async {
+        let mut b = Bench::new();
+        let (hash, dict) = dict(10_000);
+        let acts = [
+            Say(handshake(&hash)),
+            Say(hello(10_000)),
+            Wait(5300 * MS),
+            Say(piece(&dict, 0)),
+        ];
+        b.peer(peer(1), Peer::Up(100 * MS, acts.to_vec()));
+        let more: Vec<_> = std::iter::from_fn(|| b.crew.0.metadata.hold(500_000).ok()).collect();
+        let rest: Vec<_> = std::iter::from_fn(|| b.crew.0.metadata.hold(5000).ok()).collect();
+        b.fetch(hash, &[peer(1)]).await;
+        sleep(2600 * MS).await;
+        assert!(b.crew.0.metadata.used() > (64 << 20) - 10_000);
+        drop((more, rest));
+        assert!(b.queue.recv().await.is_some());
+    });
+}
+
+/// Each piece of a dict of more than 32 brings the next request, and new time.
+#[test]
+fn a_request_for_more_renews_the_time_for_a_piece() {
+    go(async {
+        let mut b = Bench::new();
+        let (hash, dict) = dict(48 << 14);
+        b.peer(peer(1), Peer::Up(100 * MS, serves(&hash, &dict, 300 * MS)));
+        b.fetch(hash, &[peer(1)]).await;
+        assert_eq!(b.queue.recv().await.unwrap().dict.bytes(), dict);
+    });
+}
+
+/// More refusals at once than may be dialled in a second: that is waited for, and nobody is left out.
+#[test]
+fn the_pace_of_new_connections_ends_no_torrent() {
+    go(async {
+        let budget = Budget {
+            connections: 3,
+            ..Budget::default()
+        };
+        let b = Bench::with(budget, ALL);
+        let mut all = Vec::new();
+        for n in 0..3 {
+            let peers: Vec<_> = (0..10).map(|m| peer(10 * n + m)).collect();
+            for c in &peers {
+                b.peer(*c, Peer::Fails(io::ErrorKind::ConnectionRefused));
+            }
+            all.push(b.fetch(InfoHash([n as u8; 20]), &peers).await);
+        }
+        for ended in all {
+            assert_eq!(b.end(&ended).await.0, End::Failed);
+        }
+        let dials = b.dials();
+        assert_eq!(dials.len(), 30);
+        // At 6 a second
+        assert!(dials[29].0 >= 4 * SEC, "{:?}", dials[29].0);
+    });
+}
+
+/// The next way out can be longer, also when the loss came while no worker had a torrent.
+#[test]
+fn a_loss_that_no_worker_saw_ends_the_shorter_wait() {
+    for lost in [false, true] {
+        go(async {
+            let b = Bench::new();
+            b.hear_all_the_time();
+            (0..64).for_each(|n| lock(&b.crew.0.inner).usual.heard(n, 10 * MS, MOST));
+            if lost {
+                b.way.gate.set(State::Lost);
+                b.way.gate.set(State::Ready);
+            }
+            let ended = b.fetch(InfoHash([1; 20]), &[peer(1)]).await;
+            let (end, at) = b.end(&ended).await;
+            assert_eq!(at >= MOST, lost, "{at:?}");
+            assert_eq!(end == End::Failed, lost);
+        });
+    }
+}
+
+/// Once named for a torrent that it does not have, a good peer still goes before a stranger.
+#[test]
+fn a_good_peer_that_is_named_for_an_invented_torrent_keeps_its_place_once() {
+    go(async {
+        let mut b = Bench::new();
+        b.hear_all_the_time();
+        let (hash, dict) = dict(5000);
+        b.peer(peer(1), good(&hash, &dict));
+        b.fetch(hash, &[peer(1)]).await;
+        b.queue.recv().await.unwrap().claim.end(End::Kept);
+        b.peer(peer(1), Peer::Up(100 * MS, vec![Close]));
+        sleep(2 * SEC).await;
+        let ended = b.fetch(InfoHash([1; 20]), &[peer(1)]).await;
+        b.end(&ended).await;
+        sleep(61 * SEC).await;
+        let before = b.dials().len();
+        let ended = b.fetch(InfoHash([2; 20]), &[peer(9), peer(1)]).await;
+        b.end(&ended).await;
+        assert!(b.dials()[before].1 == peer(1));
+        // That was the second time
+        assert_eq!(b.last(peer(1)), Some(Last::Nothing));
+    });
+}
+
+/// The round after a failed one waits in full, so that a slow peer has its chance. It leaves no voice: those that were late
+/// before would make the wait longer for everybody.
+#[test]
+fn a_torrent_that_failed_before_gets_the_longest_wait() {
+    for (patient, end) in [(false, End::Late), (true, End::Failed)] {
+        go(async {
+            let mut b = Bench::new();
+            b.hear_all_the_time();
+            (0..40).for_each(|n| lock(&b.crew.0.inner).usual.heard(n, 10 * MS, MOST));
+            let (hash, dict) = dict(5000);
+            b.peer(peer(1), Peer::Up(1900 * MS, serves(&hash, &dict, MS)));
+            let ended = b.fetch_so(hash, &[peer(1)], patient).await;
+            match patient {
+                true => assert!(b.queue.recv().await.is_some()),
+                false => assert_eq!(b.end(&ended).await.0, end),
+            }
+            let ended = b.fetch_so(hash, &[peer(2)], patient).await;
+            assert_eq!(b.end(&ended).await.0, end);
+            assert_eq!(lock(&b.crew.0.inner).usual.wait(), 400 * MS);
+            let voices = format!("{:?}", lock(&b.crew.0.inner).usual);
+            assert!(!voices.contains("1.9"), "{voices}");
+        });
+    }
 }

@@ -18,15 +18,32 @@ fn the_table_has_the_size_of_the_spec() {
 }
 
 #[test]
-fn only_the_last_connection_counts() {
+fn only_the_last_connections_count() {
     let mut r = Repute::default();
     let c = peer(1, 1, 6881);
     assert_eq!(r.last(c), None);
-    for last in [Last::Dict, Last::Nothing, Last::Dict, Last::Dead] {
-        for _ in 0..3 {
-            r.note(c, last);
-            assert_eq!(r.last(c), Some(last));
-        }
+    use Last::{Dead, Dict, Late, Nothing, Once};
+    // The first of these after a dict leaves it before those whom nobody knows, and the second does not
+    for (last, then) in [
+        (Dict, Dict),
+        (Dict, Dict),
+        (Nothing, Once),
+        (Nothing, Nothing),
+        (Nothing, Nothing),
+        (Dict, Dict),
+        (Late, Once),
+        (Late, Late),
+        (Dict, Dict),
+        (Late, Once),
+        (Nothing, Nothing),
+        (Dead, Dead),
+        (Late, Late),
+        (Dict, Dict),
+        // This one is known for sure
+        (Dead, Dead),
+    ] {
+        r.note(c, last);
+        assert_eq!(r.last(c), Some(then), "{last:?}");
     }
     // Another port is somebody else, and so is another address
     assert_eq!(r.last(peer(1, 1, 6882)), None);
@@ -96,9 +113,19 @@ fn invented_peers_push_out_nobody_who_gave_a_dict() {
 fn who_gave_a_dict_goes_first_and_who_never_connected_last() {
     let order = [
         Some(Last::Dict),
+        Some(Last::Once),
         None,
         Some(Last::Nothing),
+        Some(Last::Late),
         Some(Last::Dead),
     ];
     assert!(order.map(turn).is_sorted_by(|a, b| a < b));
+}
+
+/// Whoever knew the row of a network could push out others with networks chosen for it.
+#[test]
+fn the_rows_are_others_in_every_run() {
+    let [a, b] = [Repute::default(), Repute::default()];
+    let differ = (0..100).filter(|n| a.row(peer(*n, 1, 1)) != b.row(peer(*n, 1, 1)));
+    assert!(differ.count() > 90);
 }

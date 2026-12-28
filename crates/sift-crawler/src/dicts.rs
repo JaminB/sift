@@ -17,15 +17,20 @@
 //! **One place, one connection.** There are as many workers as the budget has connections, and each has one at a time. A
 //! second peer for the same torrent (H5) would take the place of one for another, and was measured to be worth less.
 //!
-//! **What a failure says.** A torrent has failed when a peer that was named had its chance and gave nothing, and none was left
-//! out. When one could not be tried now, since others were tried at its address a moment ago, or nobody at all answered
-//! while it was silent, or Sift had no room, then the torrent is given up without a word against it (SPEC 8.4). Otherwise
+//! **What a failure says.** A torrent has failed when all peers that were named had their chance and gave nothing. When one had
+//! none, it is only [`End::Unreached`]: others were tried at its address a moment ago, it cannot be reached from here, Sift had
+//! no room, or the torrent's time was over. The next node that sampled it is asked, and it is no failed round. Otherwise
 //! whoever names a good peer for a hundred made-up torrents would bar the ones it has.
+//! [`End::Late`] is for a peer that was not waited for in full (H12), which bars nothing by itself: the next round of that
+//! torrent waits in full.
+//! [`End::GivenUp`] is for what nobody who names peers can bring about: the end of the run, a lost way out, and one on which
+//! nobody at all answers.
 
 use crate::{
     budget::{Budgets, Held, Metadata, NoRoom, lock},
     courtesy::net,
-    dial::{self, Dials, No, Open, Slot},
+    dial::{self, Dials, No, Slot},
+    open::Alive,
     past::End,
     peers::{Claim, Torrent},
     repute::{Last, Repute, turn},
@@ -67,6 +72,9 @@ const WHOLE: Duration = Duration::from_secs(15);
 /// How long a torrent waits when all of its peers that are left have to be let alone for a moment. An address is free 1 s
 /// after its last connection.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// After so long no further peer of a torrent is tried. With 32 that each use up their time it would hold its worker for
+/// eight minutes. The one that is being tried then still has all of [`WHOLE`].
+const TORRENT: Duration = Duration::from_secs(30);
 /// How often a worker asks again, for room or for an address that is in use.
 const AGAIN: Duration = Duration::from_millis(250);
 /// For dicts that wait at the end of a run. The connections are closed at once.
@@ -77,9 +85,11 @@ const READ: usize = 16 << 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cause {
     Refused,
-    /// Not connected in time.
+    /// Not connected in the longest wait.
     Silent,
-    /// The same, or an error of this machine's own, while nobody else answered either. It counts against nobody.
+    /// Not connected in a shorter one (H12).
+    Late,
+    /// Silent while nobody else answered either, or an error of this machine's own. It counts against nobody.
     NoWord,
     /// Closed or reset by the peer.
     HungUp,
@@ -126,7 +136,8 @@ impl From<Fault> for Cause {
 /// What happened so far. Numbers only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Tally {
-    /// Torrents that a worker took, those that failed, those of them of which no peer even connected, and those given up.
+    /// Torrents that a worker took, those that failed, those of them of which no peer even connected, and those that ended with
+    /// nothing known against them.
     pub torrents: u64,
     pub failed: u64,
     pub unconnected: u64,
@@ -175,11 +186,14 @@ struct Tries {
     repute: bool,
     /// H12: the wait for a connection follows what is usual.
     wait: bool,
+    /// No limit of the kind, but [`TORRENT`], which was measured too.
+    torrent: Duration,
 }
 
 const ALL: Tries = Tries {
     repute: true,
     wait: true,
+    torrent: TORRENT,
 };
 
 /// All workers. Clones are the same crew.
@@ -200,6 +214,7 @@ struct Shared<T> {
     /// The largest dict that is asked for.
     most: u32,
     metadata: Metadata,
+    alive: Alive,
     out: mpsc::Sender<Fetched>,
     stop: watch::Sender<bool>,
     inner: Mutex<Inner>,
@@ -211,8 +226,8 @@ struct Inner {
     repute: Repute,
     usual: Usual,
     tally: Tally,
-    /// When anybody last answered anything.
-    alive: Option<Duration>,
+    /// To see a loss also when no worker has a torrent.
+    state: watch::Receiver<State>,
     random: Box<dyn FnMut() -> [u8; 20] + Send>,
 }
 
@@ -224,23 +239,27 @@ pub struct Worker<T> {
 }
 
 impl<T: Transport> Crew<T> {
-    /// `random` is the system's generator: 20 bytes, new for every connection (SPEC 6.6).
+    /// `alive` is that of [`Open::alive`](crate::open::Open::alive), and `random` the system's generator: 20 bytes, new for
+    /// every connection (SPEC 6.6).
     pub fn new(
         way: Arc<T>,
         budgets: &Budgets,
+        alive: Alive,
         random: impl FnMut() -> [u8; 20] + Send + 'static,
     ) -> (Self, mpsc::Receiver<Fetched>) {
-        Self::with(way, budgets, random, ALL)
+        Self::with(way, budgets, alive, random, ALL)
     }
 
     fn with(
         way: Arc<T>,
         budgets: &Budgets,
+        alive: Alive,
         random: impl FnMut() -> [u8; 20] + Send + 'static,
         tries: Tries,
     ) -> (Self, mpsc::Receiver<Fetched>) {
         let (out, fetched) = mpsc::channel(VERIFIED);
         let count = budgets.connections();
+        let state = way.state();
         let crew = Self(Arc::new(Shared {
             way,
             start: Instant::now(),
@@ -248,6 +267,7 @@ impl<T: Transport> Crew<T> {
             count,
             most: budgets.info_dict_bytes().try_into().unwrap_or(u32::MAX),
             metadata: Metadata::new(budgets),
+            alive,
             out,
             stop: watch::Sender::new(false),
             inner: Mutex::new(Inner {
@@ -255,7 +275,7 @@ impl<T: Transport> Crew<T> {
                 repute: Repute::default(),
                 usual: Usual::default(),
                 tally: Tally::default(),
-                alive: None,
+                state,
                 random: Box::new(random),
             }),
             tries,
@@ -278,13 +298,6 @@ impl<T: Transport> Crew<T> {
             First::One(()) => None,
             First::Two(worker) => worker,
         }
-    }
-
-    /// Somebody answered elsewhere, as a DHT node does, which shows that the way out is there. Without a word from anybody a
-    /// peer's silence says nothing about it.
-    pub fn heard(&self) {
-        let now = self.0.now();
-        lock(&self.0.inner).alive = Some(now);
     }
 
     /// Closes every connection and gives the torrents up. Dicts that are there still get [`CLOSING`] to be taken. Returns when
@@ -315,6 +328,8 @@ type Peer = (Contact, usize);
 enum Outcome {
     Dict(Verified, Held),
     Failed,
+    Late,
+    Unreached,
     GivenUp,
 }
 
@@ -324,7 +339,13 @@ enum Came {
     /// The peer had its chance and did not connect, or did and gave nothing.
     Dead,
     Nothing,
+    /// It did not connect in a wait that was cut short.
+    Late,
     /// It had none.
+    NoChance,
+    /// There was no room for the dict.
+    NoRoom,
+    /// Nobody at all answers.
     NoWord,
 }
 
@@ -344,6 +365,10 @@ struct Against {
     failed: bool,
     /// A peer had none.
     open: bool,
+    /// One was not waited for in full.
+    late: bool,
+    /// Nobody answered while one was silent.
+    silence: bool,
     /// One connected.
     connected: bool,
 }
@@ -364,6 +389,7 @@ impl<T: Transport> Shared<T> {
             peers,
             seen,
             sampled,
+            patient,
             claim,
         } = torrent;
         let mut state = self.way.state();
@@ -373,10 +399,14 @@ impl<T: Transport> Shared<T> {
             if *state.borrow_and_update() == State::Ready {
                 let _ = state.changed().await;
             }
-            lock(&self.inner).usual.forget();
         };
         // The end of the run and a loss first: what they break off is nobody's failure
-        let outcome = match first(first(self.stopped(), lost), self.torrent(hash, peers)).await {
+        let outcome = match first(
+            first(self.stopped(), lost),
+            self.torrent(hash, peers, patient),
+        )
+        .await
+        {
             First::One(_) => Outcome::GivenUp,
             First::Two(outcome) => outcome,
         };
@@ -392,6 +422,8 @@ impl<T: Transport> Shared<T> {
                 return self.hand_over(fetched, place).await;
             }
             Outcome::Failed => End::Failed,
+            Outcome::Late => End::Late,
+            Outcome::Unreached => End::Unreached,
             Outcome::GivenUp => End::GivenUp,
         };
         {
@@ -420,24 +452,33 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Tries one peer after the other until one gives the dict.
-    async fn torrent(&self, hash: InfoHash, peers: Vec<Contact>) -> Outcome {
+    async fn torrent(&self, hash: InfoHash, peers: Vec<Contact>, patient: bool) -> Outcome {
         let mut peers: Vec<Peer> = peers.into_iter().zip(0..).collect();
         let mut against = Against::default();
         // Until when it waits for peers that have to be let alone
         let mut patience = None;
+        let over = self.now() + self.tries.torrent;
         loop {
             let now = self.now();
+            if now >= over {
+                against.open |= !peers.is_empty();
+                return self.nobody_left(&against);
+            }
             let most = *patience.get_or_insert(now + PATIENCE);
             match self.pick(&hash, &mut peers, &mut against, most, now) {
                 Pick::Wait(until) => sleep_until(self.start + until).await,
                 Pick::Nobody => return self.nobody_left(&against),
                 Pick::Peer(to, slot) => {
                     patience = None;
-                    match self.connection(to, &hash, slot).await {
+                    match self.connection(to, &hash, slot, patient).await {
                         Came::Dict(dict, room) => return Outcome::Dict(dict, room),
                         Came::Dead => against.failed = true,
                         Came::Nothing => (against.failed, against.connected) = (true, true),
-                        Came::NoWord => against.open = true,
+                        Came::Late => against.late = true,
+                        Came::NoChance => against.open = true,
+                        Came::NoWord => against.silence = true,
+                        // Any other peer has the same dict, and there is no room for that either
+                        Came::NoRoom => return Outcome::Unreached,
                     }
                     // Whoever breaks off a connection says so there too, sooner or later
                     if *self.way.state().borrow() == State::Lost {
@@ -449,24 +490,39 @@ impl<T: Transport> Shared<T> {
     }
 
     fn nobody_left(&self, against: &Against) -> Outcome {
-        if against.open || !against.failed {
+        if against.open {
+            return Outcome::Unreached;
+        }
+        if against.silence {
             return Outcome::GivenUp;
+        }
+        if against.late {
+            return Outcome::Late;
+        }
+        // Never so far: a torrent comes with a peer. Without one nothing is known against it
+        if !against.failed {
+            return Outcome::Unreached;
         }
         lock(&self.inner).tally.unconnected += u64::from(!against.connected);
         Outcome::Failed
     }
 
     /// One connection to one peer, from its first packet to its end.
-    async fn connection(&self, to: Contact, hash: &InfoHash, slot: Slot) -> Came {
+    async fn connection(&self, to: Contact, hash: &InfoHash, slot: Slot, patient: bool) -> Came {
         let wait = {
             let mut inner = lock(&self.inner);
+            // Any change since the last time was a loss, however short
+            if inner.state.has_changed().unwrap_or(false) {
+                inner.state.mark_unchanged();
+                inner.usual.forget();
+            }
             inner.tally.dials += 1;
-            match self.tries.wait {
+            match self.tries.wait && !patient {
                 true => inner.usual.begin(),
                 false => MOST,
             }
         };
-        let began = Instant::now();
+        let (began, others) = (Instant::now(), self.alive.count());
         let connected = timeout_at(began + wait, self.way.connect(to)).await;
         let stream = match connected {
             Ok(Ok(stream)) => stream,
@@ -474,13 +530,17 @@ impl<T: Transport> Shared<T> {
                 drop(slot);
                 // None when it took too long
                 let kind = other.ok().and_then(Result::err).map(|e| e.kind());
-                return self.not_connected(to, kind, began - self.start);
+                return self.not_connected(to, kind, wait, others);
             }
         };
         {
             let mut inner = lock(&self.inner);
-            inner.alive = Some(self.now());
-            inner.usual.heard((net(to) >> 8) as u16, began.elapsed());
+            self.alive.note();
+            // Those that were late once are slower than others, and no fair sample
+            if !patient {
+                let net = (net(to) >> 8) as u16;
+                inner.usual.heard(net, began.elapsed(), wait);
+            }
             inner.tally.connected += 1;
         }
         let mut line = Line {
@@ -509,8 +569,10 @@ impl<T: Transport> Shared<T> {
             Err(cause) => {
                 inner.tally.causes[cause as usize] += 1;
                 inner.tally.wasted += read;
-                if ours {
-                    return Came::NoWord;
+                match cause {
+                    Cause::NoRoom => return Came::NoRoom,
+                    Cause::NoWord => return Came::NoWord,
+                    _ => {}
                 }
                 inner.repute.note(to, Last::Nothing);
                 Came::Nothing
@@ -518,27 +580,40 @@ impl<T: Transport> Shared<T> {
         }
     }
 
-    /// `kind` is none when it took too long. A silence counts only when somebody else was heard meanwhile.
-    fn not_connected(&self, to: Contact, kind: Option<io::ErrorKind>, began: Duration) -> Came {
-        use io::ErrorKind::{ConnectionRefused, HostUnreachable, Other, TimedOut};
+    /// `kind` is none when it took longer than `wait`. A silence counts only when somebody else was heard meanwhile: more than
+    /// the `others` before.
+    fn not_connected(
+        &self,
+        to: Contact,
+        kind: Option<io::ErrorKind>,
+        wait: Duration,
+        others: u64,
+    ) -> Came {
+        use io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkDown, Other, TimedOut};
         let mut inner = lock(&self.inner);
         inner.dials.take_in(self.now());
-        let heard = inner.alive.is_some_and(|at| at > began);
-        let cause = match kind {
+        let heard = self.alive.count() > others;
+        let (cause, last, came) = match kind {
             Some(ConnectionRefused) => {
-                inner.alive = Some(self.now());
-                Cause::Refused
+                self.alive.note();
+                (Cause::Refused, Some(Last::Dead), Came::Dead)
             }
+            None if heard && wait < MOST => (Cause::Late, Some(Last::Late), Came::Late),
             // The last three are what a proxy says of a peer
-            None | Some(HostUnreachable | TimedOut | Other) if heard => Cause::Silent,
-            _ => Cause::NoWord,
+            None | Some(HostUnreachable | TimedOut | Other) if heard => {
+                (Cause::Silent, Some(Last::Dead), Came::Dead)
+            }
+            None | Some(HostUnreachable | TimedOut | Other | NetworkDown) => {
+                (Cause::NoWord, None, Came::NoWord)
+            }
+            // This machine cannot send there
+            Some(_) => (Cause::NoWord, None, Came::NoChance),
         };
         inner.tally.causes[cause as usize] += 1;
-        if cause == Cause::NoWord {
-            return Came::NoWord;
+        if let Some(last) = last {
+            inner.repute.note(to, last);
         }
-        inner.repute.note(to, Last::Dead);
-        Came::Dead
+        came
     }
 
     /// The best peer that may be tried now. Of those that may not, one that is free by `most` is waited for, and the others are
@@ -583,6 +658,7 @@ impl<T: Transport> Shared<T> {
             // torrent, or for another port
             match repute.last(peer) {
                 Some(Last::Dead) => against.failed = true,
+                Some(Last::Late) => against.late = true,
                 _ => against.open = true,
             }
             peers.remove(n);
@@ -611,7 +687,6 @@ impl<T: Transport> Shared<T> {
             if let (None, Some(size)) = (&room, fetch.size()) {
                 room = Some(self.room(size).await?);
                 late = Cause::Stalled;
-                until = Instant::now() + STALL;
             }
             match step {
                 Step::Wait => {}
@@ -646,7 +721,7 @@ impl<T: Transport> Shared<T> {
 /// An open connection. When it is only dropped, Sift gave it up: the way out was lost, or the run is over.
 struct Line<S> {
     stream: Option<S>,
-    open: Option<Open>,
+    open: Option<dial::Open>,
     /// Bytes.
     read: u64,
 }

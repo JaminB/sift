@@ -1549,5 +1549,109 @@ fn nothing_is_shown_of_a_torrent_and_its_peers() {
     t.claim.end(End::GivenUp);
 }
 
+/// Whoever is asked first can name a peer that rests or cannot be reached. That is no reason to leave the others out.
+#[test]
+fn when_nobody_was_reached_the_next_sampler_is_asked_and_nothing_failed() {
+    for (end, goes_on, rounds) in [
+        (End::Failed, true, 2),
+        (End::Unreached, true, 2),
+        (End::Late, true, 2),
+        (End::GivenUp, false, 5),
+    ] {
+        let mut b = Bench::new(0);
+        for n in 0..rounds {
+            b.found(node(100 * n), [1]);
+            b.found(node(100 * n + 50), [1]);
+            let mut asked = 0;
+            while let Some(a) = b.ask() {
+                asked += 1;
+                b.p.answered(&a, Some(answer(&[node(900)], &[])), b.now);
+                b.p.best(b.now).unwrap().claim.end(end);
+                b.p.settle(b.now);
+            }
+            assert_eq!(asked, if goes_on { 2 } else { 1 }, "{end:?}, round {n}");
+        }
+        // Two rounds that failed bar it for a day, two in which nobody was reached for an hour
+        for (hours, free) in [
+            (0, end == End::GivenUp),
+            (1, end != End::Failed),
+            (25, true),
+        ] {
+            b.now += hours * HOUR;
+            let mut look = b.p.past.look(&hash(1), b.now) == Look::New;
+            look &= !b.p.rests(&hash(1), b.now);
+            assert_eq!(look, free, "{end:?} after {hours} h");
+        }
+    }
+}
+
+/// The rule for a fetch that failed holds here as well.
+#[test]
+fn a_round_with_a_failed_fetch_counts_although_nobody_was_reached_later() {
+    for (ends, new) in [
+        ([End::Failed, End::Unreached], false),
+        ([End::Unreached, End::Failed], false),
+        ([End::Unreached, End::Unreached], true),
+        ([End::Late, End::Failed], false),
+        ([End::Late, End::Late], true),
+    ] {
+        let mut b = Bench::new(0);
+        for round in 0..2 {
+            b.found(node(100 * round), [1]);
+            b.found(node(100 * round + 50), [1]);
+            for end in ends {
+                let a = b.ask().unwrap();
+                b.p.answered(&a, Some(answer(&[node(900)], &[])), b.now);
+                b.p.best(b.now).unwrap().claim.end(end);
+                b.p.settle(b.now);
+            }
+            assert!(b.p.rounds.is_empty());
+        }
+        assert_eq!(b.p.past.look(&hash(1), b.now) == Look::New, new);
+    }
+}
+
+/// Two packets of a stranger, and a peer of his that rests, keep nobody from the torrent.
+#[test]
+fn what_a_stranger_asked_for_is_not_let_alone_when_nobody_was_reached() {
+    let mut b = Bench::new(8);
+    b.found(node(1), [2]);
+    let a = b.ask().unwrap();
+    b.p.answered(&a, Some(answer(&[], &[node(300), node(400)])), b.now);
+    b.p.harvested(hash(1), b.now);
+    let end = |b: &mut Bench| {
+        // The lookup for the other hash may still be going on
+        while let Some(a) = b.ask() {
+            b.p.answered(&a, Some(answer(&[node(900)], &[])), b.now);
+            b.p.best(b.now).unwrap().claim.end(End::Unreached);
+            b.p.settle(b.now);
+        }
+        assert!(!b.p.rounds.contains_key(&hash(1)));
+        b.p.rests(&hash(1), b.now)
+    };
+    assert!(!end(&mut b));
+    // Of the rounds that a node began the second one counts, and his is none of them
+    for (from, rests) in [(5, false), (6, true)] {
+        b.found(node(from), [1]);
+        assert_eq!(end(&mut b), rests, "{from}");
+    }
+}
+
+/// H12: a round that was cut short asks for one that is not, and only that one can bar the torrent.
+#[test]
+fn a_torrent_that_was_cut_short_is_barred_only_after_a_patient_round() {
+    for (second, barred) in [(End::Failed, true), (End::Late, false)] {
+        let mut b = Bench::new(0);
+        for (n, patient, end) in [(0, false, End::Late), (1, true, second)] {
+            let t = taken(&mut b, n);
+            assert_eq!(t.patient, patient);
+            t.claim.end(end);
+            b.p.settle(b.now);
+        }
+        let look = b.p.past.look(&hash(1), b.now);
+        assert_eq!(look == Look::Never, barred, "{second:?}");
+    }
+}
+
 #[path = "tests/crowd/tests.rs"]
 mod crowd;

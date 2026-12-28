@@ -24,6 +24,8 @@ struct Yield {
     got: usize,
     took: Vec<Duration>,
     waiting: [usize; 3],
+    /// After how many seconds the wait was right again.
+    healed: Option<u64>,
 }
 
 struct Plan {
@@ -33,6 +35,9 @@ struct Plan {
     most: u64,
     /// When fetching begins, when counting does, and the end.
     times: [Duration; 3],
+    link: Link,
+    /// So long took the last connections, before all of this.
+    voices: Option<Duration>,
 }
 
 impl Plan {
@@ -43,6 +48,8 @@ impl Plan {
             budget: Budget::default(),
             most: u64::MAX,
             times: [Duration::ZERO, Duration::ZERO, end],
+            link: Link::default(),
+            voices: None,
         }
     }
 }
@@ -67,17 +74,39 @@ fn measure(plan: Plan) -> Yield {
     let dht = Dht::new(plan.c);
     let b = Budgets::new(&plan.budget).unwrap();
     let [from, count, end] = plan.times;
+    let mut healed = None;
     let (w, before, after) = run(async {
-        let sim = Sim::new(seed, Link::default(), dht.clone());
+        let sim = Sim::new(seed, plan.link, dht.clone());
         let mut w = Crawl::new(Peers::new(&b, past()), seed);
         w.small = true;
         let mut rng = Rng::new(seed ^ 0xfe7c);
-        let crew = Crew::with(Arc::new(sim.clone()), &b, move || rng.bytes(), plan.tries);
+        let crew = Crew::with(
+            Arc::new(sim.clone()),
+            &b,
+            w.open.alive(),
+            move || rng.bytes(),
+            plan.tries,
+        );
+        for n in 0..plan.voices.map_or(0, |_| 256) {
+            let took = plan.voices.unwrap_or_default();
+            lock(&crew.0.0.inner).usual.heard(60_000 + n, took, MOST);
+        }
         let mut f = Fetching::new(crew);
         (f.from, f.most) = (from, plan.most);
         w.fetching = Some(f);
         let nodes = dht.bootstrap(3).into_iter();
         w.d.bootstrap(nodes.map(|a| filter().allow(a).unwrap()));
+        if plan.voices.is_some() {
+            // When the wait is long enough again, counted from the first torrent
+            for s in from.as_secs()..count.max(from + 600 * SEC).as_secs() {
+                w.go(&sim, s as u32 * SEC).await;
+                let crew = &w.fetching.as_ref().unwrap().crew;
+                if lock(&crew.0.inner).usual.wait() >= MOST {
+                    healed = Some(s - from.as_secs());
+                    break;
+                }
+            }
+        }
         w.go(&sim, count).await;
         let before = w.fetching.as_ref().unwrap().crew.tally();
         w.go(&sim, end).await;
@@ -114,6 +143,7 @@ fn measure(plan: Plan) -> Yield {
         got: took.len(),
         took,
         waiting: w.p.lengths(),
+        healed,
     }
 }
 
@@ -239,9 +269,36 @@ fn a_shorter_wait_still_pays() {
     assert!(dicts(true) * 10 > dicts(false) * 15);
 }
 
+/// The way out becomes ten times slower without a loss, as when a tunnel changes its path. Every connection takes 0.8 s, and
+/// the wait of 0.4 s is what was usual before.
+#[test]
+fn a_way_out_that_becomes_slow_costs_little() {
+    let ms = Duration::from_millis;
+    let run = |voices| {
+        measure(Plan {
+            link: Link {
+                latency: ms(380)..=ms(420),
+                ..Link::default()
+            },
+            voices,
+            ..few(13, ALL)
+        })
+        .tally
+    };
+    let (slow, before) = (run(Some(ms(80))), run(None));
+    assert!(before.dicts > 100, "{before:?}");
+    assert!(slow.dicts * 10 >= before.dicts * 6, "{slow:?} {before:?}");
+    // Nor is a torrent called dead for it
+    assert!(
+        slow.failed <= before.failed * 11 / 10,
+        "{slow:?} {before:?}"
+    );
+}
+
 const OFF: Tries = Tries {
     repute: false,
     wait: false,
+    torrent: TORRENT,
 };
 
 fn world(seed: u64) -> Config {
@@ -274,6 +331,9 @@ fn row(name: &str, seed: u64, plan: Plan) {
             .get(y.took.len() * part / 100)
             .map_or(0.0, |d| d.as_secs_f64())
     };
+    if let Some(s) = y.healed {
+        println!("The wait was right again after {s} s");
+    }
     println!(
         "| {name} | {seed} | {:.1} | {:.2} | {:.1}% | {:.1}% | {:.2} | {:.1} | {:.1} | {} | {} | {} | {} | {:.0} | {:.0} | {} |",
         t.dials as f64 / time,
@@ -325,6 +385,99 @@ fn measured_small() {
     println!("{HEAD}");
     for (name, tries) in SWITCHES {
         SEEDS.iter().for_each(|s| row(name, *s, few(*s, tries)));
+    }
+}
+
+/// How long a torrent may take, by when no further peer is tried.
+#[test]
+#[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
+fn measured_torrent() {
+    println!("{HEAD}");
+    for world in [busy, quiet] {
+        for limit in [10, 20, 30, 60, 3600] {
+            let torrent = limit * SEC;
+            let name = format!("{limit} s");
+            for s in SEEDS.into_iter().take(3) {
+                row(&name, s, world(s, Tries { torrent, ..ALL }));
+            }
+        }
+    }
+}
+
+/// 256 voices of 80 ms, and then every connection takes 0.8 s.
+#[test]
+#[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
+fn measured_slow() {
+    println!("{HEAD}");
+    for world in [busy, quiet] {
+        for (name, voices) in [("slow", None), ("became slow", Some(80))] {
+            for s in SEEDS.into_iter().take(3) {
+                let ms = Duration::from_millis;
+                let mut plan = world(s, ALL);
+                plan.link.latency = ms(380)..=ms(420);
+                plan.voices = voices.map(ms);
+                row(name, s, plan);
+            }
+        }
+    }
+}
+
+/// What is taken over an hour and a half, when it is fetched from the start: how much of it exists. `small` says that the walk
+/// has no larger share, as it is in the program once an hour is over or hashes of 2,048 networks wait.
+#[test]
+#[ignore = "takes minutes; its numbers are in #23"]
+fn measured_taken() {
+    println!(
+        "| world | interval | small | from s | dicts/s | taken | exist | new that exist | waiting |"
+    );
+    let honest = vec![(NodeKind::Honest, 85), (NodeKind::Silent, 15)];
+    for (times, small, liars, interval, end) in [
+        (1, true, true, 21_600, 1500),
+        (1, false, true, 21_600, 3000),
+        (1, false, false, 21_600, 1500),
+        (5, false, true, 21_600, 3000),
+        (5, false, true, 600, 5400),
+    ] {
+        let one = world(1);
+        let dht = Dht::new(Config {
+            nodes: one.nodes * times,
+            torrents: one.torrents * times,
+            peers: one.peers * times,
+            both: one.both * times,
+            interval: Duration::from_secs(interval),
+            node_mix: if liars { one.node_mix } else { honest.clone() },
+            ..one
+        });
+        let b = Budgets::new(&Budget::default()).unwrap();
+        run(async {
+            let sim = Sim::new(1, Link::default(), dht.clone());
+            let mut w = Crawl::new(Peers::new(&b, past()), 1);
+            w.small = small;
+            let mut rng = Rng::new(3);
+            let random = move || rng.bytes();
+            let way = Arc::new(sim.clone());
+            w.fetching = Some(Fetching::new(Crew::new(way, &b, w.open.alive(), random)));
+            let nodes = dht.bootstrap(3).into_iter();
+            w.d.bootstrap(nodes.map(|a| filter().allow(a).unwrap()));
+            let mut old = [0; 4];
+            for t in (0..end).step_by(300) {
+                w.go(&sim, (t + 300) * SEC).await;
+                let f = w.fetching.as_ref().unwrap();
+                let exist = f.taken.keys().filter(|h| dht.knows(h)).count();
+                let known = w.sampled.iter().filter(|h| dht.knows(h)).count();
+                let new = [f.got.len(), f.taken.len(), exist, known];
+                let d: [usize; 4] = std::array::from_fn(|n| new[n] - old[n]);
+                old = new;
+                let rate = d[0] as f64 / 300.0;
+                let waiting = w.p.lengths();
+                println!(
+                    "| {times}, liars {liars} | {interval} | {small} | {t} | {rate:.2} | {} | {} | {} | {waiting:?} |",
+                    d[1], d[2], d[3]
+                );
+            }
+            w.fetching.as_mut().unwrap().worker = None;
+            w.fetching.as_ref().unwrap().crew.stop().await;
+        });
     }
 }
 

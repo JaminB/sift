@@ -22,7 +22,7 @@ use sift_wire::{
     id::{InfoHash, NodeId},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::{Future, pending, poll_fn},
     net::SocketAddrV4,
     pin::pin,
@@ -84,6 +84,8 @@ pub struct Crawl {
     pub found: Vec<(InfoHash, Vec<Contact>, u16)>,
     pub walked: u64,
     pub stored: u64,
+    /// Every hash a node gave, once.
+    pub sampled: BTreeSet<InfoHash>,
     /// Off, it asks nobody about a hash he sampled.
     pub h1: bool,
     /// Fetches what is found. Without it nothing is, and `found` has it.
@@ -224,6 +226,7 @@ impl Crawl {
             found: vec![],
             walked: 0,
             stored: 0,
+            sampled: BTreeSet::new(),
             h1: true,
             fetching: None,
         }
@@ -321,31 +324,27 @@ impl Crawl {
                 _ => continue,
             };
             match self.open.hear(from, &data, &filter, &mut self.q.pace) {
-                Heard::Answer(asked, answer, _) => {
-                    if let Some(f) = &self.fetching {
-                        f.crew.heard();
-                    }
-                    match asked.tag {
-                        Tag::Walk(step) => {
-                            self.p.heard(now);
-                            let rng = &mut self.rng;
-                            let asked = asked.tagged(|_| step);
-                            let mut random = || rng.number();
-                            let found =
-                                self.d
-                                    .answered(&asked, answer, &mut self.q, now, &mut random);
-                            if let Some(mut f) = found {
-                                let panel = self.panel;
-                                f.samples.hashes.retain(|h| u16::from(h.0[19]) < panel);
-                                self.stored += self.p.found(&f, now).len() as u64;
-                            }
-                        }
-                        Tag::Peers(who) => {
-                            self.d.heard(asked.to, now);
-                            self.p.answered(&asked.tagged(|_| who), answer, now);
+                Heard::Answer(asked, answer, _) => match asked.tag {
+                    Tag::Walk(step) => {
+                        self.p.heard(now);
+                        let rng = &mut self.rng;
+                        let asked = asked.tagged(|_| step);
+                        let mut random = || rng.number();
+                        let found = self
+                            .d
+                            .answered(&asked, answer, &mut self.q, now, &mut random);
+                        if let Some(mut f) = found {
+                            let panel = self.panel;
+                            f.samples.hashes.retain(|h| u16::from(h.0[19]) < panel);
+                            self.sampled.extend(&f.samples.hashes);
+                            self.stored += self.p.found(&f, now).len() as u64;
                         }
                     }
-                }
+                    Tag::Peers(who) => {
+                        self.d.heard(asked.to, now);
+                        self.p.answered(&asked.tagged(|_| who), answer, now);
+                    }
+                },
                 Heard::Question(hash) => self.p.harvested(hash, now),
                 Heard::Nothing => {}
             }

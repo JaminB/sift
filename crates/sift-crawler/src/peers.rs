@@ -94,6 +94,10 @@ const STRANGERS: u32 = 4;
 /// Hashes about which others than samplers were asked today in a round that did not count.
 const LOOKED: usize = 4096;
 const DAY: Duration = Duration::from_secs(24 * 3600);
+/// Hashes of which a round ended with [`End::Unreached`] or [`End::Late`]. After the second in an hour they are let alone for one, as a peer
+/// that is dead most likely stays so. In memory only.
+const UNREACHED: usize = 1 << 16;
+const HOUR: Duration = Duration::from_secs(3600);
 
 /// Whom a question went to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +183,8 @@ pub struct Torrent {
     pub seen: u16,
     /// How many addresses sampled it since it was first heard of, up to 16. A claim too: somebody can have many.
     pub sampled: u8,
+    /// A round of it failed before, so every peer gets the longest wait.
+    pub patient: bool,
     pub claim: Claim,
 }
 
@@ -246,6 +252,8 @@ pub struct Peers<S> {
     heard: usize,
     /// About whom others than samplers were asked today, in a round that did not count.
     looked: Table<InfoHash>,
+    /// How many rounds ended so in the last hour.
+    unreached: Table<InfoHash, u8>,
     /// Lookups since the last one for a stranger.
     lookups: u32,
     ended: Ended,
@@ -285,6 +293,7 @@ impl<S: Stored> Peers<S> {
             nets: HashMap::new(),
             heard: 0,
             looked: Table::new(LOOKED),
+            unreached: Table::new(UNREACHED),
             lookups: 0,
             ended: Arc::default(),
             near: Near::new(),
@@ -357,6 +366,7 @@ impl<S: Stored> Peers<S> {
             match self.past.look(hash, now) {
                 Look::Never => {}
                 Look::Stored => stored.push(*hash),
+                Look::New if self.rests(hash, now) => {}
                 Look::New => {
                     let mut r = self.round(hash, rank, net16(f.from), now);
                     r.who.push(ip(f.from));
@@ -374,6 +384,11 @@ impl<S: Stored> Peers<S> {
             }
         }
         stored
+    }
+
+    /// Whether its peers could not be reached twice in the last hour.
+    fn rests(&self, hash: &InfoHash, now: Duration) -> bool {
+        self.unreached.holds(hash, now) && self.unreached.get(hash).is_some_and(|n| *n > 1)
     }
 
     fn round(&self, hash: &InfoHash, rank: Rank, net: u16, now: Duration) -> Round {
@@ -737,16 +752,24 @@ impl<S: Stored> Peers<S> {
         }
         self.heard -= usize::from(r.heard);
         let end = match end {
-            End::GivenUp if r.failed => End::Failed,
+            End::GivenUp | End::Unreached | End::Late if r.failed => End::Failed,
             end => end,
         };
         // What a stranger asked for, and what Sift had no room for, is no failed round. But then strangers are not asked
         // about it again today
         let counts = match end {
-            End::GivenUp => !r.others,
-            End::Failed => !r.heard,
+            End::GivenUp | End::Unreached => !r.others,
+            End::Failed | End::Late => !r.heard,
             End::Kept | End::Refused(_) => true,
         };
+        // Not when a stranger asked for it, or two of his packets could bar it
+        if matches!(end, End::Unreached | End::Late) && !r.heard {
+            let again = self.unreached.holds(hash, now);
+            if again || self.unreached.wait(hash, now).is_none() {
+                self.unreached
+                    .keep(*hash, now.saturating_add(HOUR), 1 + u8::from(again));
+            }
+        }
         if counts {
             self.past.ended(hash, end, r.others, now);
         } else if r.others && !self.looked.holds(hash, now) {
@@ -850,6 +873,7 @@ impl<S: Stored> Peers<S> {
             }
             self.ranked.take(rank, net);
             self.ranked.count(net);
+            let patient = self.past.tried(&hash, now);
             let Some(r) = self.rounds.get_mut(&hash) else {
                 continue;
             };
@@ -861,6 +885,7 @@ impl<S: Stored> Peers<S> {
                 peers: k.peers,
                 seen: k.seen,
                 sampled: r.who.len() as u8,
+                patient,
                 claim: Claim {
                     hash,
                     end: End::Failed,
@@ -877,14 +902,17 @@ impl<S: Stored> Peers<S> {
     }
 
     /// Hears what came of the torrents that were taken. When nobody gave one, whoever named the peers may have lied, so
-    /// the others that sampled it are asked before that is a failed round.
+    /// the others that sampled it are asked before that is a failed round. The same when none was to be had from them, but that
+    /// is no failure.
     fn settle(&mut self, now: Duration) {
         let ended = std::mem::take(&mut *lock(&self.ended));
         for (hash, end) in ended {
-            let others = |r: &&mut Round| matches!(end, End::Failed) && !r.samplers.is_empty();
+            let others = |r: &&mut Round| {
+                matches!(end, End::Failed | End::Unreached | End::Late) && !r.samplers.is_empty()
+            };
             match self.rounds.get_mut(&hash).filter(others) {
                 Some(r) => {
-                    r.failed = true;
+                    r.failed |= end == End::Failed;
                     self.wait(hash, now);
                 }
                 None => self.over(&hash, end, now),

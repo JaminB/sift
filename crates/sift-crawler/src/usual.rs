@@ -7,7 +7,10 @@
 //!
 //! **What is not seen.** A peer that would have connected after the wait leaves no voice. If the whole way out became slow
 //! at once, nobody would connect in time any more, and nothing would make the wait longer. So one attempt in [`LOOK`] waits
-//! as long as ever.
+//! as long as ever. Those that connect in it are a fair sample, late ones included, so they have a median of their own: of
+//! the last [`FAIR`] networks. The longer of the two medians counts. So a few slow answers are enough to make the wait
+//! longer, and only half of all voices make it shorter. Whoever has most of the fair ones can take away what the short wait
+//! saves, and no more: the wait is then what it was without all this.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -20,22 +23,27 @@ const TIMES: u32 = 4;
 const VOICES: usize = 256;
 const ENOUGH: usize = 32;
 const LOOK: u32 = 16;
+/// Networks of which the latest attempt that waited in full and came about is known.
+const FAIR: usize = 17;
+
+type Voice = (u16, Duration);
 
 #[derive(Debug, Default)]
 pub struct Usual {
     /// The /16 and how long it took, the latest last.
-    voices: VecDeque<(u16, Duration)>,
+    voices: VecDeque<Voice>,
+    /// The same of those attempts alone that waited in full.
+    fair: VecDeque<Voice>,
     attempts: u32,
 }
 
 impl Usual {
-    /// Somebody in this /16 connected.
-    pub fn heard(&mut self, net: u16, took: Duration) {
-        self.voices.retain(|(n, _)| *n != net);
-        if self.voices.len() == VOICES {
-            self.voices.pop_front();
+    /// Somebody in this /16 connected, in an attempt that would have waited for so long.
+    pub fn heard(&mut self, net: u16, took: Duration, wait: Duration) {
+        say(&mut self.voices, VOICES, net, took);
+        if wait >= MOST {
+            say(&mut self.fair, FAIR, net, took);
         }
-        self.voices.push_back((net, took));
     }
 
     /// How long to wait for a connection.
@@ -43,9 +51,8 @@ impl Usual {
         if self.voices.len() < ENOUGH {
             return MOST;
         }
-        let mut all: Vec<_> = self.voices.iter().map(|(_, took)| *took).collect();
-        all.sort_unstable();
-        (all[all.len() / 2] * TIMES).clamp(LEAST, MOST)
+        let usual = median(&self.voices).max(median(&self.fair));
+        (usual * TIMES).clamp(LEAST, MOST)
     }
 
     /// The same for the attempt that begins now, which it counts.
@@ -60,7 +67,22 @@ impl Usual {
     /// The way out was lost, and the next one can be longer.
     pub fn forget(&mut self) {
         self.voices.clear();
+        self.fair.clear();
     }
+}
+
+fn say(voices: &mut VecDeque<Voice>, most: usize, net: u16, took: Duration) {
+    voices.retain(|(n, _)| *n != net);
+    if voices.len() == most {
+        voices.pop_front();
+    }
+    voices.push_back((net, took));
+}
+
+fn median(voices: &VecDeque<Voice>) -> Duration {
+    let mut all: Vec<_> = voices.iter().map(|(_, took)| *took).collect();
+    all.sort_unstable();
+    all.get(all.len() / 2).copied().unwrap_or_default()
 }
 
 #[cfg(test)]

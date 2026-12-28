@@ -533,9 +533,22 @@ fn a_new_file_has_the_marks_of_its_torrents() {
     assert!(!marked(&look(&store), 0));
     index.catch_up(&mut store);
     assert_eq!(index.has, truth(&store));
-    // The same where it is met again, and goes without having been read
+}
+
+/// A torrent that goes without having been read takes its rows along, and the marks that rested on it.
+#[test]
+fn a_damaged_torrent_takes_its_part_of_the_marks_along() {
+    let ram = empty();
     let mut store = open_at(&ram);
     let mut index = Index::default();
+    for n in 0..5 {
+        add(&mut store, &made(n, &film(n as usize), Some(7), 0));
+    }
+    index.catch_up(&mut store);
+    assert!(marked(&look(&store), 0));
+    drop(store);
+    spoil(&ram, LISTS, 2);
+    let mut store = open_at(&ram);
     store.delete_id(Id(2));
     index.catch_up(&mut store);
     assert!(!marked(&look(&store), 0));

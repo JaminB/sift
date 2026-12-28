@@ -33,8 +33,10 @@ use std::{fmt, mem, ops::Range, sync::Arc};
 ///
 /// Measured on a Ryzen 7 7800X3D that other builds were using, with about 60 kinds of names of 24 and 255 bytes against
 /// four rule sets, the quickest of many runs over a few names: a step took 0.3 to 0.8 ns in the quieter hours and up to
-/// 1.2 in the busiest, whatever a name was made of. So the worst torrents take 1.3 to 1.5 s there, and up to 2.4 s on the
-/// busy machine; up to 2.6 s with a rule set made of the pieces of just these names.
+/// 1.2 in the busiest, whatever a name was made of. So the worst of these torrents take 1.3 to 1.5 s there, and up to 2.4 s
+/// on the busy machine; up to 2.6 s with a rule set made of the pieces of just these names. Timed whole, on a busy machine and
+/// at low priority, a dict of names full of signs took 3 to 4.5 s, and the slowest kind found 5 to 9 s (SPEC 3). That is no
+/// bound: this counts steps, and a step has no longest time.
 ///
 /// The largest ordinary torrents, whose names fill all of 4 MiB, take up to 0.85 of it, with sets made to cost them as
 /// much as the limits on a set allow: a test counts them. Names of about 40 random hex digits or more can go over with such

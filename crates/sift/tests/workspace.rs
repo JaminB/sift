@@ -1292,12 +1292,13 @@ fn wrappers(source: &str, kind: &str) -> Vec<String> {
 /// nothing but this list keeps one from being made without the filter.
 ///
 /// That only a cleared torrent becomes a record holds in the crawler. The keeper makes one again from the bytes of a
-/// crawler that may have been taken over, so there it can only be held to what a record may look like. Whether the filter
-/// read it the keeper finds out when it filters what it reads from the store (SPEC 3, 4.6).
-const MAKERS: [(&str, &str); 7] = [
+/// crawler that may have been taken over, so there it can only be held to what a record may look like. Whether it would pass
+/// the filter the keeper finds out itself before it stores it (SPEC 3, [`STORES`]).
+const MAKERS: [(&str, &str); 8] = [
     ("sift-core/src/info.rs", "true => Ok(Cleared {"),
     ("sift-core/src/info.rs", "Record {"),
-    // `write` and `wipe` take one apart
+    // `write`, `show` and `wipe` take one apart
+    ("sift-core/src/record.rs", "let Self {"),
     ("sift-core/src/record.rs", "let Self {"),
     ("sift-core/src/record.rs", "let Self {"),
     // `Loose::checked`: what the keeper reads from the pipe and from the store
@@ -1354,6 +1355,21 @@ const SHOWN: &str = "fn show(&self, filter: &mut impl Filter) { let mut show = |
     other in others .into_iter() .flatten() .chain(self.other_keys.iter().copied()) { show(Place::Other, other); \
     } }";
 
+/// The same for a record that somebody has already: the keeper, of what comes over the pipe or out of the store.
+const ASKED_AGAIN: &str = "pub fn filter(&self, filter: &mut impl Filter) -> Result<(), Refused> { self.show(filter); match \
+    filter.passes() { true => Ok(()), false => Err(Refused), } }";
+
+/// What the filter is shown of it: every string that is kept.
+const SHOWN_AGAIN: &str = "fn show(&self, filter: &mut impl Filter) { let Self { hashes: _, name, single, files, padding: _, \
+    piece_length: _, piece_count: _, private: _, source, publisher, publisher_url, other_keys, similar: _, \
+    collections: _, dict_size: _, oddities: _, derived: _, identities: _, halves_differ: _, } = self; let mut \
+    show = |place, text: &str| { let raw = text.as_bytes(); filter.read(place, Readings::of(raw).all(raw)); }; \
+    show(Place::Name, name); let alone = *single && files.iter().all(|f| f.path == *name); let files = if alone \
+    { &[][..] } else { files }; let mut path: Vec<&str> = Vec::new(); for f in files { for (depth, part) in \
+    f.path.split('/').enumerate() { if path.get(depth) != Some(&part) { path.truncate(depth); path.push(part); \
+    show(Place::Component { depth }, part); } } } let others = [source, publisher, publisher_url]; for text in \
+    others.into_iter().flatten().chain(other_keys) { show(Place::Other, text); } }";
+
 /// SPEC 4.1: no flag, no key, no build feature.
 #[test]
 fn nothing_can_turn_the_filter_off() {
@@ -1374,9 +1390,139 @@ fn nothing_can_turn_the_filter_off() {
             assert!(!has_features(&manifest), "features of the filter");
         }
     }
-    assert_eq!(asked, [ASKED]);
-    let info = read(&crates()["sift-core"].join("src/info.rs"));
-    assert_eq!(functions(&info, "fn show("), [SHOWN]);
+    assert_eq!(asked, [ASKED, ASKED_AGAIN]);
+    let core = |file: &str| read(&crates()["sift-core"].join("src").join(file));
+    assert_eq!(functions(&core("info.rs"), "fn show("), [SHOWN]);
+    assert_eq!(functions(&core("record.rs"), "fn show("), [SHOWN_AGAIN]);
+}
+
+/// The one way into the store.
+const STORES: &str = "fn store(&mut self, record: Record, met: Met, at: SystemTime) -> bool { if self.queue.is_late() { \
+    record.wipe(); return true; } let hashes = record.hashes; let Ok(record) = \
+    self.writer.sieve.once_more(record) else { self.writer.around.bar(&hashes); return true; }; let sighting = \
+    Sighting { times: met.nodes, nodes: met.nodes, peers: Some(met.peers), }; let mut added = false; let go_on = \
+    self.put(|records, around| { if around.knows_as_refused(&hashes) { return Ok(()); } let done = \
+    records.add(&record, sighting, at); added = done.is_ok(); done }); if !added { record.wipe(); } go_on }";
+
+/// Who makes a filter, who asks it for a record, and who puts one into the store or takes one out of it, in the keeper, in
+/// the program and in the store itself. Whoever adds a line that takes a record out and shows it, or anything made of it,
+/// asks `Sieve::once_more` first (SPEC 4.6).
+///
+/// These take one out without the filter, since they show nobody anything:
+/// * `index.rs` makes the search index of what was filtered when it was stored. After a change of rules the index holds what
+///   the present rules have not read, until the re-scan (issue 38). Whoever shows a hit filters it first.
+/// * `read.rs` works out signals and families, and gives numbers and ids.
+/// * `records.rs` deletes, and looks whether a torrent is there already.
+const RECORDS: [(&str, &str); 14] = [
+    (
+        "sift-keeper/src/crawler.rs",
+        "ToKeeper::Record(r, met) => sink.record(r, met),",
+    ),
+    (
+        "sift-keeper/src/records.rs",
+        "self.store.add(record, sighting, secs(now))",
+    ),
+    (
+        "sift-keeper/src/run.rs",
+        "let sieve = Sieve::new(rules.rules().clone());",
+    ),
+    (
+        "sift-keeper/src/run.rs",
+        "self.queue.record(record, met, SystemTime::now(), ending);",
+    ),
+    (
+        "sift-keeper/src/storing.rs",
+        "Job::Record(record, met, at) => self.store(*record, met, at),",
+    ),
+    (
+        "sift-keeper/src/storing.rs",
+        "let Ok(record) = self.writer.sieve.once_more(record) else {",
+    ),
+    (
+        "sift-keeper/src/storing.rs",
+        "let done = records.add(&record, sighting, at);",
+    ),
+    (
+        "sift-store/src/index.rs",
+        "let Some(record) = readable(from.record(id))? else {",
+    ),
+    (
+        "sift-store/src/records.rs",
+        "let record = self.record(*id)?.ok_or(Fault::Damaged)?;",
+    ),
+    ("sift-store/src/records.rs", "match self.record(id)? {"),
+    ("sift-store/src/records.rs", "match self.record(id)? {"),
+    (
+        "sift-store/src/records/read.rs",
+        "let record = self.record(id)?;",
+    ),
+    (
+        "sift-store/src/records/read.rs",
+        "let Some(own) = self.record(id)? else {",
+    ),
+    (
+        "sift-store/src/records/read.rs",
+        "let Some(other) = readable(self.record(claim.id))?.flatten() else {",
+    ),
+];
+
+/// What two threads share in the writer, which looks like a switch and is none.
+const QUEUED: [&str; 3] = [
+    "sync::{Arc, Condvar, Mutex, PoisonError},",
+    "pub struct Queue(Arc<(Mutex<Waiting>, Condvar)>);",
+    "fn with<T>(&self, then: impl FnOnce(std::sync::MutexGuard<'_, Waiting>, &Condvar) -> T) -> T {",
+];
+
+/// SPEC 3: nothing gets into the store but past the keeper's own filter, and no line stands beside it that could leave it out.
+#[test]
+fn nothing_is_stored_but_past_the_filter() {
+    let mut found = Vec::new();
+    let all = root().join("crates");
+    for name in ["sift", "sift-keeper", "sift-store"] {
+        for f in shipped_sources(&crates()[name]) {
+            if name == "sift" && !f.starts_with(crates()[name].join("src")) || tests_only(&all, &f)
+            {
+                continue;
+            }
+            let file = f.strip_prefix(&all).unwrap().to_str().unwrap();
+            let file = file.replace('\\', "/");
+            let source = read(&f);
+            let lines = with_records(&source).into_iter();
+            found.extend(lines.map(|l| (file.clone(), l.to_owned())));
+        }
+    }
+    // The order of the files is the system's. The lines of one stay as they are
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, RECORDS.map(|(f, l)| (f.to_owned(), l.to_owned())));
+    let storing = read(&crates()["sift-keeper"].join("src/storing.rs"));
+    assert_eq!(functions(&storing, "records.add("), [STORES]);
+    assert_eq!(switches(&storing), QUEUED);
+    for bad in [
+        "let found = shelf.record(id)?;",
+        "let record = snapshot.record(ids[0]).unwrap();",
+        "work.records.add(&record, sighting, at)?;",
+        "let sieve = Sieve::new(old);",
+    ] {
+        assert_eq!(with_records(bad), [bad]);
+    }
+    let beside = storing.replacen(
+        "let Ok(record) = self",
+        "if self.quick { return true; } let Ok(record) = self",
+        1,
+    );
+    assert_ne!(functions(&beside, "records.add("), [STORES]);
+}
+
+fn with_records(source: &str) -> Vec<&str> {
+    let words = [
+        ".record(",
+        "Record(record, met",
+        "records.add(",
+        "store.add(",
+        "Sieve::new(",
+        ".once_more(",
+    ];
+    lines_with(source, &words)
 }
 
 /// Which file asks whose signature counts, and all it says about it. Another place would be a key beside the owner's.
@@ -1624,10 +1770,17 @@ fn makes_rules(source: &str) -> bool {
     names(&code, &words).is_some()
 }
 
-/// The one way through the filter. Whatever a panic left behind, the answer is no.
-const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> Result<Cleared<'a>, Refused> { \
-    let engine = &mut self.engine; caught(|| torrent.filter(engine)).unwrap_or_else(|| { self.panics += 1; \
-    self.unreadable += self.engine.unreadable(); self.engine = Engine::new(self.rules.clone()); Err(Refused) }) }";
+/// The two ways through the filter, for a torrent and for a record, and what both go through. Whatever a panic left behind,
+/// the answer is no.
+const SIEVED: &str = "pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> Result<Cleared<'a>, Refused> { self.asked(|engine| \
+    torrent.filter(engine)) }";
+
+const SIEVED_AGAIN: &str = "pub fn once_more(&mut self, record: Record) -> Result<Record, Refused> { match self.asked(|engine| \
+    record.filter(engine)) { Ok(()) => Ok(record), Err(Refused) => { record.wipe(); Err(Refused) } } }";
+
+const GUARDS: &str = "fn asked<T>( &mut self, ask: impl FnOnce(&mut Engine) -> Result<T, Refused>, ) -> Result<T, Refused> { let \
+    engine = &mut self.engine; caught(|| ask(engine)).unwrap_or_else(|| { self.panics += 1; self.unreadable += \
+    self.engine.unreadable(); self.engine = Engine::new(self.rules.clone()); Err(Refused) }) }";
 
 /// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
 /// it leaves is one that nobody thought of.
@@ -1668,6 +1821,8 @@ fn only_a_panic_of_the_filter_or_of_a_store_is_survived() {
     let of = |name: &str, file: &str| read(&crates()[name].join("src").join(file));
     let sieve = of("sift-filter", "sieve.rs");
     assert_eq!(functions(&sieve, "torrent.filter("), [SIEVED]);
+    assert_eq!(functions(&sieve, "record.filter("), [SIEVED_AGAIN]);
+    assert_eq!(functions(&sieve, "caught("), [GUARDS]);
     assert_eq!(
         functions(&of("sift-store", "records.rs"), "caught("),
         [SURVIVED]
@@ -2998,19 +3153,35 @@ fn the_scans_see_what_they_look_for() {
     }
     assert!(!sets_assertions("[profile.release]\npanic = \"unwind\"\n"));
     let sieve = read(&root().join("crates/sift-filter/src/sieve.rs"));
-    for (from, to) in [
-        ("Err(Refused)\n        })", "other\n        })"),
+    for (call, pinned, from, to) in [
         (
-            "caught(|| torrent.filter(engine))",
-            "Some(torrent.filter(engine))",
+            "caught(",
+            GUARDS,
+            "Err(Refused)\n        })",
+            "other\n        })",
+        ),
+        (
+            "caught(",
+            GUARDS,
+            "caught(|| ask(engine))",
+            "Some(ask(engine))",
+        ),
+        (
+            "torrent.filter(",
+            SIEVED,
+            "self.asked(|engine| torrent.filter(engine))",
+            "torrent.filter(&mut self.engine)",
+        ),
+        (
+            "record.filter(",
+            SIEVED_AGAIN,
+            "self.asked(|engine| record.filter(engine))",
+            "record.filter(&mut self.engine)",
         ),
     ] {
         assert!(sieve.contains(from), "{from}");
-        assert_ne!(
-            functions(&sieve.replace(from, to), "torrent.filter("),
-            [SIEVED],
-            "{to}"
-        );
+        assert_eq!(functions(&sieve, call), [pinned]);
+        assert_ne!(functions(&sieve.replace(from, to), call), [pinned], "{to}");
     }
     for bad in [
         "let done = std::panic::catch_unwind(work);",

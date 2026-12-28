@@ -5,10 +5,14 @@
 //!                                                       store.redb  -->  thread of the index  -->  index/
 //! ```
 //!
+//! **Each record is filtered here, right before it is stored** (SPEC 3, 4.1). The crawler did so already, but one that was
+//! taken over sends what it likes. It is done in this thread and not in the one that reads the pipe: a hostile record can
+//! take seconds.
+//!
 //! A commit can take seconds and a full disk a minute. Meanwhile the pipe is read on, or refusals, the word that the way out is
 //! lost and the crawler's last message would wait behind a torrent. So there is a queue. It ends at [`BYTES`], and then the
 //! crawler waits: nothing that passed the filter is thrown away while Sift runs. The one exception is a Sift that ends: it
-//! waits for no room, and what is left out is met again.
+//! waits for no room, and begins to filter no record when its time is over. What is left out is met again.
 //!
 //! No line in the log says what came of a torrent. Of what the store counts only this is told: that it had to put damage right.
 
@@ -23,8 +27,9 @@ use crate::{
 };
 use sift_core::{
     pipe::{Again, Met},
-    record::Record,
+    record::{Hashes, Record},
 };
+use sift_filter::sieve::Sieve;
 use std::{
     collections::VecDeque,
     io::{self, Write},
@@ -41,6 +46,9 @@ const EACH: usize = 1 << 10;
 const LOOK: Duration = Duration::from_secs(1);
 /// Between two writes of the node cache, which can be 25 MiB.
 const NODES: Duration = Duration::from_secs(5 * 60);
+/// After the end was said records are filtered for this long at least, however little time the disk has left. One
+/// with 100 files takes a few milliseconds (SPEC 3).
+const FILTER: Duration = Duration::from_secs(1);
 /// How often one who waits for room looks whether Sift is to end.
 const MOMENT: Duration = Duration::from_millis(100);
 
@@ -50,12 +58,25 @@ enum Job {
     Nodes(Vec<u8>),
 }
 
+impl Job {
+    /// For one that nobody will take. The filter has not read it, so its words must not linger (SPEC 4.1).
+    fn wipe(self) {
+        if let Job::Record(record, ..) = self {
+            record.wipe();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Waiting {
     jobs: VecDeque<(Job, usize)>,
     bytes: usize,
     /// Nothing more comes. What waits is to be written by then.
     end: Option<Instant>,
+    /// From then on no record is begun with.
+    late: Option<Instant>,
+    /// How long a commit at the end is tried.
+    limit: Duration,
     /// There is a writer, or will be in a moment.
     begun: bool,
     /// The writer takes nothing more, because the disk did not for too long or because it is done.
@@ -94,22 +115,26 @@ impl Queue {
     /// Waits for room, but not when Sift is `ending`.
     fn push(&self, job: Job, bytes: usize, ending: impl Fn() -> bool) {
         let bytes = bytes + EACH;
-        self.with(|waiting, changed| {
+        let left_out = self.with(|waiting, changed| {
             let mut waiting = waiting;
             while !waiting.over && waiting.bytes > 0 && waiting.bytes + bytes > BYTES {
                 if ending() {
-                    return;
+                    return Some(job);
                 }
                 let waited = changed.wait_timeout(waiting, MOMENT);
                 waiting = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
             if waiting.over || waiting.end.is_some() {
-                return;
+                return Some(job);
             }
             waiting.bytes += bytes;
             waiting.jobs.push_back((job, bytes));
             changed.notify_all();
+            None
         });
+        if let Some(job) = left_out {
+            job.wipe();
+        }
     }
 
     fn with<T>(&self, then: impl FnOnce(std::sync::MutexGuard<'_, Waiting>, &Condvar) -> T) -> T {
@@ -121,10 +146,15 @@ impl Queue {
         )
     }
 
-    /// Nothing more comes. The writer writes what waits, and tries no longer than `limit` what fails.
-    pub fn close(&self, limit: Duration) {
+    /// Nothing more comes. The writer writes what waits, and tries no longer than `limit` from `began` on what fails.
+    pub fn close(&self, limit: Duration, began: Instant) {
         self.with(|mut waiting, changed| {
-            waiting.end.get_or_insert(Instant::now() + limit);
+            if waiting.end.is_none() {
+                let end = began + limit;
+                waiting.limit = limit;
+                waiting.end = Some(end);
+                waiting.late = Some(end.max(Instant::now() + FILTER));
+            }
             changed.notify_all();
         });
     }
@@ -158,14 +188,15 @@ impl Queue {
         })
     }
 
+    /// The end stays as it was told: the marks that are saved behind the writer have as long.
     fn over(&self) {
-        self.with(|mut waiting, changed| {
-            *waiting = Waiting {
-                over: true,
-                ..Waiting::default()
-            };
+        let left_out = self.with(|mut waiting, changed| {
+            waiting.over = true;
+            waiting.bytes = 0;
             changed.notify_all();
+            std::mem::take(&mut waiting.jobs)
         });
+        left_out.into_iter().for_each(|(job, _)| job.wipe());
     }
 
     /// Whether more may come.
@@ -174,9 +205,19 @@ impl Queue {
         self.with(|waiting, _| !waiting.over && waiting.end.is_none())
     }
 
+    /// How long a commit at the end is tried, as whoever closed it said.
+    pub fn limit(&self) -> Duration {
+        self.with(|waiting, _| waiting.limit)
+    }
+
     /// When Sift ends, if it does already.
     fn end(&self) -> Option<Instant> {
         self.with(|waiting, _| waiting.end)
+    }
+
+    /// Whether Sift ends, and it is too late to filter another record.
+    fn is_late(&self) -> bool {
+        self.with(|waiting, _| waiting.late.is_some_and(|late| Instant::now() >= late))
     }
 
     /// Waits before the next try, or until Sift is to end.
@@ -208,11 +249,19 @@ pub trait Around {
     fn log(&self, event: Event);
     /// The store could not be saved for too long, or not at the end: Sift ends with that.
     fn failed(&self, why: files::Error);
+    /// Whether a torrent with one of these hashes was refused before, or nobody can say that it was not.
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool;
+    /// The filter refused this one here: it is marked.
+    fn bar(&self, hashes: &Hashes);
+    /// No more of these will come: they can be saved.
+    fn save_the_rest(&self);
 }
 
 /// Has the files, and is alone with them.
 pub struct Writer<A> {
     pub records: Records,
+    /// With the rules the crawler has.
+    pub sieve: Sieve,
     pub data: Arc<Data>,
     pub around: A,
 }
@@ -260,8 +309,24 @@ impl Drop for Over<'_> {
 
 impl<A: Around> Work<A> {
     fn run(&mut self) {
+        let mut ending = false;
         loop {
-            let done = match self.queue.next(LOOK) {
+            let next = self.queue.next(LOOK);
+            // What was found so far is safe before it begins with what waits, which can take seconds: when Windows shuts down
+            // there may be no later commit
+            if !ending && let Some(end) = self.queue.end() {
+                ending = true;
+                let commit = |records: &mut Records, now| records.commit(now);
+                if self.writer.records.waits() && !self.commit_by(end, commit) {
+                    // What still waits could not be stored either
+                    if let Ok(Some(job)) = next {
+                        job.wipe();
+                    }
+                    self.last(end);
+                    return;
+                }
+            }
+            let done = match next {
                 Ok(Some(job)) => self.take(job),
                 Ok(None) => true,
                 Err(end) => {
@@ -278,21 +343,14 @@ impl<A: Around> Work<A> {
     /// Whether to go on.
     fn take(&mut self, job: Job) -> bool {
         match job {
-            Job::Record(record, met, at) => {
-                let sighting = Sighting {
-                    times: met.nodes,
-                    nodes: met.nodes,
-                    peers: Some(met.peers),
-                };
-                self.put(|records| records.add(&record, sighting, at))
-            }
+            Job::Record(record, met, at) => self.store(*record, met, at),
             Job::Again(again, at) => again.iter().all(|(hash, times)| {
                 let sighting = Sighting {
                     times,
                     nodes: 0,
                     peers: None,
                 };
-                self.put(|records| records.sight(hash, sighting, at))
+                self.put(|records, _| records.sight(hash, sighting, at))
             }),
             Job::Nodes(bytes) => {
                 self.nodes = Some(bytes);
@@ -301,9 +359,43 @@ impl<A: Around> Work<A> {
         }
     }
 
+    /// The one way into the store: past the filter, and past what was refused before.
+    ///
+    /// The second is asked last, and again before each try: the mark may have come while the record waited. One that comes
+    /// later takes nothing out. A crawler that was taken over could empty the store that way.
+    fn store(&mut self, record: Record, met: Met, at: SystemTime) -> bool {
+        if self.queue.is_late() {
+            record.wipe();
+            return true;
+        }
+        let hashes = record.hashes;
+        let Ok(record) = self.writer.sieve.once_more(record) else {
+            self.writer.around.bar(&hashes);
+            return true;
+        };
+        let sighting = Sighting {
+            times: met.nodes,
+            nodes: met.nodes,
+            peers: Some(met.peers),
+        };
+        let mut added = false;
+        let go_on = self.put(|records, around| {
+            if around.knows_as_refused(&hashes) {
+                return Ok(());
+            }
+            let done = records.add(&record, sighting, at);
+            added = done.is_ok();
+            done
+        });
+        if !added {
+            record.wipe();
+        }
+        go_on
+    }
+
     /// Gives it again until there is room. False when there was none for too long.
-    fn put(&mut self, mut give: impl FnMut(&mut Records) -> Result<(), Not>) -> bool {
-        while give(&mut self.writer.records) == Err(Not::Full) {
+    fn put(&mut self, mut give: impl FnMut(&mut Records, &A) -> Result<(), Not>) -> bool {
+        while give(&mut self.writer.records, &self.writer.around) == Err(Not::Full) {
             let now = self.writer.around.now();
             // It is given again right away also if there is still no room: then this waits
             let e = match self.writer.records.commit(now) {
@@ -379,10 +471,11 @@ impl<A: Around> Work<A> {
     }
 
     /// The last commit, and what was found last. The store first: the node cache can be written again by the next run. The
-    /// index loses nothing when it is not waited for to its end.
+    /// index loses nothing when it is not waited for to its end, so the marks do not wait behind it.
     fn last(&mut self, end: Instant) {
         self.hear_the_index();
         self.commit_by(end, |records, now| records.commit(now));
+        self.writer.around.save_the_rest();
         if self.nodes.is_some() {
             self.save_nodes(self.writer.around.now());
         }
@@ -395,25 +488,25 @@ impl<A: Around> Work<A> {
         }
     }
 
-    /// Tries until then, and at least once. Sift does not end as if all were well when it is in vain.
+    /// Tries until then, and at least once. Sift does not end as if all were well when it is in vain, which is `false`.
     fn commit_by(
         &mut self,
         end: Instant,
         mut commit: impl FnMut(&mut Records, Now) -> Result<Done, files::Error>,
-    ) {
+    ) -> bool {
         loop {
             let now = self.writer.around.now();
             let e = match commit(&mut self.writer.records, now) {
                 Ok(done) => {
                     self.committed(done, now);
-                    break;
+                    return true;
                 }
                 Err(e) => e,
             };
             self.after(Err(e.clone()), now);
             if Instant::now() + MOMENT > end {
                 self.writer.around.failed(e);
-                break;
+                return false;
             }
             std::thread::sleep(MOMENT);
         }

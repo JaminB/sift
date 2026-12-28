@@ -17,6 +17,13 @@ struct Bench {
     failed: Arc<Mutex<Option<files::Error>>>,
     /// Is called whenever the writer asks for the time, which it does before each commit and each file.
     looks: Arc<Mutex<Option<Look>>>,
+    /// What the keeper knows as refused, and what the writer refused itself.
+    known: Arc<Mutex<Vec<InfoHash>>>,
+    refused: Arc<Mutex<Vec<Hashes>>>,
+    /// Is called whenever the writer asks whether a torrent was refused before.
+    asked: Arc<Mutex<Option<Look>>>,
+    /// Is called when the marks of the writer are to be saved.
+    rest: Arc<Mutex<Option<Look>>>,
 }
 
 type Look = Box<dyn FnMut() + Send>;
@@ -28,6 +35,10 @@ impl Bench {
             said: Arc::default(),
             failed: Arc::default(),
             looks: Arc::default(),
+            known: Arc::default(),
+            refused: Arc::default(),
+            asked: Arc::default(),
+            rest: Arc::default(),
         }
     }
 
@@ -37,6 +48,7 @@ impl Bench {
         Work {
             writer: Writer {
                 records,
+                sieve: sieve(),
                 data,
                 around: self.clone(),
             },
@@ -69,6 +81,29 @@ impl Around for Bench {
     fn failed(&self, why: files::Error) {
         self.failed.lock().unwrap().get_or_insert(why);
     }
+
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool {
+        if let Some(asked) = &mut *self.asked.lock().unwrap() {
+            asked();
+        }
+        self.known.lock().unwrap().contains(&hashes.key())
+    }
+
+    fn bar(&self, hashes: &Hashes) {
+        self.refused.lock().unwrap().push(*hashes);
+    }
+
+    fn save_the_rest(&self) {
+        if let Some(rest) = &mut *self.rest.lock().unwrap() {
+            rest();
+        }
+    }
+}
+
+/// It refuses one invented word.
+fn sieve() -> Sieve {
+    let rules = sift_filter::rules::RuleSet::load(&crate::testkit::rule_set(1), sift_core::VERSION);
+    Sieve::new(Arc::new(rules.unwrap()))
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -145,7 +180,7 @@ fn the_index_follows_the_store_and_is_heard() {
             while !wait_for.is_none_or(said) && began.elapsed().as_secs() < 30 {
                 thread::sleep(MOMENT);
             }
-            queue.close(Duration::from_secs(5));
+            queue.close(Duration::from_secs(5), Instant::now());
             assert!(wait_for.is_none_or(said));
         });
     };
@@ -192,7 +227,7 @@ fn without_an_index_the_store_is_written_all_the_same() {
     let other = work.writer.records.index().unwrap();
     work.queue.begin();
     work.queue.record(torrent(1, 0), MET, at(5), never);
-    work.queue.close(Duration::from_secs(5));
+    work.queue.close(Duration::from_secs(5), Instant::now());
     let queue = work.queue.clone();
     work.writer.run(&queue);
     assert!(other.stop(Duration::from_secs(60)));
@@ -215,7 +250,7 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     queue.again(again, at(9), never);
     queue.nodes(b"one".to_vec());
     queue.nodes(b"two".to_vec());
-    queue.close(Duration::from_secs(60));
+    queue.close(Duration::from_secs(60), Instant::now());
     work.writer.run(&queue);
     queue.wait(Duration::from_secs(600));
     assert_eq!(held(&dir), [(1, 10, 3, 9), (2, 3, 3, 6)]);
@@ -489,4 +524,264 @@ fn the_node_cache_is_written_now_and_then_and_a_failure_ends_nothing() {
         "{said:?}"
     );
     assert_eq!(*bench.failed.lock().unwrap(), None);
+}
+
+/// Everything in the folder, by name.
+fn files(dir: &Dir) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| (name.clone(), fs::read(dir.0.join(name)).unwrap());
+    dir.names().into_iter().map(read).collect()
+}
+
+/// SPEC 4.1, 15: nothing is written before the filter ran. The writer asks for what was refused before right after the filter,
+/// and right before the store; at that moment the disk is as it was, and nothing waits. A torrent that the filter refuses does
+/// not come as far, and is told to whoever marks it.
+#[test]
+fn nothing_is_written_before_the_filter_ran() {
+    let dir = Dir::new("storing-filter");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    // Windows gives the bytes to nobody while the store is open, so there it is the length and the time only
+    let store = dir.0.join("store.redb");
+    let look = move || {
+        let about = fs::metadata(&store).unwrap();
+        (
+            fs::read(&store).ok(),
+            about.len(),
+            about.modified().unwrap(),
+        )
+    };
+    let before = look();
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let seen = asks.clone();
+    *bench.asked.lock().unwrap() = Some(Box::new(move || {
+        seen.lock().unwrap().push(look());
+    }));
+    let word = |n| Record {
+        publisher: Some("vel quokkel".into()),
+        ..torrent(n, 0)
+    };
+    let hand = |work: &mut Work<Bench>, record| {
+        assert!(work.take(Job::Record(Box::new(record), MET, at(1))));
+        let asked = std::mem::take(&mut *asks.lock().unwrap());
+        (asked, work.writer.records.waits())
+    };
+    assert_eq!(hand(&mut work, word(1)), (vec![], false));
+    assert_eq!(*bench.refused.lock().unwrap(), [word(1).hashes]);
+    assert_eq!(hand(&mut work, torrent(2, 0)), (vec![before], true));
+    assert_eq!(hand(&mut work, word(3)), (vec![], true));
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    assert_eq!(held(&dir), [(2, 3, 3, 1)]);
+    assert!(files(&dir).iter().all(|(_, bytes)| !has(bytes, b"quokkel")));
+    assert!(files(&dir).iter().any(|(_, bytes)| has(bytes, b"plum")));
+    // Not a word of it
+    assert!(bench.said.lock().unwrap().is_empty());
+}
+
+fn has(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|w| w == what)
+}
+
+/// The refusal of a hash can arrive while its record waits: for its turn, or for room in a store whose disk is full. What is in
+/// the store stays there, whatever a crawler says later.
+#[test]
+fn a_refusal_that_comes_while_the_record_waits_still_counts() {
+    let dir = Dir::new("storing-later");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let queue = work.queue.clone();
+    for n in [1, 2] {
+        queue.record(torrent(n, 0), MET, at(1), never);
+    }
+    bench.known.lock().unwrap().push(hash(1));
+    for _ in 0..2 {
+        let Ok(Some(job)) = queue.next(LOOK) else {
+            panic!("nothing waits");
+        };
+        assert!(work.take(job));
+    }
+    // Fills what may wait, and the refusal comes with the commit that makes room
+    let once = Sighting {
+        times: 1,
+        nodes: 0,
+        peers: None,
+    };
+    while work.writer.records.sight(hash(2), once, at(1)).is_ok() {}
+    let known = bench.known.clone();
+    *bench.looks.lock().unwrap() = Some(Box::new(move || {
+        known.lock().unwrap().extend([hash(2), hash(3)]);
+    }));
+    assert!(work.take(Job::Record(Box::new(torrent(3, 0)), MET, at(1))));
+    assert!(work.take(Job::Record(Box::new(torrent(4, 0)), MET, at(1))));
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    let there: Vec<u32> = held(&dir).iter().map(|t| t.0).collect();
+    assert_eq!(there, [2, 4]);
+    // It was not this filter that refused them
+    assert!(bench.refused.lock().unwrap().is_empty());
+}
+
+/// SPEC 8.2: 64 MiB of records that are slow to filter would keep Sift from ending, and a system that shuts down does not wait.
+/// What is left out is neither stored nor marked, since nobody read it.
+#[test]
+fn when_the_time_is_over_no_record_is_begun_with() {
+    let dir = Dir::new("storing-late");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let word = |n| Record {
+        source: Some("quokkel".into()),
+        ..torrent(n, 0)
+    };
+    for n in [1, 3, 5] {
+        work.queue.record(torrent(n, 0), MET, at(1), never);
+        work.queue.record(word(n + 1), MET, at(1), never);
+    }
+    let queue = work.queue.clone();
+    let mut next = || {
+        let Ok(Some(job)) = queue.next(LOOK) else {
+            panic!("nothing waits");
+        };
+        assert!(work.take(job));
+        bench.refused.lock().unwrap().len()
+    };
+    assert_eq!([next(), next()], [0, 1]);
+    // However little time is left, it goes on for a second
+    queue.close(Duration::ZERO, Instant::now());
+    let left = |waiting: &Waiting| waiting.late.unwrap() - waiting.end.unwrap();
+    let more = queue.with(|waiting, _| left(&waiting));
+    assert!(more >= FILTER && more < 2 * FILTER, "{more:?}");
+    assert_eq!([next(), next()], [1, 2]);
+    queue.with(|mut waiting, _| waiting.late = Some(Instant::now()));
+    assert_eq!([next(), next()], [2, 2]);
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    let there: Vec<u32> = held(&dir).iter().map(|t| t.0).collect();
+    assert_eq!(there, [1, 3]);
+    // With more time than that it goes on for as long
+    let queue = Queue::default();
+    queue.close(Duration::from_secs(9), Instant::now());
+    assert_eq!(queue.with(|waiting, _| left(&waiting)), Duration::ZERO);
+}
+
+/// SPEC 8.2: what was found before the end is safe before the writer begins with what waits, which can take seconds. When
+/// Windows shuts down there may be no later commit.
+#[test]
+fn at_the_end_it_commits_before_it_filters_what_waits() {
+    let dir = Dir::new("storing-first");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    for hook in [&bench.asked, &bench.rest] {
+        let (shelf, seen) = (work.writer.records.shelf(), counts.clone());
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            let count = shelf.snapshot().unwrap().count().unwrap();
+            seen.lock().unwrap().push(count);
+        }));
+    }
+    let queue = work.queue.clone();
+    for n in [2, 3] {
+        queue.record(torrent(n, 0), MET, at(1), never);
+    }
+    queue.close(Duration::from_secs(60), Instant::now());
+    work.run();
+    drop(work);
+    // They hold the file open
+    *bench.asked.lock().unwrap() = None;
+    *bench.rest.lock().unwrap() = None;
+    // Once, and not before each. Then all of it, and the marks of what was refused meanwhile
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 3]);
+    // Those do not wait for the index, which can take what is left of the time and loses nothing
+    let source = include_str!("../storing.rs");
+    let at = |what| source.find(what).unwrap();
+    assert!(at("around.save_the_rest();") < at("index.stop("));
+    assert_eq!(held(&dir).len(), 3);
+}
+
+/// A disk that fails for a moment does not send the writer on to what waits, with what was found still in memory only. One
+/// that fails until the time is up ends the filtering: what waits could not be stored either.
+#[test]
+fn the_first_commit_at_the_end_is_tried_again_too() {
+    for (breaks, limit, asked, stored) in [(2, 60, vec![1], 2), (u32::MAX, 0, vec![], 0)] {
+        let dir = Dir::new(&format!("storing-again-{limit}"));
+        let bench = Bench::new();
+        let mut work = bench.work(&dir);
+        assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
+        work.writer.records.breaks = breaks;
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let (shelf, seen) = (work.writer.records.shelf(), counts.clone());
+        *bench.asked.lock().unwrap() = Some(Box::new(move || {
+            let count = shelf.snapshot().unwrap().count().unwrap();
+            seen.lock().unwrap().push(count);
+        }));
+        let queue = work.queue.clone();
+        queue.record(torrent(2, 0), MET, at(1), never);
+        queue.close(Duration::from_secs(limit), Instant::now());
+        let before = testkit::wiped();
+        work.run();
+        drop(work);
+        *bench.asked.lock().unwrap() = None;
+        assert_eq!(*counts.lock().unwrap(), asked);
+        assert_eq!(held(&dir).len(), stored);
+        let gave_up = stored == 0;
+        assert_eq!(testkit::wiped() - before, usize::from(gave_up));
+        assert_eq!(bench.failed.lock().unwrap().is_some(), gave_up);
+    }
+}
+
+/// SPEC 4.1, 8.2: of a record that is not stored no text stays in memory, for whatever reason it is not.
+#[test]
+fn a_record_that_is_not_stored_is_wiped() {
+    let dir = Dir::new("storing-wipes");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let queue = work.queue.clone();
+    let wiped = |then: &mut dyn FnMut()| {
+        let before = testkit::wiped();
+        then();
+        testkit::wiped() - before
+    };
+    let job = |record| Job::Record(Box::new(record), MET, at(1));
+    let bad = Record {
+        source: Some("quokkel".into()),
+        ..torrent(1, 0)
+    };
+    bench.known.lock().unwrap().push(hash(2));
+    assert_eq!(wiped(&mut || assert!(work.take(job(bad.clone())))), 1);
+    assert_eq!(wiped(&mut || assert!(work.take(job(torrent(2, 0))))), 1);
+    assert_eq!(wiped(&mut || assert!(work.take(job(torrent(3, 0))))), 0);
+    // Not one that a torrent can have
+    let odd = Record {
+        piece_length: 0,
+        ..torrent(3, 0)
+    };
+    assert_eq!(wiped(&mut || assert!(work.take(job(odd.clone())))), 1);
+    // No room, and Sift ends
+    let give = |n| queue.record(torrent(n, 0), MET, at(1), || true);
+    assert_eq!(wiped(&mut || (4..7).for_each(give)), 0);
+    queue.with(|mut waiting, _| waiting.bytes += BYTES);
+    assert_eq!(wiped(&mut || give(7)), 1);
+    queue.with(|mut waiting, _| waiting.bytes -= BYTES);
+    // Too late: for one that waits, and for one that comes
+    queue.close(Duration::ZERO, Instant::now());
+    queue.with(|mut waiting, _| waiting.late = Some(Instant::now()));
+    assert_eq!(wiped(&mut || give(8)), 1);
+    let Ok(Some(late)) = queue.next(LOOK) else {
+        panic!("nothing waits");
+    };
+    let mut late = Some(late);
+    assert_eq!(wiped(&mut || assert!(work.take(late.take().unwrap()))), 1);
+    // The disk is full until the time is up
+    let once = Sighting {
+        times: 1,
+        nodes: 0,
+        peers: None,
+    };
+    queue.with(|mut waiting, _| waiting.late = None);
+    work.writer.records.breaks = u32::MAX;
+    while work.writer.records.sight(hash(3), once, at(1)).is_ok() {}
+    assert_eq!(wiped(&mut || assert!(!work.take(job(torrent(10, 0))))), 1);
+    // The writer has ended, with two that wait
+    assert_eq!(wiped(&mut || queue.over()), 2);
+    assert_eq!(wiped(&mut || give(9)), 1);
 }

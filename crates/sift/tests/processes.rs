@@ -178,6 +178,14 @@ const TESTS: &[(&str, fn())] = &[
         "run_finds_and_keeps_what_passes_the_filter",
         whole::finds_and_keeps,
     ),
+    (
+        "what_a_crawler_lies_about_is_refused_by_the_keeper",
+        whole::finds_out_a_liar,
+    ),
+    (
+        "a_planted_trace_is_found",
+        whole::traces::finds_what_is_planted,
+    ),
     #[cfg(unix)]
     (
         "run_ends_in_order_when_asked",
@@ -263,6 +271,7 @@ fn play(role: &str) {
     let program = myself();
     match name {
         "ends" => return,
+        "liar" => whole::play_with_a_liar(address),
         "whole" => whole::play(address, false),
         "until" => whole::play(address, true),
         "panicking-keeper" => {
@@ -297,6 +306,9 @@ fn play(role: &str) {
     let held = sandbox::enter();
     match name {
         "hostile" | "hostile-old" => hostile_crawl(held, address, program),
+        "lies" => real(held, async |_, out, stopping, _| {
+            whole::lies(out, stopping).await;
+        }),
         "without" => real(held, async |_, _, _, _| {}),
         "dumps" => {
             held.unwrap();

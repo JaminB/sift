@@ -20,17 +20,47 @@ pub const REFUSED: InfoHash = InfoHash([
     0x8f, 0xdc, 0x09, 0x87, 0x64, 0x97, 0x30, 0x60, 0x5f, 0x00, 0xfb, 0x1b, 0x1a, 0x03, 0xea, 0x28,
     0xd2, 0x0f, 0x21, 0x7a,
 ]);
+/// The word that is refused is in the path of a file only.
+pub const BY_PATH: InfoHash = InfoHash([
+    0x80, 0x52, 0x32, 0x25, 0x55, 0xa7, 0x24, 0x54, 0xc3, 0xfc, 0xd1, 0x0d, 0xc8, 0x45, 0xe1, 0x2f,
+    0x39, 0xdd, 0x2a, 0x17,
+]);
+/// No word of it is refused, but its name is 5 bytes too long (SPEC 13).
+pub const LONG: InfoHash = InfoHash([
+    0xfe, 0xd4, 0x28, 0x00, 0xd7, 0xb0, 0x70, 0x3a, 0xe9, 0x37, 0x64, 0xbc, 0x23, 0xf6, 0x3f, 0xc6,
+    0xce, 0xbd, 0x5b, 0xee,
+]);
+/// Nor of this one. Its name is no UTF-8 (SPEC 4.2).
+pub const UNREAD: InfoHash = InfoHash([
+    0xcd, 0x24, 0x0f, 0xca, 0x5f, 0x47, 0x63, 0x25, 0xe1, 0xa3, 0xf0, 0x6f, 0x8a, 0x66, 0x69, 0x82,
+    0xa4, 0x4d, 0xbd, 0xa3,
+]);
+/// All that is not to be stored.
+pub const BAD: [InfoHash; 4] = [REFUSED, BY_PATH, LONG, UNREAD];
+/// Every word and name in those, and none is in the one that is kept.
+pub const WORDS: [&str; 5] = ["quokkel", "pear basket", "mango", "tazzig", "lant grove"];
 const NODES: u8 = 60;
 
-fn dict(hash: &InfoHash) -> Vec<u8> {
-    let name = match *hash {
-        KEPT => "plum marble",
-        REFUSED => "quokkel marble",
+pub fn dict(hash: &InfoHash) -> Vec<u8> {
+    let text = |s: &[u8]| [format!("{}:", s.len()).as_bytes(), s].concat();
+    let tazzig = "tazzig ".repeat(147);
+    let (files, name) = match *hash {
+        KEPT => (None, &b"plum marble"[..]),
+        REFUSED => (None, &b"quokkel marble"[..]),
+        BY_PATH => (Some([&b"mango"[..], b"quokkel.txt"]), &b"pear basket"[..]),
+        LONG => (None, tazzig.as_bytes()),
+        UNREAD => (None, &b"vex\xf6lant grove"[..]),
         _ => panic!("nobody told of that one"),
     };
-    let head = format!("d6:lengthi5e4:name{}:{name}", name.len());
+    let head = match files {
+        None => b"d6:lengthi5e".to_vec(),
+        Some(path) => {
+            let path = path.map(text).concat();
+            [b"d5:filesld6:lengthi5e4:pathl", &path[..], b"eee"].concat()
+        }
+    };
     let tail = format!("12:piece lengthi16384e6:pieces20:{}e", "p".repeat(20));
-    (head + &tail).into_bytes()
+    [&head[..], b"4:name", &text(name), tail.as_bytes()].concat()
 }
 
 /// Each in a network of its own.
@@ -38,8 +68,9 @@ fn node(n: u8) -> [u8; 6] {
     [185, n, 0, 1, 26, 225]
 }
 
+/// Each torrent has four of its own, so that none waits until the peer of another has rested.
 pub fn peers() -> impl Iterator<Item = [u8; 6]> {
-    (0..4).map(|n| [37, n, 9, 77, 71, 213])
+    (0..4 * (1 + BAD.len() as u8)).map(|n| [37, n, 9, 77, 71, 213])
 }
 
 /// The ids are spread evenly.
@@ -163,27 +194,26 @@ fn answer(n: u8, question: &[u8], told: &Mutex<Told>) -> Vec<u8> {
         .flat_map(|k| [&id(k)[..], &node(k)].concat())
         .collect();
     let id = id(n);
+    let all = [&[KEPT][..], &BAD].concat();
     let peers: Vec<_> = peers().collect();
-    let samples = [KEPT.0, REFUSED.0].concat();
+    let samples: Vec<u8> = all.iter().flat_map(|hash| hash.0).collect();
     let r = if has(b"17:sample_infohashes") {
         told.lock().unwrap().samples += 1;
         Out::dict([
             (&b"id"[..], Out::bytes(&id)),
             (b"interval", Out::Int(0)),
             (b"nodes", Out::bytes(&nodes)),
-            (b"num", Out::Int(2)),
+            (b"num", Out::Int(all.len() as i64)),
             (b"samples", Out::bytes(&samples)),
         ])
     } else if has(b"9:get_peers") {
-        assert!(has(&KEPT.0) || has(&REFUSED.0));
+        let which = all.iter().position(|hash| has(&hash.0)).unwrap();
+        let own = peers.iter().skip(4 * which).take(4);
         told.lock().unwrap().looked += 1;
         Out::dict([
             (&b"id"[..], Out::bytes(&id)),
             (b"token", Out::bytes(b"pear")),
-            (
-                b"values",
-                Out::List(peers.iter().map(|p| Out::bytes(p)).collect()),
-            ),
+            (b"values", Out::List(own.map(|p| Out::bytes(p)).collect())),
         ])
     } else {
         assert!(has(b"9:find_node"));

@@ -278,3 +278,68 @@ fn a_stop_is_noticed_while_the_keeper_is_slow() {
         assert_eq!(metadata.used(), 0);
     });
 }
+
+/// SPEC 4.1, 13: over any cap by one, a dict is refused whole and marked with both its hashes, and what is just within it is a
+/// record. The names are all good, so it is the cap and not the filter.
+#[test]
+fn a_dict_over_any_cap_is_refused_and_marked() {
+    use sift_core::info::{
+        MAX_COMPONENT, MAX_DEPTH, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS, MAX_PARTS,
+    };
+    let text = |s: &str| format!("{}:{s}", s.len());
+    let torrent = |files: &[Vec<String>], name: &str, keys: &[String]| {
+        // Sorted, and all of them before "files" or after "pieces"
+        let list: String = files
+            .iter()
+            .map(|path| {
+                let path: String = path.iter().map(|part| text(part)).collect();
+                format!("d6:lengthi0e4:pathl{path}ee")
+            })
+            .collect();
+        let others: String = keys.iter().map(|key| text(key) + "i1e").collect();
+        let tail = format!("4:name{}12:piece lengthi16384e6:pieces0:", text(name));
+        format!("d5:filesl{list}e{tail}{others}e").into_bytes()
+    };
+    let one = |parts: Vec<String>| vec![parts];
+    let keys = |n: usize| (0..n).map(|n| format!("x{n:02}")).collect::<Vec<_>>();
+    let a = |n: usize| "a".repeat(n);
+    let plum = || vec![a(1)];
+    // Each path has 32 parts of its own
+    let parts = |n: usize| {
+        let all = (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
+        all.chunks(MAX_DEPTH).map(<[_]>::to_vec).collect::<Vec<_>>()
+    };
+    let files = |n: usize| (0..n).map(|n| vec![n.to_string()]).collect::<Vec<_>>();
+    type Make<'a> = &'a dyn Fn(usize) -> Vec<u8>;
+    let cases: [(&str, usize, Make); 7] = [
+        ("name", MAX_NAME, &|n| torrent(&one(plum()), &a(n), &[])),
+        ("part", MAX_COMPONENT, &|n| {
+            torrent(&one(vec![a(n)]), "plum", &[])
+        }),
+        ("depth", MAX_DEPTH, &|n| {
+            torrent(&one(vec![a(1); n]), "plum", &[])
+        }),
+        ("key", MAX_EXTRA, &|n| {
+            torrent(&one(plum()), "plum", &["x".repeat(n)])
+        }),
+        ("keys", MAX_OTHER_KEYS, &|n| {
+            torrent(&one(plum()), "plum", &keys(n))
+        }),
+        ("files", MAX_FILES, &|n| torrent(&files(n), "plum", &[])),
+        ("parts", MAX_PARTS, &|n| torrent(&parts(n), "plum", &[])),
+    ];
+    let mut judge = judge(16 << 20);
+    let metadata = Metadata::new(&Budgets::default());
+    let mut read = |dict: &[u8]| {
+        let hash = InfoHash(Sha1::digest(dict).into());
+        let verified = fetched(dict, hash);
+        let room = metadata.hold(1).unwrap();
+        let judged = judge.judge(&verified, &room);
+        assert!(judged.marks == Mark::both(&key(), &verified));
+        judged.record.is_some()
+    };
+    for (what, most, make) in cases {
+        assert!(read(&make(most)), "{what}");
+        assert!(!read(&make(most + 1)), "{what}");
+    }
+}

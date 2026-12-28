@@ -3,7 +3,7 @@ use sift_core::pipe::{Fetched, ToKeeper, Wanted};
 use sift_filter::rules::{Draft, Then};
 use sift_wire::{
     id::InfoHash,
-    peer::{Fetch, PeerId, Step, Verified},
+    peer::{Fetch, PIECE, PeerId, Step, Verified},
 };
 use std::{
     pin::pin,
@@ -26,7 +26,7 @@ pub fn rule_set() -> Vec<u8> {
     draft.finish().unwrap()
 }
 
-/// A dict of one piece as a peer sends it, taken in by a real [`Fetch`].
+/// A dict as a peer sends it, taken in by a real [`Fetch`].
 pub fn fetched(dict: &[u8], asked: InfoHash) -> Verified {
     let (mut fetch, _) = Fetch::new(asked, &PeerId([1; 20]), u32::MAX);
     let mut say = |bytes: &[u8]| fetch.receive(bytes).expect("a good peer");
@@ -43,10 +43,13 @@ pub fn fetched(dict: &[u8], asked: InfoHash) -> Verified {
     };
     let hello = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", dict.len());
     say(&message(0, &hello, &[]));
-    match say(&message(1, "d8:msg_typei1e5:piecei0ee", dict)) {
-        Step::Done(dict) => dict,
-        other => panic!("{other:?}"),
+    for (n, piece) in dict.chunks(PIECE).enumerate() {
+        let head = format!("d8:msg_typei1e5:piecei{n}ee");
+        if let Step::Done(dict) = say(&message(1, &head, piece)) {
+            return dict;
+        }
     }
+    panic!("it wants more")
 }
 
 /// It ends by itself without one, and with one only when it is asked to.

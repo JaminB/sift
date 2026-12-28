@@ -7,11 +7,11 @@ use crate::{
     guess::{self, Content, Guesses},
     identity::{self, Identity},
     info::{
-        MAX_COMPONENT, MAX_DEPTH, MAX_DICT, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
-        v2_piece_length,
+        Filter, MAX_COMPONENT, MAX_DEPTH, MAX_DICT, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS,
+        Place, Refused, v2_piece_length,
     },
     pipe::frame::{Reader, TooLong, Writer},
-    text::{GROWTH, Oddities, is_clean},
+    text::{GROWTH, Oddities, Readings, is_clean},
 };
 use sift_wire::{id::InfoHash, wiped::Wiped};
 use std::{cmp::Reverse, collections::HashMap, fmt};
@@ -216,9 +216,75 @@ impl Record {
         .checked()
     }
 
+    /// Shows the filter every string that is kept, as [`Unfiltered::filter`](crate::info::Unfiltered::filter) does with
+    /// those of an info dict, and says whether they all pass. For whoever has a record and not the dict: the keeper, of one
+    /// that came over the pipe or out of the store (SPEC 3, 4.6).
+    ///
+    /// It has less to look at than the first time: no bytes as they were received, no other spellings, no names of padding,
+    /// and no marks for direction. So it takes the place of nothing.
+    pub fn filter(&self, filter: &mut impl Filter) -> Result<(), Refused> {
+        self.show(filter);
+        match filter.passes() {
+            true => Ok(()),
+            false => Err(Refused),
+        }
+    }
+
+    fn show(&self, filter: &mut impl Filter) {
+        // Taken apart, so that a new field that can hold text has to be thought of
+        let Self {
+            hashes: _,
+            name,
+            single,
+            files,
+            padding: _,
+            piece_length: _,
+            piece_count: _,
+            private: _,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar: _,
+            collections: _,
+            dict_size: _,
+            oddities: _,
+            // Made of what is shown
+            derived: _,
+            // Hashes that the torrent claims
+            identities: _,
+            halves_differ: _,
+        } = self;
+        let mut show = |place, text: &str| {
+            let raw = text.as_bytes();
+            filter.read(place, Readings::of(raw).all(raw));
+        };
+        show(Place::Name, name);
+        // The one file of such a torrent has its name
+        let alone = *single && files.iter().all(|f| f.path == *name);
+        let files = if alone { &[][..] } else { files };
+        // A directory once for the files that follow each other in it, or a long path would cost as much as it has files
+        let mut path: Vec<&str> = Vec::new();
+        for f in files {
+            for (depth, part) in f.path.split('/').enumerate() {
+                if path.get(depth) != Some(&part) {
+                    path.truncate(depth);
+                    path.push(part);
+                    show(Place::Component { depth }, part);
+                }
+            }
+        }
+        let others = [source, publisher, publisher_url];
+        for text in others.into_iter().flatten().chain(other_keys) {
+            show(Place::Other, text);
+        }
+    }
+
     /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
     /// about, out of reach.
     pub fn wipe(mut self) {
+        #[cfg(any(test, feature = "testkit"))]
+        crate::testkit::count_a_wipe();
         identity::wipe(std::mem::take(&mut self.identities));
         for text in self.texts() {
             drop(Wiped::from(text.into_bytes()));

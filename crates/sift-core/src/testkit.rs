@@ -7,6 +7,20 @@ use crate::{
     text::Oddities,
 };
 use sift_wire::id::InfoHash;
+use std::cell::Cell;
+
+thread_local! {
+    static WIPED: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn count_a_wipe() {
+    WIPED.set(WIPED.get() + 1);
+}
+
+/// How many records this thread wiped. Nobody may look at memory once it was given back.
+pub fn wiped() -> usize {
+    WIPED.get()
+}
 
 /// A torrent of one file. `size` also tells it from another.
 pub fn record(name: &str, size: u32) -> Record {

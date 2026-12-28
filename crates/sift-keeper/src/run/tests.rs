@@ -773,7 +773,11 @@ fn what_the_keeper_refuses_is_marked_like_any_other() {
     let dir = Dir::new("run-refuses");
     let (data, mut desk, _crawler) = set_on_desk(&dir);
     desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
-    let log = || fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    let log = || {
+        let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+        let lines = text.lines().filter(|line| !of_a_new_index(line));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
     let before = log();
     let (v1, v2) = (|n| InfoHash([n; 20]), |n| V2Hash([n; 32]));
     let all = [
@@ -807,7 +811,7 @@ fn what_the_keeper_refuses_is_marked_like_any_other() {
         Around::bar(&desk, &Hashes::V1(InfoHash(hash)));
     }
     let said = Event::DenyTooFast.to_string();
-    assert_eq!(log().lines().filter(|l| l.ends_with(&said)).count(), 1);
+    assert_eq!(log().iter().filter(|l| l.ends_with(&said)).count(), 1);
 }
 
 /// SPEC 4.6: a torrent that was stored under other rules is read once more with those of now before anybody sees it. The store

@@ -117,9 +117,32 @@ pub(crate) fn key_of(title: &str) -> Option<[u8; 16]> {
     any.then(|| *all.first_chunk().expect("16 of 32 bytes"))
 }
 
-/// The same for the title in this name alone. [`guess`] takes that of the largest file where the name has none.
-pub(crate) fn key_in(name: &str, kind: Kind) -> Option<[u8; 16]> {
+/// The same for the title in this name alone, read as what the name says it is. [`guess`] goes by the files and takes the
+/// title of the largest where the name has none, so a program that is called like an episode would have another title there.
+pub(crate) fn key_in(name: &str) -> Option<[u8; 16]> {
+    let kind = if names_picture(name) {
+        Kind::Video
+    } else {
+        Kind::Other
+    };
     key_of(&read(name, kind).title?)
+}
+
+/// Whether a name has a mark that only films and shows have: "S01E02", lines, a video codec or a source.
+fn names_picture(name: &str) -> bool {
+    let words = words(name);
+    let next = |n: usize| words.get(n + 1).map_or("", |w| w.low.as_str());
+    words.iter().enumerate().any(|(n, w)| {
+        let low = w.low.as_str();
+        low.starts_with('s') && matches!(episode(low), Some((_, Some(_), _)))
+            || resolution(low).is_some()
+            || video_codec(low).is_some()
+            || is_source(low)
+            || matches!(
+                (low, next(n)),
+                ("web", "dl" | "rip") | ("blu", "ray") | ("h", "264" | "265")
+            )
+    })
 }
 
 impl fmt::Debug for Guesses {

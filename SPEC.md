@@ -857,7 +857,9 @@ scripts that open in an editor, libraries, links, documents with macros, `autoru
 disc. Many honest torrents share those, and else five small torrents would turn a file of theirs against all of them. *A title names
 media* by the strict rule of 5.2, applied to the torrent's own name, not by the guesses of 7. The title is what the guesses
 find in that name alone: with the name of the largest file, which 7 falls back on, any films with an `a.exe` would
-be called "a". Two titles are different when their keys are (7): another year, season or quality is no other title. Where a name of
+be called "a". It is read as what the name says, not as what lies in the torrent: with an episode ("S01E02"), lines, a video codec or a source in it as
+the name of a film or show, and else as one of music or a book. So a program that is called like an episode has the title of that series.
+Two titles are different when their keys are (7): another year, season or quality is no other title. Where a name of
 media has no title in it ("1080p Glass Harbor 2011 BluRay"), the whole name counts as one for a campaign, since such names
 can still be told apart. For the odd one out it counts as none: nobody knows whether two torrents called "1080p BluRay 2011" are of one film. A file is a program by the names it has in the
 torrent at hand, so a film is not marked when others call its bytes a program.
@@ -937,6 +939,13 @@ took 7 ms, and 103 more of 4 to 5 ms each ended the round; no index was there to
 * *Look like more titles than there are:* one film written in several ways ("Glass Harbor", "Glass Harbour", "NEW Glass Harbor") counts as several. So
   a program needs no five films to become a campaign, only five names. It has to be the main file of torrents named as media all the same.
 * *Slow Sift down:* see above.
+
+**What the titles get wrong.** Fakes named as episodes of one series count as one title, however many there are, so they make no campaign by themselves.
+Two different episodes also count as two copies of one title for the odd one out. A season without any mark of a picture stays in the title
+("Mara Vell S24 2011 [FLAC]"), since there it can be a model or a number. Albums of one singer written "Singer - 1999 - Album" are one title
+when the name has the mark of a picture as well (a concert "1080p BluRay"). A program's version can look like an episode ("1.2x64"): in a name that has
+the marks of a film too, the title ends before it. That joins programs whose names are the same up to there, so it can hide a campaign and makes none.
+An honest game named like an episode can be the odd one out among the films of that series. Most names of programs do not name media (5.2) and have no title at all.
 
 So a mark says what was seen. That there is none says nothing, and no word says that somebody looked and found nothing. How
 often each rule is right, or wrong, on real torrents is [UNK] until the first live run (#43).

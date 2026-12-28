@@ -562,6 +562,86 @@ fn a_title_is_of_the_torrents_own_name() {
     assert_eq!(odd(FILMS[0]), [Sign::OddOneOut]);
 }
 
+/// Whatever lies in it: a program that is called like an episode is of the series.
+#[test]
+fn episodes_of_one_series_are_one_title() {
+    let campaign = |names: [&str; 5]| {
+        let all = names.map(|n| program(n, 7));
+        let rows = Rows::of(&all);
+        let found = all.each_ref().map(|r| marks(r, &rows));
+        assert!(found.iter().all(|f| *f == found[0]), "{names:?}");
+        found[0] == [Sign::Campaign]
+    };
+    let episodes = [
+        "Lantern Harbor S01E01 720p WEB-DL",
+        "Lantern.Harbor.S01E02.1080p.WEB-DL",
+        "Lantern Harbor S02E03",
+        "Lantern Harbor 2x04 720p HDTV",
+        "Lantern Harbor S03 1080p BluRay",
+    ];
+    assert!(!campaign(episodes));
+    assert!(campaign([
+        "Lantern Harbor S01E01 720p WEB-DL",
+        "Glass Road S01E01 720p WEB-DL",
+        "Velvet Orbit S01E01 720p WEB-DL",
+        "Marble Thistle S01E01 720p WEB-DL",
+        "Copper Field S01E01 720p WEB-DL",
+    ]));
+    // Albums of one singer are several titles, and what is no picture has no season
+    assert!(campaign([
+        "Mara Vell - 1999 - Salt Road [FLAC]",
+        "Mara Vell - 2001 - Night Glass [FLAC]",
+        "Mara Vell - 2004 - Quill [FLAC]",
+        "Mara Vell S24 2011 [FLAC]",
+        "Mara Vell S25 2011 [FLAC]",
+    ]));
+
+    let name = episodes[0];
+    let films: Vec<_> = episodes.iter().map(|n| film(n)).collect();
+    let odd = [
+        program(name, 9),
+        torrent(name, &[("a.rar", 900, 0, 0), ("password.txt", 1, 0, 0)]),
+        torrent(name, &[("a.mkv", 900, 0, 0), ("a.exe", 9, 0, 0)]),
+    ];
+    for r in &odd {
+        let rows = Rows::of(films.iter().chain([r]));
+        assert_eq!(marks(r, &rows), [Sign::OddOneOut]);
+        assert_eq!(marks(&films[0], &rows), []);
+    }
+}
+
+/// A version can look like an episode ("1.2x64") and a model like a season.
+#[test]
+fn a_version_is_no_episode_of_a_film() {
+    // Programs by their own names have no title, so nothing is compared
+    for name in [
+        "Quill Studio 1.2x64 2023",
+        "Quill Studio 3.2x64 Portable 2023 1080p",
+        "Quill S24 Suite 2023",
+        "Quill Player v2.1 2x64 x264 1080p",
+    ] {
+        assert!(title(&program(name, 7)).is_none(), "{name}");
+    }
+    // With the marks of a film in it as well, only what stands before the version is the title. That joins versions,
+    // and no names that differ before it
+    let key = |r: &Record| title(r).map(|t| (t.key, t.found));
+    let of = |name: &str| key(&program(name, 7)).unwrap();
+    let quill = of("Quill Harbor 1.2x64 1080p BluRay x264");
+    assert!(quill == of("Quill Harbor 1.3x64 1080p BluRay x264"));
+    assert!(quill != of("Marble Harbor 1.2x64 1080p BluRay x264"));
+    // What lies in it changes nothing
+    for name in FILMS.into_iter().chain([
+        "Quill Harbor 2x64 1080p BluRay x264",
+        "Mara Vell - 1999 - Salt Road [FLAC]",
+        "Mara Vell S24 2011 [FLAC]",
+        "Glass Road - 2011 - 1080p BluRay",
+        "Glass Road - 2011 - h 264 [AAC]",
+        "S01E01 720p WEB-DL",
+    ]) {
+        assert!(key(&film(name)) == key(&program(name, 7)), "{name}");
+    }
+}
+
 /// The torrents of one half are not added to those of the other.
 #[test]
 fn a_hybrid_joins_nobody() {

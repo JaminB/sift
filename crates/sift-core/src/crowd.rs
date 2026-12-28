@@ -178,13 +178,13 @@ struct Title {
     found: bool,
 }
 
-/// By the torrent's own name alone. The names of its files are left out: with one that says nothing, as `a.exe`, films of any
-/// title would all be called "a".
+/// By the torrent's own name alone, whatever lies in it: a fake has the title of what it is called after. The names of its
+/// files are left out: with one that says nothing, as `a.exe`, films of any title would all be called "a".
 fn title(r: &Record) -> Option<Title> {
     if !risk::names_media(&r.name) {
         return None;
     }
-    let found = guess::key_in(&r.name, r.derived.guesses.kind);
+    let found = guess::key_in(&r.name);
     Some(Title {
         key: found.or_else(|| guess::key_of(&r.name))?,
         found: found.is_some(),

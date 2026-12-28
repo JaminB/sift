@@ -1661,7 +1661,6 @@ fn a_table_that_is_missing_is_damage() {
     gone(&|tx| tx.delete_table(PRINTS).unwrap());
     gone(&|tx| tx.delete_table(CHANGED).unwrap());
     gone(&|tx| tx.delete_table(CROWD).unwrap());
-    gone(&|tx| tx.delete_table(MOVED).unwrap());
     for name in [
         META_SCHEMA,
         META_STORE,

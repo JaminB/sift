@@ -99,18 +99,27 @@ impl Guesses {
     ///
     /// The store keeps this. Another answer for the same name needs a new schema there.
     pub fn title_key(&self) -> Option<[u8; 16]> {
-        let title = self.title.as_ref()?;
-        let mut of = Sha256::new_with_prefix(b"sift title key 1");
-        let mut any = false;
-        // Looked at after it was made small: a capital can become a letter and a mark
-        let small = title.chars().flat_map(char::to_lowercase);
-        for c in small.filter(|c| c.is_alphanumeric()) {
-            of.update(c.encode_utf8(&mut [0; 4]));
-            any = true;
-        }
-        let all: [u8; 32] = of.finalize().into();
-        any.then(|| *all.first_chunk().expect("16 of 32 bytes"))
+        key_of(self.title.as_ref()?)
     }
+}
+
+/// See [`Guesses::title_key`]. `None` where there is no letter and no digit.
+pub(crate) fn key_of(title: &str) -> Option<[u8; 16]> {
+    let mut of = Sha256::new_with_prefix(b"sift title key 1");
+    let mut any = false;
+    // Looked at after it was made small: a capital can become a letter and a mark
+    let small = title.chars().flat_map(char::to_lowercase);
+    for c in small.filter(|c| c.is_alphanumeric()) {
+        of.update(c.encode_utf8(&mut [0; 4]));
+        any = true;
+    }
+    let all: [u8; 32] = of.finalize().into();
+    any.then(|| *all.first_chunk().expect("16 of 32 bytes"))
+}
+
+/// The same for the title in this name alone. [`guess`] takes that of the largest file where the name has none.
+pub(crate) fn key_in(name: &str, kind: Kind) -> Option<[u8; 16]> {
+    key_of(&read(name, kind).title?)
 }
 
 impl fmt::Debug for Guesses {

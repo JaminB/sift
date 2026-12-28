@@ -157,11 +157,10 @@ fn a_program_that_others_put_under_five_films_is_not_suspicious() {
 /// One point more must never be the one that is missing.
 #[test]
 fn a_plain_signal_never_makes_a_torrent_suspicious() {
-    for own in 0..=99 {
-        let points = u8::from(own + 1 != risk::SUSPICIOUS);
-        let before = own >= risk::SUSPICIOUS;
-        assert_eq!(own + points >= risk::SUSPICIOUS, before, "{own}");
+    for (own, points) in [(0, 1), (38, 1), (39, 0), (40, 1), (99, 1)] {
+        assert_eq!(plain_points(own), points, "{own}");
     }
+    assert_eq!(risk::SUSPICIOUS, 40);
 }
 
 /// The second attack: packing a bad program into many other torrents must not shield those that are nothing else.
@@ -346,7 +345,7 @@ fn the_main_file_is_the_largest_or_half_of_it() {
     let s = s.unwrap();
     assert_eq!(
         (s.points, s.code, s.file, s.files),
-        (60, Some(Code::Program), Some(1), 1)
+        (60, Some(Code::Program), Some(1), 2)
     );
     assert_eq!(super::rows(&all[0]).len(), 2);
 }
@@ -443,6 +442,76 @@ fn what_many_hybrids_have_beside_something_is_common_for_them() {
     // And that many have it is no mark by itself
     let many: Vec<_> = (0..90).map(|_| of(FILMS[6], 7, 7)).collect();
     assert_eq!(marks(&many[0], &Rows::of(&many)), []);
+}
+
+/// Several files of one torrent can be the same program by one identity and differ by the other. Their order says nothing.
+#[test]
+fn the_order_of_files_decides_nothing() {
+    let mut all: Vec<_> = FILMS[..5]
+        .iter()
+        .map(|f| torrent(f, &[("a.exe", 40, 0, 9)]))
+        .collect();
+    let beside = |n| {
+        torrent(
+            &format!("Quill {n}"),
+            &[("a.exe", 40, 5, 0), ("b.iso", 90, 0, 0)],
+        )
+    };
+    all.extend((0..COMMON as u32 + 1).map(beside));
+    let of = |one, other| {
+        let files = [
+            ("z.mkv", 900, 0, 0),
+            ("a.exe", 40, one, 9),
+            ("b.exe", 40, other, 9),
+        ];
+        torrent(FILMS[0], &files)
+    };
+    for r in [of(5, 6), of(6, 5)] {
+        // One of the two is common, so the program is
+        assert_eq!(
+            marks(&r, &Rows::of(all.iter().chain([&r]))),
+            [Sign::Elsewhere]
+        );
+    }
+    let r = of(6, 8);
+    let rows = Rows::of(all.iter().chain([&r]));
+    assert_eq!(marks(&r, &rows), [Sign::Campaign]);
+    let Ok(found) = risk(&r, &rows);
+    let s = found.signals().iter().find(|s| s.sign == Sign::Campaign);
+    assert_eq!(s.map(|s| (s.file, s.files)), Some((Some(1), 2)));
+}
+
+/// The title is the one of the torrent's own name. The name of a file says nothing, and a name of media in which no title is
+/// found is one of its own.
+#[test]
+fn a_title_is_of_the_torrents_own_name() {
+    let names = [
+        "1080p Glass Harbor 2011 BluRay",
+        "1080p Marble 2011 BluRay",
+        "1080p Velvet Orbit 2012 BluRay",
+        "1080p Copper Field 1987 BluRay",
+        "1080p Night Thistle 2018 BluRay",
+    ];
+    let all: Vec<_> = names.iter().map(|n| program(n, 7)).collect();
+    let rows = Rows::of(&all);
+    assert!(all.iter().all(|r| marks(r, &rows) == [Sign::Campaign]));
+    // Written in another way it is no other name
+    let mut same = all[..4].to_vec();
+    same.push(program("1080p.glass.harbor.2011.BluRay", 7));
+    assert!(same.iter().all(|r| marks(r, &Rows::of(&same)).is_empty()));
+    // Of names without a title nobody knows whether they are of one film
+    let odd = |name: &str| {
+        let with = torrent(name, &[("Glass Road.mkv", 900, 0, 0), ("a.exe", 9, 0, 0)]);
+        let films = (0..9).map(|_| torrent(name, &[("Glass Road.mkv", 900, 0, 0)]));
+        let films: Vec<_> = films.chain([with.clone()]).collect();
+        marks(&with, &Rows::of(&films))
+    };
+    assert_eq!(odd("1080p BluRay x264 2011"), []);
+    assert_eq!(
+        super::rows(&film("1080p BluRay x264 2011")),
+        Vec::<Row>::new()
+    );
+    assert_eq!(odd(FILMS[0]), [Sign::OddOneOut]);
 }
 
 /// The torrents of one half are not added to those of the other.
@@ -542,43 +611,100 @@ fn counting_less_marks_no_more() {
     }
 }
 
-/// Names and files put together by chance. Whatever is marked for a program shares an identity with five torrents of other
-/// titles that do not contradict it, and of torrents that are no hybrids nothing is missed.
-#[test]
-fn chance_finds_no_way_around() {
-    let mut state = 11_u64;
-    let mut below = |n: u64| {
+/// Below a number.
+fn chance(mut state: u64) -> impl FnMut(u64) -> u64 {
+    move |n| {
         state = state
             .wrapping_mul(0x5851_f42d_4c95_7f2d)
             .wrapping_add(0x1405_7b7e_f767_814f);
         (state >> 33) % n
+    }
+}
+
+fn by_chance(below: &mut impl FnMut(u64) -> u64, titles: u64, programs: u64) -> Record {
+    let name = match below(8) {
+        0 => "Quill 2.1",
+        _ => FILMS[below(titles) as usize],
     };
+    let kind = below(3);
+    let files: Vec<_> = (0..1 + below(3))
+        .map(|_| {
+            let name = ["a.mkv", "a.exe"][usize::from(below(6) < 4 * programs - 3)];
+            let (v1, v2) = (1 + below(2) as u8, 1 + below(2) as u8);
+            let (v1, v2) = [(v1, 0), (0, v2), (v1, v2)][kind as usize];
+            (name, 1 + below(4), v1, v2)
+        })
+        .collect();
+    let mut r = torrent(name, &files);
+    if below(4) == 0 {
+        // Ends within a piece
+        r.files.last_mut().unwrap().length -= 1;
+    }
+    r
+}
+
+/// Whoever has other marks after one torrent more, or one less, is among those that [`touched`] names.
+#[test]
+fn whoever_has_other_marks_is_told() {
+    let mut below = chance(5);
+    let (mut others, mut common, mut spared) = (0, 0, 0);
+    for round in 0..60 {
+        let titles = [8, 2][round % 2];
+        // The first ones are many that have a program beside something, so that it is about to be common
+        let mut all: Vec<_> = (0..18)
+            .map(|_| torrent("Quill 2.1", &[("a.exe", 9, 1, 0), ("b.iso", 90, 0, 0)]))
+            .collect();
+        let mut rows = Rows::of(&all);
+        for _ in 0..40 {
+            let new = by_chance(&mut below, titles, 2);
+            let mut after = rows.clone();
+            let id = all.len() as u64;
+            let own = super::rows(&new);
+            after.0.extend(own.iter().map(|row| (*row, id)));
+            let mut told = Vec::new();
+            for row in own.iter().filter(|row| counts(row)) {
+                let group = group_of(row);
+                let (Ok(was), Ok(is)) = (verdict(&rows, &group), verdict(&after, &group));
+                let part = touched(&group, was, is);
+                assert_eq!(part, touched(&group, is, was));
+                let only_common = matches!(
+                    (was, is),
+                    (Verdict::Nothing, Verdict::Common)
+                        | (Verdict::Campaign, Verdict::CommonCampaign)
+                );
+                common += u32::from(only_common);
+                told.extend(part);
+            }
+            for r in &all {
+                let is_told = super::rows(r)
+                    .iter()
+                    .any(|row| told.iter().any(|part| part.contains(row)));
+                let differs = risk(r, &rows) != risk(r, &after);
+                assert!(is_told || !differs);
+                others += u32::from(differs);
+                spared += u32::from(!is_told);
+            }
+            all.push(new);
+            rows = after;
+        }
+    }
+    assert!(
+        others > 1_000 && common > 50 && spared > 10_000,
+        "{others} {common} {spared}"
+    );
+}
+
+/// Names and files put together by chance. Whatever is marked for a program shares an identity with five torrents of other
+/// titles that do not contradict it, and of torrents that are no hybrids nothing is missed.
+#[test]
+fn chance_finds_no_way_around() {
+    let mut below = chance(11);
     let (mut campaigns, mut hybrids, mut odd) = (0, 0, 0);
     for round in 0..400 {
         // Many titles with many programs, or few with some
         let (titles, programs) = [(8, 2), (2, 1)][round % 2];
         let all: Vec<_> = (0..8 + below(30))
-            .map(|_| {
-                let name = match below(8) {
-                    0 => "Quill 2.1",
-                    _ => FILMS[below(titles) as usize],
-                };
-                let kind = below(3);
-                let files: Vec<_> = (0..1 + below(3))
-                    .map(|_| {
-                        let name = ["a.mkv", "a.exe"][usize::from(below(6) < 4 * programs - 3)];
-                        let (v1, v2) = (1 + below(2) as u8, 1 + below(2) as u8);
-                        let (v1, v2) = [(v1, 0), (0, v2), (v1, v2)][kind as usize];
-                        (name, 1 + below(4), v1, v2)
-                    })
-                    .collect();
-                let mut r = torrent(name, &files);
-                if below(4) == 0 {
-                    // Ends within a piece
-                    r.files.last_mut().unwrap().length -= 1;
-                }
-                r
-            })
+            .map(|_| by_chance(&mut below, titles, programs))
             .collect();
         let rows = Rows::of(&all);
         for r in &all {
@@ -602,7 +728,11 @@ fn chance_finds_no_way_around() {
                 let posing = all
                     .iter()
                     .filter(|o| main(o, &i.id) && !contradict(r, o, &i.id));
-                posing.filter_map(title).collect::<BTreeSet<_>>().len() >= TITLES
+                posing
+                    .filter_map(|r| title(r).map(|t| t.key))
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    >= TITLES
             });
             let found = marks(r, &rows);
             let marked = found.contains(&Sign::Campaign);
@@ -612,9 +742,10 @@ fn chance_finds_no_way_around() {
             assert!(is_hybrid || shown == campaign);
             campaigns += u32::from(marked);
             hybrids += u32::from(marked && is_hybrid);
-            let stands_out = title(r).filter(|_| holding(r, &risk::risk(r)).is_some());
+            let key = |r: &Record| title(r).filter(|t| t.found).map(|t| t.key);
+            let stands_out = key(r).filter(|_| holding(r, &risk::risk(r)).is_some());
             let stands_out = stands_out.is_some_and(|t| {
-                let of_it: Vec<_> = all.iter().filter(|o| title(o) == Some(t)).collect();
+                let of_it: Vec<_> = all.iter().filter(|o| key(o) == Some(t)).collect();
                 let hold = |o: &&&Record| holding(o, &risk::risk(o)).is_some();
                 let with = of_it.iter().filter(hold).count();
                 stand_out(with, of_it.len() - with)
@@ -648,30 +779,114 @@ fn a_torrent_has_few_rows() {
     assert_eq!(super::rows(&film("Quill")), Vec::<Row>::new());
 }
 
-/// Who listens to a group is among the rows that are gone through when its verdict changes.
+/// When a program becomes common only those hear of it that can have another mark by that.
 #[test]
-fn whoever_listens_to_a_group_is_told() {
-    let all = [
-        torrent(FILMS[0], &[("a.exe", 40, 7, 7)]),
-        torrent(FILMS[0], &[("a.exe", 40, 0, 7)]),
-        torrent(FILMS[0], &[("a.exe", 40, 7, 0), ("b.mkv", 90, 0, 0)]),
-        program("Quill", 7),
+fn what_is_only_common_concerns_few() {
+    let beside = |name: &str, v1, v2| torrent(name, &[("a.exe", 9, v1, v2), ("b.mkv", 90, 0, 0)]);
+    let [none, one, both] = [
+        beside("Quill 2.1", 7, 7),
+        beside(FILMS[0], 7, 0),
+        beside(FILMS[0], 7, 7),
     ];
-    for r in &all {
-        for (stand, _) in stands(r) {
-            let (group, last) = touched(&stand.heard);
-            let told = |row: &Row| group_of(row) == group && row[17] <= last;
-            assert!(rows(r).iter().any(told));
-        }
-    }
-    let odd = torrent(FILMS[0], &[("a.mkv", 90, 0, 0), ("a.exe", 1, 0, 0)]);
-    let row = *rows(&odd).last().unwrap();
-    assert_eq!(touched(&group_of(&row)), (group_of(&row), HOLDS));
-    assert!(counts(&row) && row[17] == HOLDS);
-    let kinds = [("Quill", false), (FILMS[0], true)];
-    for (name, want) in kinds {
+    let main = program(FILMS[1], 7);
+    let group = group(V1, &[7; 16]);
+    let told = |before, after| {
+        let part = touched(&group, before, after).unwrap();
+        [&none, &one, &both, &main].map(|r| rows(r).iter().any(|row| part.contains(row)))
+    };
+    use Verdict::{Campaign, Common, CommonCampaign, Nothing};
+    assert_eq!(told(Nothing, Common), [false, false, true, false]);
+    assert_eq!(told(Campaign, CommonCampaign), [false, true, true, false]);
+    assert_eq!(told(Common, CommonCampaign), [true; 4]);
+    assert_eq!(told(Nothing, Campaign), [true; 4]);
+    assert_eq!(touched(&group, Common, Common), None);
+    for (name, want) in [("Quill", false), (FILMS[0], true)] {
         assert_eq!(counts(&rows(&program(name, 7))[0]), want);
     }
+    assert!(counts(&rows(&none)[0]));
+    // Of a title those that hold something
+    let odd = torrent(FILMS[0], &[("a.mkv", 90, 0, 0), ("a.exe", 1, 0, 0)]);
+    let part = touched(&group_of(&rows(&odd)[0]), Verdict::Odd, Nothing).unwrap();
+    assert!(part.contains(&rows(&odd)[0]) && !part.contains(&rows(&film(FILMS[0]))[0]));
+}
+
+/// No answer asks for more rows than it needs, or one flooded title would make each commit slow.
+#[test]
+fn a_verdict_asks_for_few_rows() {
+    #[derive(Default)]
+    struct Asked(std::cell::RefCell<Vec<usize>>);
+    impl Crowd for Asked {
+        type Error = Infallible;
+        fn titles(&self, _: &Group, _: u8, most: usize) -> Result<usize, Infallible> {
+            self.0.borrow_mut().push(most);
+            Ok(most)
+        }
+        fn count(&self, _: &Group, _: u8, most: usize) -> Result<usize, Infallible> {
+            self.0.borrow_mut().push(most);
+            Ok(most)
+        }
+    }
+    for (kind, want) in [
+        (V1, [TITLES, COMMON + 1]),
+        (V2_ALONE, [TITLES, COMMON + 1]),
+        (TITLE, [COMPARED, COMPARED]),
+    ] {
+        let asked = Asked::default();
+        assert!(verdict(&asked, &group(kind, &[7; 16])).is_ok());
+        assert_eq!(asked.0.into_inner(), want);
+    }
+    // Beyond that nothing is odd, long before as many hold something as are looked at
+    let most = (0..=COMPARED).filter(|n| stand_out(*n, COMPARED)).max();
+    assert_eq!(most, Some(251));
+}
+
+/// The points and files of what is shown, written down and not worked out as the code does.
+#[test]
+fn what_a_mark_is_worth_and_which_file_it_names() {
+    let gang: Vec<_> = FILMS[..5].iter().map(|f| program(f, 7)).collect();
+    let of = |r: &Record| {
+        let Ok(found) = risk(r, &Rows::of(gang.iter().chain([r])));
+        let marks = [Sign::Campaign, Sign::Elsewhere];
+        let mark = found.signals().iter().find(|s| marks.contains(&s.sign));
+        (
+            found.score(),
+            mark.map(|s| (s.sign, s.points, s.file, s.files)),
+        )
+    };
+    // A plain signal is worth a point, and none to one that has 39 already
+    let plain = torrent("Quill 2.1", &[("a.exe", 9, 7, 0)]);
+    assert_eq!(of(&plain), (1, Some((Sign::Elsewhere, 1, Some(0), 1))));
+    // The main file first, also behind another one that is the same, and each file once
+    let twice = torrent(
+        FILMS[0],
+        &[("a.exe", 1, 8, 0), ("b.exe", 40, 7, 0), ("c.exe", 40, 7, 0)],
+    );
+    assert_eq!(of(&twice).1, Some((Sign::Campaign, 60, Some(1), 2)));
+    let halves = torrent(FILMS[0], &[("a.exe", 1, 0, 0), ("b.exe", 40, 7, 7)]);
+    assert_eq!(of(&halves).1, Some((Sign::Campaign, 60, Some(1), 1)));
+    // An empty file is nobody's program
+    let mut empty = torrent(FILMS[0], &[("a.mkv", 900, 0, 0), ("a.exe", 1, 7, 0)]);
+    assert_eq!(of(&empty).1, Some((Sign::Campaign, 60, Some(1), 1)));
+    empty.files[1].length = 0;
+    assert_eq!(of(&empty).1, None);
+    assert_eq!(rows(&empty), rows(&film(FILMS[0])));
+    // Of what makes one odd the largest file is named
+    let odd = torrent(
+        FILMS[0],
+        &[
+            ("a.mkv", 900, 0, 0),
+            ("a.exe", 1, 0, 0),
+            ("b.exe", 9, 0, 0),
+            ("c.exe", 2, 0, 0),
+        ],
+    );
+    let films: Vec<_> = (0..9).map(|_| film(FILMS[0])).collect();
+    let Ok(found) = risk(&odd, &Rows::of(films.iter().chain([&odd])));
+    let s = found.signals().iter().find(|s| s.sign == Sign::OddOneOut);
+    assert_eq!(
+        s.map(|s| (s.points, s.file, s.files)),
+        Some((40, Some(2), 3))
+    );
 }
 
 /// The sentences say the numbers in words of their own.
@@ -718,7 +933,7 @@ fn rows_have_one_form() {
         all.each_ref().map(digest),
         [
             (3, 3_011_636_955),
-            (3, 2_878_887_581),
+            (3, 230_529_114),
             (1, 3_561_168_366),
             (1, 3_751_406_221)
         ]

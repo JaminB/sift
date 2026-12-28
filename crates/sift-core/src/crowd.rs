@@ -13,13 +13,15 @@
 
 use crate::{
     code::Code,
+    guess,
     identity::{Print, can_contradict},
-    record::Record,
+    record::{Hashes, Record},
     risk::{self, Risk, Sign, Signal, Started},
 };
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
 };
 
 /// A campaign is one program under so many different titles that name media.
@@ -35,7 +37,8 @@ pub const COMPARED: usize = 1_000;
 
 /// Torrents that are looked at together: those that claim one program, or that have one title.
 pub type Group = [u8; 17];
-/// By which a torrent is counted in a group: the group, what the torrent is in it, and its title where titles are counted.
+/// By which a torrent is counted in a group: the group, what the torrent is in it, and eight bytes more: its title where
+/// titles are counted, and where it has the program beside something, who could be marked for that ([`beside`]).
 pub type Row = [u8; 26];
 
 /// Of a group, its first byte. The rest is the identity or the key of the title.
@@ -84,10 +87,12 @@ pub enum Verdict {
 }
 
 /// A program that a torrent claims, and what the torrent is to those who claim it too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Stand {
     part: Part,
+    /// The file that shows it best, and all that are this program.
     file: u32,
+    files: BTreeSet<u32>,
     code: Code,
     /// The group that has a say about this torrent. Not each group that it is counted in: see [`groups`].
     heard: Group,
@@ -129,7 +134,7 @@ fn groups(r: &Record, id: &Print) -> Option<(Group, Vec<Group>)> {
 
 /// Each program the torrent claims once, with the groups it is counted in.
 fn stands(r: &Record) -> Vec<(Stand, Vec<Group>)> {
-    let posing = title(r).is_some();
+    let posing = risk::names_media(&r.name);
     let started = Started::of(r);
     let mut all: BTreeMap<Group, (Stand, Vec<Group>)> = BTreeMap::new();
     for i in &r.identities {
@@ -149,26 +154,57 @@ fn stands(r: &Record) -> Vec<(Stand, Vec<Group>)> {
         let new = Stand {
             part,
             file: i.file,
+            files: BTreeSet::new(),
             code,
             heard,
         };
         // Several files can be the same one. It counts as the main file if one of them is
-        let old = all.entry(heard).or_insert((new, counted));
-        if new.part != Part::Beside && old.0.part == Part::Beside {
-            old.0 = new;
+        let (old, _) = all.entry(heard).or_insert((new.clone(), counted));
+        if (new.part == Part::Beside, new.file) < (old.part == Part::Beside, old.file) {
+            let files = std::mem::take(&mut old.files);
+            *old = Stand { files, ..new };
         }
+        old.files.insert(i.file);
     }
     all.into_values().collect()
 }
 
-/// The key of the title, if the torrent's own name is one of a media release.
-///
-/// By the strict rule of the signals ([`risk::names_media`]) and not by the guesses: a program that is called like a film is
-/// not to be marked for that, and most programs are called something with a year or a version.
-fn title(r: &Record) -> Option<[u8; 16]> {
-    let key = r.derived.guesses.title_key()?;
-    risk::names_media(&r.name).then_some(key)
+/// What a name of media is called. By the strict rule of the signals ([`risk::names_media`]) and not by the guesses: a program
+/// that is called like a film is not to be marked for that, and most programs are called something with a year or a version.
+struct Title {
+    key: [u8; 16],
+    /// A title was found in it. Otherwise the key is of the whole name: it can be told from others, but nobody knows whether
+    /// two torrents of that name are of one film.
+    found: bool,
 }
+
+/// By the torrent's own name alone. The names of its files are left out: with one that says nothing, as `a.exe`, films of any
+/// title would all be called "a".
+fn title(r: &Record) -> Option<Title> {
+    if !risk::names_media(&r.name) {
+        return None;
+    }
+    let found = guess::key_in(&r.name, r.derived.guesses.kind);
+    Some(Title {
+        key: found.or_else(|| guess::key_of(&r.name))?,
+        found: found.is_some(),
+    })
+}
+
+/// In the rows of torrents that have a program beside something: whether they can be marked for it, and whether what is common
+/// can come by another identity than the campaign, as only in hybrids. Not counted; it says who is to hear of a change.
+fn beside(r: &Record) -> [u8; 8] {
+    let can = match (risk::names_media(&r.name), &r.hashes) {
+        (false, _) => NEVER,
+        (true, Hashes::Hybrid(..)) => BY_HALVES,
+        (true, _) => BY_ONE,
+    };
+    can.to_be_bytes()
+}
+
+const NEVER: u64 = 0;
+const BY_ONE: u64 = 1;
+const BY_HALVES: u64 = 2;
 
 /// What it holds that stands out among torrents of a film, if it does: files that a person would start, or archives with a
 /// password beside them. Links and documents with macros do not count, even where they take the place of the film.
@@ -202,21 +238,23 @@ fn holding(r: &Record, own: &Risk) -> Option<Signal> {
 /// follow from: the rules for names of media and for files that are started.
 pub fn rows(r: &Record) -> Vec<Row> {
     let title = title(r);
-    let short = title.map_or([0; 8], |t| *t.first_chunk().expect("8 of 16 bytes"));
+    let (short, beside) = (title.as_ref().map(|t| &t.key), beside(r));
+    let short = short.map_or([0; 8], |key| *key.first_chunk().expect("8 of 16 bytes"));
     let mut out = Vec::new();
     for (stand, counted) in stands(r) {
-        let of = match stand.part {
+        let more = match stand.part {
             Part::Posing => &short,
-            Part::Beside | Part::Plain => &[0; 8],
+            Part::Beside => &beside,
+            Part::Plain => &[0; 8],
         };
-        out.extend(counted.iter().map(|g| row(*g, stand.part as u8, of)));
+        out.extend(counted.iter().map(|g| row(*g, stand.part as u8, more)));
     }
-    if let Some(title) = title {
+    if let Some(title) = title.filter(|t| t.found) {
         let class = match holding(r, &risk::risk(r)) {
             Some(_) => HOLDS,
             None => HOLDS_NOTHING,
         };
-        out.push(row(group(TITLE, &title), class, &[0; 8]));
+        out.push(row(group(TITLE, &title.key), class, &[0; 8]));
     }
     out.sort_unstable();
     out
@@ -232,19 +270,50 @@ pub fn counts(row: &Row) -> bool {
     row[0] == TITLE || row[17] != Part::Plain as u8
 }
 
-/// The rows of the torrents whose marks can be others when this group has another verdict: those of which group, and up to
-/// which class.
+/// The rows of the torrents that listen to this group.
 ///
 /// Who listens to [`V2_ALONE`] is counted in [`V2`], and the other way round all of the first are in the second.
-pub fn touched(group: &Group) -> (Group, u8) {
+pub fn listeners(group: &Group) -> RangeInclusive<Row> {
     match group[0] {
-        TITLE => (*group, HOLDS),
-        V2_ALONE => (
-            self::group(V2, group.last_chunk().expect("16 of 17 bytes")),
-            u8::MAX,
-        ),
-        _ => (*group, u8::MAX),
+        TITLE => between(group, HOLDS, 0, HOLDS),
+        _ => between(&told_as(group), 0, 0, u8::MAX),
     }
+}
+
+/// Of these only the ones whose marks can be others when the group had one verdict and has another. When the program has only
+/// become common, or is it no more, that is nobody in most cases.
+pub fn touched(group: &Group, before: Verdict, after: Verdict) -> Option<RangeInclusive<Row>> {
+    let campaign = |v| matches!(v, Verdict::Campaign | Verdict::CommonCampaign);
+    if before == after {
+        return None;
+    }
+    Some(match (campaign(before), campaign(after)) {
+        (true, true) => between(
+            &told_as(group),
+            Part::Beside as u8,
+            BY_ONE,
+            Part::Beside as u8,
+        ),
+        (false, false) if group[0] != TITLE => between(
+            &told_as(group),
+            Part::Beside as u8,
+            BY_HALVES,
+            Part::Beside as u8,
+        ),
+        _ => listeners(group),
+    })
+}
+
+fn told_as(group: &Group) -> Group {
+    match group[0] {
+        V2_ALONE => self::group(V2, group.last_chunk().expect("16 of 17 bytes")),
+        _ => *group,
+    }
+}
+
+/// From this class and these eight bytes on, to the end of the last class.
+fn between(group: &Group, class: u8, from: u64, last: u8) -> RangeInclusive<Row> {
+    row(*group, class, &from.to_be_bytes())..=row(*group, last, &[u8::MAX; 8])
 }
 
 /// Looks at about [`TITLES`] and [`COMMON`] rows for a program, and at twice [`COMPARED`] for a title.
@@ -280,19 +349,26 @@ fn stand_out(holding: usize, without: usize) -> bool {
     holding > 0 && all >= COPIES && 5 * without >= 4 * (all - 1)
 }
 
+/// Of the plain signal, for a torrent that has so many already. It is shown, and never what makes a torrent suspicious.
+fn plain_points(own: u8) -> u8 {
+    u8::from(own + 1 != risk::SUSPICIOUS)
+}
+
 /// All signals of a torrent that is in this crowd: those of the torrent alone ([`risk::risk`]) and those that the others
 /// bring.
 ///
-/// A hybrid's file that is common by one of its identities is so by the other: who shares either cannot contradict it there.
+/// A program that is common by one identity of a hybrid is so by the other: who shares either cannot contradict it there. That
+/// goes for all files of the torrent that are this program, or their order would decide.
 pub fn risk<C: Crowd>(r: &Record, crowd: &C) -> Result<Risk, C::Error> {
     let own = risk::risk(r);
     let title = title(r);
     let (mut campaign, mut elsewhere) = (Vec::new(), Vec::new());
-    let (mut said, mut common) = (Vec::new(), HashSet::new());
+    let (mut said, mut common) = (Vec::new(), BTreeSet::new());
     for (stand, _) in stands(r) {
         let verdict = verdict(crowd, &stand.heard)?;
-        if matches!(verdict, Verdict::Common | Verdict::CommonCampaign) {
-            common.insert(stand.file);
+        let is_common = matches!(verdict, Verdict::Common | Verdict::CommonCampaign);
+        if is_common && stand.part == Part::Beside {
+            common.extend(&stand.files);
         }
         if matches!(verdict, Verdict::Campaign | Verdict::CommonCampaign) {
             said.push(stand);
@@ -301,7 +377,7 @@ pub fn risk<C: Crowd>(r: &Record, crowd: &C) -> Result<Risk, C::Error> {
     for stand in said {
         let marked = match stand.part {
             Part::Posing => true,
-            Part::Beside => title.is_some() && !common.contains(&stand.file),
+            Part::Beside => title.is_some() && stand.files.is_disjoint(&common),
             Part::Plain => false,
         };
         let these = if marked {
@@ -314,25 +390,27 @@ pub fn risk<C: Crowd>(r: &Record, crowd: &C) -> Result<Risk, C::Error> {
     let signal = |sign, points, mut these: Vec<Stand>| {
         // The file that shows it best first. A hybrid can claim one by both of its halves
         these.sort_unstable_by_key(|s| (s.part, s.file));
-        these.dedup_by_key(|s| s.file);
+        let files: BTreeSet<_> = these.iter().flat_map(|s| &s.files).collect();
         Signal {
             sign,
             points,
             code: Some(these[0].code),
             file: Some(these[0].file),
-            files: these.len() as u32,
+            files: files.len() as u32,
         }
     };
     let mut more = Vec::new();
     if !campaign.is_empty() {
         more.push(signal(Sign::Campaign, 60, campaign));
     } else if !elsewhere.is_empty() {
-        // Shown, and no more than that: whatever the torrent has already, this does not make it suspicious
-        let points = u8::from(own.score() + 1 != risk::SUSPICIOUS);
-        more.push(signal(Sign::Elsewhere, points, elsewhere));
+        more.push(signal(
+            Sign::Elsewhere,
+            plain_points(own.score()),
+            elsewhere,
+        ));
     }
-    if let (Some(title), Some(held)) = (title, holding(r, &own))
-        && verdict(crowd, &group(TITLE, &title))? == Verdict::Odd
+    if let (Some(title), Some(held)) = (title.filter(|t| t.found), holding(r, &own))
+        && verdict(crowd, &group(TITLE, &title.key))? == Verdict::Odd
     {
         more.push(held);
     }

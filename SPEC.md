@@ -855,16 +855,20 @@ The keeper counts each stored torrent in a few groups (table `crowd`, 8.6): one 
 **What counts.** *A program* here is what a person would start, as "something to start beside media" has it (5.2): not
 scripts that open in an editor, libraries, links, documents with macros, `autorun.inf`, or the programs of a Blu-ray
 disc. Many honest torrents share those, and else five small torrents would turn a file of theirs against all of them. *A title names
-media* by the strict rule of 5.2, applied to the torrent's own name, not by the guesses of 7. Two titles are different when
-their keys are (7): another year, season or quality is no other title. A file is a program by the names it has in the
+media* by the strict rule of 5.2, applied to the torrent's own name, not by the guesses of 7. The title is what the guesses
+find in that name alone: with the name of the largest file, which 7 falls back on, any films with an `a.exe` would
+be called "a". Two titles are different when their keys are (7): another year, season or quality is no other title. Where a name of
+media has no title in it ("1080p Glass Harbor 2011 BluRay"), the whole name counts as one for a campaign, since such names
+can still be told apart. For the odd one out it counts as none: nobody knows whether two torrents called "1080p BluRay 2011" are of one film. A file is a program by the names it has in the
 torrent at hand, so a film is not marked when others call its bytes a program.
 
 **Hybrids** (5.1). By a v1 identity a hybrid is one of all that have it. By a v2 identity, one that shows its whole v1 half
 could be contradicted by another, so it takes a mark only from torrents that nobody can contradict: those that are v2
 alone, and hybrids that do not show it, since their file ends within a piece. Its own claim counts for these in turn. That
 finds less than it could: a campaign of two v2 torrents and three such hybrids with one v1 half marks no hybrid. The torrents of a hybrid's
-two halves are never added up, so it joins no two others. But a file that is common by one half is common, since
-whoever shares that half cannot contradict the hybrid there.
+two halves are never added up, so it joins no two others. But a program that is common by one half is common, since
+whoever shares that half cannot contradict the hybrid there. When several files of a torrent are the same program, that goes for
+all of them, or their order would decide.
 
 **Marks follow the facts.** No mark is stored. Each is worked out from the rows of the torrents that are there now, whenever
 a torrent is shown or indexed. So one commit marks a million copies by writing one torrent, and nothing can be left half
@@ -882,19 +886,28 @@ marked by a kill.
 **What a write costs is bounded, whatever strangers send.** A torrent is counted in at most 3 groups for each of the 64 files that keep
 identities, and one for its title. For a program at most 5 titles and 21 other rows are looked at, whatever number
 there is; for a title at most 1,000 torrents that hold something and 1,000 that do not. Beyond that the odd one out
-finds less, never more: a title with more than 1,000 torrents that hold programs has no odd one.
+finds less, never more: a title with 252 or more torrents that hold something has no odd one, however many hold nothing.
 
-**The index hears of it little by little.** It has a copy of the signals (5.2), so when a verdict changes, all torrents of the group have to
-be indexed again. The group is noted (table `moved`), and each commit puts at most 2,000 of these torrents on the list for the
-index, 250 of a group before the next has its turn. So nobody can flood the index or hold others up by changing one
-verdict again and again. Until a group is through, results are ranked by the old copy; what a
-torrent's page shows is right at once. A million copies take 500 commits, about an hour and a half.
+**The index hears of it, at once or in a round.** It has a copy of the signals (5.2), so when a verdict changes, the torrents that can
+have other marks by that have to be indexed again. A commit looks for them in up to 1,000 rows of `crowd` and puts them on the list for the index.
+When it would take more, a round begins: with each commit the next 2,000 torrents of the store, by id, go on the list,
+whether their marks changed or not. More changes on the way have it go round once more. A program that becomes common changes few marks, so of that only
+those hear that are called like media, and, where there is no campaign, only the hybrids among them.
+
+No list of the groups that changed is kept. It would have no end (60 commits, each of 50 hybrids with 64 programs, left 12,479 groups in
+one), somebody would have to go last in it, and it would hold digests of programs and titles whose torrents are gone (4.5). A round is one number.
+
+What that costs, and what a gang can do with it: whoever makes enough verdicts change with each commit keeps the rounds going for ever. Then an
+index takes up to 3,000 torrents anew with each commit, about 0.6 s of its time in 10 s [EST], and never more. The marks of others still
+arrive: each torrent is told of before two rounds are over. A round takes 500 commits with 1 M torrents, about an hour and a half, and 5,000 with 10 M,
+about 14 hours. Without a gang, too, a campaign with more than 1,000 stored copies takes a round. Until then results are ranked by the
+old copy; what a torrent's page shows is right at once. Where no index reads the list, it comes to one row of 16 bytes for each torrent,
+which `store.max_gb` does not count.
 
 **Measured** with 1 M invented torrents (`bench/src/crowd.rs`; one run with and one without the marks, one after the other on
 the same machine, about 10% busy at the start of each): the rows take 32 bytes a torrent. A commit of 50 torrents and 200
 sightings took 63 ms instead of 57. The worst torrents found, with 64 programs that are each a campaign, took 98 ms for 50
-instead of 29. For a title that 3,000 torrents have it was 18 ms instead of 8. A commit that turns 100,000 stored copies into a
-campaign took 9 ms, and 50 more of 5 ms each put them on the list for the index; no index was there to read it. The signals of a
+instead of 29. For a title that 3,000 torrents have it was 18 ms instead of 8. The signals of a
 torrent took 0.07 ms, reading it included, and 0.5 ms for the worst.
 
 What a hybrid finds common by its other half was added after that run. A verdict without a campaign then takes up to 21 rows
@@ -903,14 +916,20 @@ signals of the worst torrent 0.8 ms, and 0.7 before; a usual commit 49 and 59 ms
 commits took up to 25 s, on a busy disk. In the run where the length of the file was printed, two such commits came
 when redb doubled its file, as 8.6 has it. The rows of 5.3 bring that moment nearer.
 
+The rounds were put in place of a list of groups after that. With 100,000 torrents, two runs each of before and after in turn on a busy machine, no
+commit became slower that these runs could show. A commit that turned 100,000 stored copies into a campaign, in a store of 208,000,
+took 7 ms, and 103 more of 4 to 5 ms each ended the round; no index was there to read the list.
+
 **What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
 
 * *Have an honest torrent marked:* not one whose title does not name media. But a film that honestly has a program beside it
   is marked when somebody publishes that program under five film titles (unless more than 20 torrents
   have it beside something), or four more torrents of the film without one. It was "unusual" already.
-* *Keep its own from being marked:* claim a common program in the other half of a hybrid, for one that lies beside a film; change one byte of the program for each title; cut it at another piece length; use names that
+* *Keep its own from being marked:* begin each name with the same word that says nothing ("Movies 2011 1080p BluRay Marble" is called "Movies"), so that all have one title; claim a common program in the other half of a hybrid, for one that lies beside a film; change one byte of the program for each title; cut it at another piece length; use names that
   do not look like releases; add a larger file; pack the program beside something in 21 torrents, which frees those that have it beside a film,
   not those that are it; or publish enough torrents of a title with programs that none is odd, each of which is then "unusual".
+* *Look like more titles than there are:* one film written in several ways ("Glass Harbor", "Glass Harbour", "NEW Glass Harbor") counts as several. So
+  a program needs no five films to become a campaign, only five names. It has to be the main file of torrents named as media all the same.
 * *Slow Sift down:* see above.
 
 So a mark says what was seen. That there is none says nothing, and no word says that somebody looked and found nothing. How
@@ -2030,7 +2049,7 @@ power cut.
 
 | Table | From | To |
 | --- | --- | --- |
-| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use |
+| `meta` | a name | schema, which store this is, next id, next change, a check over these three, number of the last commit, bytes in use, how far a round is (5.3) |
 | `hashes` | info-hash, 20 bytes; a hybrid has two rows | id |
 | `records` | id | the record without its files |
 | `lists` | id | the files, packed with deflate, or as they are where that gains nothing |
@@ -2038,8 +2057,7 @@ power cut.
 | `titles` | title key and id | |
 | `prints` | kind of identity, its first 128 bits and id (5.1) | whether it is the torrent's main file |
 | `changed` | id | the number of the last change, until the index has it |
-| `crowd` | a group (an identity of a program, or a title), what the torrent is in it, 8 bytes of its title key where titles are counted, and id (5.3) | |
-| `moved` | a group whose verdict changed | how far its torrents were noted for the index |
+| `crowd` | a group (an identity of a program, or a title), what the torrent is in it, 8 bytes more (of its title key where titles are counted; whether it can be marked, where the program lies beside something), and id (5.3) | |
 
 * **What gets in** is a record, which only the filter's yes makes and the pipe checks once more, and beside it a sighting,
   which is three small numbers: in how many answers, from how many different nodes (up to 16, and none once it is stored, see 7), and how many peers one node named. No type here has room for an address, and nothing about a refusal has a table. This
@@ -2072,8 +2090,8 @@ power cut.
   found, not as deleted. The torrent is still found by its title or its place in the list, and met again it is stored a second
   time, until a new file makes the rows anew. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
 * **A new file** (an upgrade, `sift compact`) leaves out what cannot be read, says how many, and tells the index. The
-  number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. In that file
-  the tables that lead to torrents are held against the torrents, and made anew when they differ.
+  number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. The tables
+  that lead to torrents are held against the torrents before a row of them is written, and made anew when they differ, so nothing of a deleted torrent gets into the new file.
 * **A file damaged beyond that** (a page, a table that is missing) is refused, not repaired: there is nothing to repair it from. redb checks the checksums of its pages only when it
   is told to read the whole file, which Sift does before it writes one anew, and not at each start. Of 1,500 places changed in a small
   file 1,205 did not matter and 295 were refused, of which 63 were panics of redb (4.9). No wrong record came out, and
@@ -2567,7 +2585,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Files that keep an identity, per torrent | 64 | the largest file, then programs and installers, then what else is on the list of 5.4, then the others, the larger first (5.1); the rest have none |
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Rows looked at for one verdict (5.3): a program / a title | 5 titles and 21 others / 1,000 torrents that hold something and 1,000 that do not | the rest is not counted, which can only take a mark away |
-| Torrents noted for the index in one commit because of others (5.3): all / of one group in its turn | 2,000 / 250 | the next commit goes on |
+| Work for the index in one commit because of others (5.3): rows looked at / torrents of a round | 1,000 / 2,000 | a round over all torrents, which goes on with the next commit |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |

@@ -48,7 +48,7 @@ pub use read::{Claim, Shelf, Snapshot};
 pub use redb::{BackendError, StorageBackend as Backend, backends::FileBackend};
 pub use renew::{Left, make, renew};
 
-use crowd::{CROWD, Key, MOVED, Way};
+use crowd::{CROWD, Key, Others};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, Table, TableDefinition, Value,
     WriteTransaction,
@@ -56,7 +56,7 @@ use redb::{
 use sha2::{Digest, Sha256};
 use sift_core::{
     caught::caught,
-    crowd::{Group, Row},
+    crowd::Row,
     identity::Print,
     record::{Hashes, Record, Stored},
 };
@@ -95,8 +95,8 @@ const META_BATCH: &str = "last commit";
 const META_USED: &str = "used";
 /// Over the store's number and the two next ones ([`check`]). They have no other seal, and a wrong one would lose something.
 const META_CHECK: &str = "check of the numbers";
-/// Whose turn it was in `moved`. Not there before the first one, and it does no harm when it is wrong.
-const META_TURN: &str = "turn";
+/// How far the round is in which an index is told of all torrents (`crowd.rs`). Not there when there is none.
+const META_ROUND: &str = "round";
 /// What was left out of this file when it was written, until that was told. Not there when it is nothing.
 const META_LEFT: [&str; 2] = ["left out: torrents", "left out: sightings"];
 
@@ -496,7 +496,7 @@ impl Store {
             tx.open_table(PRINTS)?;
             tx.open_table(CHANGED)?;
             tx.open_table(CROWD)?;
-            let behind = tx.open_table(MOVED)?.first()?.is_some();
+            let behind = meta.get(META_ROUND)?.is_some();
             for name in [META_STORE, META_NEXT, META_CHANGE, META_USED] {
                 number(&meta, name)?;
             }
@@ -770,7 +770,8 @@ struct Writing<'t> {
     prints: Table<'t, &'static [u8; 25], bool>,
     changed: Table<'t, u64, u64>,
     crowd: Table<'t, &'static Key, ()>,
-    moved: Table<'t, &'static Group, &'static Way>,
+    /// Whose marks may be others, for the index.
+    others: Others,
     store: u64,
     next: u64,
     change: u64,
@@ -791,10 +792,9 @@ enum Found {
 
 impl<'t> Writing<'t> {
     fn new(tx: &'t WriteTransaction) -> Result<Self, Fault> {
-        let meta = tx.open_table(META)?;
+        let mut meta = tx.open_table(META)?;
         let (records, lists) = (tx.open_table(RECORDS)?, tx.open_table(LISTS)?);
         let (seen, mut changed) = (tx.open_table(SEEN)?, tx.open_table(CHANGED)?);
-        let mut moved = tx.open_table(MOVED)?;
         let free = [
             behind(&records)?,
             behind(&lists)?,
@@ -805,7 +805,7 @@ impl<'t> Writing<'t> {
         if numbers.anew {
             // An index that is built anew needs none of it
             changed.retain(|_, _| false)?;
-            moved.retain(|_, _| false)?;
+            meta.remove(META_ROUND)?;
         }
         Ok(Self {
             store: numbers.store,
@@ -821,7 +821,7 @@ impl<'t> Writing<'t> {
             prints: tx.open_table(PRINTS)?,
             changed,
             crowd: tx.open_table(CROWD)?,
-            moved,
+            others: Others::default(),
             gone: BTreeSet::new(),
         })
     }
@@ -854,9 +854,8 @@ impl<'t> Writing<'t> {
             }
         }
         self.sweep()?;
-        self.catch_up()?;
+        let behind = self.tell()?;
         self.numbers(batch)?;
-        let behind = self.moved.first()?.is_some();
         Ok((done, behind))
     }
 
@@ -866,6 +865,7 @@ impl<'t> Writing<'t> {
             let record = self.record(*id)?.ok_or(Fault::Damaged)?;
             self.remove(*id, &record)?;
         }
+        self.tell()?;
         let batch = number(&self.meta, META_BATCH)?;
         self.numbers(batch)
     }
@@ -1110,9 +1110,7 @@ impl<'t> Writing<'t> {
             }
             stays
         })?;
-        for group in &groups {
-            self.moves(group)?;
-        }
+        groups.iter().for_each(|group| self.lost(group));
         self.used = self.used.saturating_sub(rows.room());
         Ok(())
     }

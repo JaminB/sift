@@ -4,10 +4,9 @@
 use super::testkit;
 use super::{
     Backend, CHANGED, CROWD, Disk, Fault, HASHES, LISTS, META, META_BATCH, META_CHANGE, META_CHECK,
-    META_LEFT, META_NEXT, META_SCHEMA, META_STORE, META_USED, MOVED, Numbers, PRINTS, RECORDS,
-    Rows, SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check,
-    crowd::FROM_THE_START,
-    guarded, in_order, number, open_checked, pack, prints,
+    META_LEFT, META_NEXT, META_ROUND, META_SCHEMA, META_STORE, META_USED, Numbers, PRINTS, RECORDS,
+    Rows, SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check, guarded, in_order, number,
+    open_checked, pack, prints,
     read::{self, id_of},
     readable, with_id,
 };
@@ -15,13 +14,10 @@ use redb::{
     Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
 };
 use sha2::{Digest, Sha256};
-use sift_core::{
-    crowd::{Group, touched},
-    record::Record,
-};
+use sift_core::record::Record;
 use std::collections::BTreeSet;
 
-/// The first schema with `crowd` and `moved`. Of an older file they are made from its torrents.
+/// The first schema with `crowd`. Of an older file they are made from its torrents.
 const WITH_CROWD: u64 = 2;
 /// Rows in one commit of a copy.
 const TOGETHER: usize = 50_000;
@@ -64,7 +60,6 @@ pub(super) fn make_as(backend: Box<dyn Backend>, store: u64, schema: u64) -> Res
         tx.open_table(CHANGED)?;
         if schema >= WITH_CROWD {
             tx.open_table(CROWD)?;
-            tx.open_table(MOVED)?;
         }
     }
     tx.commit()?;
@@ -92,7 +87,8 @@ pub(super) fn left(meta: &impl ReadableTable<&'static str, u64>) -> Result<Left,
 /// nothing left of what was deleted. The ids and the marks stay, so an index of the old file goes with the new one.
 ///
 /// A torrent that cannot be read is left out, and noted for the index as deleted. The tables that lead to torrents are held
-/// against the torrents, and made anew when they do not fit. Only a file that redb itself cannot read whole is refused.
+/// against the torrents before anything of them is written, and made anew when they do not fit: a row that leads to nothing is
+/// something of a torrent that was deleted, and would stay in the bytes of the new file (SPEC 4.5). Only a file that redb itself cannot read whole is refused.
 ///
 /// What is given back stands in the new file too, with what the old one had there, until [`left_is_told`](super::Store::left_is_told): whatever
 /// goes wrong after this, it is not forgotten.
@@ -123,42 +119,56 @@ fn renewed(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> 
         gone: BTreeSet::new(),
         used: 0,
         sums: [Sum::default(); 4],
-        moved: Vec::new(),
     };
     copy.torrents(open_seen)?;
-    let mut sums = [
-        copy.side(HASHES, |hash, id| (id, sum_of(*hash, id)))?,
-        copy.side(TITLES, |key, ()| (id_of(*key), sum_of(*key, 0)))?,
-        copy.side(PRINTS, |key, main| (id_of(*key), sum_of(*key, main.into())))?,
-        Sum::default(),
+    let there = [
+        copy.sum(HASHES, hash_row)?,
+        copy.sum(TITLES, title_row)?,
+        copy.sum(PRINTS, print_row)?,
+        match schema {
+            WITH_CROWD.. => copy.sum(CROWD, crowd_row)?,
+            _ => (Sum::default(), false),
+        },
     ];
-    if schema >= WITH_CROWD {
-        let mut moved = Vec::new();
-        sums[3] = copy.side_without(
-            CROWD,
-            |key, ()| (id_of(*key), sum_of(*key, 0)),
-            |key| {
-                // The torrents that stay can have other marks without it
-                let (group, _) = touched(key.first_chunk().expect("17 of 34 bytes"));
-                if moved.last() != Some(&group) {
-                    moved.push(group);
-                }
-            },
-        )?;
-        copy.moved = moved;
-        if sums[3] != copy.sums[3] {
-            // Then marks were worked out from wrong rows, and nobody knows whose. The index has to begin anew
-            numbers.start_anew();
-        }
+    let mut round = from.open_table(META)?.get(META_ROUND)?.map(|n| n.value());
+    let (crowd, lost) = there[3];
+    if schema >= WITH_CROWD && crowd != copy.sums[3] {
+        // Then marks were worked out from wrong rows, and nobody knows whose. The index has to begin anew
+        numbers.start_anew();
+    } else if lost {
+        // Those that stay can have other marks without them. A round from the beginning
+        round = Some(0);
     }
-    copy.rest(&numbers, schema)?;
-    if sums != copy.sums {
+    copy.rest(&numbers, round)?;
+    if schema >= WITH_CROWD && there.map(|(sum, _)| sum) == copy.sums {
+        copy.side(HASHES, hash_row)?;
+        copy.side(TITLES, title_row)?;
+        copy.side(PRINTS, print_row)?;
+        copy.side(CROWD, crowd_row)?;
+    } else {
         copy.sides_anew()?;
     }
     copy.note_left()?;
     let left = copy.left;
     to.close()?;
     Ok(left)
+}
+
+/// The id of a row, and what it adds to the sum of its table.
+fn hash_row(hash: &&[u8; 20], id: u64) -> (u64, u128) {
+    (id, sum_of(*hash, id))
+}
+
+fn title_row(key: &&[u8; 24], (): ()) -> (u64, u128) {
+    (id_of(*key), sum_of(*key, 0))
+}
+
+fn print_row(key: &&[u8; 25], main: bool) -> (u64, u128) {
+    (id_of(*key), sum_of(*key, main.into()))
+}
+
+fn crowd_row(key: &&[u8; 34], (): ()) -> (u64, u128) {
+    (id_of(*key), sum_of(*key, 0))
 }
 
 /// Of rows in any order. Equal ones mean the same rows: the numbers are cut from SHA-256.
@@ -187,8 +197,6 @@ struct Copy<'a> {
     used: u64,
     /// The rows there should be in `hashes`, `titles`, `prints` and `crowd`.
     sums: [Sum; 4],
-    /// The groups that lost a torrent.
-    moved: Vec<Group>,
 }
 
 impl Copy<'_> {
@@ -281,26 +289,33 @@ impl Copy<'_> {
         self.used += rows.room();
     }
 
-    /// Goes through a table in its order, which fills the pages of the new one, and leaves out what leads to a torrent that
-    /// is not there any more. `of` gives the id and the number of a row.
+    /// Of the rows of a table without those that lead to a torrent that was left out, and whether there were any of these.
+    fn sum<K: Key + 'static, V: Value + 'static>(
+        &self,
+        table: TableDefinition<'static, K, V>,
+        of: impl for<'r> Fn(&K::SelfType<'r>, V::SelfType<'r>) -> (u64, u128),
+    ) -> Result<(Sum, bool), Fault> {
+        let (mut sum, mut lost) = (Sum::default(), false);
+        for row in self.from.open_table(table)?.iter()? {
+            let (key, value) = row?;
+            let (id, number) = of(&key.value(), value.value());
+            if self.gone.contains(&id) {
+                lost = true;
+            } else {
+                sum.add(number);
+            }
+        }
+        Ok((sum, lost))
+    }
+
+    /// Copies them in their order, which fills the pages of the new table.
     fn side<K: Key + 'static, V: Value + 'static>(
         &self,
         table: TableDefinition<'static, K, V>,
         of: impl for<'r> Fn(&K::SelfType<'r>, V::SelfType<'r>) -> (u64, u128),
-    ) -> Result<Sum, Fault> {
-        self.side_without(table, of, |_| {})
-    }
-
-    /// The same, and hears of each key that is left out.
-    fn side_without<K: Key + 'static, V: Value + 'static>(
-        &self,
-        table: TableDefinition<'static, K, V>,
-        of: impl for<'r> Fn(&K::SelfType<'r>, V::SelfType<'r>) -> (u64, u128),
-        mut out: impl for<'r> FnMut(&K::SelfType<'r>),
-    ) -> Result<Sum, Fault> {
+    ) -> Result<(), Fault> {
         let old = self.from.open_table(table)?;
         let mut rows = old.iter()?;
-        let mut sum = Sum::default();
         loop {
             let tx = begin(self.to)?;
             let mut n = 0;
@@ -309,30 +324,24 @@ impl Copy<'_> {
                 for row in rows.by_ref().take(TOGETHER) {
                     n += 1;
                     let (key, value) = row?;
-                    let (id, number) = of(&key.value(), value.value());
-                    if !self.gone.contains(&id) {
-                        sum.add(number);
+                    if !self.gone.contains(&of(&key.value(), value.value()).0) {
                         new.insert(key.value(), value.value())?;
-                    } else {
-                        out(&key.value());
                     }
                 }
             }
             tx.commit()?;
             if n < TOGETHER {
-                return Ok(sum);
+                return Ok(());
             }
         }
     }
 
     /// The list for the index, with what was left out, and the numbers of the store.
-    fn rest(&self, numbers: &Numbers, schema: u64) -> Result<(), Fault> {
+    fn rest(&self, numbers: &Numbers, round: Option<u64>) -> Result<(), Fault> {
         // An index that is built anew needs none of it
+        let round = round.filter(|_| !numbers.anew);
         if !numbers.anew {
             self.side(CHANGED, |_, _| (u64::MAX, 0))?;
-            if schema >= WITH_CROWD {
-                self.side(MOVED, |_, _| (u64::MAX, 0))?;
-            }
         }
         let old = self.from.open_table(META)?;
         let (store, first) = (numbers.store, numbers.change);
@@ -343,12 +352,6 @@ impl Copy<'_> {
             let mut changed = tx.open_table(CHANGED)?;
             for (id, change) in self.gone.iter().zip(first..) {
                 changed.insert(id, change)?;
-            }
-            tx.open_table(CROWD)?;
-            // Made here too, for a file that has none. A group that was on its way begins again
-            let mut moved = tx.open_table(MOVED)?;
-            for group in self.moved.iter().filter(|_| !numbers.anew) {
-                moved.insert(group, &FROM_THE_START)?;
             }
             let mut meta = tx.open_table(META)?;
             for (name, n) in [
@@ -362,6 +365,9 @@ impl Copy<'_> {
             ] {
                 meta.insert(name, n)?;
             }
+            if let Some(round) = round {
+                meta.insert(META_ROUND, round)?;
+            }
         }
         Ok(tx.commit()?)
     }
@@ -369,13 +375,10 @@ impl Copy<'_> {
     /// Makes the tables that lead to torrents out of the torrents that are now in the new file. The order of their keys is
     /// another one, so as many as fit into memory are put in at a time.
     ///
-    /// Of two torrents with one hash the first stays, as when the second is added.
+    /// Of two torrents with one hash the first stays, as when the second is added. The second is written before that is known
+    /// and stays in the bytes of the file, but it is the same info dict as the first.
     fn sides_anew(&mut self) -> Result<(), Fault> {
         let tx = begin(self.to)?;
-        tx.delete_table(HASHES)?;
-        tx.delete_table(TITLES)?;
-        tx.delete_table(PRINTS)?;
-        tx.delete_table(CROWD)?;
         // Made here, so that they are there when there is no torrent
         tx.open_table(HASHES)?;
         tx.open_table(TITLES)?;

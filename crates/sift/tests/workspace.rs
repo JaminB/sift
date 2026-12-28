@@ -2361,6 +2361,36 @@ fn nothing_loosens_a_courtesy_limit() {
     }
 }
 
+/// Its numbers are shown beside those of the store, so what it knew of refusals could be worked out (SPEC 8.5).
+#[test]
+fn the_panel_is_not_told_what_was_refused() {
+    let source = read(&crates()["sift-crawler"].join("src/panel.rs"));
+    assert_eq!(tells_refusals(&source), None);
+    for bad in [
+        "pub fn ended(&mut self, hash: &InfoHash, end: End) {",
+        "End::Refused(_) => self.refused += 1,",
+        "use sift_core::mark::{InstallKey, Mark};",
+        "past: &Past<S>,",
+        "kept: bool,",
+        "match look { Look::Stored => 1, _ => 0 }",
+    ] {
+        assert!(tells_refusals(bad).is_some(), "{bad}");
+    }
+    assert_eq!(
+        tells_refusals("// The refused and the stored ones too"),
+        None
+    );
+}
+
+/// The first word outside the comments that would tell the two ends of a torrent apart.
+fn tells_refusals(source: &str) -> Option<&'static str> {
+    const WORDS: [&str; 11] = [
+        "End", "Kept", "Refused", "refused", "kept", "Mark", "Past", "Look", "Stored", "stored",
+        "View",
+    ];
+    names(&code(source), &WORDS)
+}
+
 /// The first line that could let a limit come from outside. `budgets` functions may take the budgets, and of them only
 /// `reads` is read.
 fn loosened<'a>(source: &'a str, budgets: usize, reads: &str) -> Option<&'a str> {

@@ -32,6 +32,7 @@ use crate::{
     discover::Found,
     open::Asked,
     pace::Ticket,
+    panel::Figures,
     past::{End, Look, Past, Stored},
     queries::{Queries, Wait},
     turn::{Need, Turn},
@@ -70,7 +71,7 @@ const PEERS_NET: usize = 4;
 const MANY: usize = 3;
 
 /// Hashes of one answer that count in full: what libtorrent gives at most.
-const FIRST: usize = 20;
+pub(crate) const FIRST: usize = 20;
 /// Nodes that sampled a hash and are asked about it in one round, each of another /16.
 const SAMPLERS: usize = 4;
 /// Of all who sampled it, so many are told apart.
@@ -318,12 +319,18 @@ impl<S: Stored> Peers<S> {
         self.began.get_or_insert(now);
     }
 
+    /// What may be told of the crawl's coverage (SPEC 8.5). The panel hears of samples and ends by itself.
+    pub fn figures(&mut self, now: Duration) -> Option<Figures> {
+        self.past.figures(now)
+    }
+
     /// Takes the samples of a node. Gives back those that are in the store already: each was sampled once more (SPEC 7), by
     /// `f.from`. That stays here, since no address may go to the keeper with a torrent (SPEC 10.1).
     pub fn found(&mut self, f: &Found, now: Duration) -> Vec<InfoHash> {
         self.settle(now);
         self.alive(now);
         self.near.note(f.id, f.from);
+        self.past.met(f, now);
         let mut stored = Vec::new();
         for (n, hash) in f.samples.hashes.iter().enumerate() {
             // One answer is one sighting
@@ -728,7 +735,7 @@ impl<S: Stored> Peers<S> {
         let counts = match end {
             End::GivenUp => !r.others,
             End::Failed => !r.heard,
-            End::Kept | End::Refused(_) => true,
+            End::Kept(_) | End::Refused(_) => true,
         };
         if counts {
             self.past.ended(hash, end, r.others, now);

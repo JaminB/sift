@@ -334,8 +334,9 @@ fn is_padding_name<'a>(mut up: impl Iterator<Item = &'a [u8]>) -> bool {
     known && up.next().is_none()
 }
 
-/// Both hashes that these bytes can be found under, whatever is in them. For [`Mark::both`](crate::mark::Mark::both).
-pub(crate) fn both_hashes(dict: &Verified) -> [InfoHash; 2] {
+/// Both hashes that these bytes can be found under, whatever is in them. Whoever remembers a torrent, kept
+/// or refused, remembers both.
+pub fn both_hashes(dict: &Verified) -> [InfoHash; 2] {
     let long = V2Hash(Sha256::digest(dict.bytes()).into());
     [InfoHash(Sha1::digest(dict.bytes()).into()), long.short()]
 }

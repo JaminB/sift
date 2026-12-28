@@ -9,7 +9,6 @@ use sift_net::sim::{
     dht::{Config, Dht, NodeKind, PeerKind},
     run,
 };
-use std::collections::BTreeMap;
 
 const SEC: Duration = Duration::from_secs(1);
 
@@ -17,8 +16,10 @@ const SEC: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 struct Yield {
     tally: Tally,
-    /// Connections begun in the time looked at, by what there was.
-    kinds: BTreeMap<Option<PeerKind>, usize>,
+    /// The longest that a connection was open, how many times pieces were asked for, and how much else was said.
+    longest: Duration,
+    requests: u32,
+    strange: u32,
     /// Dicts that came, and how long they took from when a worker had the torrent, sorted.
     got: usize,
     took: Vec<Duration>,
@@ -53,7 +54,6 @@ fn minus(a: Tally, b: Tally) -> Tally {
         unconnected: a.unconnected - b.unconnected,
         given_up: a.given_up - b.given_up,
         dials: a.dials - b.dials,
-        seconds: a.seconds - b.seconds,
         connected: a.connected - b.connected,
         dicts: a.dicts - b.dicts,
         useful: a.useful - b.useful,
@@ -96,10 +96,10 @@ fn measure(plan: Plan) -> Yield {
     let mut tally = minus(after, before);
     tally.useful -= large.min(tally.useful);
     tally.wasted += large;
-    let mut kinds = BTreeMap::new();
-    for d in dht.dials().iter().filter(|d| (count..end).contains(&d.at)) {
-        *kinds.entry(d.kind).or_default() += 1;
-    }
+    let dials = dht.dials();
+    let open = dials
+        .iter()
+        .filter_map(|d| Some(d.ended?.saturating_sub(d.at + d.delay)));
     let late = f
         .got
         .iter()
@@ -108,7 +108,9 @@ fn measure(plan: Plan) -> Yield {
     took.sort_unstable();
     Yield {
         tally,
-        kinds,
+        longest: open.max().unwrap_or_default(),
+        requests: dials.iter().map(|d| d.requests).sum(),
+        strange: dials.iter().map(|d| d.strange).sum(),
         got: took.len(),
         took,
         waiting: w.p.lengths(),
@@ -118,11 +120,126 @@ fn measure(plan: Plan) -> Yield {
 /// The workers alone.
 mod alone;
 
+/// A small world with one kind of peer.
+fn only(kind: PeerKind) -> Config {
+    Config {
+        seed: 100 + kind as u64,
+        nodes: 200,
+        node_mix: vec![(NodeKind::Honest, 1)],
+        torrents: 40,
+        peers: 60,
+        both: 0,
+        peer_mix: vec![(kind, 1)],
+        ..Config::default()
+    }
+}
+
+/// Every kind of peer of the simulator: a dict comes only from one that has it, each other one is counted for what it did,
+/// and none holds a connection for longer than SPEC 13 allows. The emission check reads all that was said.
+#[test]
+fn every_kind_of_peer_gets_what_it_deserves() {
+    use PeerKind::*;
+    for (kind, cause, longest) in [
+        (Dead, Some(Cause::Silent), 0),
+        (Refuses, Some(Cause::Refused), 0),
+        (Plain, None, 15),
+        (Transmission, None, 15),
+        (Libtorrent, None, 15),
+        (ByteByByte, None, 15),
+        (Talks, None, 15),
+        (Drips, Some(Cause::Slow), 6),
+        (Hangs, Some(Cause::Slow), 6),
+        (Closes, Some(Cause::HungUp), 1),
+        (Encrypted, Some(Cause::Foreign), 1),
+        (NoExtensions, Some(Cause::NoExtensions), 1),
+        (NoMetadata, Some(Cause::NoMetadata), 1),
+        (OtherHash, Some(Cause::OtherHash), 1),
+        (WrongHash, Some(Cause::WrongHash), 15),
+        (Oversized, Some(Cause::TooLarge), 1),
+        (NoSize, Some(Cause::NoMetadata), 1),
+        (WrongPiece, Some(Cause::Broken), 15),
+        (Floods, Some(Cause::Broken), 15),
+        (Resets, Some(Cause::HungUp), 15),
+        (Rejects, Some(Cause::Rejected), 15),
+    ] {
+        let y = measure(Plan::new(only(kind), 40 * SEC));
+        let t = &y.tally;
+        assert!(y.longest <= longest * SEC, "{kind:?}: {:?}", y.longest);
+        assert_eq!(y.strange, 0, "{kind:?}");
+        match cause {
+            None => assert!(y.got > 20, "{kind:?}: {t:?}"),
+            Some(cause) => {
+                assert_eq!(y.got, 0, "{kind:?}");
+                // A few of any kind take long to connect
+                let all = if longest == 0 { t.dials } else { t.connected };
+                assert!(all > 20, "{kind:?}: {t:?}");
+                assert_eq!(t.ended(cause), all, "{kind:?}: {t:?}");
+            }
+        }
+        // The size is refused before anything is asked for (H6)
+        let asks =
+            kind.serves() || matches!(kind, WrongHash | WrongPiece | Floods | Resets | Rejects);
+        assert_eq!(y.requests > 0, asks, "{kind:?}: {}", y.requests);
+    }
+}
+
+fn small(seed: u64) -> Config {
+    Config {
+        seed,
+        nodes: 1000,
+        torrents: 4000,
+        peers: 5000,
+        both: 100,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn a_run_repeats_from_its_seed() {
+    let run = |seed| format!("{:?}", measure(Plan::new(small(seed), 60 * SEC)));
+    assert_eq!(run(7), run(7));
+    assert_ne!(run(7), run(8));
+}
+
+/// SPEC 8.1: of 100 attempts 83 take the whole 2 s to fail and 17 last 1 s, so 128 connections make 70 attempts a second.
+/// The simulator has other lengths (its kinds of peers hold a connection for what they do), and the model has to come
+/// within a tenth of it.
+#[test]
+fn the_slot_model_fits_the_simulator() {
+    let c = Config {
+        peer_mix: vec![(PeerKind::Dead, 83), (PeerKind::Plain, 17)],
+        ..small(11)
+    };
+    let slots = 128.0;
+    let y = measure(Plan {
+        tries: OFF,
+        times: [60 * SEC, 70 * SEC, 130 * SEC],
+        ..Plan::new(c, 130 * SEC)
+    });
+    let t = y.tally;
+    let rate = t.dials as f64 / 60.0;
+    let dead = 1.0 - t.connected as f64 / t.dials as f64;
+    let model = slots / (dead * 2.0 + (1.0 - dead));
+    assert!((rate / model - 1.0).abs() < 0.1, "{rate}, not {model}");
+}
+
+fn few(seed: u64, tries: Tries) -> Plan {
+    Plan {
+        tries,
+        times: [60 * SEC, 70 * SEC, 130 * SEC],
+        ..Plan::new(small(seed), 130 * SEC)
+    }
+}
+
+/// H12, measured at length in SPEC 8.3: here only that it still pays. What H3 gives is too little for a run this short.
+#[test]
+fn a_shorter_wait_still_pays() {
+    let dicts = |wait| measure(few(12, Tries { wait, ..OFF })).tally.dicts;
+    assert!(dicts(true) * 10 > dicts(false) * 15);
+}
+
 const OFF: Tries = Tries {
     repute: false,
-    second: false,
-    at_once: false,
-    node: false,
     wait: false,
 };
 
@@ -175,32 +292,38 @@ fn row(name: &str, seed: u64, plan: Plan) {
     );
 }
 
+const SEEDS: [u64; 5] = [1, 2, 3, 4, 5];
+const SWITCHES: [(&str, Tries); 4] = [
+    ("neither", OFF),
+    (
+        "H3",
+        Tries {
+            repute: true,
+            ..OFF
+        },
+    ),
+    ("H12", Tries { wait: true, ..OFF }),
+    ("both", ALL),
+];
+
 const HEAD: &str = "| what | seed | dials/s | dicts/s | connected | dicts of dials | dials a dict | median s | p90 s | taken | failed | none connected | given up | MB useful | MB wasted | waiting |";
 
 #[test]
 #[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
 fn measured_busy() {
     println!("{HEAD}");
-    let one = |f: fn(&mut Tries), mut t: Tries| {
-        f(&mut t);
-        t
-    };
-    let plans = [
-        ("none", OFF),
-        ("H3 alone", one(|t| t.repute = true, OFF)),
-        ("H5 alone", one(|t| t.second = true, OFF)),
-        ("H9 alone", one(|t| t.node = true, OFF)),
-        ("H12 alone", one(|t| t.wait = true, OFF)),
-        ("all", ALL),
-        ("all but H3", one(|t| t.repute = false, ALL)),
-        ("all but H5", one(|t| t.second = false, ALL)),
-        ("all but H9", one(|t| t.node = false, ALL)),
-        ("all but H12", one(|t| t.wait = false, ALL)),
-    ];
-    for (name, tries) in plans {
-        for seed in [1, 2, 3] {
-            row(name, seed, busy(seed, tries));
-        }
+    for (name, tries) in SWITCHES {
+        SEEDS.iter().for_each(|s| row(name, *s, busy(*s, tries)));
+    }
+}
+
+/// A world ten times smaller, in which the same peers come up more often.
+#[test]
+#[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
+fn measured_small() {
+    println!("{HEAD}");
+    for (name, tries) in SWITCHES {
+        SEEDS.iter().for_each(|s| row(name, *s, few(*s, tries)));
     }
 }
 
@@ -220,108 +343,12 @@ fn quiet(seed: u64, tries: Tries) -> Plan {
     }
 }
 
-const SEEDS: [u64; 3] = [1, 2, 3];
-
 #[test]
 #[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
 fn measured_quiet() {
     println!("{HEAD}");
-    let plans = [
-        ("quiet, all", ALL),
-        (
-            "quiet, all but H5",
-            Tries {
-                second: false,
-                ..ALL
-            },
-        ),
-        (
-            "quiet, two at once",
-            Tries {
-                at_once: true,
-                ..ALL
-            },
-        ),
-        ("quiet, all but H12", Tries { wait: false, ..ALL }),
-        (
-            "quiet, all but H3",
-            Tries {
-                repute: false,
-                ..ALL
-            },
-        ),
-        (
-            "quiet, all but H5 and H12",
-            Tries {
-                second: false,
-                wait: false,
-                ..ALL
-            },
-        ),
-    ];
-    for (name, tries) in plans {
+    for (name, tries) in SWITCHES {
         SEEDS.iter().for_each(|s| row(name, *s, quiet(*s, tries)));
-    }
-}
-
-/// 128 places in every case, and 64 torrents at once where each may have two of them.
-#[test]
-#[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
-fn measured_two_at_once() {
-    println!("{HEAD}");
-    for wait in [true, false] {
-        for (name, second, at_once, most) in [
-            ("128 torrents, one", false, false, u64::MAX),
-            ("64 torrents, second later", true, false, 64),
-            ("64 torrents, two at once", true, true, 64),
-        ] {
-            for seed in SEEDS {
-                let tries = Tries {
-                    second,
-                    at_once,
-                    wait,
-                    ..ALL
-                };
-                let plan = Plan {
-                    most,
-                    ..busy(seed, tries)
-                };
-                row(&format!("H12 {wait}: {name}"), seed, plan);
-            }
-        }
-    }
-}
-
-/// If peers that are nodes too are up three times as often as others. That is the hypothesis, not what a DHT is like.
-#[test]
-#[ignore = "takes minutes; its numbers are in SPEC 8.3 and in #23"]
-fn measured_nodes() {
-    println!("{HEAD}");
-    for (name, both, up) in [
-        ("a 50th", 2000, true),
-        ("a quarter", 4000, true),
-        ("a quarter, no better", 4000, false),
-    ] {
-        for node in [true, false] {
-            for seed in SEEDS {
-                let mut plan = busy(seed, Tries { node, ..ALL });
-                plan.c.both = both;
-                if both == 4000 {
-                    plan.c.peers = 16_000;
-                    plan.c.torrents = 40_000;
-                }
-                if up {
-                    for (kind, share) in &mut plan.c.both_mix {
-                        match kind {
-                            PeerKind::Dead => *share = 140,
-                            PeerKind::Refuses => *share = 30,
-                            _ => {}
-                        }
-                    }
-                }
-                row(&format!("{name} are nodes, H9 {node}"), seed, plan);
-            }
-        }
     }
 }
 

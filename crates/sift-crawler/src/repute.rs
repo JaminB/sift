@@ -88,15 +88,14 @@ impl Repute {
 }
 
 /// Whose turn it is among the peers of one torrent: the smallest goes first, and among equals the one that was named first.
-/// `node` says that it is also a DHT node that answered in this run, at the same port (H9): so it is up, and can be reached
-/// unasked. An address can be four such nodes at most, so to be ahead of those of whom nothing is known has its price.
-pub fn turn(last: Option<Last>, node: bool) -> u8 {
-    match (last, node) {
-        (Some(Last::Dict), _) => 0,
-        (None, true) => 1,
-        (None, false) => 2,
-        (Some(Last::Nothing), _) => 3,
-        (Some(Last::Dead), _) => 4,
+/// Somebody unknown is worth more than one that connected and had nothing: most of those cannot be used at all, as they take
+/// encrypted connections only or have no info dicts.
+pub fn turn(last: Option<Last>) -> u8 {
+    match last {
+        Some(Last::Dict) => 0,
+        None => 1,
+        Some(Last::Nothing) => 2,
+        Some(Last::Dead) => 3,
     }
 }
 

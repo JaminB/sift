@@ -95,16 +95,10 @@ fn invented_peers_push_out_nobody_who_gave_a_dict() {
 #[test]
 fn who_gave_a_dict_goes_first_and_who_never_connected_last() {
     let order = [
-        (Some(Last::Dict), false),
-        (None, true),
-        (None, false),
-        (Some(Last::Nothing), false),
-        (Some(Last::Dead), false),
+        Some(Last::Dict),
+        None,
+        Some(Last::Nothing),
+        Some(Last::Dead),
     ];
-    let turns = order.map(|(last, node)| turn(last, node));
-    assert!(turns.is_sorted_by(|a, b| a < b), "{turns:?}");
-    // What came of a connection says more than an answer over UDP
-    for last in [Last::Dict, Last::Nothing, Last::Dead] {
-        assert_eq!(turn(Some(last), true), turn(Some(last), false));
-    }
+    assert!(order.map(turn).is_sorted_by(|a, b| a < b));
 }

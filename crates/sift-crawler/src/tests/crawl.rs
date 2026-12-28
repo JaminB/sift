@@ -127,7 +127,7 @@ impl Fetching {
     }
 
     /// Gives workers what there is, as long as both are there.
-    fn feed(&mut self, p: &mut Peers<Shelf>, q: &Queries, now: Duration) {
+    fn feed(&mut self, p: &mut Peers<Shelf>, now: Duration) {
         while self.worker.is_some()
             && now >= self.from
             && self.busy() < self.most
@@ -135,7 +135,7 @@ impl Fetching {
         {
             self.taken.insert(t.hash, now);
             let worker = self.worker.take();
-            worker.unwrap().fetch(t, |c| q.knows(c));
+            worker.unwrap().fetch(t);
         }
     }
 
@@ -284,7 +284,7 @@ impl Crawl {
                 }
             }
             if let Some(f) = &mut self.fetching {
-                f.feed(&mut self.p, &self.q, now);
+                f.feed(&mut self.p, now);
             }
             while self.fetching.is_none()
                 && let Some(t) = self.p.best(now)

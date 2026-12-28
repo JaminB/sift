@@ -73,12 +73,12 @@ fn of_more_than_256_networks_the_latest_count() {
 #[test]
 fn a_way_out_that_becomes_slow_is_noticed() {
     let mut u = with((0..256).map(|n| (n, 50)));
-    let mut attempts = 0;
+    let mut attempts = 0u32;
     while u.wait() < MOST {
         attempts += 1;
         assert!(attempts < 5000, "it never ends");
         if u.begin() >= 1000 * MS {
-            u.heard(attempts as u16 % 256, 1000 * MS);
+            u.heard((attempts / LOOK) as u16 % 256, 1000 * MS);
         }
     }
     assert!(attempts > 1000, "{attempts}");

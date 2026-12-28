@@ -4,7 +4,7 @@
 //! loop {                                       one worker, one torrent, one call of `best`
 //!     let worker = crew.idle().await?;
 //!     match peers.best(now) {
-//!         Some(torrent) => worker.fetch(torrent, |c| queries.knows(c)),
+//!         Some(torrent) => worker.fetch(torrent),
 //!         None => …                            keep the worker until something is heard
 //!     }
 //! }
@@ -14,8 +14,8 @@
 //! it. **The filter comes next** (SPEC 4.1): [`Fetched`] shows nothing, nothing here looks at the dict or writes of it, and
 //! its memory is wiped when it is dropped.
 //!
-//! **One place, one connection.** There are as many places as the budget has connections. A worker has one, and a second peer
-//! for the same torrent (H5) needs one more that nobody else wants, so it never takes one from another torrent.
+//! **One place, one connection.** There are as many workers as the budget has connections, and each has one at a time. A
+//! second peer for the same torrent (H5) would take the place of one for another, and was measured to be worth less.
 //!
 //! **What a failure says.** A torrent has failed when a peer that was named had its chance and gave nothing, and none was left
 //! out. When one could not be tried now, since others were tried at its address a moment ago, or nobody at all answered
@@ -43,10 +43,7 @@ use std::{
     future::{Future, pending, poll_fn},
     io,
     pin::{Pin, pin},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex},
     task::Poll,
     time::Duration,
 };
@@ -134,9 +131,8 @@ pub struct Tally {
     pub failed: u64,
     pub unconnected: u64,
     pub given_up: u64,
-    /// Connections begun, those of them for a second peer (H5), those that came about, and those that brought a dict.
+    /// Connections begun, those of them that came about, and those of them that brought a dict.
     pub dials: u64,
-    pub seconds: u64,
     pub connected: u64,
     pub dicts: u64,
     /// Bytes read on connections that brought a dict, and on others.
@@ -171,27 +167,18 @@ impl fmt::Debug for Fetched {
     }
 }
 
-/// The hypotheses of SPEC 8.3, all of them on. Only their measurement turns one off. H6 has none: the size limit is a
-/// setting.
+/// The hypotheses of SPEC 8.3 that were found to hold, both on. Only their measurement turns one off. H6 has none: the size
+/// limit is a setting.
 #[derive(Debug, Clone, Copy)]
 struct Tries {
     /// H3: whoever gave something goes first.
     repute: bool,
-    /// H5: a second peer when the first takes longer than usual.
-    second: bool,
-    /// The same, but at once.
-    at_once: bool,
-    /// H9: who is a DHT node too goes before others.
-    node: bool,
     /// H12: the wait for a connection follows what is usual.
     wait: bool,
 }
 
 const ALL: Tries = Tries {
     repute: true,
-    second: true,
-    at_once: false,
-    node: true,
     wait: true,
 };
 
@@ -315,29 +302,14 @@ impl<T: Transport> Crew<T> {
 }
 
 impl<T: Transport> Worker<T> {
-    /// Fetches this torrent, in a task of its own. `node` says of an address whether a DHT node has answered from there in
-    /// this run: [`Queries::knows`](crate::queries::Queries::knows).
-    pub fn fetch(self, torrent: Torrent, node: impl Fn(Contact) -> bool) {
-        let peers = torrent.peers.iter().enumerate();
-        let node = |c| self.crew.tries.node && node(c);
-        let peers = peers.map(|(n, c)| Peer {
-            at: *c,
-            node: node(*c),
-            named: n as u8,
-        });
-        let peers = peers.collect();
-        tokio::spawn(self.crew.work(torrent, peers, self.place));
+    /// Fetches this torrent, in a task of its own.
+    pub fn fetch(self, torrent: Torrent) {
+        tokio::spawn(self.crew.work(torrent, self.place));
     }
 }
 
-/// One that was named for the torrent at hand and not tried yet.
-#[derive(Clone, Copy)]
-struct Peer {
-    at: Contact,
-    node: bool,
-    /// Which one of them.
-    named: u8,
-}
+/// One that was named for the torrent at hand and was not tried yet, and which one of them.
+type Peer = (Contact, usize);
 
 /// What came of a torrent.
 enum Outcome {
@@ -349,34 +321,11 @@ enum Outcome {
 /// What came of a connection.
 enum Came {
     Dict(Verified, Held),
-    /// The peer had its chance.
+    /// The peer had its chance and did not connect, or did and gave nothing.
+    Dead,
     Nothing,
     /// It had none.
     NoWord,
-}
-
-// How far a connection is
-const CONNECTING: u8 = 0;
-const CONNECTED: u8 = 1;
-/// Both handshakes are done, and there is a dict on offer that may be fetched.
-const OFFERS: u8 = 2;
-
-struct Run {
-    began: Duration,
-    stage: Arc<AtomicU8>,
-    work: Pin<Box<dyn Future<Output = Came> + Send>>,
-}
-
-impl Run {
-    fn is(&self, stage: u8) -> bool {
-        self.stage.load(Relaxed) == stage
-    }
-}
-
-enum News {
-    Over(usize, Came),
-    Offers(usize),
-    Time,
 }
 
 /// Whom to connect to now.
@@ -391,12 +340,12 @@ enum Pick {
 /// What is known against a torrent.
 #[derive(Default, Clone, Copy)]
 struct Against {
-    /// A connection to a peer came about.
-    connected: bool,
     /// A peer had its chance.
     failed: bool,
     /// A peer had none.
     open: bool,
+    /// One connected.
+    connected: bool,
 }
 
 impl<T: Transport> Shared<T> {
@@ -409,18 +358,13 @@ impl<T: Transport> Shared<T> {
         let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
     }
 
-    async fn work(
-        self: Arc<Self>,
-        torrent: Torrent,
-        peers: Vec<Peer>,
-        place: OwnedSemaphorePermit,
-    ) {
+    async fn work(self: Arc<Self>, torrent: Torrent, place: OwnedSemaphorePermit) {
         let Torrent {
             hash,
+            peers,
             seen,
             sampled,
             claim,
-            ..
         } = torrent;
         let mut state = self.way.state();
         lock(&self.inner).tally.torrents += 1;
@@ -476,75 +420,31 @@ impl<T: Transport> Shared<T> {
     }
 
     /// Tries one peer after the other until one gives the dict.
-    async fn torrent(self: &Arc<Self>, hash: InfoHash, mut peers: Vec<Peer>) -> Outcome {
+    async fn torrent(&self, hash: InfoHash, peers: Vec<Contact>) -> Outcome {
+        let mut peers: Vec<Peer> = peers.into_iter().zip(0..).collect();
         let mut against = Against::default();
-        let mut runs: Vec<Run> = Vec::new();
-        // For the second one, while there is one. The first has that of the worker
-        let mut extra = None;
         // Until when it waits for peers that have to be let alone
         let mut patience = None;
         loop {
             let now = self.now();
-            let first = runs.is_empty();
-            let until = match self.may_start(&runs, &peers) {
-                None => None,
-                Some(at) if at > now => Some(at),
-                Some(_) => {
-                    if !first {
-                        extra = self.places.clone().try_acquire_owned().ok();
-                    }
-                    let most = first.then(|| *patience.get_or_insert(now + PATIENCE));
-                    let pick = match first || extra.is_some() {
-                        true => self.pick(&hash, &mut peers, &mut against, most, now),
-                        false => Pick::Wait(now + AGAIN),
-                    };
-                    match pick {
-                        Pick::Peer(to, slot) => {
-                            runs.push(self.run(to, hash, slot, now, !first));
-                            patience = None;
-                            continue;
-                        }
-                        Pick::Wait(at) => Some(at),
-                        Pick::Nobody if first => return self.nobody_left(&against),
-                        Pick::Nobody => None,
-                    }
-                }
-            };
-            match news(&mut runs, until.map(|at| self.start + at)).await {
-                News::Time => {}
-                News::Offers(n) => {
-                    // The other one is closed here, and rests like any that Sift gave up
-                    let winner = runs.swap_remove(n);
-                    against.open |= !runs.is_empty();
-                    runs = vec![winner];
-                }
-                News::Over(n, came) => {
-                    against.connected |= !runs.remove(n).is(CONNECTING);
-                    match came {
+            let most = *patience.get_or_insert(now + PATIENCE);
+            match self.pick(&hash, &mut peers, &mut against, most, now) {
+                Pick::Wait(until) => sleep_until(self.start + until).await,
+                Pick::Nobody => return self.nobody_left(&against),
+                Pick::Peer(to, slot) => {
+                    patience = None;
+                    match self.connection(to, &hash, slot).await {
                         Came::Dict(dict, room) => return Outcome::Dict(dict, room),
-                        Came::Nothing => against.failed = true,
+                        Came::Dead => against.failed = true,
+                        Came::Nothing => (against.failed, against.connected) = (true, true),
                         Came::NoWord => against.open = true,
                     }
+                    // Whoever breaks off a connection says so there too, sooner or later
+                    if *self.way.state().borrow() == State::Lost {
+                        return Outcome::GivenUp;
+                    }
                 }
             }
-            if runs.len() < 2 {
-                extra = None;
-            }
-        }
-    }
-
-    /// When the next peer may be tried, if at all.
-    fn may_start(&self, runs: &[Run], peers: &[Peer]) -> Option<Duration> {
-        match runs {
-            [] => Some(Duration::ZERO),
-            [one] if self.tries.second && !peers.is_empty() && one.is(CONNECTING) => {
-                let usual = match self.tries.at_once {
-                    true => Duration::ZERO,
-                    false => lock(&self.inner).usual.wait() / 2,
-                };
-                Some(one.began + usual)
-            }
-            _ => None,
         }
     }
 
@@ -552,53 +452,30 @@ impl<T: Transport> Shared<T> {
         if against.open || !against.failed {
             return Outcome::GivenUp;
         }
-        if !against.connected {
-            lock(&self.inner).tally.unconnected += 1;
-        }
+        lock(&self.inner).tally.unconnected += u64::from(!against.connected);
         Outcome::Failed
     }
 
-    fn run(
-        self: &Arc<Self>,
-        to: Contact,
-        hash: InfoHash,
-        slot: Slot,
-        now: Duration,
-        second: bool,
-    ) -> Run {
+    /// One connection to one peer, from its first packet to its end.
+    async fn connection(&self, to: Contact, hash: &InfoHash, slot: Slot) -> Came {
         let wait = {
             let mut inner = lock(&self.inner);
             inner.tally.dials += 1;
-            inner.tally.seconds += u64::from(second);
             match self.tries.wait {
                 true => inner.usual.begin(),
                 false => MOST,
             }
         };
-        let stage = Arc::new(AtomicU8::new(CONNECTING));
-        let work = self.clone().connection(to, hash, slot, wait, stage.clone());
-        Run {
-            began: now,
-            stage,
-            work: Box::pin(work),
-        }
-    }
-
-    /// One connection to one peer, from its first packet to its end.
-    async fn connection(
-        self: Arc<Self>,
-        to: Contact,
-        hash: InfoHash,
-        slot: Slot,
-        wait: Duration,
-        stage: Arc<AtomicU8>,
-    ) -> Came {
         let began = Instant::now();
         let connected = timeout_at(began + wait, self.way.connect(to)).await;
         let stream = match connected {
             Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => return self.not_connected(to, Some(e.kind()), began - self.start),
-            Err(_) => return self.not_connected(to, None, began - self.start),
+            other => {
+                drop(slot);
+                // None when it took too long
+                let kind = other.ok().and_then(Result::err).map(|e| e.kind());
+                return self.not_connected(to, kind, began - self.start);
+            }
         };
         {
             let mut inner = lock(&self.inner);
@@ -606,13 +483,12 @@ impl<T: Transport> Shared<T> {
             inner.usual.heard((net(to) >> 8) as u16, began.elapsed());
             inner.tally.connected += 1;
         }
-        stage.store(CONNECTED, Relaxed);
         let mut line = Line {
             stream: Some(stream),
             open: Some(slot.connected()),
             read: 0,
         };
-        let talk = timeout_at(began + WHOLE, self.talk(&mut line, &hash, &stage)).await;
+        let talk = timeout_at(began + WHOLE, self.talk(&mut line, hash)).await;
         let got = talk.unwrap_or(Err(Cause::Stalled));
         let ours = matches!(got, Err(Cause::NoRoom | Cause::NoWord));
         let read = line.read;
@@ -622,6 +498,7 @@ impl<T: Transport> Shared<T> {
             Err(_) => dial::End::NoDict,
         });
         let mut inner = lock(&self.inner);
+        inner.dials.settle(self.now());
         match got {
             Ok((dict, room)) => {
                 inner.repute.note(to, Last::Dict);
@@ -645,6 +522,7 @@ impl<T: Transport> Shared<T> {
     fn not_connected(&self, to: Contact, kind: Option<io::ErrorKind>, began: Duration) -> Came {
         use io::ErrorKind::{ConnectionRefused, HostUnreachable, Other, TimedOut};
         let mut inner = lock(&self.inner);
+        inner.dials.settle(self.now());
         let heard = inner.alive.is_some_and(|at| at > began);
         let cause = match kind {
             Some(ConnectionRefused) => {
@@ -660,27 +538,30 @@ impl<T: Transport> Shared<T> {
             return Came::NoWord;
         }
         inner.repute.note(to, Last::Dead);
-        Came::Nothing
+        Came::Dead
     }
 
     /// The best peer that may be tried now. Of those that may not, one that is free by `most` is waited for, and the others are
-    /// left out; without `most` nobody is.
+    /// left out.
     fn pick(
         &self,
         hash: &InfoHash,
         peers: &mut Vec<Peer>,
         against: &mut Against,
-        most: Option<Duration>,
+        most: Duration,
         now: Duration,
     ) -> Pick {
         let Inner { dials, repute, .. } = &mut *lock(&self.inner);
-        let last = |p: &Peer| self.tries.repute.then(|| repute.last(p.at)).flatten();
-        peers.sort_by_cached_key(|p| (turn(last(p), p.node), p.named));
+        let last = |c| self.tries.repute.then(|| repute.last(c)).flatten();
+        peers.sort_by_cached_key(|(c, named)| (turn(last(*c)), *named));
         let mut wait: Option<Duration> = None;
         let mut n = 0;
-        while let Some(peer) = peers.get(n) {
-            let until = match dials.dial(peer.at, hash, now) {
-                Ok(slot) => return Pick::Peer(peers.remove(n).at, slot),
+        while let Some((peer, _)) = peers.get(n).copied() {
+            let until = match dials.dial(peer, hash, now) {
+                Ok(slot) => {
+                    peers.remove(n);
+                    return Pick::Peer(peer, slot);
+                }
                 // It had its chance at this torrent
                 Err(No::Never) => {
                     against.failed = true;
@@ -688,22 +569,23 @@ impl<T: Transport> Shared<T> {
                     continue;
                 }
                 Err(No::Pace(until)) => return Pick::Wait(until),
+                // Not while there are as many places as connections
                 Err(No::Full) => return Pick::Wait(now + AGAIN),
                 Err(No::Busy) => now + AGAIN,
                 Err(No::Rest(until)) => until,
             };
-            if most.is_some_and(|most| until > most) {
-                // One that did not connect a moment ago had its chance. Of any other the rest says nothing: it can be that of
-                // another torrent, or of another port
-                match repute.last(peer.at) {
-                    Some(Last::Dead) => against.failed = true,
-                    _ => against.open = true,
-                }
-                peers.remove(n);
+            if until <= most {
+                wait = Some(wait.map_or(until, |w| w.min(until)));
+                n += 1;
                 continue;
             }
-            wait = Some(wait.map_or(until, |w| w.min(until)));
-            n += 1;
+            // One that is known not to connect had its chance. Of any other the rest says nothing: it can be for another
+            // torrent, or for another port
+            match repute.last(peer) {
+                Some(Last::Dead) => against.failed = true,
+                _ => against.open = true,
+            }
+            peers.remove(n);
         }
         wait.map_or(Pick::Nobody, Pick::Wait)
     }
@@ -713,7 +595,6 @@ impl<T: Transport> Shared<T> {
         &self,
         line: &mut Line<T::Stream>,
         hash: &InfoHash,
-        stage: &AtomicU8,
     ) -> Result<(Verified, Held), Cause> {
         let own = PeerId((lock(&self.inner).random)());
         let (mut fetch, hello) = Fetch::new(*hash, &own, self.most);
@@ -728,7 +609,6 @@ impl<T: Transport> Shared<T> {
             let step = fetch.receive(&buffer[..n])?;
             // Before anything is asked for, and also when all of it came unasked
             if let (None, Some(size)) = (&room, fetch.size()) {
-                stage.store(OFFERS, Relaxed);
                 room = Some(self.room(size).await?);
                 late = Cause::Stalled;
                 until = Instant::now() + STALL;
@@ -763,8 +643,7 @@ impl<T: Transport> Shared<T> {
     }
 }
 
-/// An open connection. When it is only dropped, Sift gave it up: another peer was faster (H5), the way out was lost, or the
-/// run is over.
+/// An open connection. When it is only dropped, Sift gave it up: the way out was lost, or the run is over.
 struct Line<S> {
     stream: Option<S>,
     open: Option<Open>,
@@ -829,30 +708,6 @@ async fn in_time<R>(
         Ok(Err(_)) => Err(Cause::HungUp),
         Err(_) => Err(late),
     }
-}
-
-/// What happens next among the connections of one torrent, or that it is `until`.
-async fn news(runs: &mut [Run], until: Option<Instant>) -> News {
-    let mut timer = pin!(async {
-        match until {
-            Some(until) => sleep_until(until).await,
-            None => pending().await,
-        }
-    });
-    poll_fn(|cx| {
-        for (n, run) in runs.iter_mut().enumerate() {
-            if let Poll::Ready(came) = run.work.as_mut().poll(cx) {
-                return Poll::Ready(News::Over(n, came));
-            }
-        }
-        if runs.len() > 1
-            && let Some(n) = runs.iter().position(|r| r.is(OFFERS))
-        {
-            return Poll::Ready(News::Offers(n));
-        }
-        timer.as_mut().poll(cx).map(|()| News::Time)
-    })
-    .await
 }
 
 enum First<A, B> {

@@ -140,8 +140,9 @@ impl Dials {
         }))
     }
 
-    /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be.
-    fn settle(&mut self, now: Duration) {
+    /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be. [`dial`](Self::dial) does it
+    /// too, but may not be called for a while.
+    pub fn settle(&mut self, now: Duration) {
         for Ended { to, hash, how } in std::mem::take(&mut *lock(&self.ended)) {
             self.open.remove(&ip(to));
             let pause = now.saturating_add(PAUSE);

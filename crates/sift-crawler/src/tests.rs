@@ -10,13 +10,13 @@ use std::{
 pub mod crawl;
 
 /// The start message with this rule set.
-fn with(rules: &[u8]) -> Start {
+pub fn with(rules: &[u8]) -> Start {
     let mut start = Start::default();
     start.set_rules(rules.to_vec().into());
     start
 }
 
-fn rule_set() -> Vec<u8> {
+pub fn rule_set() -> Vec<u8> {
     let mut draft = Draft::new([7; 32], 1, [0, 0, 1]);
     draft.whole("quokkel", Then::Refuse, false).unwrap();
     draft.finish().unwrap()

@@ -4,7 +4,7 @@
 //! written and is worth nothing, and `store.redb.old`, the file of an older Sift, which stays until the next start that goes
 //! well. A torrent that is deleted takes that one along: the old file has it too.
 
-mod disk;
+pub(crate) mod disk;
 
 use crate::{
     deny::Now,

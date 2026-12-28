@@ -78,7 +78,7 @@ The toolchain is pinned in `rust-toolchain.toml`.
 | `sift-filter` | normaliser, rule engine, rule-set file, rule compiler | the same |
 | `sift-net` | `Transport`, the simulator, the ways out | be bypassed: it is the only crate that opens a network socket |
 | `sift-sys` | socket options, permissions, sandbox | grow: it is the only crate with `unsafe` |
-| `sift-store` | record store, search index, do-not-fetch set | be written by the crawler, which gets only copies of the do-not-fetch set and the stored-hash filter |
+| `sift-store` | record store, search index, do-not-fetch set, the counts behind the plates | be written by the crawler, which gets only copies of the do-not-fetch set and the stored-hash filter |
 | `sift-crawler` | the process with the sockets | write a file |
 | `sift-keeper` | the process with the files and the loopback API | open a connection |
 | `sift` | the command line and start-up | hold decisions that belong above |

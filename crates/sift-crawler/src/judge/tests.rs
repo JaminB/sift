@@ -20,6 +20,7 @@ fn judge(most: usize) -> Judge {
         sieve: crate::sieve(&with(&rule_set())).unwrap(),
         key: key(),
         most,
+        kinds: Kinds::default(),
     }
 }
 
@@ -110,6 +111,32 @@ fn a_dict_becomes_a_record_or_two_marks() {
     }
 }
 
+/// How the largest file lies is counted of what the filter passed, and of nothing else.
+#[test]
+fn only_what_passed_is_counted_by_its_largest_file() {
+    let run = |dicts: Vec<Vec<u8>>| {
+        block_on(async {
+            let metadata = Metadata::new(&Budgets::default());
+            let (out, _frames) = Outbox::new(100, 1 << 20);
+            let (give, take) = mpsc::channel(100);
+            for dict in &dicts {
+                give.try_send(torrent(dict, &metadata).0).unwrap();
+            }
+            drop(give);
+            let judge = judge(1000);
+            let kinds = judge.kinds.clone();
+            run(judge, take, out, Where::Here, go_on()).await;
+            kinds.shares()
+        })
+    };
+    let good = |n: usize| (0..n).map(|n| dict(&format!("plum {n}")));
+    let bad = (0..5).map(|n| dict(&format!("quokkel {n}")));
+    assert_eq!(run(bad.collect()), None);
+    // 5 bytes that begin a piece: too small to have an identity
+    let shares = run(good(3).collect()).unwrap();
+    assert_eq!(shares.all(), [0, 0, 0]);
+}
+
 /// SPEC 13: one that is too long for the pipe is over a cap like any other, though the filter passed it.
 #[test]
 fn a_record_that_is_too_long_is_refused_after_all() {
@@ -122,6 +149,7 @@ fn a_record_that_is_too_long_is_refused_after_all() {
         file.path = "x".repeat(4000);
     }
     let judged = Judged {
+        lies: None,
         record: Some(record),
         kept: End::Kept([InfoHash([1; 20]); 2]),
         marks,
@@ -148,10 +176,14 @@ fn without_a_keeper_nothing_is_decided() {
             ends.push(end);
         }
         drop(give);
-        run(judge(1 << 20), take, out, Where::Here, go_on()).await;
+        let judge = judge(1 << 20);
+        let kinds = judge.kinds.clone();
+        run(judge, take, out, Where::Here, go_on()).await;
         for end in ends {
             assert_eq!(end(), [End::GivenUp]);
         }
+        // Nor counted for the plates
+        assert_eq!(kinds.shares(), None);
     });
 }
 

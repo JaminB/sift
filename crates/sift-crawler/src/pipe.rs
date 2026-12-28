@@ -19,6 +19,7 @@ use sift_core::{
         nodes_frames,
     },
     record::Record,
+    shape::{Figures, Kinds, Snapshot},
 };
 use sift_net::direct::Leave;
 use sift_sys::sandbox::Held;
@@ -112,6 +113,18 @@ impl Outbox {
             self.put(frame).await?;
         }
         Ok(())
+    }
+
+    pub async fn figures(&self, figures: Figures) -> Result<(), NotSent> {
+        self.send(ToKeeper::Figures(figures)).await
+    }
+
+    pub async fn shape(&self, snapshot: Snapshot) -> Result<(), NotSent> {
+        self.send(ToKeeper::Shape(snapshot)).await
+    }
+
+    pub async fn kinds(&self, kinds: Kinds) -> Result<(), NotSent> {
+        self.send(ToKeeper::Kinds(kinds)).await
     }
 
     pub async fn event(&self, event: Event) -> Result<(), NotSent> {

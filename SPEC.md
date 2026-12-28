@@ -151,6 +151,10 @@ a filter that can be wrong. The node cache goes back in pieces, every 10 minutes
 whole and sealed (6.5). It is the only message with addresses. The bootstrap list is part of the start message. **How many info dicts were fetched the crawler does not say:** beside the
 number of torrents that were stored it would tell how many were refused, and whether Sift may show that is an open question.
 
+For the plates (10.2) three messages carry numbers only: the counts of nodes since the day began, once an hour, when a day ends and at the end; the figures
+of the panel (8.5), once an hour; and, once an hour from the first day of a run on, how the largest files of the torrents lie that passed the filter, in steps of five percent (5.1). The keeper takes a number only in the
+digits and steps in which the crawler tells it, and no sum of an hour beyond what the highest budgets allow (13).
+
 Still to be added to the pipe: the files of an update (#65).
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
@@ -765,7 +769,9 @@ files of one length by their hashes, so names do not change what is kept, and th
 several are the largest. A symlink has none: what it leads to is another file. Whoever adds 63 programs that are at
 least as large still keeps a smaller one out: lengths are claims and cost nothing. The label of 5.4 does not rest on
 identities and counts every file. A torrent the filter refused has none. How many DHT torrents have an identity for
-their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act.
+their main file is [UNK] and is counted at M3; where there is none, 5.3 cannot act. The crawler counts it, after the filter: of the torrents with v1 hashes, how many have a v1 identity for
+their largest file, for how many a weaker one that leaves out the last piece would be enough, since only that one is shared, and in how many the file begins inside a piece. It says so in shares, and not of how many torrents: the
+number that passed would tell, beside the store, how many the keeper did not take.
 
 The hash of a whole file, as hash sets have it (5.2), is used in two cases, and kept whole beside the identity: a v1
 torrent of one file no longer than one piece, with no padding (`pieces[0]` is the file's SHA-1), and a v2 file of at
@@ -2422,16 +2428,26 @@ holds what must be true of it.
 | node id of each node that answers, and of nodes it names | count per 16-bit prefix (256 x 256 grid) | keyspace, well, tide |
 | node address | count per /16 block (256 x 256 grid) | addresses |
 | `num` in `sample_infohashes` answers | histogram in powers of two | dune |
-| `v` tag in answers | count per known client, the rest as "other" | species |
-| shared leading bits between a sampling node's id and each panel hash it returned | histogram, 0 to 32 bits | reach (replaces echo) |
+| `v` tag in answers | count per known client, the rest as "other", those without one apart | species |
+| shared leading bits between a sampling node's id and the first hash it returned | histogram, 0 to 32 bits, each node once a day | reach (replaces echo) |
 | panel counts (8.5) | seen once, seen again, the unseen at least, in two numbers; never per prefix, since nothing of the panel is told for a part of the hashes | the unseen |
-| hour of each answer and its /12 block | share of each block's answers per hour of the day, 4,096 x 24 | the turning |
+| hour of each answer and its /12 block | nodes of each block that answered in each hour of the day, 4,096 x 24 | the turning |
 | whether a node heard before still answers | counts by age, from the interval table | half-life |
 | steps of fallback lookups | distance at each step, of the latest 100, target not kept | well |
-| stage counters | totals per minute | sieve |
+| stage counters | totals per hour: questions, answers, connections tried, hashes in answers | sieve |
 | accepted torrents | already in the store | strata, kinship, portraits |
 
-A named node that Sift never contacted is counted apart from one that answered: another node's word is weak evidence.
+A named node that Sift never contacted is counted apart from one that answered: another node's word is weak evidence. One that is named first and answers later is in both, so the two are never added up.
+
+**What is counted is nodes**, each once a day and in the turning once an hour, and not answers: a node that is asked more often weighs no more. An address has four places in the counts, by its port, as in 8.4, so
+one host stays "fewer than 5" with any number of ports and ids. Nobody keeps which nodes were counted. An address goes with a key, made for each run, into a table of bits that is emptied each day or hour. Some new nodes are then taken for old
+ones, about one in 22 at the end of a day with 2 million that answered [EST], so every count is "at least". What a node names counts with its first answer in an hour, 16 nodes at most. The key comes from a number the crawl draws anyway:
+with counting and without it the same bytes are sent.
+
+Reach takes one hash of an answer and not all: the hashes of one answer say the same about its node, and only this way a cell counts nodes.
+
+**Not counted, on purpose:** info dicts fetched or decided, torrents that passed or were stored in an hour or a day, connections by how they ended, and hashes that were new. Beside the times at which the torrents of the store were
+first seen, each would tell how many are missing there, or give a number from which it could be worked out, and whether Sift may show that is open (3). What one torrent costs in packets can be worked out from the hourly totals and the store, for those that are stored.
 
 ### 10.3 Estimates
 
@@ -2455,12 +2471,20 @@ A named node that Sift never contacted is counted apart from one that answered: 
 ### 10.4 What is stored
 
 The marks on screen are a random sample of nodes heard in the last hour: at most 60,000, in memory only, each with 24
-bits of its id, its /16 block, its load class and whether it answered. Never a full id or address.
+bits of its id, its /16 block, its load class and whether it answered. Never a full id or address. Of each minute up to 500 that answered and 500 that were named are drawn. The sample stays in the crawler; no message for it exists yet.
 
-On disk, `shape.redb` holds one snapshot a day of the two grids, the histograms and the 4,096 x 24 table, and
-hourly totals: about 50 to 100 KB a day compressed [EST, before the new table], capped at 64 MiB, the oldest
-thinned to one a week. A cell with fewer than 5 nodes is
-stored and shown as "fewer than 5". Deleting the file loses only history.
+On disk, `shape.redb` holds one snapshot a day of the grids, the histograms and the 4,096 x 24 table, and hourly totals: about 124 KB a day compressed for 1.5 million nodes that answered and 4.5 million that were named
+[measured with made-up nodes that lie evenly], capped at 64 MiB, the oldest thinned to one a week and then dropped. In the test that fills it with rows that do not shrink it came to 46 MB at most. Deleting the file loses only history. It is owner-only (11).
+
+* **Fewer than 5.** A cell is a number of full fives, rounded down in the crawler, before the pipe. So under 5 is the same as none, and stored and shown as "fewer than 5"; and since every cell is a multiple of five, so is
+  the difference of any two, of two days, of a cell and the sum of others, or of an hour and its day. No count from 1 to 4 can be worked out.
+* **Parts of a day.** After a restart the crawler begins at nothing. Of the parts of a day the file keeps the larger number of each cell, not the sum, since nobody knows which nodes were in both.
+* **Hourly totals** go in rounded down to two digits, and as nothing when under 100, once their hour is over or Sift ends. With them go the shares of 5.1 and of the panel (8.5) the hours it is made of, the hashes seen, those seen once, both lower bounds and the
+  coverage. The decided share and the times until decided are left out: they are off by the factor of the run, and a history of many runs would show the true ones. The keeper has them in memory while it runs.
+* **Writing** has a thread of its own in the keeper, once in 10 minutes at most, in one transaction. A write that is cut off leaves the file as it was before or as it is after. One that cannot be written is said once in the log and tried again; up to 48 hours and 2 days wait in memory, then
+  the oldest are lost. Neither the crawl nor the store waits for it, and at the end of Sift it has 1 s more; what is not written by then is cut off. A file of a newer Sift, or one that others can open, is left alone, and nothing is written as long as it is there.
+* **Damage.** The whole file is checked each time it is opened. A damaged one is set aside like the others (11), with a line in the log, and a new one is begun with what was to be written. The history until then is lost to the plates. This is done once in a run: when the
+  new one is damaged too, nothing more is written until the next start.
 
 ### 10.5 Serving it and access
 
@@ -2479,7 +2503,7 @@ stored and shown as "fewer than 5". Deleting the file loses only history.
 ### 10.6 Cost
 
 Drawing uses WebGL, with a still image drawn on the plain canvas where that is missing. With no page open, the live
-stream and mark sample are not built, only the counters. Targets, to be measured: under 1% of torrents a second lost
+stream is not built, only the counters and the sample of 10.4, or a page would begin empty and fill for an hour. In the crawler they take about 16 MB [EST], whether a page is open or not. Targets, to be measured: under 1% of torrents a second lost
 with a plate open; 60 frames a second with 60,000 marks on a five-year-old laptop; under 300 KB for the whole
 interface; at most 60 live events a second, sampled above that.
 
@@ -2518,7 +2542,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | --- | --- | --- |
 | `store.redb`, `index/` | accepted torrents, and what was deleted until the file is compacted (4.5); owner-only. In the folder of `store.dir` if that is set, which then has a `sift.lock` too | the owner's index |
 | `store.redb.new`, `store.redb.old` | a store being written; the one before an upgrade (8.8); owner-only | as the store |
-| `shape.redb` | daily counts for the plates (10.4) | no address, id or hash |
+| `shape.redb` | daily counts and hourly totals for the plates (10.4); owner-only | no address, id or hash |
 | `deny.bin`, `files.bin` | the do-not-fetch set (4.4); marked file identities, if 4.11 is built | not listable |
 | `install.key` | key for `deny.bin`; owner-only | yes |
 | `endpoint.json` | port and token; owner-only | yes |
@@ -2664,6 +2688,11 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Campaign / odd one out / common file | 5 torrents and 5 titles / 5 copies / more than 20 torrents | below: no mark |
 | Rows looked at for one verdict (5.3): a program / a title | 5 titles and 21 others / 1,000 torrents that hold something and 1,000 that do not | the rest is not counted, which can only take a mark away |
 | Work for the index in one commit because of others (5.3): rows looked at / torrents of a round | 1,000 / 2,000 | a round over all torrents, which goes on with the next commit |
+| Counts for the plates (10.4): a cell / nodes of the sample | 327,675 / 60,000, 500 a minute of each kind | stands for all that is more / a new one takes the place of another by chance |
+| Totals of one hour the keeper takes from the crawler | 1,440,000 questions and answers, 1,080,000 connections, 100 hashes for each answer | the most stands for all that is more |
+| Day of a snapshot the keeper takes from the crawler | today and yesterday by the keeper's own clock, which has to be past 2025 | left out |
+| Hours and days that wait for `shape.redb` | 48 and 2 | the oldest are lost |
+| `shape.redb` | 64 MiB; five years of hours | the latest day of the oldest week that has two goes, then the oldest day; the oldest hour |
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |
@@ -2802,6 +2831,7 @@ loopback, so an accidental public send fails the build.
   keeps any part of what was not synced; an error at each step, also one that is told although the work was done; a full
   disk. And on a real one: a keeper killed again and again while it adds, sights and deletes. Each time all torrents and all their
   numbers are held against a model, so that one sighting too few or too many shows.
+* **`shape.redb`:** the same cuts, damage at places all over the file, and a crawler that fills it as fast as it can. The same simulated crawl with counting on and off sends the same bytes. A scan lists what the crawler keeps for the counts, and finds an address, an id or a hash in any of it.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.

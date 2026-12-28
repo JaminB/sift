@@ -1,5 +1,6 @@
 use super::*;
-use crate::{panel::Share, tests::fetched};
+use crate::tests::fetched;
+use sift_core::shape::Share;
 use sift_store::deny::Set;
 use sift_wire::{addr::Filter, id::NodeId, krpc::Samples};
 use std::{collections::HashSet, net::SocketAddrV4};

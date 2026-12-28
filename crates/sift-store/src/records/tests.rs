@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 /// 2027, in seconds.
 pub(super) const NOW: u64 = 1_800_000_000;
 
-pub(super) struct Rng(pub u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     pub fn next(&mut self) -> u64 {
@@ -28,7 +28,7 @@ impl Rng {
 
 /// A disk in memory. It knows what was synced, so its power can go at any moment, and it can fail.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Ram(Arc<Mutex<State>>);
+pub(crate) struct Ram(Arc<Mutex<State>>);
 
 #[derive(Debug, Default)]
 struct State {

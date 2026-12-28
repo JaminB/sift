@@ -37,6 +37,15 @@ impl Sink for Calls {
     fn event(&mut self, _: Event) {
         self.note("event");
     }
+    fn figures(&mut self, figures: Figures) {
+        self.note(format!("figures of {} hours", figures.hours));
+    }
+    fn shape(&mut self, snapshot: Snapshot) {
+        self.note(format!("{snapshot:?}"));
+    }
+    fn kinds(&mut self, kinds: Kinds) {
+        self.note(format!("kinds {:?}", kinds.all()));
+    }
     fn events_lost(&mut self, number: u64) {
         self.note(format!("lost {number}"));
     }

@@ -80,6 +80,12 @@ pub enum Event {
     StoreNotSaved(io::ErrorKind),
     /// After that.
     StoreSavedAgain,
+    /// The history behind the plates was damaged. It has another name now, and a new one is begun.
+    ShapeSetAside,
+    /// Nothing depends on it, so Sift goes on.
+    ShapeNotSaved(io::ErrorKind),
+    /// After that.
+    ShapeSavedAgain,
     /// The crawler says so.
     Crawler(pipe::Event),
     /// The crawler said more than the log takes from it.
@@ -148,6 +154,14 @@ impl fmt::Display for Event {
             Event::StoreUpgraded => f.write_str(
                 "store.redb was brought into the form of this version; the old file stays until the next start",
             ),
+            Event::ShapeSetAside => f.write_str(
+                "shape.redb could not be read and was set aside: the history of the plates begins anew",
+            ),
+            Event::ShapeNotSaved(kind) => write!(
+                f,
+                "shape.redb could not be saved: {kind}. Only the history of the plates depends on it"
+            ),
+            Event::ShapeSavedAgain => f.write_str("shape.redb is saved again"),
             Event::Crawler(pipe::Event::WayOutReady) => f.write_str("the way out is ready"),
             Event::Crawler(pipe::Event::WayOutLost) => {
                 f.write_str("the way out is lost: nothing is sent but to bring it back")

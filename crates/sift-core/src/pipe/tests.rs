@@ -37,7 +37,7 @@ fn holds(m: &ToKeeper) -> &'static str {
             "32 keyed bytes"
         }
         ToKeeper::Count(Counter::QueriesSent | Counter::AnswersHeard, _) => "a number",
-        ToKeeper::Count(Counter::PeersTried, _) => "a number",
+        ToKeeper::Count(Counter::PeersTried | Counter::SamplesHeard, _) => "a number",
         ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
         ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
         ToKeeper::Event(Event::ProxyUnreachable | Event::ProxySilent) => "one of a list",
@@ -60,6 +60,10 @@ fn holds(m: &ToKeeper) -> &'static str {
         // sealed with the key
         ToKeeper::Nodes(_) => "a file of nodes that is still to be checked",
         ToKeeper::NodesWhole => "nothing",
+        // Rounded, and of all hashes together
+        ToKeeper::Figures(_) => "numbers in fixed steps",
+        ToKeeper::Shape(_) => "a day and counts of nodes, in fives",
+        ToKeeper::Kinds(_) => "three shares in percent",
     }
 }
 
@@ -72,6 +76,9 @@ fn every_kind() -> Vec<ToKeeper> {
         ToKeeper::Again(Again::new(again(Again::MOST)).unwrap()),
         ToKeeper::Nodes(NodesPart(vec![7; PIECE])),
         ToKeeper::NodesWhole,
+        ToKeeper::Figures(shape::tests::figures()),
+        ToKeeper::Shape(shape::tests::day(20_000)),
+        ToKeeper::Kinds(Kinds::read([20, 30, 50]).unwrap()),
         ToKeeper::Done,
         ToKeeper::NoSandbox,
         ToKeeper::Piece(Unchecked::new(vec![7; PIECE])),
@@ -91,6 +98,8 @@ fn what_is_no_record_can_hold_no_text() {
     plain::<Counter>();
     plain::<Mark>();
     plain::<Fetched>();
+    plain::<Figures>();
+    plain::<Kinds>();
 }
 
 #[test]
@@ -143,7 +152,8 @@ fn what_no_crawler_of_ours_would_send_is_refused() {
         (vec![1, 0, 0, 0, 9, 0], Bad::Body),
         (vec![2, 0, 0, 0, 9], Bad::Long),
         (vec![1, 0, 16, 0, 8], Bad::Long),
-        (vec![0, 0, 0, 0, 13], Bad::Kind),
+        (vec![0, 0, 0, 0, 13], Bad::Body),
+        (vec![0, 0, 0, 0, 16], Bad::Kind),
         // The other direction, and text that was printed into the pipe
         (stop().bytes().to_vec(), Bad::Kind),
         (b"thread 'main' panicked".to_vec(), Bad::Kind),
@@ -156,6 +166,29 @@ fn what_no_crawler_of_ours_would_send_is_refused() {
     assert_eq!(first(&[&over[..], &[2]].concat()), Err(Bad::Long));
     let at = most.to_le_bytes();
     assert_eq!(first(&[&at[..], &[2]].concat()), Ok(None));
+}
+
+/// Each number of the plates is one that Sift's own crawler can say, or the crawler is ended.
+#[test]
+fn counts_that_cannot_be_are_refused() {
+    let whole = |m: ToKeeper| m.frame().unwrap().bytes().to_vec();
+    let kinds = |shares: [u8; 3]| first(&[&[3, 0, 0, 0, 15][..], &shares].concat());
+    assert!(kinds([0, 0, 100]).is_ok() && kinds([30, 35, 35]).is_ok());
+    assert_eq!(kinds([5, 0, 100]), Err(Bad::Body));
+    assert_eq!(kinds([255, 255, 255]), Err(Bad::Body));
+    assert_eq!(kinds([33, 0, 0]), Err(Bad::Body));
+    // One cell less, and one more
+    let day = whole(ToKeeper::Shape(shape::tests::day(20_000)));
+    assert_eq!(day.len(), 5 + 4 + shape::BYTES);
+    let len = |bytes: &[u8]| (bytes.len() as u32 - 5).to_le_bytes();
+    let mut short = day[..day.len() - 2].to_vec();
+    let head = len(&short);
+    short[..4].copy_from_slice(&head);
+    assert_eq!(first(&short), Err(Bad::Body));
+    let mut long = [&day[..], &[0; 2]].concat();
+    let head = len(&long);
+    long[..4].copy_from_slice(&head);
+    assert_eq!(first(&long), Err(Bad::Long));
 }
 
 /// Any bytes at all give messages or an error, never a panic, and never the bytes in the error.

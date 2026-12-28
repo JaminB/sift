@@ -11,6 +11,7 @@ use crate::{
     records::Records,
     rules::{self, Keys},
     saving::{Failing, Turn},
+    shape::{self, Shapes},
     sign::{Memory, Sign},
     storing::{Around, Queue, Writer},
 };
@@ -24,6 +25,7 @@ use sift_core::{
         Unchecked, Wanted,
     },
     record::{Hashes, Record},
+    shape::{Figures, Kinds, Snapshot},
 };
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
@@ -121,6 +123,7 @@ pub(crate) fn with_keys(
     let (stopper, mut looker) = (crawler.stopper(), Looker::open());
     let queue = desk.queue.clone();
     queue.begin();
+    let _shut = desk.shapes.start(data.clone(), desk.clone());
     let ended = thread::scope(|scope| {
         scope.spawn(|| writer.run(&queue));
         let _closed = Closed(&queue);
@@ -253,6 +256,8 @@ struct Desk {
     inside: Arc<Mutex<Inside>>,
     /// Not in there: whoever waits for room must not hold up the rest.
     queue: Queue,
+    /// Nor in here, for the same reason.
+    shapes: Shapes,
     stopper: Stopper,
 }
 
@@ -297,6 +302,7 @@ impl Desk {
                 not_offline: false,
             })),
             queue: Queue::default(),
+            shapes: Shapes::default(),
             stopper,
         }
     }
@@ -523,7 +529,18 @@ impl Sink for Desk {
             }
         });
     }
-    fn count(&mut self, _: Counter, _: u32) {}
+    fn count(&mut self, counter: Counter, more: u32) {
+        self.shapes.count(counter, more, SystemTime::now());
+    }
+    fn figures(&mut self, figures: Figures) {
+        self.shapes.figures(figures, SystemTime::now());
+    }
+    fn shape(&mut self, snapshot: Snapshot) {
+        self.shapes.snapshot(snapshot, SystemTime::now());
+    }
+    fn kinds(&mut self, kinds: Kinds) {
+        self.shapes.kinds(kinds, SystemTime::now());
+    }
     fn event(&mut self, event: pipe::Event) {
         let line = Event::Crawler(event);
         self.write(line);
@@ -539,11 +556,14 @@ impl Sink for Desk {
     /// What was refused comes first: it is little, and the one thing that must not be fetched again.
     fn finish(&mut self, limit: Duration) {
         let began = Instant::now();
+        self.shapes.close();
         self.save_all(limit, began);
         let left = limit.saturating_sub(began.elapsed());
         self.queue.close(left);
         // The rest of a write that is under way comes on top, as with the set
         self.queue.wait(limit.max(LAST_WRITE));
+        // No more than a word is said for it: only the history of the plates hangs on it
+        self.shapes.wait(shape::LAST);
     }
 }
 

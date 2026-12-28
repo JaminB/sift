@@ -1,4 +1,5 @@
 use super::*;
+use sift_core::shape::LONGER;
 use sift_net::sim::Rng;
 use sift_wire::{
     addr::{Contact, Filter},

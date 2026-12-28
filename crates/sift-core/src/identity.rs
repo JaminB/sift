@@ -169,6 +169,42 @@ pub(crate) fn of(torrent: &Cleared, files: &[File], largest: u32) -> (Vec<Identi
     (out, differ)
 }
 
+/// How the largest file of a torrent lies in its v1 pieces. This is counted, to see whether a weaker kind of identity is worth
+/// having, one that leaves the last piece out (SPEC 5.1). The record does not say it: where padding stood is not in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lies {
+    /// It has a v1 identity.
+    Own,
+    /// It begins a piece, is longer than one, and shares its last piece and no other.
+    ButTheEnd,
+    /// It does not begin a piece.
+    Inside,
+    /// It begins one and is no longer, or it is of those that keep no identity: a small file, a link.
+    Other,
+}
+
+/// `record` is that of the torrent. `None` when it has no v1 hashes, or no file with anything in it.
+pub fn lies(torrent: &Cleared, record: &Record) -> Option<Lies> {
+    torrent.piece_hashes()?;
+    let largest = record.derived.largest;
+    let of_it = |i: &Identity| i.file == largest && matches!(i.id, Print::V1(_));
+    if record.identities.iter().any(of_it) {
+        return Some(Lies::Own);
+    }
+    let (piece, spans) = (torrent.piece_length(), torrent.spans());
+    let at = spans.iter().find(|s| s.file == Some(largest))?;
+    if at.length == 0 {
+        return None;
+    }
+    let kept = keeps_one(record.files.get(largest as usize)?);
+    Some(match at.offset % piece {
+        // The largest one is always among those that are kept, so what it lacks is a last piece of its own
+        0 if kept && at.length > piece => Lies::ButTheEnd,
+        0 => Lies::Other,
+        _ => Lies::Inside,
+    })
+}
+
 /// What a torrent says about the bytes of one file. In this order, two files of the same length compare the same way in
 /// every torrent of the same kind.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]

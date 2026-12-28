@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod counts;
 pub mod courtesy;
 pub mod crawl;
 pub mod dial;

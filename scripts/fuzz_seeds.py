@@ -140,6 +140,10 @@ def pipe():
     known, sha1 = struct.pack("<BI", 1, 0), struct.pack("<BI", 3, 0)
     # Two nodes that sampled it and nine peers
     met = b"\2\0\x09\0"
+    # The hours, four numbers of two digits, percent, a share in its steps, and two times in theirs
+    figures = b"\x0d" + struct.pack("<BQQQQBIII", 24, 1200, 300, 1300, 2500, 48, 20, 120, 604800)
+    # A day and the first cells. The target fills up the rest
+    shape = b"\x0e" + struct.pack("<I", 20000) + struct.pack("<H", 3) * 9
     return {
         "ready": b"\1",
         "record": b"\2" + alone + b"\0" + met,
@@ -152,6 +156,9 @@ def pipe():
         "again": b"\x0a" + HASH + b"\3\0" + b"\x55" * 20 + b"\1\0",
         "nodes": b"\x0b" + b"pear" * 9,
         "nodes-whole": b"\x0c",
+        "figures": figures,
+        "shape": shape,
+        "kinds": b"\x0f" + bytes([30, 25, 45]),
     }
 
 

@@ -23,6 +23,7 @@
 
 use crate::{
     budget::Budgets,
+    counts::{Counts, Kinds},
     dicts::{Crew, Worker},
     discover::{self, Arrival, Discover, Step, cached},
     judge::{self, Judge, Where},
@@ -49,6 +50,7 @@ use sift_wire::{
     addr::{Contact, Filter},
     dns::Name,
     id::NodeId,
+    krpc::Response,
 };
 use std::{
     collections::VecDeque,
@@ -85,6 +87,9 @@ pub struct Host {
     /// measurement leaves it out.
     #[cfg(test)]
     pub plain: bool,
+    /// Off, nothing is counted for the plates.
+    #[cfg(test)]
+    pub counting: bool,
     /// For so many networks the crew remembers its peers, if not for all it can.
     #[cfg(test)]
     pub rows: Option<usize>,
@@ -107,6 +112,8 @@ impl Host {
             place: Where::Aside,
             #[cfg(test)]
             plain: false,
+            #[cfg(test)]
+            counting: true,
             #[cfg(test)]
             rows: None,
             #[cfg(test)]
@@ -162,12 +169,18 @@ struct Crawl<T: Road> {
     minute: Duration,
     minutes: u32,
     dials: u64,
+    counts: Counts,
+    kinds: Kinds,
+    /// The full hours of this run that were told of.
+    told: u64,
     random: Box<dyn FnMut() -> u64 + Send>,
     wall: Box<dyn Fn() -> Duration + Send>,
     #[cfg(test)]
     look: Box<dyn FnMut(&tests::Look) + Send>,
     #[cfg(test)]
     plain: bool,
+    #[cfg(test)]
+    counting: bool,
 }
 
 enum Event<T> {
@@ -219,7 +232,12 @@ pub async fn run<T: Road>(
     // Up to 200 MB in two copies until here
     drop(start);
 
-    let panel = Panel::new(bytes(&mut *random));
+    let fresh = bytes(&mut *random);
+    let panel = Panel::new(fresh);
+    // Out of the same number, so that the crawl draws none for the counts
+    let fresh = InstallKey::new(fresh).seal("sift: the key of the counts", &[]);
+    let counts = Counts::new(std::array::from_fn(|n| fresh[n]), now);
+    let kinds = Kinds::default();
     let past = Past::new(&key, stored, denied, panel);
     let open = Open::new(NodeId(bytes(&mut *random)));
     let ids = move || bytes(&mut *others);
@@ -232,6 +250,7 @@ pub async fn run<T: Road>(
         sieve,
         key: key.clone(),
         most: budgets.info_dict_bytes() as usize,
+        kinds: kinds.clone(),
     };
     let judging = tokio::spawn(judge::run(
         judge,
@@ -264,12 +283,17 @@ pub async fn run<T: Road>(
         minute: MINUTE,
         minutes: 0,
         dials: 0,
+        counts,
+        kinds,
+        told: 0,
         random,
         wall: host.wall,
         #[cfg(test)]
         look: host.look,
         #[cfg(test)]
         plain: host.plain,
+        #[cfg(test)]
+        counting: host.counting,
     };
     crawl.go(&mut stopping).await;
 
@@ -513,6 +537,9 @@ impl<T: Road> Crawl<T> {
             Heard::Nothing => return,
         };
         self.batch.count(Counter::AnswersHeard, 1);
+        if let Some(answer) = &answer {
+            self.note(asked.to, answer, now);
+        }
         match asked.tag {
             Tag::Walk(step) => {
                 self.peers.heard(now);
@@ -545,6 +572,7 @@ impl<T: Road> Crawl<T> {
             self.batch.nodes(cache);
         }
         self.count_dials();
+        self.tell_counts(now, wall, false);
         if let Err(TrySendError::Full(batch)) =
             self.batches.try_send(std::mem::take(&mut self.batch))
         {
@@ -556,6 +584,50 @@ impl<T: Road> Crawl<T> {
     fn show(&mut self, now: Duration) {
         let look = tests::Look::of(self, now);
         (self.look)(&look);
+    }
+
+    /// Counts an answer for the plates. Nothing the crawl does goes by it.
+    fn note(&mut self, from: Contact, answer: &Response, now: Duration) {
+        #[cfg(test)]
+        if !self.counting {
+            return;
+        }
+        let samples = answer.samples.as_ref().map_or(0, |s| s.hashes.len());
+        self.batch.count(Counter::SamplesHeard, samples as u32);
+        // An answer after midnight is one of the new day
+        if let Some(day) = self.counts.clock((self.wall)()) {
+            self.batch.shape(day);
+        }
+        self.counts.heard(from, answer, now);
+    }
+
+    /// Once an hour of the run, when a day ends, and at the end: what there is for the plates.
+    fn tell_counts(&mut self, now: Duration, wall: Duration, last: bool) {
+        #[cfg(test)]
+        if !self.counting {
+            return;
+        }
+        if let Some(day) = self.counts.clock(wall) {
+            self.batch.shape(day);
+        }
+        let hours = now.as_secs() / 3600;
+        if hours > self.told
+            && let Some(figures) = self.peers.figures(now)
+        {
+            self.batch.figures(figures);
+        }
+        if hours > self.told || last {
+            self.told = hours;
+            // By the clock and not by their number, which would show in when it begins
+            if hours >= 24
+                && let Some(shares) = self.kinds.shares()
+            {
+                self.batch.kinds(shares);
+            }
+            if let Some(day) = self.counts.snapshot() {
+                self.batch.shape(day);
+            }
+        }
     }
 
     fn count_dials(&mut self) {
@@ -574,6 +646,7 @@ impl<T: Road> Crawl<T> {
         self.show(now);
         let cache = self.walk.cache(&self.queries, now, wall, &self.key);
         self.batch.nodes(cache);
+        self.tell_counts(now, wall, true);
         (self.batch, self.batches)
     }
 

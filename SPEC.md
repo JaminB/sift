@@ -1944,6 +1944,29 @@ and fast fields for size, counts, dates, type and risk. The index is derived and
 * **Windows:** a file that a search still uses can be removed all the same (tried on Windows 11, NTFS). One that another program holds, such as a virus scanner, cannot. A purge
   is then not done, and it is tried every second.
 
+Measured for #36 with the invented torrents of #34, 33 files each on average, on Windows 11 with a Ryzen 7 7800X3D, at the lowest priority. The whole machine was
+26% busy before and 79% after the run with 100,000, and 75% during the one with 1 M, so the times are rather too long:
+
+| | 100,000 torrents | 1 M |
+| --- | --- | --- |
+| Bytes a torrent, when nothing is merged any more | 305 | 249 |
+| The same after a tenth was seen again and a purge | 334 | 266 |
+| At most in the folder, while it is made / in a purge | 568 / 640 | 425 / 467 |
+| Made out of the store | 17 s | 364 s |
+| Commit of 30 s of a crawl (150 torrents, 600 sightings) | 0.2 s, at worst 0.4 | 0.2 s, at worst 0.4 |
+| Purge of one torrent, when a tenth had been seen again before | 3 s, and 24 s in another run | 70 s |
+| Rare word, a page of 25 by date and the count: middle / 95% within | 0.04 / 0.04 ms | 0.08 / 0.11 ms (28 hits) |
+| Common word | 0.18 / 0.36 ms (9,900 hits) | 0.89 / 1.77 ms (99,000 hits) |
+| Two words | 0.19 / 0.32 ms | 0.84 / 2.02 ms (17,000 hits) |
+| All words that begin with three letters | 5 / 11 ms (17,000 hits) | 14 / 36 ms (166,000 hits) |
+| Memory of the whole process while it is made, the store in it | 81 MiB | 111 MiB |
+| Memory of a process that only searches, mapped files left out | 2 MiB | 3 MiB |
+
+While the index was written and merged, a search took as long as before, within the noise. All of this is with the files in the system's cache; nothing was measured
+cold. With 64 MiB for Tantivy's writer and not 32 the same process took 131 MiB and not 81, and was not quicker (36 s against 17, one run each on a shared machine), so it is 32.
+Reading all files at a start took 0.1 s for 266 MB from the cache. With 10 M that is 3 GB, 20 s from a disk that reads 150 MB a second [EST], in which there is no search.
+A new index with 10 M takes an hour or more [EST].
+
 **The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
 keeper makes it at each start with a new random salt and keeps no copy. Measured, it takes 0.8% of the hashes that are not
@@ -1971,8 +1994,8 @@ the files, and 12 M if only what is in use counts [EST]; Sift's own store, below
 With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 100,000 torrents took 1,193
 bytes each in redb: lists 772, records 181, identities 116, sightings 42, hashes 41, title keys 37. The start after a kill
 took 20 ms, a commit of 50 torrents and 200 sightings 42 ms, and a record was read in under 0.1 ms. With zstd it was 1,133
-with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. With the 301 of the index, 10 M torrents take about 15 GB in use, and
-the 20 GB of `store.max_gb` hold about 13 M [EST].
+with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. With the 266 of Sift's own index, 10 M torrents take about 14.5 GB in use, and
+the 20 GB of `store.max_gb` hold about 13 M [EST], with some room for what a merge writes before it removes the old files.
 
 What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little
 about real ones. The mean of 33 files is of one paper's torrents: with twice as many a torrent takes about 1.7 times
@@ -1989,7 +2012,7 @@ For comparison: bitmagnet's docs give about 80 GB per 10 M; one author reports a
 for names only [SELF].
 
 Memory at defaults [EST]: node table 100,000 x 64 B = 6 MB; interval table 1,835,008 entries of 16 B, which take 2,097,152 places of 17 B = 36 MB; failed peers 4 MB and those at rest 3 MB; candidates, lookups and ranked torrents with their peers 39 MB when all are full (41 MB were measured on Windows with twice as many of the last), and nodes that did not answer 3 MB; peer reputation 500,000 x 24 B
-= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; index writer 64 MiB; retry
+= 12 MB; stored-hash filter 15 MB for 10 M torrents, in the crawler alone (the keeper has it only while it makes and sends it at the start); the store about 50 MB, of which 16 are redb's cache and up to 16 what waits for a commit; in-flight metadata 64 MiB; the index 64 MiB, of which 32 are what Tantivy gathers, 4 the text that waits for it and the rest a merge (with the store both took 111 MiB at 1 M, measured); retry
 filter 16 MiB. The do-not-fetch set takes at most 56 MiB in each process (4.4), 28 MiB for 10 M in two generations, and in the
 keeper as much again for a moment at the start. The crawler's copy is not shared: a mapping would save it, and 4.4 says
 why there is none.
@@ -2030,7 +2053,8 @@ owner searches.
   more) through Tantivy's fuzzy term query, and the answer says which word was changed.
 * **Other scripts.** Words are split by Unicode rules and folded (case, marks). Runs in scripts written
   without spaces are indexed as overlapping pairs of characters: no dictionary, so the binary stays small.
-  @PAIRS@
+  With invented titles, of which 7% had words of two or three Chinese characters, the pairs made the index 3% larger (305 bytes a torrent against 297,
+  100,000 torrents). Longer runs, as real titles in those scripts have, cost more: not measured.
 * **Saved searches.** Up to 32 queries, kept in the store. Each index commit runs them over the new documents
   only, and the interface and `/v1/watches` show how many are new. Nothing leaves the machine: no mail, no
   webhook. A saved query is checked as in 4.6.

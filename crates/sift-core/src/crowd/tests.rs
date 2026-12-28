@@ -401,6 +401,39 @@ fn a_hybrid_that_cannot_be_contradicted_counts_for_all() {
     assert_eq!(marks(&shown, &rows), [Sign::Campaign]);
 }
 
+/// A program that lies beside something in more than 20 torrents is common for a hybrid too, by either of its identities.
+#[test]
+fn what_many_hybrids_have_beside_something_is_common_for_them() {
+    let of = |name: &str, v1, v2| torrent(name, &[("a.mkv", 90, 0, 0), ("a.exe", 9, v1, v2)]);
+    let campaign = |v1, v2| -> Vec<Record> {
+        let of = |f: &&str| torrent(f, &[("a.exe", 40, v1, v2)]);
+        FILMS[..5].iter().map(of).collect()
+    };
+    let hybrid = of(FILMS[6], 7, 7);
+    for posing in [campaign(0, 7), campaign(7, 0), campaign(7, 7)] {
+        for (beside, want) in [(COMMON - 1, Sign::Campaign), (COMMON, Sign::Elsewhere)] {
+            let same: Vec<_> = (0..beside).map(|_| of("Quill 2.1", 7, 7)).collect();
+            let rows = Rows::of(posing.iter().chain(&same).chain([&hybrid]));
+            assert_eq!(marks(&hybrid, &rows), [want], "{beside}");
+            // Whatever is mostly this program stays marked
+            assert_eq!(marks(&posing[0], &rows), [Sign::Campaign]);
+        }
+    }
+    // Hybrids that contradict it have no say, however many
+    let others: Vec<_> = (0..90).map(|_| of("Quill 2.1", 8, 7)).collect();
+    let posing = campaign(0, 7);
+    let rows = Rows::of(posing.iter().chain(&others).chain([&hybrid]));
+    assert_eq!(marks(&hybrid, &rows), [Sign::Campaign]);
+    // The two halves are not added up here either
+    let halves = [of("Quill 2.1", 7, 0), of("Quill 2.1", 0, 7)];
+    let few = halves.iter().cycle().take(2 * COMMON - 2);
+    let rows = Rows::of(posing.iter().chain(few).chain([&hybrid]));
+    assert_eq!(marks(&hybrid, &rows), [Sign::Campaign]);
+    // And that many have it is no mark by itself
+    let many: Vec<_> = (0..90).map(|_| of(FILMS[6], 7, 7)).collect();
+    assert_eq!(marks(&many[0], &Rows::of(&many)), []);
+}
+
 /// The torrents of one half are not added to those of the other.
 #[test]
 fn a_hybrid_joins_nobody() {
@@ -466,6 +499,20 @@ fn the_odd_one_out_of_a_title() {
         &[("a.mkv", 900, 0, 0), ("a.py", 9, 0, 0), ("a.docm", 1, 0, 0)],
     );
     assert_eq!(marks(&course, &rows), []);
+    // Nor are links and documents with macros, also not as the largest file. So they hide no program of others either
+    let link = torrent(name, &[("a.url", 9, 0, 0)]);
+    let text = torrent(name, &[("a.docm", 9, 0, 0), ("a.nfo", 1, 0, 0)]);
+    for r in [&link, &text] {
+        assert_eq!(risk::risk(r).signals()[0].sign, Sign::InsteadOfMedia);
+        assert_eq!(marks(r, &with(0, 9)), []);
+        let rows = Rows::of([r, r, r, r, &held[0]]);
+        assert_eq!(marks(&held[0], &rows), [Sign::OddOneOut]);
+    }
+    // But a program beside such a link counts
+    let both = torrent(name, &[("a.url", 9, 0, 0), ("b.exe", 1, 0, 0)]);
+    let Ok(found) = risk(&both, &Rows::of([&both, &link, &link, &link, &link]));
+    let odd = found.signals().iter().find(|s| s.sign == Sign::OddOneOut);
+    assert_eq!(odd.map(|s| (s.file, s.files)), Some((Some(1), 1)));
     // A film that is called "Password" has a text of that name
     let called = "Password.2011.1080p.BluRay.x264-QUILL";
     let packed = torrent(called, &[("a.rar", 900, 0, 0), ("password.nfo", 1, 0, 0)]);

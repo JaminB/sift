@@ -1446,7 +1446,8 @@ fn the_bytes_in_use_are_counted_about_right() {
         "full: {said} said, {real} in use, {} long",
         ram.bytes().len()
     );
-    assert!((0.75..1.35).contains(&(said / real)), "{said} {real}");
+    // A fifth of what redb calls allocated are pages that the last commit gave up, and no row accounts for those
+    assert!((0.7..1.35).contains(&(said / real)), "{said} {real}");
     for n in 0..20_000 {
         store.delete(torrent(n).hashes.key());
     }

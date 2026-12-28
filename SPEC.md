@@ -863,7 +863,8 @@ torrent at hand, so a film is not marked when others call its bytes a program.
 could be contradicted by another, so it takes a mark only from torrents that nobody can contradict: those that are v2
 alone, and hybrids that do not show it, since their file ends within a piece. Its own claim counts for these in turn. That
 finds less than it could: a campaign of two v2 torrents and three such hybrids with one v1 half marks no hybrid. The torrents of a hybrid's
-two halves are never added up, so it joins no two others.
+two halves are never added up, so it joins no two others. But a file that is common by one half is common, since
+whoever shares that half cannot contradict the hybrid there.
 
 **Marks follow the facts.** No mark is stored. Each is worked out from the rows of the torrents that are there now, whenever
 a torrent is shown or indexed. So one commit marks a million copies by writing one torrent, and nothing can be left half
@@ -900,7 +901,7 @@ the index; no index was there to read it. One commit of 50 torrents took 3.8 s, 
 * *Have an honest torrent marked:* not one whose title does not name media. But a film that honestly has a program beside it
   is marked when somebody publishes that program under five film titles (unless more than 20 torrents
   have it beside something), or four more torrents of the film without one. It was "unusual" already.
-* *Keep its own from being marked:* change one byte of the program for each title; cut it at another piece length; use names that
+* *Keep its own from being marked:* claim a common program in the other half of a hybrid, for one that lies beside a film; change one byte of the program for each title; cut it at another piece length; use names that
   do not look like releases; add a larger file; pack the program beside something in 21 torrents, which frees those that have it beside a film,
   not those that are it; or publish enough torrents of a title with programs that none is odd, each of which is then "unusual".
 * *Slow Sift down:* see above.

@@ -152,16 +152,30 @@ pub fn measure(store: &mut Store, data: &Path, floor: u64) -> R<()> {
         s.risk(Id(first.0 + id))?.ok_or("a torrent that is gone")?;
     }
     println!("  the signals of such a torrent: {:.0} us", ms(start) * 5.0);
-    let start = Instant::now();
-    for id in 0..2_000 {
-        s.risk(Id(id * 37))?;
+    // Those that are there, read once before, so both are timed with the same pages at hand
+    let mut others = Vec::new();
+    for id in (0..first.0).step_by((first.0 / 2_000).max(1) as usize) {
+        if s.record(Id(id))?.is_some() {
+            others.push(Id(id));
+        }
     }
-    println!("  of one of the others: {:.0} us", ms(start) / 2.0);
     let start = Instant::now();
-    for id in 0..2_000 {
-        s.record(Id(id * 37))?;
+    for id in &others {
+        s.risk(*id)?;
     }
-    println!("  reading it alone: {:.0} us", ms(start) / 2.0);
+    println!(
+        "  of one of {} others: {:.0} us",
+        others.len(),
+        ms(start) * 1e3 / others.len() as f64
+    );
+    let start = Instant::now();
+    for id in &others {
+        s.record(*id)?;
+    }
+    println!(
+        "  reading it alone: {:.0} us",
+        ms(start) * 1e3 / others.len() as f64
+    );
     drop(s);
 
     // A title with 3,000 torrents, of which some hold a program

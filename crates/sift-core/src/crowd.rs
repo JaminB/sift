@@ -17,7 +17,10 @@ use crate::{
     record::Record,
     risk::{self, Risk, Sign, Signal, Started},
 };
-use std::collections::BTreeMap;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashSet},
+};
 
 /// A campaign is one program under so many different titles that name media.
 pub const TITLES: usize = 5;
@@ -74,6 +77,8 @@ pub enum Verdict {
     Campaign,
     /// The same, and it also lies beside something else in many torrents.
     CommonCampaign,
+    /// Only the second. That marks nothing, and a hybrid can have a campaign by its other half ([`risk`]).
+    Common,
     /// Those of a title that hold something to start stand out.
     Odd,
 }
@@ -165,16 +170,29 @@ fn title(r: &Record) -> Option<[u8; 16]> {
     risk::names_media(&r.name).then_some(key)
 }
 
-/// Whether it holds what stands out among torrents of a film: something that a person would start, or archives with a
-/// password beside them. That is what the signals of 5.2 say about media.
+/// What it holds that stands out among torrents of a film, if it does: files that a person would start, or archives with a
+/// password beside them. Links and documents with macros do not count, even where they take the place of the film.
 fn holding(r: &Record, own: &Risk) -> Option<Signal> {
-    let of_media = |s: &&Signal| match s.sign {
-        Sign::InsteadOfMedia | Sign::BesideMedia => true,
-        // Of a film that is itself called "Password" this says nothing
-        Sign::Password => !risk::names_password(&r.name),
-        _ => false,
-    };
-    own.signals().iter().find(of_media).copied()
+    let started = Started::of(r);
+    let all = (0..).zip(&r.files);
+    let all = all.filter_map(|(n, f)| Some((f.length, Reverse(n), started.code(n)?)));
+    let files = all.clone().count() as u32;
+    if let Some((_, Reverse(file), code)) = all.max() {
+        return Some(Signal {
+            sign: Sign::OddOneOut,
+            points: 40,
+            code: Some(code),
+            file: Some(file),
+            files,
+        });
+    }
+    // Of a film that is itself called "Password" this says nothing
+    let password = |s: &&Signal| s.sign == Sign::Password && !risk::names_password(&r.name);
+    own.signals().iter().find(password).map(|s| Signal {
+        sign: Sign::OddOneOut,
+        points: 40,
+        ..*s
+    })
 }
 
 /// By what a torrent is counted, in order and each once: at most three for each file that keeps an identity, and one for
@@ -244,14 +262,15 @@ pub fn verdict<C: Crowd>(crowd: &C, group: &Group) -> Result<Verdict, C::Error> 
         });
     }
     // Different titles are different torrents, so there are as many of these
-    if crowd.titles(group, Part::Posing as u8, TITLES)? < TITLES {
-        return Ok(Verdict::Nothing);
-    }
-    let beside = crowd.count(group, Part::Beside as u8, COMMON + 1)?;
-    Ok(if beside > COMMON {
-        Verdict::CommonCampaign
-    } else {
-        Verdict::Campaign
+    let campaign = crowd.titles(group, Part::Posing as u8, TITLES)? >= TITLES;
+    // Without a campaign this matters only to hybrids, and they see each other by v1
+    let common = (campaign || group[0] == V1)
+        && crowd.count(group, Part::Beside as u8, COMMON + 1)? > COMMON;
+    Ok(match (campaign, common) {
+        (true, true) => Verdict::CommonCampaign,
+        (true, false) => Verdict::Campaign,
+        (false, true) => Verdict::Common,
+        (false, false) => Verdict::Nothing,
     })
 }
 
@@ -264,16 +283,27 @@ fn stand_out(holding: usize, without: usize) -> bool {
 
 /// All signals of a torrent that is in this crowd: those of the torrent alone ([`risk::risk`]) and those that the others
 /// bring.
+///
+/// A hybrid's file that is common by one of its identities is so by the other: who shares either cannot contradict it there.
 pub fn risk<C: Crowd>(r: &Record, crowd: &C) -> Result<Risk, C::Error> {
     let own = risk::risk(r);
     let title = title(r);
     let (mut campaign, mut elsewhere) = (Vec::new(), Vec::new());
+    let (mut said, mut common) = (Vec::new(), HashSet::new());
     for (stand, _) in stands(r) {
-        let marked = match (verdict(crowd, &stand.heard)?, stand.part) {
-            (Verdict::Nothing | Verdict::Odd, _) => continue,
-            (_, Part::Posing) => true,
-            (Verdict::Campaign, Part::Beside) => title.is_some(),
-            (Verdict::CommonCampaign, Part::Beside) | (_, Part::Plain) => false,
+        let verdict = verdict(crowd, &stand.heard)?;
+        if matches!(verdict, Verdict::Common | Verdict::CommonCampaign) {
+            common.insert(stand.file);
+        }
+        if matches!(verdict, Verdict::Campaign | Verdict::CommonCampaign) {
+            said.push(stand);
+        }
+    }
+    for stand in said {
+        let marked = match stand.part {
+            Part::Posing => true,
+            Part::Beside => title.is_some() && !common.contains(&stand.file),
+            Part::Plain => false,
         };
         let these = if marked {
             &mut campaign
@@ -305,11 +335,7 @@ pub fn risk<C: Crowd>(r: &Record, crowd: &C) -> Result<Risk, C::Error> {
     if let (Some(title), Some(held)) = (title, holding(r, &own))
         && verdict(crowd, &group(TITLE, &title))? == Verdict::Odd
     {
-        more.push(Signal {
-            sign: Sign::OddOneOut,
-            points: 40,
-            ..held
-        });
+        more.push(held);
     }
     Ok(own.with(more))
 }

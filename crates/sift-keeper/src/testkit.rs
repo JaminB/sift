@@ -10,7 +10,8 @@ use ring::{
     signature::{Ed25519KeyPair, KeyPair},
 };
 use sift_filter::rules::{Draft, Then};
-use std::{error::Error, path::Path};
+use sift_store::index;
+use std::{collections::BTreeSet, error::Error, fs, io, path::Path};
 
 /// A key that is made anew each time and is never written down.
 pub struct Signer(Ed25519KeyPair);
@@ -43,6 +44,18 @@ pub fn rule_set(version: u64) -> Vec<u8> {
     let mut draft = Draft::new([7; 32], version, [0, 0, 1]);
     draft.whole("quokkel", Then::Refuse, false).expect("a rule");
     draft.finish().expect("a rule set")
+}
+
+/// Every word in the files of the index in this folder. Its bytes do not show them.
+pub fn words(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let mut all = BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|end| end == "term") {
+            all.append(&mut index::testkit::words(fs::read(path)?));
+        }
+    }
+    Ok(all)
 }
 
 /// [`run::run`] with these keys, one a line, instead of those that are built in.

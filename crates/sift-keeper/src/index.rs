@@ -54,6 +54,8 @@ const UNREAD: u32 = 3;
 /// How often Tantivy may end the process before Sift goes on without a search.
 const FALLS: usize = 3;
 const FELL: &str = "index.fell";
+/// How long an end waits for it at least.
+pub(crate) const LAST: Duration = Duration::from_secs(1);
 /// There from the moment a purge is asked for until it is done, so that a new start goes on with it.
 const PURGE: &str = "index.purge";
 
@@ -161,6 +163,8 @@ pub struct Indexer {
     stop: Arc<AtomicBool>,
     wake: Option<Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
+    /// Its other end goes when the thread is done.
+    ended: Receiver<()>,
 }
 
 impl fmt::Debug for Indexer {
@@ -177,13 +181,17 @@ impl Indexer {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let place = Held(place);
-        let mut worker = Worker::new(place.0.dir(), shelf);
+        let worker = Worker::new(place.0.dir(), shelf);
         let (shared, stop) = (worker.shared.clone(), worker.stop.clone());
         let asking = worker.asking.clone();
         let (wake, woken) = mpsc::channel();
+        let (over, ended) = mpsc::channel::<()>();
         lock(&AT).insert(worker.fell.clone());
         let thread = thread::Builder::new().name("index".into()).spawn(move || {
+            // The last to go: then the folder is let go of, and the store
+            let _over = over;
             let _place = place;
+            let mut worker = worker;
             worker.run(&woken);
         })?;
         Ok(Self {
@@ -192,6 +200,7 @@ impl Indexer {
             stop,
             wake: Some(wake),
             thread: Some(thread),
+            ended,
         })
     }
 
@@ -248,23 +257,32 @@ impl Indexer {
         lock(&self.shared).purge
     }
 
-    /// Commits what it has and ends the thread. A process that ends without this loses nothing: the next start goes on.
-    pub fn stop(mut self) {
-        self.end();
+    /// Has it commit what it took over and end, and waits for that no longer than `limit`. `false` when it was not done by
+    /// then: one sync can take half a minute, and nothing can call it off. The thread is then left behind, for a process that ends now.
+    /// That is as if it were killed there: the next start goes on from the last commit. The thread holds the folder of the
+    /// store until then, so nobody else in this process gets at the files meanwhile.
+    pub fn stop(mut self, limit: Duration) -> bool {
+        self.end(limit)
     }
 
-    fn end(&mut self) {
+    fn end(&mut self, limit: Duration) -> bool {
         self.stop.store(true, Ordering::Relaxed);
         self.wake = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        if self.ended.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+            return false;
         }
+        let _ = thread.join();
+        true
     }
 }
 
+/// For the ways out on which nobody stops it.
 impl Drop for Indexer {
     fn drop(&mut self) {
-        self.end();
+        self.end(LAST);
     }
 }
 
@@ -495,8 +513,14 @@ impl Worker {
         writer.purge(&self.shelf)?;
         // Nothing of Tantivy's runs now. What is still there it could not remove, or does not know of
         let needed = index.files()?;
-        if !disk::keep_only(&self.dir, |name| needed.contains(name)).unwrap_or(false) {
-            return Ok(SOON);
+        match disk::keep_only(&self.dir, |name| needed.contains(name)) {
+            Ok(true) => {}
+            // Its mark went while Sift runs. The purge cannot be done here, and trying again would not help
+            Ok(false) => {
+                self.off(Event::IndexNotOurs);
+                return Ok(PACE);
+            }
+            Err(_) => return Ok(SOON),
         }
         self.end_purge();
         Ok(PACE)

@@ -9,9 +9,10 @@ use sift_keeper::{
     crawler::Crawler,
     deny::{Deny, Now, install_key},
     files::Data,
+    index::State,
     places::Places,
     records::Records,
-    testkit::{Signer, rule_set},
+    testkit::{Signer, rule_set, words},
 };
 use sift_wire::id::InfoHash;
 use std::{
@@ -279,6 +280,23 @@ pub fn finds_and_keeps() {
     });
     let told = world.told(world::Told::clone);
     assert_eq!((told.named, told.looked, told.gave), (0, 0, vec![]));
+
+    // The words of the index are looked at by themselves, since its bytes do not show them. The kept one comes into it 30 s
+    // later or at the next start, so it may not be there before the index has followed once more
+    let folder = home.0.join("data/index");
+    let mut said = words(&folder).unwrap();
+    let data = std::sync::Arc::new(Data::open(&home.0.join("data")).unwrap());
+    let (records, _) = Records::open(&data, None, now).unwrap();
+    let index = records.index().unwrap();
+    let began = std::time::Instant::now();
+    while index.state() != State::Ready {
+        assert!(began.elapsed().as_secs() < 90);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(index.stop(std::time::Duration::from_secs(90)));
+    said.append(&mut words(&folder).unwrap());
+    assert!(["plum", "marble"].iter().all(|word| said.contains(*word)));
+    assert!(!said.iter().any(|word| word.contains("quokkel")));
 }
 
 /// Asked to end in each way a system has for it. On Windows this is done by hand: a test cannot send Ctrl+C there without

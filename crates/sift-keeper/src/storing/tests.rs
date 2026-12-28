@@ -195,7 +195,7 @@ fn without_an_index_the_store_is_written_all_the_same() {
     work.queue.close(Duration::from_secs(5));
     let queue = work.queue.clone();
     work.writer.run(&queue);
-    other.stop();
+    assert!(other.stop(Duration::from_secs(60)));
     let said = bench.said.lock().unwrap().clone();
     assert_eq!(said, [Event::IndexNotSaved(io::ErrorKind::AlreadyExists)]);
     assert_eq!(held(&dir).len(), 1);

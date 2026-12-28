@@ -24,6 +24,9 @@ const ONCE: Sighting = Sighting {
     peers: None,
 };
 
+/// For a stop that is to come to its end.
+const LONG: Duration = Duration::from_secs(60);
+
 fn at(running: u64) -> Now {
     Now {
         wall: UNIX_EPOCH + Duration::from_secs(1_800_000_000 + running),
@@ -394,8 +397,8 @@ fn one_folder_has_one_indexer() {
     let one = records.index().unwrap();
     let second = records.index().map(|_| ()).map_err(|e| e.kind());
     assert_eq!(second, Err(io::ErrorKind::AlreadyExists));
-    one.stop();
-    records.index().unwrap().stop();
+    assert!(one.stop(LONG));
+    assert!(records.index().unwrap().stop(LONG));
 }
 
 #[test]
@@ -502,9 +505,11 @@ fn falls_are_counted_and_forgotten_after_a_good_end() {
             w.stop.store(true, Ordering::Relaxed);
             end(&mut w);
             assert!(fell.exists());
+            // Killed once they are gone: it is over with that
             let mut w = worker(&dir, &records);
             assert_eq!(state(&w), State::Off);
-            end(&mut w);
+            w.step();
+            assert!(!fell.exists());
         }
     }
     assert!(!fell.exists());
@@ -532,7 +537,7 @@ fn a_purge_is_answered_when_there_is_no_index() {
         assert_eq!(names(&dir), [disk::OURS]);
         assert!(!dir.0.join(PURGE).exists());
     }
-    index.stop();
+    assert!(index.stop(LONG));
     // Also where there never was a folder
     let dir = Dir::new("index-off-none");
     let records = store(&dir, 0..5);
@@ -541,6 +546,60 @@ fn a_purge_is_answered_when_there_is_no_index() {
     lock(&w.shared).purge = Some(Purge::Asked);
     assert_eq!(w.step(), PACE);
     assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+}
+
+/// Somebody removes the mark while Sift runs. It is said once, and the purge stays asked for.
+#[test]
+fn a_purge_in_a_folder_that_lost_its_mark_is_not_tried_again_and_again() {
+    let dir = Dir::new("index-unmarked");
+    let mut records = store(&dir, 0..30);
+    let mut w = worker(&dir, &records);
+    w.step();
+    news(&w);
+    fs::remove_file(dir.0.join("index").join(disk::OURS)).unwrap();
+    records.delete(hash(7));
+    records.commit(at(0)).unwrap();
+    // Without a purge nothing is removed, and it goes on
+    assert_eq!((w.step(), state(&w)), (PACE, State::Ready));
+    lock(&w.shared).purge = Some(Purge::Asked);
+    w.step();
+    assert_eq!(
+        (news(&w), state(&w)),
+        (vec![Event::IndexNotOurs], State::Off)
+    );
+    let left = names(&dir);
+    for _ in 0..3 {
+        assert_eq!((w.step(), news(&w)), (PACE, vec![]));
+    }
+    assert_eq!(
+        (names(&dir), lock(&w.shared).purge == Some(Purge::Done)),
+        (left, false)
+    );
+}
+
+/// Nobody waits for a disk that stands still. Here the thread waits for a lock, which it gets later in any case, so that a stop
+/// without a limit fails this and does not hang.
+#[test]
+fn a_stop_has_a_limit() {
+    let dir = Dir::new("index-limit");
+    let records = store(&dir, 0..5);
+    let index = records.index().unwrap();
+    wait(|| index.state() == State::Ready);
+    let shared = index.shared.clone();
+    let (has, had) = mpsc::channel();
+    let holds = thread::spawn(move || {
+        let _held = lock(&shared);
+        has.send(()).unwrap();
+        thread::sleep(Duration::from_secs(3));
+    });
+    had.recv().unwrap();
+    index.wake.as_ref().unwrap().send(()).unwrap();
+    assert!(!index.stop(Duration::from_millis(300)));
+    // Until it ends, no other one gets the folder
+    let other = records.index().unwrap_err();
+    assert_eq!(other.kind(), io::ErrorKind::AlreadyExists);
+    holds.join().unwrap();
+    wait(|| records.index().is_ok());
 }
 
 #[cfg(windows)]
@@ -640,6 +699,7 @@ fn a_purge_that_was_asked_for_is_done_after_a_new_start() {
         stop: Arc::default(),
         wake: None,
         thread: None,
+        ended: mpsc::channel().1,
     };
     asked.purge().unwrap();
     // Killed here
@@ -721,7 +781,7 @@ fn what_is_deleted_after_a_restart_is_gone_after_the_purge() {
         let open = index.index().unwrap();
         assert_eq!(open.find("w24", 10).unwrap(), []);
         assert_eq!(open.count(), Ok(40));
-        index.stop();
+        assert!(index.stop(LONG));
     }
 }
 
@@ -747,7 +807,7 @@ fn the_thread_follows_answers_and_ends() {
     index.anew();
     wait(|| index.news() == [Event::IndexMade(Why::Asked)]);
     assert_eq!(format!("{index:?}"), "Indexer");
-    index.stop();
+    assert!(index.stop(LONG));
 }
 
 /// Of the folder's own code what no other test comes to.

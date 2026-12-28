@@ -19,6 +19,8 @@
 //! Nothing here opens a file. The keeper hands over a [`Directory`].
 
 mod sealed;
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 pub mod words;
 
 use crate::records::{self, Id, Mark, Seen, Shelf, Snapshot};
@@ -987,7 +989,7 @@ impl Writer {
         let mut go_on = || go_on(way);
         self.spent = 0;
         let pass = self.pass.take();
-        let rid = pass.map_or(since, |pass| since.with_changes_of(&pass.rid));
+        let rid = pass.map_or(since, |pass| pass.rid.before(since.next()));
         let end = self.each(shelf, since, rid, None, &mut go_on, done, Self::rid)?;
         if matches!(end, End::Told) {
             return Ok(None);
@@ -1168,6 +1170,12 @@ impl Writer {
     /// [`follow`](Self::follow). One bit for each id, and no torrent is read.
     fn is_rid(&self, shelf: &Shelf) -> Result<bool, Fault> {
         let end = self.mark.map_or(0, |mark| mark.next().0);
+        // While a pass is open, the mark still has the changes from before it. Whatever was deleted since then and is there all the
+        // same would count as deleted later
+        let rid = match (self.mark, &self.pass) {
+            (Some(mark), Some(pass)) => Some(pass.rid.before(mark.next())),
+            (mark, _) => mark,
+        };
         let mut there = vec![0_u64; (end / 64 + 1) as usize];
         let of = |id: u64| ((id / 64) as usize, 1 << (id % 64));
         for segment in self.index.reader.searcher().segment_readers() {
@@ -1194,8 +1202,8 @@ impl Writer {
         }
         // After the ids, so that one that goes in this moment is in the one or the other
         let mut after = None;
-        while let Some(mark) = &self.mark {
-            let ids = shelf.snapshot()?.changed(mark, after, PAGE)?;
+        while let Some(rid) = &rid {
+            let ids = shelf.snapshot()?.changed(rid, after, PAGE)?;
             let ids = ids.ok_or(Fault::Behind)?;
             for (at, bit) in ids.iter().map(|id| of(id.0)) {
                 there[at] &= !bit;

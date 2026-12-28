@@ -16,7 +16,7 @@ use crate::records::{Done, Not, Sighting};
 use crate::{
     deny::Now,
     files::{self, Data, Kept},
-    index::Indexer,
+    index::{self, Indexer},
     log::Event,
     records::Records,
     saving::{AGAIN, Failing, Turn},
@@ -379,7 +379,7 @@ impl<A: Around> Work<A> {
     }
 
     /// The last commit, and what was found last. The store first: the node cache can be written again by the next run. The
-    /// index loses nothing when the system does not wait for it.
+    /// index loses nothing when it is not waited for to its end.
     fn last(&mut self, end: Instant) {
         self.hear_the_index();
         self.commit_by(end, |records, now| records.commit(now));
@@ -388,7 +388,10 @@ impl<A: Around> Work<A> {
         }
         self.hear_the_index();
         if let Some(index) = self.index.take() {
-            index.stop();
+            index.stop(
+                end.saturating_duration_since(Instant::now())
+                    .max(index::LAST),
+            );
         }
     }
 

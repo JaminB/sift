@@ -15,12 +15,9 @@ use std::{
     ops::Range,
     time::{Duration, Instant},
 };
-use tantivy::{
-    directory::{
-        AntiCallToken, CompositeFile, DirectoryLock, FileHandle, FileSlice, Lock, OwnedBytes,
-        TerminatingWrite, WatchCallback, WatchHandle, WritePtr, error::DeleteError,
-    },
-    termdict::TermDictionary,
+use tantivy::directory::{
+    AntiCallToken, DirectoryLock, FileHandle, Lock, OwnedBytes, TerminatingWrite, WatchCallback,
+    WatchHandle, WritePtr, error::DeleteError,
 };
 
 type Files = BTreeMap<PathBuf, Vec<u8>>;
@@ -1024,29 +1021,13 @@ fn another_schema_is_no_index_of_this_sift() {
     );
 }
 
-/// Every word in every file that is there, whatever the lists of files say: a file of words is read by itself. Looking for
-/// the bytes of a word would prove nothing, since a dictionary keeps common letters in less than a byte.
+/// Every word in every file that is there.
 fn words_in(folder: &Folder) -> BTreeSet<String> {
-    let mut all = BTreeSet::new();
-    let fields = schema().1;
-    for (path, bytes) in folder.files() {
-        if path.extension().is_none_or(|end| end != "term") || bytes.is_empty() {
-            continue;
-        }
-        let (_, body) = Footer::extract_footer(FileSlice::from(bytes)).unwrap();
-        let parts = CompositeFile::open(&body).unwrap();
-        for field in [fields.name, fields.paths, fields.extensions] {
-            let Some(words) = parts.open_read(field) else {
-                continue;
-            };
-            let words = TermDictionary::open(words).unwrap();
-            let mut words = words.stream().unwrap();
-            while words.advance() {
-                all.insert(String::from_utf8(words.key().to_vec()).unwrap());
-            }
-        }
-    }
-    all
+    let files = folder.files().into_iter();
+    let files = files.filter(|(path, _)| path.extension().is_some_and(|end| end == "term"));
+    files
+        .flat_map(|(_, bytes)| super::testkit::words(bytes))
+        .collect()
 }
 
 /// The same in the bytes themselves, for a word of letters that are not common: each stands there after the one that
@@ -1674,6 +1655,17 @@ fn a_purge_does_not_say_that_it_is_done_when_the_index_has_what_it_should_not() 
     store.commit().unwrap();
     assert_eq!(writer.purge(&store.shelf()), Ok(true));
     assert_eq!(index.count(), Ok(29));
+    // Also after a follow that had more to write than fits into one, which leaves the mark where it was
+    let mut store = store_of(0..200);
+    let (_index, mut writer) = begin(&Folder::default(), &store.shelf());
+    anew(&mut store, 0..200, 1);
+    store.delete(hash(5));
+    assert!(turn(&mut store, &mut writer).later);
+    store.delete(hash(8));
+    store.commit().unwrap();
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    plant(&mut writer, &store, 5, Id(5));
+    assert_eq!(writer.purge(&store.shelf()), Err(Fault::Damaged));
     // And an index that has nothing yet
     let index = Index::make(Folder::default().dir()).unwrap();
     let mut writer = Writer::new(&index).unwrap();

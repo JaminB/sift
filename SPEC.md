@@ -650,7 +650,7 @@ content in either direction.
 | `index/` missing, damaged, of another store or version (8.6) | goes on | what the new index has by then; the answer has to say so (#37) |
 | `index/` cannot be written (a full disk) | goes on, until the store fails too | what it had |
 | `index/` damaged for the third time in a run, or Sift ended in it three times | goes on | none until the next start; its files go |
-| `index/` was not made by Sift, or is a link (8.6) | goes on | none until the next start; the folder is left as it is |
+| `index/` was not made by Sift, or is a link (8.6), or a purge finds that its mark went | goes on | none until the next start; the folder is left as it is |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 **Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
@@ -976,7 +976,7 @@ two programs, so that one film more or less changes the marks of them all. The s
 The index had 298 bytes a torrent before and 301 after these twelve rounds, once nothing was merged any more, so it does not grow with them. In between it had up to twice as much, about what it has while it
 is made (8.6). At the end the score of each torrent in it was the one the store gave. In nine of the twelve rounds the longest time was between 6 and 23 s. That was most likely the disk: while the last rounds
 ran, a sync of 4 KB by another program in the same folder took 12 and 13 s too, and none took half a second in the 100 s after the end.
-A second run with the bound of 8 MiB, which none of these rounds reached, had 0.6 s where no mark changed and 1.2 to 1.9 s in the middle of the first eight that change all, and single times up to 41 s.
+A second run with the bound of 8 MiB, which none of these rounds reached, had 0.6 s where no mark changed and 1.2 to 1.9 s in the middle of the first eight that change all, and single times up to 41 s. The review of #36 ran it again and timed each sync: its slowest follows, of 34 and 35 s, were one sync of 30 and 31 s each and little else [measured], so it is the disk and not the work.
 
 **Large torrents**, measured for #36 (`sift-bench large`) with words that are all different, two runs on Windows 11, 2 cores at lowest
 priority, with other work on the machine. Both values are given where they differ
@@ -1606,8 +1606,10 @@ meanwhile refusals, events and the last message are read on. When it is full the
 ending waits for no room there: what is left out was never told as stored, and is met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; F reads for a moment longer (below); G commits
-what was refused, then the store, then writes the node cache, and then has the thread of the index stop; exit. The index comes last since it loses nothing: it commits what it has taken over, and the next start goes on from there. (A purge
-that is under way holds this up until its merges are done. The process may end without it: that is the hard kill below.) On loss of egress, A, C and E stop at once and
+what was refused, then the store, then writes the node cache, and then has the thread of the index stop; exit. The index comes last since it loses nothing: it commits what it has taken over, and the next start goes on from there. It is
+waited for no longer than what is left of the 10 s for the store, and 1 s at least. After that the process ends without it, also in the middle of a purge or of a
+follow, which on a disk that stood still took 35 s (5.3); that is as the hard kill below. One sync that is under way cannot be called off, though: a system may keep the
+process until its disk has answered. On loss of egress, A, C and E stop at once and
 F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up and asked for again (6.5). If a loss was over before
 the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (at the next start the index goes on from the mark in its last commit, 8.6). The index follows every 30 s in a thread of its own, which reads what the store has committed; the thread that writes the store tells it

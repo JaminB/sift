@@ -1583,7 +1583,7 @@ the loop looked, it counts as one all the same. The way out itself is opened aga
 (the index is rebuilt from the store's commit mark at start).
 
 **F at the end.** 64 MiB of dicts can wait for F (8.4). The three kinds that were tried, of 4 MiB each and all allowed by the limits of 13, took 185, 258 and 611 ms to read and filter [measured, release build, one machine],
-so 64 MiB of them take 3 to 10 s, and the review of #24 reckoned with up to 38 s for the worst [EST]. The keeper waits 10 s for the crawler, and 3 s when Windows shuts down (3). So after a stop F begins no dict later than 1 s, and waits for the one it is reading until 2 s
+so 64 MiB of them take 3 to 10 s, and the review of #24 reckoned with up to 38 s for the worst [EST]. Names full of signs take longer than that with rule sets made to be slow: 3 to 9 s for one dict (3), so 1 to 3 minutes for 64 MiB of them [EST]. For those the 38 s below are too low. The keeper waits 10 s for the crawler, and 3 s when Windows shuts down (3). So after a stop F begins no dict later than 1 s, and waits for the one it is reading until 2 s
 at most. The rest is given up: wiped, not stored and not marked, since nobody knows what it is, and met again. A thread that is still reading after the 2 s cannot be halted; it has nobody to tell and ends with the process, which does not wait for it, and
 its dict is then not wiped but goes with the memory of the process. The node cache goes out behind this, whatever waited. Time in which the keeper is slow to take what F hands over counts too. Only a stop has this limit: after a loss of the way out F reads all that is there.
 

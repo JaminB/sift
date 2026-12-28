@@ -8,7 +8,7 @@ use super::{
     Rows, SCHEMA, SEEN, Seen, TITLES, Writing, begin, both, check, guarded, in_order, number,
     open_checked, pack, prints,
     read::{self, id_of},
-    readable, with_id,
+    readable, tally, with_id,
 };
 use redb::{
     Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
@@ -19,6 +19,8 @@ use std::collections::BTreeSet;
 
 /// The first schema with `crowd`. Of an older file they are made from its torrents.
 const WITH_CROWD: u64 = 2;
+/// The first one with `tally`, which each new file gets anew.
+const WITH_TALLY: u64 = 3;
 /// Rows in one commit of a copy.
 const TOGETHER: usize = 50_000;
 /// Rows that wait in memory to be sorted, of about 32 bytes each. Few in the tests, which would else never see a second lot.
@@ -60,6 +62,9 @@ pub(super) fn make_as(backend: Box<dyn Backend>, store: u64, schema: u64) -> Res
         tx.open_table(CHANGED)?;
         if schema >= WITH_CROWD {
             tx.open_table(CROWD)?;
+        }
+        if schema >= WITH_TALLY {
+            tx.open_table(tally::TALLY)?;
         }
     }
     tx.commit()?;
@@ -145,6 +150,7 @@ fn renewed(old: Box<dyn Backend>, new: Box<dyn Backend>) -> Result<Left, Fault> 
         copy.side(TITLES, title_row)?;
         copy.side(PRINTS, print_row)?;
         copy.side(CROWD, crowd_row)?;
+        copy.tally()?;
     } else {
         copy.sides_anew()?;
     }
@@ -175,7 +181,7 @@ fn crowd_row(key: &&[u8; 34], (): ()) -> (u64, u128) {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Sum(u128);
 
-fn sum_of(key: &[u8], value: u64) -> u128 {
+pub(super) fn sum_of(key: &[u8], value: u64) -> u128 {
     let all = Sha256::new_with_prefix(value.to_le_bytes())
         .chain_update(key)
         .finalize();
@@ -250,6 +256,13 @@ impl Copy<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Once the rows of `hashes` are there.
+    fn tally(&self) -> Result<(), Fault> {
+        let tx = begin(self.to)?;
+        tally::begin(&tx)?;
+        Ok(tx.commit()?)
     }
 
     fn note_left(&self) -> Result<(), Fault> {
@@ -444,6 +457,7 @@ impl Copy<'_> {
                 break;
             }
         }
+        self.tally()?;
         if twice.is_empty() {
             return Ok(());
         }

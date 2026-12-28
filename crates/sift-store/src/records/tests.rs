@@ -375,6 +375,7 @@ pub(super) fn all(shelf: &Shelf) -> Result<Model, Fault> {
     if tables != (hashes, titles, marks, crowd, there.len() as u64) {
         return Err(Fault::Damaged);
     }
+    snapshot.read(tally::fits)?;
     let next = snapshot.mark()?.next;
     Ok(Model { there, next })
 }
@@ -1250,7 +1251,7 @@ fn outcome(bytes: Vec<u8>) -> Result<Model, Fault> {
 }
 
 /// Changes the tables behind the store's back.
-fn change(ram: &Ram, work: impl FnOnce(&WriteTransaction)) {
+pub(super) fn change(ram: &Ram, work: impl FnOnce(&WriteTransaction)) {
     let db = open(ram.disk()).unwrap();
     let tx = db.begin_write().unwrap();
     work(&tx);
@@ -1642,7 +1643,7 @@ fn an_index_hears_of_a_damaged_torrent_that_went() {
 
 #[test]
 fn a_table_that_is_missing_is_damage() {
-    let (bytes, _) = sample();
+    let (bytes, model) = sample();
     let gone = |work: &dyn Fn(&WriteTransaction) -> bool| {
         let ram = Ram::of(bytes.clone());
         change(&ram, |tx| assert!(work(tx)));
@@ -1661,6 +1662,13 @@ fn a_table_that_is_missing_is_damage() {
     gone(&|tx| tx.delete_table(PRINTS).unwrap());
     gone(&|tx| tx.delete_table(CHANGED).unwrap());
     gone(&|tx| tx.delete_table(CROWD).unwrap());
+    // The sums are made anew for each new file, so that one is refused only until then
+    let ram = Ram::of(bytes.clone());
+    change(&ram, |tx| assert!(tx.delete_table(TALLY).unwrap()));
+    assert_eq!(Store::open(ram.opener()).err(), Some(Fault::Damaged));
+    let new = Ram::default();
+    assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+    assert_eq!(all(&open_at(&new).shelf()).unwrap(), model);
     for name in [
         META_SCHEMA,
         META_STORE,
@@ -2068,25 +2076,264 @@ fn a_torrent_behind_a_wrong_row_is_found() {
     assert_eq!(all(&store.shelf()).unwrap(), left);
 }
 
-/// Without its row a hash finds nothing, and the answer does not claim that the torrent went. By its id it goes.
-#[test]
-fn a_delete_that_finds_nothing_says_so() {
-    let (bytes, _) = sample();
-    let ram = Ram::of(bytes);
-    let hash = torrent(3).hashes.key();
-    change(&ram, |tx| {
+/// Has a store forget that it has this torrent: its rows and the sums beside them are lost.
+pub(super) fn hide(ram: &Ram, r: &Record) {
+    change(ram, |tx| {
         let mut hashes = tx.open_table(HASHES).unwrap();
-        assert!(hashes.remove(&hash.0).unwrap().is_some());
+        for hash in both(&r.hashes) {
+            assert!(hashes.remove(&hash.0).unwrap().is_some());
+        }
+        drop(hashes);
+        tx.delete_table(TALLY).unwrap();
+        tally::begin(tx).unwrap();
+    });
+}
+
+/// Takes the rows of these hashes out of the table. Their sums stay.
+fn lose(ram: &Ram, lost: &[InfoHash]) {
+    change(ram, |tx| {
+        let mut hashes = tx.open_table(HASHES).unwrap();
+        for hash in lost {
+            assert!(hashes.remove(&hash.0).unwrap().is_some());
+        }
+    });
+}
+
+/// One of the sample with both hashes.
+fn a_hybrid() -> Record {
+    let hybrid = |r: &Record| r.hashes.other().is_some();
+    (0..60).map(torrent).find(hybrid).unwrap()
+}
+
+/// A torrent whose rows in `hashes` got lost, one of them or all, is not stored a second time when it is met again. A
+/// delete under either hash takes it out, met again or not, and nothing of it is there after that, nor in a new file.
+#[test]
+fn a_torrent_whose_rows_got_lost_goes_by_its_hash() {
+    let (bytes, model) = sample();
+    let r = a_hybrid();
+    let [one, two] = [r.hashes.key(), r.hashes.other().unwrap()];
+    let mut left = model.clone();
+    left.delete(one);
+    for lost in [&[one, two][..], &[one], &[two]] {
+        for by in [one, two] {
+            for met in [false, true] {
+                let ram = Ram::of(bytes.clone());
+                lose(&ram, lost);
+                let mut store = open_at(&ram);
+                if met {
+                    store.add(&r, ONCE, NOW + 5).unwrap();
+                    let done = store.commit().unwrap();
+                    assert_eq!((done.added, done.sighted), (0, 1));
+                    let mut seen = model.clone();
+                    seen.sight(one, ONCE, NOW + 5);
+                    assert_eq!(all(&store.shelf()).unwrap(), seen);
+                }
+                store.delete(by);
+                let gone = Done {
+                    deleted: 1,
+                    ..Done::default()
+                };
+                assert_eq!(store.commit(), Ok(gone));
+                assert_eq!(all(&store.shelf()).unwrap(), left);
+                drop(store);
+                let new = Ram::default();
+                assert_eq!(renew(ram.disk(), new.disk()), Ok(Left::default()));
+                assert_eq!(all(&open_at(&new).shelf()).unwrap(), left);
+            }
+        }
+    }
+}
+
+/// A key with a wrong bit counts like the right one, and a page is lost without any number that says so. Whatever happens
+/// to the pages of the table, each torrent goes by its hash.
+#[test]
+fn damage_in_the_pages_of_the_hashes_hides_no_torrent() {
+    const MANY: u64 = 900;
+    let ram = empty();
+    let mut store = open_at(&ram);
+    (0..MANY).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    store.commit().unwrap();
+    drop(store);
+    let bytes = ram.bytes();
+    let known: BTreeMap<_, _> = (0..MANY)
+        .flat_map(|n| both(&torrent(n).hashes).map(move |hash| (hash.0, n)))
+        .collect();
+    // Where keys stand in a page of the table: more than one after the other, in their order
+    let places: Vec<_> = (0..bytes.len() - 60)
+        .filter(|at| {
+            let (keys, _) = bytes[*at..at + 60].as_chunks::<20>();
+            keys.is_sorted() && keys.iter().all(|key| known.contains_key(key))
+        })
+        .collect();
+    assert!(places.len() > 1_000);
+    let mut lost = 0;
+    for n in 0..30 {
+        let mut rng = Rng(n);
+        let at = places[rng.below(places.len())];
+        let mut bad = bytes.clone();
+        match n % 3 {
+            0 => bad[at + rng.below(20)] ^= 1 << rng.below(8),
+            1 => bad[at] ^= 0x80,
+            _ => bad[at..at + 40].fill(0),
+        }
+        let ram = Ram::of(bad.clone());
+        // The two torrents, and some others of that page and elsewhere
+        let mut those: BTreeSet<u64> = (0..5).map(|_| rng.next() % MANY).collect();
+        for at in (at..at + 200).step_by(20) {
+            those.extend(bytes[at..].first_chunk().and_then(|key| known.get(key)));
+        }
+        let snapshot = open_at(&ram).shelf().snapshot().unwrap();
+        let hidden = |n: &&u64| snapshot.id(&torrent(**n).hashes.key()) != Ok(Some(Id(**n)));
+        lost += those.iter().filter(hidden).count();
+        drop(snapshot);
+        for met in [false, true] {
+            let ram = Ram::of(bad.clone());
+            let mut store = open_at(&ram);
+            for n in those.iter().filter(|_| met) {
+                store.add(&torrent(*n), ONCE, NOW).unwrap();
+            }
+            assert_eq!(store.commit().unwrap().added, 0, "{n}");
+            for n in &those {
+                store.delete(torrent(*n).hashes.key());
+            }
+            let done = store.commit().unwrap();
+            assert_eq!((done.deleted, done.missing), (those.len() as u32, 0), "{n}");
+            let s = store.shelf().snapshot().unwrap();
+            let ids: Vec<_> = (0..MANY).filter(|n| !those.contains(n)).map(Id).collect();
+            assert_eq!(s.ids(Id(0), usize::MAX), Ok(ids), "{n}");
+        }
+    }
+    assert!(lost > 20, "{lost}");
+}
+
+/// The sum can be damaged like the rows. Then the rows are right, and stay as they are.
+#[test]
+fn a_wrong_sum_is_put_right() {
+    type Tally<'t> = Table<'t, u16, u128>;
+    let (bytes, model) = sample();
+    let hash = torrent(3).hashes.key();
+    let part = u16::from_be_bytes([hash.0[0], hash.0[1]]);
+    // A part of which there is no torrent, and a hash in it
+    let stray = InfoHash([8; 20]);
+    let wrong: [&dyn Fn(&mut Tally); 4] = [
+        &|tally| drop(tally.remove(part).unwrap().unwrap()),
+        &|tally| drop(tally.insert(part, 5).unwrap()),
+        &|tally| drop(tally.insert(0x0808, 5).unwrap()),
+        &|tally| tally.retain(|_, _| false).unwrap(),
+    ];
+    for work in wrong {
+        let ram = Ram::of(bytes.clone());
+        change(&ram, |tx| work(&mut tx.open_table(TALLY).unwrap()));
+        let start = ram.bytes();
+        // Any hash of a wrong part puts all of them right
+        let mut other = hash;
+        other.0[19] ^= 1;
+        let mut store = open_at(&ram);
+        [stray, other].into_iter().for_each(|h| store.delete(h));
+        assert_eq!(store.commit().unwrap().missing, 2);
+        assert_eq!(all(&store.shelf()).unwrap(), model);
+        // And one that changes meanwhile ends no other way
+        let mut store = open_at(&Ram::of(start));
+        store.delete(hash);
+        store.add(&torrent(3), ONCE, NOW).unwrap();
+        store.delete(torrent(3).hashes.key());
+        store.delete(stray);
+        let done = store.commit().unwrap();
+        assert_eq!((done.deleted, done.added, done.missing), (2, 1, 1));
+        let mut left = model.clone();
+        left.there.remove(&3);
+        left.next = 61;
+        assert_eq!(all(&store.shelf()).unwrap(), left);
+    }
+}
+
+/// Two copies are there only when a row was lost together with its sum. Of these the hash leads to the first again.
+#[test]
+fn of_two_copies_the_rows_lead_to_the_first() {
+    let ram = Ram::of(sample().0);
+    let r = a_hybrid();
+    hide(&ram, &r);
+    let mut store = open_at(&ram);
+    let id = |store: &Store| {
+        store
+            .shelf()
+            .snapshot()
+            .unwrap()
+            .id(&r.hashes.key())
+            .unwrap()
+    };
+    assert_eq!(id(&store), None);
+    store.add(&r, ONCE, NOW).unwrap();
+    assert_eq!(store.commit().unwrap().added, 1);
+    assert_eq!(id(&store), Some(Id(60)));
+    drop(store);
+    change(&ram, |tx| {
+        let mut tally = tx.open_table(TALLY).unwrap();
+        tally.retain(|_, _| false).unwrap();
     });
     let mut store = open_at(&ram);
-    store.delete(hash);
+    let mut near = r.hashes.key();
+    near.0[19] ^= 1;
+    store.delete(near);
+    assert_eq!(store.commit().unwrap().missing, 1);
+    assert!(id(&store).is_some_and(|id| id < Id(60)));
+}
+
+/// What makes the rows anew has no record of a torrent that cannot be read. Its row is all that leads to it, and stays.
+/// When that is lost too, the answer is that nothing was found.
+#[test]
+fn a_torrent_that_cannot_be_read_keeps_its_row() {
+    let bytes = sample().0;
+    let hash = torrent(4).hashes.key();
+    for lost in [false, true] {
+        let ram = Ram::of(bytes.clone());
+        spoil(&ram, RECORDS, 4);
+        // Every part is bad
+        change(&ram, |tx| {
+            let mut tally = tx.open_table(TALLY).unwrap();
+            tally.retain(|_, _| false).unwrap();
+        });
+        if lost {
+            lose(&ram, &[hash]);
+        }
+        let mut store = open_at(&ram);
+        store.delete(InfoHash([8; 20]));
+        store.commit().unwrap();
+        store.delete(hash);
+        let done = store.commit().unwrap();
+        let (gone, missing) = (u32::from(!lost), u32::from(lost));
+        assert_eq!(
+            (done.deleted, done.damaged, done.missing),
+            (gone, gone, missing)
+        );
+        let s = store.shelf().snapshot().unwrap();
+        assert_eq!(s.count(), Ok(60 - u64::from(gone)));
+        drop((s, store));
+        // It is not in a new file in either case
+        let new = Ram::default();
+        assert_eq!(
+            renew(ram.disk(), new.disk()).unwrap().torrents,
+            missing.into()
+        );
+        assert_eq!(all(&open_at(&new).shelf()).unwrap().there.len(), 59);
+    }
+}
+
+/// A record with one hash of a hybrid whose row got lost is still no other torrent.
+#[test]
+fn a_lost_row_does_not_let_a_clash_in() {
+    let ram = Ram::of(sample().0);
+    let r = a_hybrid();
+    lose(&ram, &[r.hashes.key(), r.hashes.other().unwrap()]);
+    let mut store = open_at(&ram);
+    let one = Record {
+        identities: Vec::new(),
+        hashes: Hashes::V1(r.hashes.key()),
+        ..torrent(900)
+    };
+    store.add(&one, ONCE, NOW).unwrap();
     let done = store.commit().unwrap();
-    assert_eq!((done.deleted, done.missing), (0, 1));
-    store.delete_id(Id(3));
-    let done = store.commit().unwrap();
-    assert_eq!((done.deleted, done.missing), (1, 0));
-    let s = store.shelf().snapshot().unwrap();
-    assert_eq!((s.count(), s.record(Id(3))), (Ok(59), Ok(None)));
+    assert_eq!((done.added, done.clashes), (0, 1));
 }
 
 /// Its list has the names of its files, so a torrent without its record is not gone yet.

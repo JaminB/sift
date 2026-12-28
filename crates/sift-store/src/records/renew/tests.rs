@@ -1,14 +1,14 @@
 use super::*;
 use crate::records::{
     Id, Sighting,
-    tests::{Model, NOW, ONCE, Ram, all, empty, open_at, spoil, torrent},
+    tests::{Model, NOW, ONCE, Ram, all, change, empty, hide, open_at, spoil, torrent},
 };
 use crate::records::{open, testkit::BEFORE};
 use redb::TableHandle;
 
 const TWO: Sighting = Sighting { nodes: 2, ..ONCE };
 
-/// What both fixtures hold.
+/// What all fixtures hold.
 fn model() -> Model {
     let mut model = Model::default();
     for n in 0..30 {
@@ -32,13 +32,14 @@ fn store() -> Ram {
     ram
 }
 
-/// Files as they were written with each schema, compressed. The first two on 2026-12-27, the last by `made_anew`, which is
-/// run once for each schema.
-const OLDER: [&[u8]; 2] = [
+/// Files as they were written with each schema, compressed. The first two on 2026-12-27, the others by `made_anew`, which
+/// is run once for each schema.
+const OLDER: [&[u8]; 3] = [
     include_bytes!("tests/schema-0.redb.deflate"),
     include_bytes!("tests/schema-1.redb.deflate"),
+    include_bytes!("tests/schema-2.redb.deflate"),
 ];
-const LAST: &[u8] = include_bytes!("tests/schema-2.redb.deflate");
+const LAST: &[u8] = include_bytes!("tests/schema-3.redb.deflate");
 
 fn unpacked(fixture: &[u8]) -> Ram {
     Ram::of(miniz_oxide::inflate::decompress_to_vec(fixture).unwrap())
@@ -58,7 +59,7 @@ fn made_anew() {
 /// Whoever changes the form of anything in the file finds out here, and has to raise the schema.
 #[test]
 fn a_file_of_the_last_schema_still_opens() {
-    assert_eq!(SCHEMA, 2);
+    assert_eq!(SCHEMA, 3);
     assert_eq!(all(&open_at(&unpacked(LAST)).shelf()).unwrap(), model());
 }
 
@@ -88,7 +89,7 @@ fn a_file_of_an_older_schema_becomes_a_new_one() {
 /// An older store without any torrent has no rows that differ, and still becomes one that can be opened.
 #[test]
 fn an_empty_file_of_an_older_schema_becomes_a_new_one() {
-    for schema in [BEFORE, 1] {
+    for schema in [BEFORE, 1, 2] {
         let (old, new) = (Ram::default(), Ram::default());
         make_as(old.disk(), 5, schema).unwrap();
         assert_eq!(renew(old.disk(), new.disk()), Ok(Left::default()));
@@ -147,31 +148,32 @@ fn a_page_that_is_damaged_is_refused() {
     );
 }
 
-/// A row of `hashes` that got lost has a torrent stored twice. The first one stays.
+/// A row of `hashes` that got lost together with its sum has a torrent stored twice, and so had the row alone before
+/// there were sums (schema 2). The first one stays.
 #[test]
 fn a_torrent_that_is_there_twice_is_there_once_afterwards() {
     let ram = store();
     let twice = (0..29)
         .find(|n| torrent(*n).hashes.other().is_some())
         .unwrap();
-    let db = open(ram.disk()).unwrap();
-    let tx = db.begin_write().unwrap();
-    for hash in both(&torrent(twice).hashes) {
-        tx.open_table(HASHES).unwrap().remove(&hash.0).unwrap();
-    }
-    tx.commit().unwrap();
-    db.close().unwrap();
+    hide(&ram, &torrent(twice));
     let mut store = open_at(&ram);
     store.add(&torrent(twice), ONCE, NOW).unwrap();
     assert_eq!(store.commit().unwrap().added, 1);
     drop(store);
-    let new = Ram::default();
-    let left = renew(ram.disk(), new.disk()).unwrap();
-    assert_eq!((left.torrents, left.sightings), (1, 0));
-    let store = open_at(&new);
+    let older = Ram::of(ram.bytes());
+    change(&older, |tx| {
+        tx.open_table(META).unwrap().insert(META_SCHEMA, 2).unwrap();
+        tx.delete_table(tally::TALLY).unwrap();
+    });
     let mut model = model();
     model.next += 1;
-    assert_eq!(all(&store.shelf()).unwrap(), model);
+    for ram in [ram, older] {
+        let new = Ram::default();
+        let left = renew(ram.disk(), new.disk()).unwrap();
+        assert_eq!((left.torrents, left.sightings), (1, 0));
+        assert_eq!(all(&open_at(&new).shelf()).unwrap(), model);
+    }
 }
 
 /// The count of bytes is made anew from what is there, by the same rule.

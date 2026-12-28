@@ -2060,7 +2060,7 @@ power cut.
   each new torrent was as the steps that were told had left it, and the tables and the index agreed for all torrents.
   The index learns of new torrents by the id it has come to, so an id must never be used again.
 
-**The tables** of `store.redb` (schema 2):
+**The tables** of `store.redb` (schema 3):
 
 | Table | From | To |
 | --- | --- | --- |
@@ -2073,6 +2073,7 @@ power cut.
 | `prints` | kind of identity, its first 128 bits and id (5.1) | whether it is the torrent's main file |
 | `changed` | id | the number of the last change, until the index has it |
 | `crowd` | a group (an identity of a program, or a title), what the torrent is in it, 8 bytes more (of its title key where titles are counted; whether it can be marked, where the program lies beside something), and id (5.3) | |
+| `tally` | the first two bytes of hashes | the sum of the rows of `hashes` that begin with them |
 
 * **What gets in** is a record, which only the filter's yes makes and the pipe checks once more, and beside it a sighting,
   which is three small numbers: in how many answers, from how many different nodes (up to 16, and none once it is stored, see 7), and how many peers one node named. No type here has room for an address, and nothing about a refusal has a table. This
@@ -2097,13 +2098,22 @@ power cut.
   hash and a title key are followed only to a torrent that has them, and to no other.
 * **A damaged torrent holds up nothing.** One whose rows cannot be read can still be deleted by its id, and what
   leads to it is swept out of the other tables. Met again, it is stored anew. Numbers of sightings that cannot be read begin
-  anew. When a hash to delete or to add leads to nothing, to another torrent or to one that cannot be read, all torrents
-  are looked through for the right one, and the row is put right. Only when none has the hash does the one that cannot be read go
-  for it.
-* **A delete by hash can miss.** When the row from a hash to its torrent is lost, nothing shows that the torrent is there, and
-  looking through all of them for each hash that is not stored would take too long. The answer counts such a hash as not
-  found, not as deleted. The torrent is still found by its title or its place in the list, and met again it is stored a second
-  time, until a new file makes the rows anew. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
+  anew. When a hash to delete or to add leads to nothing, to another torrent or to one that cannot be read, the row can be wrong, and
+  is held to its sum as below. Only when no torrent that can be read has the hash does the one that cannot be read go for it.
+* **A lost row is noticed.** Without the row from a hash to its torrent, a delete would miss the torrent, and met again it would
+  be stored a second time. So `tally` has a sum of 128 bits, cut from SHA-256, over all rows whose hash begins with the same two
+  bytes. When nothing is found for a hash to delete or to add, the rows of its part are added up: about 230 with 10 M
+  torrents. If they do not fit, all torrents are looked through once, and the rows of every part that does not fit are made
+  anew from them. The number of rows would not show it: redb keeps that number apart from the rows, and a key with a
+  wrong bit counts like the right one. A search does not look at the sum, so until the torrent is met again or deleted it is not
+  found by that hash. With 100,000 torrents the sums take 1.5 MB, and never more than about 3 [EST], which the bytes in use leave out;
+  a hash that is not stored takes 2 µs more to look for, and 28 µs in a part as full as with 10 M; putting the rows right took 0.1 s,
+  so 10 s and more with 10 M [EST].
+* **What a delete by hash says.** Deleted counts the torrents that were taken out. Not found means that no torrent that can be
+  read has the hash. Two things can still hide one. A torrent that cannot be read, and whose row was lost too, stays until
+  a new file is written, which leaves it out. And when a row and its sum are lost together, so that the rest fits again,
+  nothing shows it: met again the torrent is stored a second time, a delete takes out one of the two, and the other is found by
+  its hash again in a new file. So what must go for certain, as in a purge, goes through all ids and is deleted by id.
 * **A new file** (an upgrade, `sift compact`) leaves out what cannot be read, says how many, and tells the index. The
   number stands in the new file until it was told and the next commit is done, so an error in between does not lose it. The tables
   that lead to torrents are held against the torrents before a row of them is written, and made anew when they differ, so nothing of a deleted torrent gets into the new file.

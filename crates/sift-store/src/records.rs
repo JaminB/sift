@@ -41,6 +41,7 @@ mod crowd;
 mod pack;
 mod read;
 mod renew;
+mod tally;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 
@@ -65,15 +66,16 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
 };
+use tally::TALLY;
 
 /// The form of all that is below, `Record::to_store`, the title key and how lists are packed. Any change to one of them that an
 /// older Sift could not read, or that makes other bytes of the same torrent, needs the next number and a step in `renew`.
 /// So does one of [`sift_core::crowd::rows`], or a torrent that goes would leave some of its rows behind.
-pub const SCHEMA: u64 = 2;
+pub const SCHEMA: u64 = 3;
 
 /// The numbers of the store itself, by the names below.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
-/// Both hashes of a hybrid lead to it.
+/// Both hashes of a hybrid lead to it. Whoever changes a row changes the sum beside it too (`tally.rs`).
 const HASHES: TableDefinition<&[u8; 20], u64> = TableDefinition::new("hashes");
 const RECORDS: TableDefinition<u64, &[u8]> = TableDefinition::new("records");
 const LISTS: TableDefinition<u64, &[u8]> = TableDefinition::new("lists");
@@ -411,8 +413,8 @@ pub struct Done {
     /// Sightings of a hash that is not there: it was deleted, or the crawler's filter took it for another one.
     pub unknown: u32,
     pub deleted: u32,
-    /// Hashes and ids to delete that led to nothing. For an id that means it is not there. For a hash the row that leads from
-    /// it to its torrent can be lost, and then the torrent is still there: only its id reaches it.
+    /// Hashes and ids to delete that led to nothing: nothing is there under the id, and no torrent that can be read has the
+    /// hash. Of one that cannot be read nobody knows the hash once the row that led to it is lost too.
     pub missing: u32,
     /// Records that share one of their hashes with a stored torrent and not the other. Both cannot be true, and the one
     /// that was first stays.
@@ -496,6 +498,7 @@ impl Store {
             tx.open_table(PRINTS)?;
             tx.open_table(CHANGED)?;
             tx.open_table(CROWD)?;
+            tx.open_table(TALLY)?;
             let behind = meta.get(META_ROUND)?.is_some();
             for name in [META_STORE, META_NEXT, META_CHANGE, META_USED] {
                 number(&meta, name)?;
@@ -547,8 +550,8 @@ impl Store {
         Ok(())
     }
 
-    /// Takes a torrent out, under either of its hashes. There is always room for this. **It can miss one** in a damaged file
-    /// ([`Done::missing`]): what must go for certain goes by its id.
+    /// Takes a torrent out, under either of its hashes, also when the rows that lead to it got lost. There is always room
+    /// for this. **It can miss one that cannot be read** ([`Done::missing`]): what must go for certain goes by its id.
     ///
     /// **Its bytes can stay in the file** until redb uses their pages for something else. Only [`renew`] leaves nothing.
     pub fn delete(&mut self, hash: InfoHash) {
@@ -770,6 +773,7 @@ struct Writing<'t> {
     prints: Table<'t, &'static [u8; 25], bool>,
     changed: Table<'t, u64, u64>,
     crowd: Table<'t, &'static Key, ()>,
+    tally: Table<'t, u16, u128>,
     /// Whose marks may be others, for the index.
     others: Others,
     store: u64,
@@ -821,6 +825,7 @@ impl<'t> Writing<'t> {
             prints: tx.open_table(PRINTS)?,
             changed,
             crowd: tx.open_table(CROWD)?,
+            tally: tx.open_table(TALLY)?,
             others: Others::default(),
             gone: BTreeSet::new(),
         })
@@ -884,42 +889,41 @@ impl<'t> Writing<'t> {
         Ok(())
     }
 
-    /// Follows a hash to its torrent, and looks whether that one has it. If not, the row was wrong or the torrent cannot
-    /// be read, and only going through all of them (`whole`) says which. That takes long. A row that leads to another's is
-    /// put right at once, so for that it is always done.
+    /// Follows a hash to its torrent, and looks whether that one has it. If there is no row, or a wrong one, or the torrent
+    /// cannot be read, then the right row may have got lost. So (`whole`) the rows around it are held to their sum. Only
+    /// when they do not fit it goes through all torrents, which takes long, and puts them right.
+    ///
+    /// For a row that leads to another's that is always done.
     fn find(&mut self, hash: &InfoHash, whole: bool) -> Result<Found, Fault> {
-        let Some(id) = self.hashes.get(&hash.0)?.map(|id| id.value()) else {
-            return Ok(Found::Nothing);
+        let row = self.hashes.get(&hash.0)?.map(|id| id.value());
+        let theirs = match row {
+            Some(id) => read::hashes(&self.records, id)?,
+            None => None,
         };
-        let theirs = read::hashes(&self.records, id)?;
-        if theirs.is_some_and(|theirs| has(&theirs, hash)) {
+        if let (Some(id), Some(theirs)) = (row, &theirs)
+            && has(theirs, hash)
+        {
             return Ok(Found::Torrent(id));
         }
         if (whole || theirs.is_some())
-            && let Some(id) = self.search(hash)?
+            && !self.sound(hash)?
+            && let Some(id) = self.mend(hash)?
         {
-            self.hashes.insert(&hash.0, id)?;
             return Ok(Found::Torrent(id));
         }
+        // No torrent that can be read has it. The row can be gone by now
+        let Some(id) = self.hashes.get(&hash.0)?.map(|id| id.value()) else {
+            return Ok(Found::Nothing);
+        };
         // Out since a step before this one: the sweep takes the row
         if self.gone.contains(&id) {
             return Ok(Found::Nothing);
         }
         if theirs.is_some() || whole && !self.has_rows(id)? {
-            self.hashes.remove(&hash.0)?;
+            self.unlead(hash)?;
             return Ok(Found::Nothing);
         }
         Ok(Found::Unreadable(id))
-    }
-
-    fn search(&self, hash: &InfoHash) -> Result<Option<u64>, Fault> {
-        for row in self.records.iter()? {
-            let (id, row) = row?;
-            if pack::hashes(id.value(), row.value()).is_some_and(|h| has(&h, hash)) {
-                return Ok(Some(id.value()));
-            }
-        }
-        Ok(None)
     }
 
     /// Whether anything is there of this torrent, if only its list.
@@ -937,9 +941,9 @@ impl<'t> Writing<'t> {
             };
             match self.record(id)? {
                 Some(there) if there.hashes == new.hashes => {
-                    // The other hash can have led elsewhere
+                    // The row of the other hash can be lost or wrong. Looking for it puts it right
                     for hash in both(&new.hashes) {
-                        self.hashes.insert(&hash.0, id)?;
+                        self.find(&hash, true)?;
                     }
                     return self.sight(id, new.sighting, new.at, done);
                 }
@@ -963,7 +967,7 @@ impl<'t> Writing<'t> {
         };
         self.used += in_order(record.len(), list.len()) + rows.room();
         for hash in both(&new.hashes) {
-            self.hashes.insert(&hash.0, id)?;
+            self.lead(&hash, id)?;
         }
         // Whatever the numbers say, no torrent is written over another
         let taken = self.records.insert(id, &record[..])?.is_some()
@@ -1042,7 +1046,10 @@ impl<'t> Writing<'t> {
             // Only its own: another can have the hash as well in a file that was damaged
             let own = self.hashes.get(&hash.0)?.is_some_and(|h| h.value() == id);
             if own {
-                self.hashes.remove(&hash.0)?;
+                self.unlead(&hash)?;
+            } else if !self.sound(&hash)? {
+                // Its row was lost before, and is not made again: the torrent is out already
+                self.mend(&hash)?;
             }
             rows.hashes += 1;
         }
@@ -1086,17 +1093,19 @@ impl<'t> Writing<'t> {
     }
 
     fn sweep(&mut self) -> Result<(), Fault> {
-        let gone = &self.gone;
+        let gone = &std::mem::take(&mut self.gone);
         if gone.is_empty() {
             return Ok(());
         }
-        let mut rows = Rows::default();
+        let mut rows = Rows {
+            hashes: self.unlead_all(gone)?,
+            ..Rows::default()
+        };
         let stays = |id: u64, n: &mut usize| {
             let goes = gone.contains(&id);
             *n += usize::from(goes);
             !goes
         };
-        self.hashes.retain(|_, id| stays(id, &mut rows.hashes))?;
         self.titles
             .retain(|key, ()| stays(read::id_of(key), &mut rows.titles))?;
         self.prints

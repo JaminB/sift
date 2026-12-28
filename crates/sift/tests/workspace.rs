@@ -1052,13 +1052,14 @@ fn one_file_knows_boringtun() {
 /// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
 /// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
 /// would have no types that keep an address or a refused name out.
-const STORE: [(&str, &str); 6] = [
+const STORE: [(&str, &str); 7] = [
     ("sift-keeper/src/records.rs", "sift_store::records"),
     ("sift-keeper/src/records/disk.rs", "sift_store::records"),
     ("sift-store/src/records.rs", "redb"),
     ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
+    ("sift-store/src/records/tally.rs", "redb"),
 ];
 
 #[test]

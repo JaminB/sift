@@ -698,6 +698,37 @@ fn at_the_end_it_commits_before_it_filters_what_waits() {
     assert_eq!(held(&dir).len(), 3);
 }
 
+/// A disk that fails for a moment does not send the writer on to what waits, with what was found still in memory only. One
+/// that fails until the time is up ends the filtering: what waits could not be stored either.
+#[test]
+fn the_first_commit_at_the_end_is_tried_again_too() {
+    for (breaks, limit, asked, stored) in [(2, 60, vec![1], 2), (u32::MAX, 0, vec![], 0)] {
+        let dir = Dir::new(&format!("storing-again-{limit}"));
+        let bench = Bench::new();
+        let mut work = bench.work(&dir);
+        assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
+        work.writer.records.breaks = breaks;
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let (shelf, seen) = (work.writer.records.shelf(), counts.clone());
+        *bench.asked.lock().unwrap() = Some(Box::new(move || {
+            let count = shelf.snapshot().unwrap().count().unwrap();
+            seen.lock().unwrap().push(count);
+        }));
+        let queue = work.queue.clone();
+        queue.record(torrent(2, 0), MET, at(1), never);
+        queue.close(Duration::from_secs(limit), Instant::now());
+        let before = testkit::wiped();
+        work.run();
+        drop(work);
+        *bench.asked.lock().unwrap() = None;
+        assert_eq!(*counts.lock().unwrap(), asked);
+        assert_eq!(held(&dir).len(), stored);
+        let gave_up = stored == 0;
+        assert_eq!(testkit::wiped() - before, usize::from(gave_up));
+        assert_eq!(bench.failed.lock().unwrap().is_some(), gave_up);
+    }
+}
+
 /// SPEC 4.1, 8.2: of a record that is not stored no text stays in memory, for whatever reason it is not.
 #[test]
 fn a_record_that_is_not_stored_is_wiped() {
@@ -719,6 +750,12 @@ fn a_record_that_is_not_stored_is_wiped() {
     assert_eq!(wiped(&mut || assert!(work.take(job(bad.clone())))), 1);
     assert_eq!(wiped(&mut || assert!(work.take(job(torrent(2, 0))))), 1);
     assert_eq!(wiped(&mut || assert!(work.take(job(torrent(3, 0))))), 0);
+    // Not one that a torrent can have
+    let odd = Record {
+        piece_length: 0,
+        ..torrent(3, 0)
+    };
+    assert_eq!(wiped(&mut || assert!(work.take(job(odd.clone())))), 1);
     // No room, and Sift ends
     let give = |n| queue.record(torrent(n, 0), MET, at(1), || true);
     assert_eq!(wiped(&mut || (4..7).for_each(give)), 0);
@@ -734,6 +771,16 @@ fn a_record_that_is_not_stored_is_wiped() {
     };
     let mut late = Some(late);
     assert_eq!(wiped(&mut || assert!(work.take(late.take().unwrap()))), 1);
+    // The disk is full until the time is up
+    let once = Sighting {
+        times: 1,
+        nodes: 0,
+        peers: None,
+    };
+    queue.with(|mut waiting, _| waiting.late = None);
+    work.writer.records.breaks = u32::MAX;
+    while work.writer.records.sight(hash(3), once, at(1)).is_ok() {}
+    assert_eq!(wiped(&mut || assert!(!work.take(job(torrent(10, 0))))), 1);
     // The writer has ended, with two that wait
     assert_eq!(wiped(&mut || queue.over()), 2);
     assert_eq!(wiped(&mut || give(9)), 1);

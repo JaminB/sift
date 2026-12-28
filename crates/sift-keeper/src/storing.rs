@@ -314,12 +314,15 @@ impl<A: Around> Work<A> {
             let next = self.queue.next(LOOK);
             // What was found so far is safe before it begins with what waits, which can take seconds: when Windows shuts down
             // there may be no later commit
-            if !ending && self.queue.end().is_some() {
+            if !ending && let Some(end) = self.queue.end() {
                 ending = true;
-                if self.writer.records.waits() && !self.commit_once() {
+                let commit = |records: &mut Records, now| records.commit(now);
+                if self.writer.records.waits() && !self.commit_by(end, commit) {
+                    // What still waits could not be stored either
                     if let Ok(Some(job)) = next {
                         job.wipe();
                     }
+                    self.last(end);
                     return;
                 }
             }
@@ -375,15 +378,16 @@ impl<A: Around> Work<A> {
             nodes: met.nodes,
             peers: Some(met.peers),
         };
-        let mut known = false;
+        let mut added = false;
         let go_on = self.put(|records, around| {
-            known = around.knows_as_refused(&hashes);
-            match known {
-                true => Ok(()),
-                false => records.add(&record, sighting, at),
+            if around.knows_as_refused(&hashes) {
+                return Ok(());
             }
+            let done = records.add(&record, sighting, at);
+            added = done.is_ok();
+            done
         });
-        if known {
+        if !added {
             record.wipe();
         }
         go_on
@@ -431,15 +435,6 @@ impl<A: Around> Work<A> {
             self.save_nodes(now);
         }
         go_on
-    }
-
-    /// Whether to go on.
-    fn commit_once(&mut self) -> bool {
-        let now = self.writer.around.now();
-        match self.writer.records.commit(now) {
-            Ok(done) => self.committed(done, now),
-            Err(e) => self.after(Err(e), now),
-        }
     }
 
     /// What it has, the store need not tell it again.
@@ -493,25 +488,25 @@ impl<A: Around> Work<A> {
         }
     }
 
-    /// Tries until then, and at least once. Sift does not end as if all were well when it is in vain.
+    /// Tries until then, and at least once. Sift does not end as if all were well when it is in vain, which is `false`.
     fn commit_by(
         &mut self,
         end: Instant,
         mut commit: impl FnMut(&mut Records, Now) -> Result<Done, files::Error>,
-    ) {
+    ) -> bool {
         loop {
             let now = self.writer.around.now();
             let e = match commit(&mut self.writer.records, now) {
                 Ok(done) => {
                     self.committed(done, now);
-                    break;
+                    return true;
                 }
                 Err(e) => e,
             };
             self.after(Err(e.clone()), now);
             if Instant::now() + MOMENT > end {
                 self.writer.around.failed(e);
-                break;
+                return false;
             }
             std::thread::sleep(MOMENT);
         }

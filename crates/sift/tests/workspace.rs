@@ -1399,10 +1399,10 @@ fn nothing_can_turn_the_filter_off() {
 /// The one way into the store.
 const STORES: &str = "fn store(&mut self, record: Record, met: Met, at: SystemTime) -> bool { if self.queue.is_late() { \
     record.wipe(); return true; } let hashes = record.hashes; let Ok(record) = \
-    self.writer.sieve.once_more(record) else { self.writer.around.bar(&hashes); return true; }; let sighting \
-    = Sighting { times: met.nodes, nodes: met.nodes, peers: Some(met.peers), }; let mut known = false; let go_on \
-    = self.put(|records, around| { known = around.knows_as_refused(&hashes); match known { true => Ok(()), false \
-    => records.add(&record, sighting, at), } }); if known { record.wipe(); } go_on }";
+    self.writer.sieve.once_more(record) else { self.writer.around.bar(&hashes); return true; }; let sighting = \
+    Sighting { times: met.nodes, nodes: met.nodes, peers: Some(met.peers), }; let mut added = false; let go_on = \
+    self.put(|records, around| { if around.knows_as_refused(&hashes) { return Ok(()); } let done = \
+    records.add(&record, sighting, at); added = done.is_ok(); done }); if !added { record.wipe(); } go_on }";
 
 /// Who makes a filter, who asks it for a record, and who puts one into the store or takes one out of it, in the keeper, in
 /// the program and in the store itself. Whoever adds a line that takes a record out and shows it, or anything made of it,
@@ -1440,7 +1440,7 @@ const RECORDS: [(&str, &str); 14] = [
     ),
     (
         "sift-keeper/src/storing.rs",
-        "false => records.add(&record, sighting, at),",
+        "let done = records.add(&record, sighting, at);",
     ),
     (
         "sift-store/src/index.rs",

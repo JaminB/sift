@@ -164,7 +164,7 @@ queue with slow records, and then its messages wait.
   That is no bound: the budget of 4.2 counts steps, not seconds. At 5
   torrents a second of 100 files that is about 2% of a core. A slow record holds up the writer and what waits behind it for its few
   seconds, and nothing is lost by it but time. When the end is said the writer first commits what was found so far, then filters
-  what waits, and commits again (8.2). Only one that it is reading at that moment comes before the first commit: when Windows shuts
+  what waits, and commits again (8.2). If the first cannot be done in the time there is, the rest is not filtered. Only one that it is reading at that moment comes before the first commit: when Windows shuts
   down, and ends the keeper after 5 s, that can cost what waited for the commit, which is met again.
 * **What it does not do:** a crawler that was taken over can still send a made-up record whose text passes. And both
   processes use the same code, so an input that gets past the one filter by a mistake in it gets past the other.
@@ -574,7 +574,8 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
   memory, in the set itself, so they take no more of it, and a new try comes every 5 seconds. After 60 seconds of running
   time without a success the crawler is stopped and Sift ends with the error. The log has the first failure and the
   recovery. The commit at the end is tried for 10 seconds, or for one when the system is shutting down;
-  what the writer refuses after it (3) is saved behind the store, and tried for as long again.
+  what the writer refuses after it (3) is saved behind the store, and tried for as long again,
+  or once only when the marks or the store could not be saved before.
 * **What it costs the disk.** At most 8,640 syncs a day of a few pages each. The file is written anew every 65,536
   marks: at 5 a second, every torrent refused, 6.6 times a day, which is 0.4 GB for a full set of 56 MiB [EST]. At one in
   five it is a fifth of that.

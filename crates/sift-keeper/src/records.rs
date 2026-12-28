@@ -143,6 +143,9 @@ pub struct Records {
     /// Running time of the last commit, and whether it went wrong.
     tried: Duration,
     failed: bool,
+    /// So many commits will fail, as with a disk that is full.
+    #[cfg(test)]
+    pub(crate) breaks: u32,
     /// What was committed and not told yet, since something after it went wrong.
     untold: Done,
     /// A torrent was deleted that the old file may have too.
@@ -204,6 +207,8 @@ impl Records {
             place,
             tried: now.running,
             failed: false,
+            #[cfg(test)]
+            breaks: 0,
             forget_old: false,
             untold: Done::default(),
         };
@@ -297,6 +302,11 @@ impl Records {
     /// go on.
     pub fn commit(&mut self, now: Now) -> Result<Done, Error> {
         (self.tried, self.failed) = (now.running, true);
+        #[cfg(test)]
+        if self.breaks > 0 {
+            self.breaks -= 1;
+            return Err(Error::Io("store.redb", io::ErrorKind::StorageFull));
+        }
         let done = self.store.commit().map_err(error)?;
         self.untold = self.untold.and(done);
         if self.forget_old {

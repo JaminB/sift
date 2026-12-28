@@ -1,4 +1,5 @@
-//! What the names, files and hashes of one torrent show that is worth a word of warning (SPEC 5.2, 5.4).
+//! What the names, files and hashes of one torrent show that is worth a word of warning (SPEC 5.2, 5.4). What it shows
+//! beside others is in [`crowd`](crate::crowd), whose signals have their words and points here.
 //!
 //! **A signal says what was seen, never what the torrent is.** Sift has no file and reads only what the torrent says of
 //! itself. Nothing seen does not mean harmless: a program in an archive under an ordinary name shows nothing. So no word
@@ -24,7 +25,7 @@ use std::{cmp::Reverse, collections::HashSet};
 /// Of the rules, the words that are searched for and the points. Whoever keeps a result keeps this beside it, and works it
 /// out again from the stored record when it is another one. To be raised with every change that gives any torrent another
 /// result.
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// Belongs beside every result, and first of all beside one without signals.
 pub const LIMIT: &str =
@@ -70,6 +71,12 @@ pub enum Sign {
     TwoNames,
     /// The two halves of a hybrid contradict each other (SPEC 5.1).
     HalvesDiffer,
+    /// It claims a program that many torrents claim which are called like different films (SPEC 5.3).
+    Campaign,
+    /// The same, but this torrent is not called so, or has a program beside other things that comes with many.
+    Elsewhere,
+    /// It holds something to start, or a password, and most others of its title hold nothing of the kind.
+    OddOneOut,
 }
 
 /// One [`Sign`] with what it rests on.
@@ -120,6 +127,12 @@ impl Risk {
             _ => Band::Suspicious,
         }
     }
+
+    pub(crate) fn with(mut self, more: Vec<Signal>) -> Self {
+        self.signals.extend(more);
+        self.signals.sort_by_key(|s| (Reverse(s.points), s.sign));
+        self
+    }
 }
 
 impl Band {
@@ -147,6 +160,9 @@ impl Sign {
             Sign::TinyFilm => "too small for a film",
             Sign::TwoNames => "two names that disagree",
             Sign::HalvesDiffer => "hashes that contradict each other",
+            Sign::Campaign => "one program under many titles",
+            Sign::Elsewhere => "a program that others give titles of media",
+            Sign::OddOneOut => "the odd one out of its title",
         }
     }
 }
@@ -200,6 +216,25 @@ impl Signal {
             Sign::HalvesDiffer => "It has two sets of hashes, for older and newer programs, and they contradict each \
                  other: the two kinds of program do not get the same files."
                 .to_owned(),
+            // `crowd::TITLES`, `COPIES` and the share there. A test holds the numbers to them
+            Sign::Campaign => format!(
+                "This torrent has {what} that at least 5 torrents claim as their main file, under the names of different \
+                 films, shows, music or books."
+            ),
+            Sign::Elsewhere => format!(
+                "At least 5 torrents that are called like different films, shows, music or books claim {what} of this \
+                 torrent as their main file. That speaks against them. Anybody can copy the hashes of a file."
+            ),
+            Sign::OddOneOut => {
+                let what = match self.code {
+                    Some(code) => code.words(),
+                    None => "archives with a password file",
+                };
+                format!(
+                    "This torrent has {what}. Of the others with this title, at least 4 in all, four fifths or more have \
+                     nothing of the kind."
+                )
+            }
         };
         if self.files > 1 {
             says.push_str(&format!(" This was seen in {} files.", self.files));
@@ -218,6 +253,8 @@ impl std::fmt::Display for Capital {
     }
 }
 
+/// Of this torrent alone. For what is shown or indexed of one in the store, [`crowd::risk`](crate::crowd::risk).
+///
 /// Looks at every file once, and a second time where there are archives or the folders of a Blu-ray disc.
 pub fn risk(r: &Record) -> Risk {
     let largest = r.derived.largest;
@@ -365,6 +402,34 @@ pub fn risk(r: &Record) -> Risk {
     let mut signals = seen.0;
     signals.sort_by_key(|s| (Reverse(s.points), s.sign));
     Risk { signals }
+}
+
+/// Whether a name is one of a media release. That of the torrent itself: what lies in it can be a film about a program.
+pub(crate) fn names_media(name: &str) -> bool {
+    claim(name).media
+}
+
+/// The files of a torrent that a person would start beside media ([`Sign::BesideMedia`]). Not what many honest torrents
+/// share: scripts that open in an editor, libraries, links, `autorun.inf`, documents with macros and the programs of a disc.
+pub(crate) struct Started<'r> {
+    r: &'r Record,
+    discs: HashSet<&'r str>,
+}
+
+impl<'r> Started<'r> {
+    pub fn of(r: &'r Record) -> Self {
+        let discs = discs(&r.files);
+        Self { r, discs }
+    }
+
+    /// What kind of file the one at this place is, if it is one of them.
+    pub fn code(&self, file: u32) -> Option<Code> {
+        let f = self.r.files.get(file as usize)?;
+        let code = worst(f).filter(|_| f.length > 0)?;
+        let of_disc = file != self.r.derived.largest && of_a_disc(&f.path, &self.discs);
+        let started = started_by_a_person(code, name_of(f)) && code != Code::Macros;
+        (started && !of_disc).then_some(code)
+    }
 }
 
 /// One signal for each sign, however many files show it.
@@ -727,7 +792,7 @@ fn folded(name: &str) -> String {
         .collect()
 }
 
-fn names_password(name: &str) -> bool {
+pub(crate) fn names_password(name: &str) -> bool {
     let name = folded(name);
     let begins = |word: &&str| {
         let mut found = name.match_indices(word);

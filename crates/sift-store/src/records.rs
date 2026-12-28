@@ -37,6 +37,7 @@
 //!
 //! Nothing here opens a file. The keeper hands over something that can be read and written ([`Backend`]).
 
+mod crowd;
 mod pack;
 mod read;
 mod renew;
@@ -47,6 +48,7 @@ pub use read::{Claim, Shelf, Snapshot};
 pub use redb::{BackendError, StorageBackend as Backend, backends::FileBackend};
 pub use renew::{Left, make, renew};
 
+use crowd::{CROWD, Key, MOVED, Way};
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, Table, TableDefinition, Value,
     WriteTransaction,
@@ -54,6 +56,7 @@ use redb::{
 use sha2::{Digest, Sha256};
 use sift_core::{
     caught::caught,
+    crowd::{Group, Row},
     identity::Print,
     record::{Hashes, Record, Stored},
 };
@@ -65,7 +68,8 @@ use std::{
 
 /// The form of all that is below, `Record::to_store`, the title key and how lists are packed. Any change to one of them that an
 /// older Sift could not read, or that makes other bytes of the same torrent, needs the next number and a step in `renew`.
-pub const SCHEMA: u64 = 1;
+/// So does one of [`sift_core::crowd::rows`], or a torrent that goes would leave some of its rows behind.
+pub const SCHEMA: u64 = 2;
 
 /// The numbers of the store itself, by the names below.
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -91,6 +95,8 @@ const META_BATCH: &str = "last commit";
 const META_USED: &str = "used";
 /// Over the store's number and the two next ones ([`check`]). They have no other seal, and a wrong one would lose something.
 const META_CHECK: &str = "check of the numbers";
+/// Whose turn it was in `moved`. Not there before the first one, and it does no harm when it is wrong.
+const META_TURN: &str = "turn";
 /// What was left out of this file when it was written, until that was told. Not there when it is nothing.
 const META_LEFT: [&str; 2] = ["left out: torrents", "left out: sightings"];
 
@@ -367,6 +373,7 @@ struct New {
     list: Vec<u8>,
     title: Option<[u8; 16]>,
     prints: Vec<([u8; 17], bool)>,
+    crowd: Vec<Row>,
     sighting: Sighting,
     at: u64,
 }
@@ -385,7 +392,12 @@ enum Change {
 impl Change {
     fn bytes(&self) -> usize {
         EACH + match self {
-            Change::Add(new) => new.head.len() + new.list.len() + size_of_val(&new.prints[..]),
+            Change::Add(new) => {
+                new.head.len()
+                    + new.list.len()
+                    + size_of_val(&new.prints[..])
+                    + size_of_val(&new.crowd[..])
+            }
             _ => 0,
         }
     }
@@ -448,6 +460,8 @@ pub struct Store {
     untold: Done,
     /// The number of the next commit. It has the same one until it went well.
     batch: u64,
+    /// The index was not yet told of all torrents whose marks changed.
+    behind: bool,
 }
 
 impl fmt::Debug for Store {
@@ -464,7 +478,7 @@ impl Store {
 
     fn opened(mut opener: Opener) -> Result<Self, Fault> {
         let db = open(opener()?)?;
-        let batch = {
+        let (batch, behind) = {
             // Only reads: a table that is missing would else be made, and a newer Sift's store written to
             let tx = db.begin_read()?;
             let meta = tx.open_table(META)?;
@@ -481,10 +495,12 @@ impl Store {
             tx.open_table(TITLES)?;
             tx.open_table(PRINTS)?;
             tx.open_table(CHANGED)?;
+            tx.open_table(CROWD)?;
+            let behind = tx.open_table(MOVED)?.first()?.is_some();
             for name in [META_STORE, META_NEXT, META_CHANGE, META_USED] {
                 number(&meta, name)?;
             }
-            number(&meta, META_BATCH)? + 1
+            (number(&meta, META_BATCH)? + 1, behind)
         };
         Ok(Self {
             shelf: Shelf::new(db),
@@ -495,6 +511,7 @@ impl Store {
             perhaps: Done::default(),
             untold: Done::default(),
             batch,
+            behind,
         })
     }
 
@@ -515,6 +532,7 @@ impl Store {
             list: pack::pack(&stored.list),
             title: record.derived.guesses.title_key(),
             prints: prints(record),
+            crowd: sift_core::crowd::rows(record),
             sighting,
             at,
         };
@@ -564,9 +582,10 @@ impl Store {
         self.waiting.push(change);
     }
 
-    /// Whether there is something to do for a commit: something waits, or the file was closed after trouble.
+    /// Whether there is something to do for a commit: something waits, the index is to hear of more torrents whose marks
+    /// changed, or the file was closed after trouble.
     pub fn waits(&self) -> bool {
-        !self.waiting.is_empty() || !self.shelf.is_open()
+        !self.waiting.is_empty() || self.behind || !self.shelf.is_open()
     }
 
     /// Makes all that waits durable, or nothing of it.
@@ -579,7 +598,8 @@ impl Store {
         }
         let done = self.try_commit();
         match done {
-            Ok(_) => {
+            Ok((_, behind)) => {
+                self.behind = behind;
                 self.waiting = Vec::new();
                 self.bytes = 0;
                 self.tried = 0;
@@ -588,10 +608,11 @@ impl Store {
             }
             Err(_) => self.shelf.close(),
         }
-        done
+        done.map(|(done, _)| done)
     }
 
-    fn try_commit(&mut self) -> Result<Done, Fault> {
+    /// Also whether the index is still to hear of more.
+    fn try_commit(&mut self) -> Result<(Done, bool), Fault> {
         let Self {
             shelf,
             opener,
@@ -615,10 +636,10 @@ impl Store {
                     (*tried, *batch) = (0, last + 1);
                     *untold = untold.and(std::mem::take(perhaps));
                 }
-                let done = Writing::new(&tx)?.all(waiting, *batch)?;
+                let (done, behind) = Writing::new(&tx)?.all(waiting, *batch)?;
                 (*tried, *perhaps) = (waiting.len(), done);
                 tx.commit()?;
-                Ok(untold.and(done))
+                Ok((untold.and(done), behind))
             },
         )
     }
@@ -691,21 +712,24 @@ impl Numbers {
         let (next, change) = (number(meta, META_NEXT)?, number(meta, META_CHANGE)?);
         let free = free.into_iter().fold(0, u64::max);
         let fits = meta.get(META_CHECK)?.map(|n| n.value()) == Some(check(store, next, change));
-        Ok(if fits && next >= free {
-            Self {
-                store,
-                next,
-                change,
-                anew: false,
-            }
-        } else {
-            Self {
-                store: store.wrapping_add(1),
-                next: free,
-                change: 0,
-                anew: true,
-            }
-        })
+        let mut numbers = Self {
+            store,
+            next,
+            change,
+            anew: false,
+        };
+        if !fits || next < free {
+            numbers.next = free;
+            numbers.start_anew();
+        }
+        Ok(numbers)
+    }
+
+    /// The store counts as another one from here on, and an index of it is built anew.
+    fn start_anew(&mut self) {
+        self.store = self.store.wrapping_add(1);
+        self.change = 0;
+        self.anew = true;
     }
 
     fn read(tx: &ReadTransaction) -> Result<Self, Fault> {
@@ -745,11 +769,13 @@ struct Writing<'t> {
     titles: Table<'t, &'static [u8; 24], ()>,
     prints: Table<'t, &'static [u8; 25], bool>,
     changed: Table<'t, u64, u64>,
+    crowd: Table<'t, &'static Key, ()>,
+    moved: Table<'t, &'static Group, &'static Way>,
     store: u64,
     next: u64,
     change: u64,
     used: u64,
-    /// Torrents that could not be read and are gone. Which rows of `hashes`, `titles` and `prints` lead to them nobody
+    /// Torrents that could not be read and are gone. Which rows of `hashes`, `titles`, `prints` and `crowd` lead to them nobody
     /// knows, so these tables are looked through once at the end, for all of them together.
     gone: BTreeSet<u64>,
 }
@@ -768,6 +794,7 @@ impl<'t> Writing<'t> {
         let meta = tx.open_table(META)?;
         let (records, lists) = (tx.open_table(RECORDS)?, tx.open_table(LISTS)?);
         let (seen, mut changed) = (tx.open_table(SEEN)?, tx.open_table(CHANGED)?);
+        let mut moved = tx.open_table(MOVED)?;
         let free = [
             behind(&records)?,
             behind(&lists)?,
@@ -778,6 +805,7 @@ impl<'t> Writing<'t> {
         if numbers.anew {
             // An index that is built anew needs none of it
             changed.retain(|_, _| false)?;
+            moved.retain(|_, _| false)?;
         }
         Ok(Self {
             store: numbers.store,
@@ -792,11 +820,13 @@ impl<'t> Writing<'t> {
             titles: tx.open_table(TITLES)?,
             prints: tx.open_table(PRINTS)?,
             changed,
+            crowd: tx.open_table(CROWD)?,
+            moved,
             gone: BTreeSet::new(),
         })
     }
 
-    fn all(mut self, waiting: &[Change], batch: u64) -> Result<Done, Fault> {
+    fn all(mut self, waiting: &[Change], batch: u64) -> Result<(Done, bool), Fault> {
         let mut done = Done::default();
         for change in waiting {
             match change {
@@ -824,8 +854,10 @@ impl<'t> Writing<'t> {
             }
         }
         self.sweep()?;
+        self.catch_up()?;
         self.numbers(batch)?;
-        Ok(done)
+        let behind = self.moved.first()?.is_some();
+        Ok((done, behind))
     }
 
     /// Takes these torrents out of a file that is being written.
@@ -927,6 +959,7 @@ impl<'t> Writing<'t> {
             hashes: both(&new.hashes).count(),
             titles: new.title.iter().count(),
             prints: new.prints.len(),
+            crowd: new.crowd.len(),
         };
         self.used += in_order(record.len(), list.len()) + rows.room();
         for hash in both(&new.hashes) {
@@ -945,6 +978,7 @@ impl<'t> Writing<'t> {
         for (identity, main) in &new.prints {
             self.prints.insert(&with_id(identity, id), main)?;
         }
+        self.count(&new.crowd, id, true)?;
         done.added += 1;
         Ok(())
     }
@@ -1020,6 +1054,9 @@ impl<'t> Writing<'t> {
             self.prints.remove(&with_id(identity, id))?;
             rows.prints += 1;
         }
+        let crowd = sift_core::crowd::rows(record);
+        self.count(&crowd, id, false)?;
+        rows.crowd += crowd.len();
         self.used = self.used.saturating_sub(rows.room());
         self.note(id)
     }
@@ -1064,6 +1101,18 @@ impl<'t> Writing<'t> {
             .retain(|key, ()| stays(read::id_of(key), &mut rows.titles))?;
         self.prints
             .retain(|key, _| stays(read::id_of(key), &mut rows.prints))?;
+        // Whether a verdict changed by it nobody looked. Those that stay are noted in any case
+        let mut groups = BTreeSet::new();
+        self.crowd.retain(|key, ()| {
+            let stays = stays(read::id_of(key), &mut rows.crowd);
+            if !stays {
+                groups.extend(key.first_chunk().copied());
+            }
+            stays
+        })?;
+        for group in &groups {
+            self.moves(group)?;
+        }
         self.used = self.used.saturating_sub(rows.room());
         Ok(())
     }
@@ -1111,12 +1160,14 @@ struct Rows {
     hashes: usize,
     titles: usize,
     prints: usize,
+    crowd: usize,
 }
 
 impl Rows {
     /// They leave a third of each page free.
     fn room(&self) -> u64 {
-        ((28 * self.hashes + 24 * self.titles + 26 * self.prints) * 3 / 2) as u64
+        let all = 28 * self.hashes + 24 * self.titles + 26 * self.prints + 34 * self.crowd;
+        (all * 3 / 2) as u64
     }
 }
 

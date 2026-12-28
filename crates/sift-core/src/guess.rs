@@ -8,6 +8,7 @@
 //! work grows with the length of the name and nothing else.
 
 use crate::record::extension;
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -89,6 +90,27 @@ pub enum Language {
     Swedish,
     Turkish,
     Ukrainian,
+}
+
+impl Guesses {
+    /// What torrents of one title have in common, in any case and with any marks between the words: a digest of the letters
+    /// and digits. It finds candidates and joins nothing. Seasons, cuts and other works of that name share it, so whoever
+    /// makes a family of them has to look at the rest (SPEC 5.3, 8.7).
+    ///
+    /// The store keeps this. Another answer for the same name needs a new schema there.
+    pub fn title_key(&self) -> Option<[u8; 16]> {
+        let title = self.title.as_ref()?;
+        let mut of = Sha256::new_with_prefix(b"sift title key 1");
+        let mut any = false;
+        // Looked at after it was made small: a capital can become a letter and a mark
+        let small = title.chars().flat_map(char::to_lowercase);
+        for c in small.filter(|c| c.is_alphanumeric()) {
+            of.update(c.encode_utf8(&mut [0; 4]));
+            any = true;
+        }
+        let all: [u8; 32] = of.finalize().into();
+        any.then(|| *all.first_chunk().expect("16 of 32 bytes"))
+    }
 }
 
 impl fmt::Debug for Guesses {

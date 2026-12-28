@@ -1,4 +1,4 @@
-# A workspace of its own: neither these crates nor the C compiler that SQLite and zstd need reach Sift.
+# A workspace of its own: these crates do not reach Sift, nor do the C libraries of SQLite and zstd.
 # Run: cargo run --release --manifest-path bench/Cargo.toml -- all   (see src/main.rs)
 [package]
 name = "sift-bench"
@@ -13,6 +13,7 @@ rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sift-core = { path = "../crates/sift-core", features = ["testkit"] }
+sift-store = { path = "../crates/sift-store" }
 sift-wire = { path = "../crates/sift-wire" }
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }
 tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }

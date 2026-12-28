@@ -201,6 +201,11 @@ impl<'a> Reader<'a> {
         if len > max {
             return None;
         }
+        self.some(len)
+    }
+
+    /// So many bytes.
+    pub(crate) fn some(&mut self, len: usize) -> Option<&'a [u8]> {
         let (first, rest) = self.0.split_at_checked(len)?;
         self.0 = rest;
         Some(first)

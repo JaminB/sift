@@ -72,6 +72,7 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::IndexOff,
         Event::IndexNotOurs,
         Event::IndexCut(u64::MAX),
+        Event::StoreMended,
         Event::Crawler(pipe::Event::WayOutReady),
         Event::Crawler(pipe::Event::WayOutLost),
         Event::Crawler(pipe::Event::NoLandlock),

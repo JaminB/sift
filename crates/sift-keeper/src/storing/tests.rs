@@ -371,7 +371,11 @@ fn a_last_commit_that_fails_is_told_when_the_time_is_up() {
         let mut n = 0;
         work.commit_by(Instant::now() + limit, |_, _| {
             n += 1;
-            if n == works_at { Ok(()) } else { Err(disk()) }
+            if n == works_at {
+                Ok(Done::default())
+            } else {
+                Err(disk())
+            }
         });
         (n, bench.failed.lock().unwrap().take())
     };
@@ -380,6 +384,54 @@ fn a_last_commit_that_fails_is_told_when_the_time_is_up() {
     assert_eq!(tries(Duration::ZERO, 3), (1, Some(disk())));
     let (n, failed) = tries(4 * MOMENT, 1000);
     assert!((1..=4).contains(&n) && failed == Some(disk()), "{n}");
+}
+
+type Way = dyn Fn(&mut Work<Bench>, &Bench);
+
+/// Wherever the store is committed, damage that was put right is told once, and is gone after that.
+#[test]
+fn each_way_to_a_commit_tells_of_damage_once() {
+    fn full(work: &mut Work<Bench>) {
+        for _ in 0..=MAX_WAITING / 256 / 1024 {
+            let again = Again::new(vec![(hash(0), 1); 1024]).unwrap();
+            assert!(work.take(Job::Again(again, at(1))));
+        }
+    }
+    let ways: [&Way; 3] = [
+        &|work, _| full(work),
+        &|work, bench| {
+            bench.seconds.fetch_add(20, Ordering::Relaxed);
+            assert!(work.tick());
+        },
+        &|work, _| work.last(Instant::now()),
+    ];
+    for (n, way) in ways.into_iter().enumerate() {
+        let dir = Dir::new(&format!("storing-mends-{n}"));
+        let bench = Bench::new();
+        let met = |work: &mut Work<Bench>, n| {
+            assert!(work.take(Job::Record(Box::new(torrent(n, 0)), MET, at(1))));
+        };
+        let mut work = bench.work(&dir);
+        (0..3).for_each(|n| met(&mut work, n));
+        work.last(Instant::now());
+        drop(work);
+        let mut how = fs::OpenOptions::new();
+        let file = how.read(true).write(true).open(dir.0.join("store.redb"));
+        crate::records::tests::lose(file.unwrap(), hash(1));
+        let mut work = bench.work(&dir);
+        met(&mut work, 1);
+        way(&mut work, &bench);
+        assert_eq!(*bench.said.lock().unwrap(), [Event::StoreMended], "{n}");
+        // The next ones find nothing wrong, the last one among them
+        met(&mut work, 5);
+        way(&mut work, &bench);
+        met(&mut work, 6);
+        work.last(Instant::now());
+        assert_eq!(bench.said.lock().unwrap().len(), 1, "{n}");
+        drop(work);
+        let there: Vec<_> = held(&dir).iter().map(|t| t.0).collect();
+        assert_eq!(there, [0, 1, 2, 5, 6]);
+    }
 }
 
 /// SPEC 8.2: at the end the store is saved, and then the node cache.

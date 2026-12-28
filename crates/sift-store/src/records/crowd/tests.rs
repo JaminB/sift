@@ -3,7 +3,7 @@ use crate::records::{CHANGED, LISTS, Left, open};
 use crate::records::{
     Id, META, Snapshot, Store, begin,
     renew::renew,
-    tests::{NOW, ONCE, Ram, Rng, all, empty, file, open_at, spoil},
+    tests::{NOW, ONCE, Ram, Rng, all, empty, file, hide, open_at, spoil},
 };
 use redb::ReadableTableMetadata;
 use sift_core::{
@@ -813,13 +813,7 @@ fn marks_that_rested_on_a_second_copy_go_with_it() {
     add(&mut store, &made(10, &film(90), Some(7), 900));
     store.commit().unwrap();
     drop(store);
-    let db = open(ram.disk()).unwrap();
-    let tx = begin(&db).unwrap();
-    let mut hashes = tx.open_table(crate::records::HASHES).unwrap();
-    assert!(hashes.remove(&twice.hashes.key().0).unwrap().is_some());
-    drop(hashes);
-    tx.commit().unwrap();
-    db.close().unwrap();
+    hide(&ram, &twice);
     let mut store = open_at(&ram);
     add(&mut store, &twice);
     index.catch_up(&mut store);

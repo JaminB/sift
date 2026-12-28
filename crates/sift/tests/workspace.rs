@@ -1169,7 +1169,7 @@ fn one_file_knows_boringtun() {
 /// index takes what it has from there and from nowhere else. The crawler has the crate too, for its copy of the
 /// do-not-fetch set, and must not get at the rest. A second way to redb or Tantivy would have no types that keep an address
 /// or a refused name out.
-const STORE: [(&str, &str); 10] = [
+const STORE: [(&str, &str); 11] = [
     ("sift-keeper/src/index.rs", "sift_store::index"),
     ("sift-keeper/src/index/disk.rs", "tantivy"),
     ("sift-keeper/src/records.rs", "sift_store::records"),
@@ -1180,6 +1180,7 @@ const STORE: [(&str, &str); 10] = [
     ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
+    ("sift-store/src/records/tally.rs", "redb"),
 ];
 
 #[test]

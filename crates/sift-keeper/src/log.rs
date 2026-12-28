@@ -87,6 +87,8 @@ pub enum Event {
     IndexNotOurs,
     /// So many torrents since the start have more words in their paths than the index takes.
     IndexCut(u64),
+    /// Rows that lead from hashes to torrents were damaged, and were made anew from the torrents.
+    StoreMended,
     /// What was found is held in memory meanwhile.
     StoreNotSaved(io::ErrorKind),
     /// After that.
@@ -149,6 +151,9 @@ impl fmt::Display for Event {
             Event::StoreLeftOut(torrents, numbers) => write!(
                 f,
                 "store.redb was damaged: {torrents} torrents could not be read and are gone; for {numbers} others it is not known any more when they were seen"
+            ),
+            Event::StoreMended => f.write_str(
+                "store.redb was damaged: some torrents could not be found by their hash; that was put right",
             ),
             Event::StoreNotSaved(kind) => write!(f, "store.redb could not be saved: {kind}"),
             Event::StoreSavedAgain => f.write_str("store.redb is saved again"),

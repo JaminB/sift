@@ -71,5 +71,6 @@ at the top of `src/sqlite.rs` and `src/tantive.rs`.
 ## The store of Sift itself (issue #35)
 
 `cargo run --release --manifest-path bench/Cargo.toml -- store --torrents 100000 --floor 20` fills a store through
-`sift-store` as the keeper would, times commits, a start after a kill and a rewrite, and prints what each table takes. Then what marking across torrents
-costs (SPEC 5.3), with torrents made to make it slow (`src/crowd.rs`). `--compact no` leaves out the rewrite.
+`sift-store` as the keeper would, times commits, a start after a kill and a rewrite, and prints what each table takes.
+In between it times what marking across torrents costs (SPEC 5.3), with torrents made to make it slow (`src/crowd.rs`).
+`--compact no` leaves out the rewrite.

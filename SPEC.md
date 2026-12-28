@@ -893,7 +893,7 @@ torrent's page shows is right at once. A million copies take 500 commits, about 
 machine, which was about 10% busy): the rows take 32 bytes a torrent. A commit of 50 torrents and 200 sightings took 63 ms instead of 57. The
 worst torrents found, with 64 programs that are each a campaign, took 98 ms for 50 instead of 29. For a title that 3,000 torrents have it was
 18 ms instead of 8. A commit that turns 100,000 stored copies into a campaign took 9 ms, and 50 more of 5 ms each put them on the list for
-the index, which this did not index. The signals of a torrent take 0.07 ms, reading it included, and 0.5 ms for the worst.
+the index; no index was there to read it. One commit of 50 torrents took 3.8 s, for a reason that was not looked into (8.6 knows one). The signals of a torrent take 0.07 ms, reading it included, and 0.5 ms for the worst.
 
 **What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
 
@@ -2123,7 +2123,7 @@ the files, and 12 M if only what is in use counts [EST]; Sift's own store, below
 With the store of Sift itself (#35), the same generator and identities of the kinds that 5.1 has, 100,000 torrents took 1,193
 bytes each in redb: lists 772, records 181, identities 116, sightings 42, hashes 41, title keys 37. The start after a kill
 took 20 ms, a commit of 50 torrents and 200 sightings 42 ms, and a record was read in under 0.1 ms. With zstd it was 1,133
-with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. With the 301 of the index, 10 M torrents take about 15 GB in use, and
+with 100,000 and 1,121 with 1 M, so about 1,180 with 1 M [EST]. The rows of 5.3 came later and add 32. With the 301 of the index, 10 M torrents take about 15 GB in use, and
 the 20 GB of `store.max_gb` hold about 13 M [EST].
 
 What is not known moves this a lot. The file list is the largest part, and how well invented names compress says little

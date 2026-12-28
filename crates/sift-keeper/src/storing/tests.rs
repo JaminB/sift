@@ -140,11 +140,13 @@ fn the_index_follows_the_store_and_is_heard() {
         thread::scope(|scope| {
             scope.spawn(|| writer.run(&queue));
             let began = Instant::now();
-            while wait_for.is_some_and(|e| !bench.said.lock().unwrap().contains(&e)) {
-                assert!(began.elapsed() < Duration::from_secs(60));
+            let said = |e| bench.said.lock().unwrap().contains(&e);
+            // Judged only once the writer can end, or a failure would wait for it for good
+            while !wait_for.is_none_or(said) && began.elapsed().as_secs() < 30 {
                 thread::sleep(MOMENT);
             }
             queue.close(Duration::from_secs(5));
+            assert!(wait_for.is_none_or(said));
         });
     };
     use crate::index::{State, Why};

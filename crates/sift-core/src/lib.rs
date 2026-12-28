@@ -10,6 +10,7 @@
 
 pub mod caught;
 pub mod code;
+pub mod crowd;
 pub mod guess;
 pub mod identity;
 pub mod info;

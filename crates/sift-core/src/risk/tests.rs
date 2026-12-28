@@ -475,7 +475,7 @@ fn what_can_run_code_adds_nothing_by_itself() {
     }
 }
 
-const SIGNS: [Sign; 11] = [
+const SIGNS: [Sign; 14] = [
     InsteadOfMedia,
     BesideMedia,
     SecondEnding,
@@ -487,6 +487,9 @@ const SIGNS: [Sign; 11] = [
     TinyFilm,
     TwoNames,
     HalvesDiffer,
+    Campaign,
+    Elsewhere,
+    OddOneOut,
 ];
 const CODES: [Code; 7] = [
     Code::Program,
@@ -504,7 +507,8 @@ fn all_words() -> Vec<String> {
     let _ = |s: Sign, c: Code, b: Band| {
         match s {
             InsteadOfMedia | BesideMedia | SecondEnding | Gap | Backwards | Unreadable
-            | Password | HugeShortcut | TinyFilm | TwoNames | HalvesDiffer => {}
+            | Password | HugeShortcut | TinyFilm | TwoNames | HalvesDiffer | Campaign
+            | Elsewhere | OddOneOut => {}
         }
         match c {
             Code::Program
@@ -570,7 +574,11 @@ fn no_word_promises_anything() {
     }
     assert!(promises("This looks Safe."));
     // Nor does the source hold one that this test does not reach
-    let sources = [include_str!("../risk.rs"), include_str!("../code.rs")];
+    let sources = [
+        include_str!("../risk.rs"),
+        include_str!("../code.rs"),
+        include_str!("../crowd.rs"),
+    ];
     let lines = sources.iter().flat_map(|s| s.lines());
     for line in lines.filter(|l| !l.trim_start().starts_with("//")) {
         assert!(!promises(line), "{line}");
@@ -699,8 +707,8 @@ fn any_names_at_all() {
             assert_eq!(other.score(), found.score(), "{title:?} {files:?}");
         }
     }
-    // All but the two that this makes no torrents for
-    assert_eq!(seen.len(), SIGNS.len() - 2);
+    // All but the two that this makes no torrents for and the three that take others
+    assert_eq!(seen.len(), SIGNS.len() - 5);
 }
 
 /// By hand, for the numbers in the issue:

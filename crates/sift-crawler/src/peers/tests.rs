@@ -1,5 +1,8 @@
 use super::*;
-use crate::tests::crawl::{Crawl, Shelf, at, filter, key, past};
+use crate::{
+    panel::Panel,
+    tests::crawl::{Crawl, Shelf, at, filter, key, past},
+};
 use sift_core::{mark::Mark, pipe::Budget};
 use sift_net::sim::{
     Link, Sim,
@@ -686,7 +689,7 @@ fn order(b: &mut Bench) -> Vec<InfoHash> {
     let mut order = vec![];
     while let Some(t) = b.p.best(b.now) {
         order.push(t.hash);
-        t.claim.end(End::Kept);
+        t.claim.end(End::Kept([t.hash; 2]));
     }
     order
 }
@@ -724,7 +727,8 @@ fn what_a_network_had_fetched_counts_half_after_ten_minutes() {
         let mut b = Bench::new(0);
         b.now = Duration::ZERO;
         give(&mut b, 1, false, 3, node(0));
-        b.p.best(b.now).unwrap().claim.end(End::Kept);
+        let t = b.p.best(b.now).unwrap();
+        t.claim.end(End::Kept([t.hash; 2]));
         b.now = wait * SEC;
         give(&mut b, 2, false, 3, node(16));
         give(&mut b, 3, false, 3, node(0));
@@ -776,7 +780,8 @@ fn while_enough_wait_to_be_fetched_nobody_is_asked() {
     full(&mut b);
     assert!(b.p.tally().dropped == [0; 2]);
     // One is fetched, so one is asked about
-    b.p.best(b.now).unwrap().claim.end(End::Kept);
+    let t = b.p.best(b.now).unwrap();
+    t.claim.end(End::Kept([t.hash; 2]));
     let Next::Ask(a, _) = b.next(Turn::Sampler) else {
         panic!("one was fetched")
     };
@@ -1027,10 +1032,34 @@ fn a_torrent_that_is_fetched_is_left_alone_until_it_is_decided() {
     let t = taken(&mut b, 0);
     b.found(node(1), [1]);
     assert_eq!(b.all(&[], &[]), []);
-    t.claim.end(End::Kept);
+    t.claim.end(End::Kept([t.hash; 2]));
     // Now it is in the store, and was met again
     assert_eq!(b.found(node(1), [1, 2]), [hash(1)]);
     assert_eq!(b.p.lengths()[0], 1);
+}
+
+/// The wiring (#24) has nothing to call for it but `found` and the claims.
+#[test]
+fn the_panel_hears_of_every_sample_and_every_end() {
+    for (end, decided) in [
+        (End::Kept([hash(1); 2]), 1),
+        (End::Refused([Mark::of(&key(), &hash(1)); 2]), 1),
+        (End::Failed, 0),
+        (End::GivenUp, 0),
+        (End::Unreached, 0),
+        (End::Late, 0),
+    ] {
+        let mut b = Bench::new(8);
+        *b.p.past.panel() = Panel::of_every_hash();
+        let t = taken(&mut b, 0);
+        assert_eq!(b.p.past.panel().counts(), (1, 0));
+        t.claim.end(end);
+        // Stored or not to be fetched, it is a sample all the same
+        b.found(node(64), [1, 2]);
+        assert_eq!(b.p.past.panel().counts(), (2, decided), "{end:?}");
+        let told = b.p.figures(b.now + 3600 * SEC).unwrap();
+        assert_eq!(told.seen, 2);
+    }
 }
 
 #[test]
@@ -1396,7 +1425,8 @@ fn networks_take_turns_in_lookups_too() {
 #[test]
 fn an_answer_is_one_sighting_of_a_torrent() {
     let mut b = Bench::new(8);
-    b.p.past.ended(&hash(1), End::Kept, false, b.now);
+    b.p.past
+        .ended(&hash(1), End::Kept([hash(1); 2]), false, b.now);
     let met = b.found(node(0), [1, 1, 2, 1, 2].into_iter().chain([1; 95]));
     assert_eq!(met, [hash(1)]);
     assert_eq!(b.p.lengths(), [1, 0, 0]);
@@ -1449,7 +1479,8 @@ fn what_is_refused_or_stored_is_not_looked_up_for_a_stranger() {
     let mut b = Bench::new(8);
     b.p.near.note(NodeId([0; 20]), node(0));
     b.p.past.learn(&Mark::of(&key(), &hash(1)));
-    b.p.past.ended(&hash(2), End::Kept, false, b.now);
+    b.p.past
+        .ended(&hash(2), End::Kept([hash(2); 2]), false, b.now);
     for n in 1..4 {
         b.p.harvested(hash(n), b.now);
     }

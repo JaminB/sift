@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
+/// A claim of these tests only carries it.
+const KEPT: End = End::Kept([InfoHash([0; 20]); 2]);
 const MS: Duration = Duration::from_millis(1);
 
 /// What a peer does on a connection, in this order. Whatever Sift says is taken down and changes nothing.
@@ -321,9 +323,9 @@ fn a_dict_comes_out_with_what_is_known_of_it_and_shows_nothing() {
         // Nobody has said anything of it yet, and its room is still taken
         assert!(lock(&ended).is_empty());
         assert_eq!(b.crew.0.metadata.used(), 40_000);
-        f.claim.end(End::Kept);
+        f.claim.end(KEPT);
         drop(f.room);
-        assert_eq!(lock(&ended)[..], [(hash, End::Kept)]);
+        assert_eq!(lock(&ended)[..], [(hash, KEPT)]);
         assert_eq!(b.crew.0.metadata.used(), 0);
         // The connection was closed before
         let (_, _, _, over) = b.dials()[0];
@@ -544,12 +546,12 @@ fn peers_are_tried_one_after_the_other_and_whoever_gave_something_first() {
         b.peer(nothing, Peer::Up(100 * MS, vec![Close]));
         // Each once, for a torrent of its own
         let ended = b.fetch(first, &[gave]).await;
-        b.queue.recv().await.unwrap().claim.end(End::Kept);
+        b.queue.recv().await.unwrap().claim.end(KEPT);
         for (n, c) in [none, nothing].into_iter().enumerate() {
             let ended = b.fetch(InfoHash([n as u8; 20]), &[c]).await;
             assert_eq!(b.end(&ended).await.0, End::Failed);
         }
-        assert_eq!(b.end(&ended).await.0, End::Kept);
+        assert_eq!(b.end(&ended).await.0, KEPT);
         sleep(601 * SEC).await;
         let before = b.dials().len();
         b.peer(gave, Peer::Fails(io::ErrorKind::ConnectionRefused));
@@ -749,7 +751,7 @@ fn a_dict_that_is_there_survives_a_loss_but_not_the_end() {
         assert!(ended.iter().all(|e| lock(e).is_empty()));
         // Room for one more in the queue
         let f = b.queue.recv().await.unwrap();
-        f.claim.end(End::Kept);
+        f.claim.end(KEPT);
         sleep(MS).await;
         assert_eq!(b.queue.len(), VERIFIED);
         let before = b.way.start.elapsed();
@@ -757,10 +759,10 @@ fn a_dict_that_is_there_survives_a_loss_but_not_the_end() {
         assert_eq!(b.way.start.elapsed() - before, CLOSING);
         // What was in the queue is still there for the filter, and the two that waited for room are given up
         let mut ends: Vec<_> = ended.iter().flat_map(|e| lock(e).clone()).collect();
-        ends.sort_by_key(|e| e.1 == End::Kept);
+        ends.sort_by_key(|e| e.1 == KEPT);
         assert_eq!(
             ends.iter().map(|e| e.1).collect::<Vec<_>>(),
-            [End::GivenUp, End::GivenUp, End::Kept]
+            [End::GivenUp, End::GivenUp, KEPT]
         );
         assert_eq!(b.queue.len(), VERIFIED);
     });
@@ -793,13 +795,13 @@ fn while_the_queue_is_full_the_workers_wait() {
         }
         assert_eq!(idle.len(), 128 - 3);
         for left in [2, 1, 0] {
-            b.queue.recv().await.unwrap().claim.end(End::Kept);
+            b.queue.recv().await.unwrap().claim.end(KEPT);
             sleep(MS).await;
             assert_eq!(b.queue.len(), VERIFIED);
             assert!(timeout(MS, b.crew.idle()).await.unwrap().is_some());
             assert_eq!(b.crew.0.places.available_permits(), 3 - left);
         }
-        b.queue.recv().await.unwrap().claim.end(End::Kept);
+        b.queue.recv().await.unwrap().claim.end(KEPT);
         assert_eq!(b.queue.len(), VERIFIED - 1);
     });
 }
@@ -925,7 +927,7 @@ fn a_dict_buys_two_places_at_the_front() {
             b.peer(gang, good(&own, &own_dict));
             for _ in 0..5 {
                 b.fetch(own, &[gang]).await;
-                b.queue.recv().await.unwrap().claim.end(End::Kept);
+                b.queue.recv().await.unwrap().claim.end(KEPT);
                 sleep(2 * SEC).await;
             }
             b.peer(gang, Peer::Up(100 * MS, vec![]));
@@ -966,10 +968,10 @@ fn what_the_filter_refuses_is_said_with_two_marks() {
             let f = b.queue.recv().await.unwrap();
             let torrent = Unfiltered::parse(&f.dict, 4 << 20).unwrap();
             let end = match sieve.filter(torrent) {
-                Ok(_) => End::Kept,
+                Ok(_) => KEPT,
                 Err(_) => End::Refused(Mark::both(&key(), &f.dict)),
             };
-            assert_eq!(end == End::Kept, passes);
+            assert_eq!(end == KEPT, passes);
             f.claim.end(end);
             assert_eq!(lock(&ended)[..], [(hash, end)]);
             if let End::Refused(marks) = end {
@@ -1265,7 +1267,7 @@ fn a_good_peer_that_is_named_for_an_invented_torrent_keeps_its_place_once() {
         let (hash, dict) = dict(5000);
         b.peer(peer(1), good(&hash, &dict));
         b.fetch(hash, &[peer(1)]).await;
-        b.queue.recv().await.unwrap().claim.end(End::Kept);
+        b.queue.recv().await.unwrap().claim.end(KEPT);
         b.peer(peer(1), Peer::Up(100 * MS, vec![Close]));
         sleep(2 * SEC).await;
         let ended = b.fetch(InfoHash([1; 20]), &[peer(1)]).await;

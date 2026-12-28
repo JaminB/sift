@@ -6,6 +6,7 @@ use crate::{
     discover::{self, Arrival, Discover, Step},
     open::{Asked, Heard, Open},
     pace::Ticket,
+    panel::Panel,
     past::{End, Past, Stored},
     peers::{Next, Peers, Who},
     queries::Queries,
@@ -65,7 +66,7 @@ pub fn past() -> Past<Shelf> {
         .copied()
         .collect();
     let denied = View::read(&set[..], &key()).unwrap();
-    Past::new(&key(), Shelf::default(), denied)
+    Past::new(&key(), Shelf::default(), denied, Panel::small())
 }
 
 /// The two stages together, as the wiring (#24) will have them.
@@ -145,7 +146,7 @@ impl Fetching {
         let hash = f.claim.hash();
         let took = now - self.taken[&hash];
         self.got.push((hash, took, f.dict.bytes().to_vec()));
-        f.claim.end(End::Kept);
+        f.claim.end(End::kept(&f.dict));
     }
 
     async fn next(&mut self) -> Event {
@@ -294,7 +295,7 @@ impl Crawl {
             {
                 self.found.push((t.hash, t.peers.clone(), t.seen));
                 // Nobody is asked about it again
-                t.claim.end(End::Kept);
+                t.claim.end(End::Kept([t.hash; 2]));
             }
             let wait = match self.next(now) {
                 Ok((asked, ticket)) => {

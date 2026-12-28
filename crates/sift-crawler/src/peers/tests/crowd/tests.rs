@@ -308,7 +308,11 @@ impl Crowd {
                 if let Some(t) = self.w.p.best(self.now) {
                     let good = first(t.peers[0]) != NOBODY;
                     self.fetched.push((self.now, good));
-                    t.claim.end(if good { End::Kept } else { End::Failed });
+                    t.claim.end(if good {
+                        End::Kept([t.hash; 2])
+                    } else {
+                        End::Failed
+                    });
                 }
             }
             let now = self.now;

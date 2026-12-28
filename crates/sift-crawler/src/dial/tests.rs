@@ -19,7 +19,7 @@ fn dials(connections: u32) -> Dials {
         connections,
         ..Budget::default()
     };
-    Dials::new(&Budgets::new(&b).unwrap())
+    Dials::new(&Budgets::new(&b).unwrap(), [1; 20])
 }
 
 fn no(r: Result<Slot, No>) -> No {
@@ -232,7 +232,7 @@ fn ten_minutes_of_refusals_at_full_speed_leave_room() {
 
 #[test]
 fn the_latest_failures_are_never_forgotten() {
-    let mut t = Tried::new(1 << 14, 1000);
+    let mut t = Tried::new([1; 20], 1 << 14, 1000);
     let one = |n: u32| {
         let c = SocketAddrV4::new((80 << 24 | n).into(), 1);
         (Filter::new(vec![]).allow(c).unwrap(), HASH)
@@ -256,7 +256,7 @@ fn the_latest_failures_are_never_forgotten() {
 
 #[test]
 fn the_full_size_is_what_the_text_says() {
-    let mut t = Tried::new(TRIED_BITS, TRIED);
+    let mut t = Tried::new([1; 20], TRIED_BITS, TRIED);
     assert_eq!((t.new.len() + t.old.len()) * 8, 4 << 20);
     let one = |n: u32| Filter::new(vec![]).allow(SocketAddrV4::new((80 << 24 | n).into(), 1));
     for n in 0..2 * TRIED as u32 {

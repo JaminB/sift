@@ -12,9 +12,11 @@
 //! **Nor can the table be filled.** It has rows of eight, and a whole /24 shares one, so that is what a network can have.
 //! In a full row the oldest of the least use goes: one that did not connect, then one that had nothing.
 
-use crate::courtesy::net;
+use crate::{
+    courtesy::net,
+    keyed::{Key, Keyed},
+};
 use sift_wire::addr::Contact;
-use std::hash::{BuildHasher, RandomState};
 
 const ROW: usize = 8;
 /// Of these: 500,000 peers in 4 MB.
@@ -45,27 +47,25 @@ fn entry(c: Contact, last: u64) -> Entry {
 
 pub struct Repute {
     /// Drawn anew in every run, so nobody can choose networks that share a row.
-    keys: RandomState,
+    keys: Keyed,
     /// In each row the latest first.
     rows: Vec<[Entry; ROW]>,
 }
 
-impl Default for Repute {
-    fn default() -> Self {
-        Self::new(ROWS)
-    }
-}
-
 impl Repute {
-    fn new(rows: usize) -> Self {
+    pub fn new(key: Key) -> Self {
+        Self::with(key, ROWS)
+    }
+
+    pub(crate) fn with(key: Key, rows: usize) -> Self {
         Self {
-            keys: RandomState::new(),
+            keys: Keyed::new(key),
             rows: vec![[0; ROW]; rows],
         }
     }
 
     fn row(&self, c: Contact) -> usize {
-        (self.keys.hash_one(net(c)) % self.rows.len() as u64) as usize
+        (self.keys.hash(net(c)) % self.rows.len() as u64) as usize
     }
 
     pub fn last(&self, c: Contact) -> Option<Last> {

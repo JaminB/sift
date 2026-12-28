@@ -278,7 +278,9 @@ fn run<F: Future<Output = ()>>(
             let stopping = Stopping(stopping, allowed);
             crawl(*start, out.clone(), stopping, Wishes(wishes)).await;
         });
-        // Dropping it ends the tasks that were left, and with them their outboxes
+        // This ends the tasks that were left, and with them their outboxes. A thread that still reads a dict is not waited for,
+        // as `drop` would: it has nobody to tell, and ends with the process
+        runtime.shutdown_background();
     }
     drop(out);
 

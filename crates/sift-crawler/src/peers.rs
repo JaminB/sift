@@ -39,6 +39,7 @@ use crate::{
 };
 use line::{Line, MOVES, Rank};
 use near::{Names, Near, net16};
+use sift_core::pipe::Met;
 use sift_wire::{
     addr::Contact,
     id::InfoHash,
@@ -75,7 +76,7 @@ pub(crate) const FIRST: usize = 20;
 /// Nodes that sampled a hash and are asked about it in one round, each of another /16.
 const SAMPLERS: usize = 4;
 /// Of all who sampled it, so many are told apart.
-const WHO: usize = 16;
+const WHO: usize = Met::MOST_NODES as usize;
 /// Hashes that wait for a question of a lookup.
 const LOOKING: usize = 4096;
 /// Questions to one /16 in a minute.

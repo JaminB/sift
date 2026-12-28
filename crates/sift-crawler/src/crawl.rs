@@ -85,6 +85,9 @@ pub struct Host {
     /// measurement leaves it out.
     #[cfg(test)]
     pub plain: bool,
+    /// For so many networks the crew remembers its peers, if not for all it can.
+    #[cfg(test)]
+    pub rows: Option<usize>,
     /// Is shown the numbers of the crawl once a minute.
     #[cfg(test)]
     pub look: Box<dyn FnMut(&tests::Look) + Send>,
@@ -104,6 +107,8 @@ impl Host {
             place: Where::Aside,
             #[cfg(test)]
             plain: false,
+            #[cfg(test)]
+            rows: None,
             #[cfg(test)]
             look: Box::new(|_| {}),
         }
@@ -219,12 +224,22 @@ pub async fn run<T: Road>(
     let open = Open::new(NodeId(bytes(&mut *random)));
     let ids = move || bytes(&mut *others);
     let (crew, dicts) = Crew::new(way.clone(), &budgets, open.alive(), ids);
+    #[cfg(test)]
+    if let Some(rows) = host.rows {
+        crew.remember_few(rows);
+    }
     let judge = Judge {
         sieve,
         key: key.clone(),
         most: budgets.info_dict_bytes() as usize,
     };
-    let judging = tokio::spawn(judge::run(judge, dicts, out.clone(), host.place));
+    let judging = tokio::spawn(judge::run(
+        judge,
+        dicts,
+        out.clone(),
+        host.place,
+        stopping.clone(),
+    ));
     let (batches, told) = mpsc::channel(1);
     let telling = tokio::spawn(teller::run(told, out));
 
@@ -263,7 +278,7 @@ pub async fn run<T: Road>(
     crawl.names = None;
     crawl.crew.stop().await;
     let (last, batches) = crawl.end();
-    // Over when the last worker has handed over what it had. A panic in a task has ended the process
+    // Over when the last worker has handed over what it had, and in 2 s if reading takes longer. A panic in a task has ended the process
     let _ = judging.await;
     let _ = batches.send(last).await;
     drop(batches);
@@ -305,6 +320,9 @@ impl<T: Road> Crawl<T> {
                 Event::Stop => return,
                 Event::Packet(from, data) => self.hear(from, &data),
                 Event::Idle(worker) => self.worker = Some(worker),
+                // The way out can be lost while the names are looked up. Then this is no answer, and the next look says so
+                Event::Found(nodes)
+                    if nodes.is_empty() && self.state.has_changed().unwrap_or(false) => {}
                 Event::Found(nodes) => {
                     self.names = None;
                     self.walk.bootstrap(nodes);
@@ -322,10 +340,12 @@ impl<T: Road> Crawl<T> {
         if changed {
             let now = self.now();
             self.open.clear();
-            self.names = None;
             self.peers.lost(now);
             self.queries.pace.lost(now);
             self.walk.way_back();
+            if self.names.take().is_some() {
+                self.walk.names_lost();
+            }
         }
         let own = self.way.own();
         if own != self.own {

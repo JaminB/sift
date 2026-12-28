@@ -1,7 +1,10 @@
 use super::*;
 use crate::pipe::Frames;
 use sift_core::pipe::{ToKeeper, frame::Decoder};
-use sift_net::sim::{Answer, Link, Reply, Rng, Sim, World, run};
+use sift_net::{
+    https,
+    sim::{Answer, Link, Reply, Rng, Sim, World, run},
+};
 use sift_wire::{
     addr::{Contact, Filter},
     egress::{Prefix4, Understood},
@@ -43,7 +46,98 @@ fn without_the_owners_words_there_is_no_way_out() {
             panic!("another way out");
         };
         assert_eq!(*way.state().borrow(), State::Ready);
+        // Known before the state says that it is ready, and nobody may have Sift connect to itself
+        let own = *way.way().own().borrow();
+        assert!(own.is_some());
+        assert_eq!(way.own(), own);
     });
+}
+
+/// The simulator, with an address of its own. Whoever gives it a name gets the address of the file's host.
+struct At {
+    sim: Sim,
+    own: Option<Ipv4Addr>,
+    host: SocketAddrV4,
+    /// Whether the filter of a file let that address through.
+    passed: std::sync::Mutex<Vec<bool>>,
+}
+
+impl Transport for At {
+    type Stream = <Sim as Transport>::Stream;
+
+    fn send(&self, to: Contact, packet: &[u8]) -> Result<(), Lost> {
+        self.sim.send(to, packet)
+    }
+
+    async fn recv(&self) -> (SocketAddrV4, Vec<u8>) {
+        self.sim.recv().await
+    }
+
+    async fn connect(&self, to: Contact) -> io::Result<Self::Stream> {
+        self.sim.connect(to).await
+    }
+
+    fn state(&self) -> watch::Receiver<State> {
+        self.sim.state()
+    }
+
+    fn stop(&self) {
+        self.sim.stop();
+    }
+
+    fn inspect(&self, by: sift_net::transport::Inspect) {
+        self.sim.inspect(by);
+    }
+}
+
+impl Road for At {
+    fn own(&self) -> Option<Ipv4Addr> {
+        self.own
+    }
+
+    async fn resolve(&self, _: &Name, _: u16, _: &Filter) -> Vec<Contact> {
+        panic!("for the bootstrap list only")
+    }
+
+    fn send_named(&self, _: &Name, _: u16, _: &[u8]) -> Result<(), Lost> {
+        panic!("for the bootstrap list only")
+    }
+}
+
+impl Named for At {
+    async fn open(&self, _: &https::Host, filter: &Filter) -> Result<Self::Stream, https::Failed> {
+        let passed = filter.allow(self.host).is_some();
+        self.passed.lock().unwrap().push(passed);
+        Err(https::Failed::NoAddress)
+    }
+}
+
+/// SPEC 12: a name server that says Sift's own address for the host of a file is not believed.
+#[test]
+fn no_file_is_fetched_from_sifts_own_address() {
+    let host: SocketAddrV4 = "185.0.0.9:443".parse().unwrap();
+    for (own, want) in [
+        (None, true),
+        (Some([185, 0, 0, 10].into()), true),
+        (Some(*host.ip()), false),
+    ] {
+        run(async {
+            let way = Arc::new(At {
+                sim: Sim::new(1, Link::default(), Home),
+                own,
+                host,
+                passed: Default::default(),
+            });
+            let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+            let got = get(&way, Wanted::Rules, None, now).await;
+            assert!(got.is_err());
+            let passed = way.passed.lock().unwrap();
+            assert!(
+                !passed.is_empty() && passed.iter().all(|p| *p == want),
+                "{own:?}"
+            );
+        });
+    }
 }
 
 /// Only a tunnel has its one socket.

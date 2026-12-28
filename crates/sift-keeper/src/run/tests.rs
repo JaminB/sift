@@ -3,6 +3,7 @@ use crate::{
     files::tests::{Dir, loosen},
     testkit::{Signer, rule_set},
 };
+use sift_core::record::V2Hash;
 use sift_store::deny::{MAX_BYTES, View};
 use sift_sys::owner_only;
 use sift_wire::{
@@ -682,9 +683,233 @@ fn the_crawler_is_handed_what_is_stored() {
     let record = sift_core::testkit::record("plum", 1);
     records.add(&record, once, now().wall).unwrap();
     records.commit(now()).unwrap();
-    let of = |salt| stored(&records, salt).unwrap();
-    let known = sift_store::known::Known::read(&of([1; 32])).unwrap();
+    let of = || stored(&records).unwrap();
+    let known = sift_store::known::Known::read(&of()).unwrap();
     assert!(known.holds(&record.hashes.key()) && !known.holds(&InfoHash([9; 20])));
-    assert_ne!(of([1; 32]), of([2; 32]));
+    assert_ne!(of(), of());
     assert_ne!(fresh().unwrap(), fresh().unwrap());
+}
+
+/// Has the store, and ends when the desk is finished.
+fn writing(desk: &Desk, data: &Arc<Data>) -> thread::JoinHandle<()> {
+    let (records, _) = Records::open(data, None, now()).unwrap();
+    let writer = Writer {
+        records,
+        data: data.clone(),
+        around: desk.clone(),
+    };
+    let queue = desk.queue.clone();
+    queue.begin();
+    thread::spawn(move || writer.run(&queue))
+}
+
+/// What the store has of it: how often it was seen, and by how many nodes.
+fn seen(data: &Arc<Data>, hash: &InfoHash) -> Option<(u32, u32)> {
+    let (records, _) = Records::open(data, None, now()).unwrap();
+    let shelf = records.shelf().snapshot().unwrap();
+    let id = shelf.id(hash).unwrap()?;
+    let seen = shelf.seen(id).unwrap().unwrap();
+    Some((seen.times, seen.nodes))
+}
+
+/// SPEC 3: a crawler that was taken over sends as a record what was refused before. The keeper knows it by either hash, and says
+/// nothing, since a line would tell that a refused torrent was there. The next one is stored.
+#[test]
+fn a_torrent_known_as_refused_is_not_stored() {
+    let (v1, v2) = (InfoHash([5; 20]), V2Hash([6; 32]));
+    let other = InfoHash([8; 20]);
+    for (n, (hashes, refused, kept)) in [
+        (Hashes::V1(v1), v1, false),
+        (Hashes::V1(v1), other, true),
+        (Hashes::V2(v2), v2.short(), false),
+        (Hashes::V2(v2), other, true),
+        (Hashes::Hybrid(v1, v2), v1, false),
+        (Hashes::Hybrid(v1, v2), v2.short(), false),
+        (Hashes::Hybrid(v1, v2), other, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = Dir::new(&format!("run-known-{n}"));
+        let (data, mut desk, _crawler) = set_on_desk(&dir);
+        desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+        let before = fs::read(dir.0.join("sift.log")).unwrap();
+        desk.refused(Mark::of(&InstallKey::new(KEY), &refused));
+        let writing = writing(&desk, &data);
+        let mut record = sift_core::testkit::record("plum", 1);
+        record.hashes = hashes;
+        desk.record(record, Met { nodes: 1, peers: 1 });
+        desk.finish(Duration::from_secs(60));
+        writing.join().unwrap();
+        let stored = seen(&data, &hashes.key()).is_some();
+        assert_eq!(stored, kept, "{n}");
+        assert_eq!(fs::read(dir.0.join("sift.log")).unwrap(), before, "{n}");
+    }
+}
+
+/// Nobody can say then that it was not refused.
+#[test]
+fn without_the_key_or_the_set_nothing_is_stored() {
+    for (key, set) in [(true, true), (false, true), (true, false)] {
+        let dir = Dir::new(&format!("run-without-{key}-{set}"));
+        let (data, mut desk, _crawler) = set_on_desk(&dir);
+        desk.with(|inside| {
+            inside.key = key.then(|| InstallKey::new(KEY));
+            inside.deny = inside.deny.take().filter(|_| set);
+        });
+        let writing = writing(&desk, &data);
+        let record = sift_core::testkit::record("plum", 1);
+        let hash = record.hashes.key();
+        desk.record(record, Met { nodes: 1, peers: 1 });
+        desk.finish(Duration::from_secs(60));
+        writing.join().unwrap();
+        assert_eq!(seen(&data, &hash).is_some(), key && set, "{key} {set}");
+    }
+}
+
+#[test]
+fn no_more_nodes_are_believed_than_a_crawler_counts() {
+    assert_eq!(Met::MOST_NODES, 16);
+    for (said, taken) in [(1, 1), (16, 16), (17, 16), (u16::MAX, 16)] {
+        let dir = Dir::new(&format!("run-met-{said}"));
+        let (data, mut desk, _crawler) = set_on_desk(&dir);
+        desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+        let writing = writing(&desk, &data);
+        let record = sift_core::testkit::record("plum", 1);
+        let hash = record.hashes.key();
+        desk.record(
+            record,
+            Met {
+                nodes: said,
+                peers: 1,
+            },
+        );
+        desk.finish(Duration::from_secs(60));
+        writing.join().unwrap();
+        assert_eq!(seen(&data, &hash), Some((taken, taken)));
+    }
+}
+
+/// While Sift runs the crawler waits for room. Once anybody asked it to stop nobody waits, or the end would come too late.
+#[test]
+fn whoever_ends_does_not_wait_for_room_in_the_queue() {
+    for now_ in [false, true] {
+        let dir = Dir::new(&format!("run-room-{now_}"));
+        let (_data, mut desk, crawler) = set_on_desk(&dir);
+        desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+        // With no writer nothing makes room
+        desk.queue.begin();
+        let large = || {
+            let mut record = sift_core::testkit::record("plum", 1);
+            record.files[0].path = "x".repeat(40 << 20);
+            record
+        };
+        let met = Met { nodes: 1, peers: 1 };
+        desk.record(large(), met);
+        let (done, wait) = mpsc::channel();
+        let filling = thread::spawn(move || {
+            desk.record(large(), met);
+            done.send(()).unwrap();
+            // The same for sightings, and all that comes later
+            desk.again(Again::new(vec![(InfoHash([1; 20]), 1)]).unwrap());
+            desk.record(large(), met);
+            done.send(()).unwrap();
+        });
+        let early = wait.recv_timeout(Duration::from_millis(500));
+        assert_eq!(early, Err(RecvTimeoutError::Timeout), "it did not wait");
+        if now_ {
+            crawler.stopper().stop_now();
+        } else {
+            crawler.stopper().stop();
+        }
+        for _ in 0..2 {
+            wait.recv_timeout(Duration::from_secs(60)).expect("no end");
+        }
+        filling.join().unwrap();
+    }
+}
+
+/// SPEC 8.2: what was refused is saved first. Until that is done, or was in vain, the store is not even told that this is the end.
+#[test]
+fn refusals_are_saved_before_the_store() {
+    let dir = Dir::new("run-order");
+    let (data, mut desk, _crawler) = set_on_desk(&dir);
+    desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+    let writing = writing(&desk, &data);
+    let record = sift_core::testkit::record("plum", 1);
+    let hash = record.hashes.key();
+    desk.record(record, Met { nodes: 1, peers: 1 });
+    desk.refused(mark(1));
+    let held = Held::new(&dir);
+    let looking = desk.clone();
+    let ending = thread::spawn(move || desk.finish(Duration::from_secs(120)));
+    let failing = || looking.with(|inside| inside.failing.is_over()) == Some(false);
+    while !failing() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..50 {
+        assert!(looking.queue.is_open());
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(held);
+    ending.join().unwrap();
+    writing.join().unwrap();
+    assert!(!looking.queue.is_open());
+    assert!(is_saved(&data, 1) && seen(&data, &hash).is_some());
+}
+
+/// What could not be saved is what Sift ends with, whatever became of the crawler.
+#[test]
+fn a_failure_to_save_is_what_it_ends_with() {
+    let dir = Dir::new("run-outcome");
+    let (_data, desk, _crawler) = set_on_desk(&dir);
+    assert!(desk.outcome(Ok(Ok(()))).is_ok());
+    let died = desk.outcome(Ok(Err(Fault::Died))).unwrap_err();
+    assert!(died.is::<Fault>());
+    for ended in [Ok(()), Err(Fault::Died)] {
+        let why = files::Error::Io("store.redb", io::ErrorKind::StorageFull);
+        Around::failed(&desk, why.clone());
+        let end = desk.outcome(Ok(ended)).unwrap_err();
+        assert_eq!(end.downcast_ref(), Some(&why));
+    }
+    desk.with(|inside| inside.not_offline = true);
+    assert!(desk.outcome(Ok(Ok(()))).is_err());
+}
+
+/// A crawler that was taken over sends pieces without an end. No more is held than the longest cache there can be.
+#[test]
+fn the_pieces_of_a_node_cache_have_an_end() {
+    let dir = Dir::new("run-pieces");
+    let (_data, mut desk, _crawler) = set_on_desk(&dir);
+    let mut hear = |bytes: usize| {
+        // All but the word that this was the last one
+        let frames: Vec<_> = pipe::nodes_frames(&vec![0; bytes]).collect();
+        for frame in &frames[..frames.len() - 1] {
+            desk_hears(&mut desk, frame.bytes());
+        }
+        desk.with(|inside| inside.nodes.as_ref().map(Vec::len))
+            .unwrap()
+    };
+    assert_eq!(hear(nodes::LONGEST), Some(nodes::LONGEST));
+    assert_eq!(hear(1), None);
+    // Nor does it begin anew before the last piece
+    assert_eq!(hear(1), None);
+    desk.nodes_whole();
+    assert_eq!(desk.with(|inside| inside.nodes.clone()), Some(Some(vec![])));
+}
+
+/// Whether Sift may show how many torrents were refused is an open question, and counts could tell by subtraction.
+#[test]
+fn no_count_of_the_crawler_is_logged() {
+    let dir = Dir::new("run-counts");
+    let (_data, mut desk, _crawler) = set_on_desk(&dir);
+    let log = || fs::read(dir.0.join("sift.log")).unwrap();
+    let before = log();
+    for counter in Counter::ALL {
+        desk.count(*counter, 7);
+    }
+    desk.finish(Duration::from_secs(60));
+    assert_eq!(log(), before);
+    desk.events_lost(4);
+    assert_ne!(log(), before);
 }

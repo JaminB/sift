@@ -65,6 +65,25 @@ fn it_says_ready_first_and_done_last() {
     assert!(end.join().unwrap().is_ok());
 }
 
+/// A dict that takes for ever to read must not keep the keeper waiting (SPEC 8.2).
+#[test]
+fn a_thread_that_is_still_busy_is_not_waited_for() {
+    let (go_on, busy) = std::sync::mpsc::channel::<()>();
+    let (mut to, mut from, end) = crawler(async move |_, _, _, _| {
+        let (begun, began) = oneshot::channel();
+        drop(tokio::task::spawn_blocking(move || {
+            begun.send(()).unwrap();
+            let _ = busy.recv();
+        }));
+        began.await.unwrap();
+    });
+    send_start(&mut to);
+    // Without an end if it is waited for
+    assert_eq!(hear(&mut from), [ToKeeper::Ready, ToKeeper::Done]);
+    assert!(end.join().unwrap().is_ok());
+    drop(go_on);
+}
+
 /// The same word again is news too.
 #[test]
 fn the_crawl_hears_whether_packets_may_leave() {

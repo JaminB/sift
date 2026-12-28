@@ -12,6 +12,7 @@ pub mod dicts;
 pub mod discover;
 pub mod fetch;
 pub mod judge;
+mod keyed;
 pub mod open;
 pub mod pace;
 pub mod panel;
@@ -34,6 +35,7 @@ use sift_filter::{rules::RuleSet, sieve::Sieve};
 use sift_sys::sandbox;
 use std::{
     future::{Future, pending, poll_fn},
+    io,
     pin::pin,
     sync::Arc,
     task::Poll,
@@ -51,18 +53,16 @@ pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, wishes: Wis
     let Some(sieve) = sieve(&start) else {
         return;
     };
-    let mut settings = std::mem::take(&mut start.settings);
+    let settings = std::mem::take(&mut start.settings);
     let mut stop = stopping.clone();
-    let opened = until(stop.wait(), open(&settings, &stopping, &out)).await;
+    let opened = until(stop.wait(), open(settings, &stopping, &out)).await;
     let Some(opened) = opened else { return };
-    let Some(way) = opened else {
+    let Some((way, settings)) = opened else {
         let mut stop = stopping.clone();
         let none = fetch::serve(None, SystemTime::now, wishes, &out);
         until(stop.wait(), none).await;
         return;
     };
-    // Wiped here: the way out has what it needs of them
-    (settings.tunnel, settings.proxy) = (None, None);
     start.settings = settings;
     let crawl = async {
         let (out, stopping, host) = (out.clone(), stopping.clone(), Host::system());
@@ -86,12 +86,25 @@ pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, wishes: Wis
     until(crawl, beside).await;
 }
 
-/// Opens the way out, and tries again for as long as the system refuses. None if none was chosen.
-async fn open(settings: &Settings, stopping: &Stopping, out: &Outbox) -> Option<Way> {
+/// Opens the way out, and gives back what else the settings say. None if none was chosen.
+async fn open(
+    mut settings: Settings,
+    stopping: &Stopping,
+    out: &Outbox,
+) -> Option<(Way, Settings)> {
+    let open = async || way_out::open(&settings, stopping.leave(), sandbox::no_more_sockets).await;
+    let way = again_and_again(open, out).await?;
+    // Wiped here: the way out has what it needs of them
+    (settings.tunnel, settings.proxy) = (None, None);
+    Some((way, settings))
+}
+
+/// Tries for as long as the system refuses, and tells the keeper once that there is no way out.
+async fn again_and_again<T>(open: impl AsyncFn() -> io::Result<T>, out: &Outbox) -> T {
     let mut told = false;
     loop {
-        match way_out::open(settings, stopping.leave(), sandbox::no_more_sockets).await {
-            Ok(way) => return way,
+        match open().await {
+            Ok(opened) => return opened,
             Err(_) if told => {}
             Err(_) => {
                 told = true;

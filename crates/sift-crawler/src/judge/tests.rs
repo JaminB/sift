@@ -9,6 +9,8 @@ use sha1::{Digest, Sha1};
 use sift_core::pipe::{ToKeeper, frame::Decoder};
 use sift_wire::id::InfoHash;
 
+const SEC: Duration = Duration::from_secs(1);
+
 fn key() -> InstallKey {
     InstallKey::new([7; 32])
 }
@@ -54,8 +56,17 @@ fn heard(frames: &mut Frames) -> Vec<ToKeeper> {
 }
 
 fn block_on<T>(test: impl Future<Output = T>) -> T {
-    let rt = tokio::runtime::Builder::new_current_thread().build();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build();
     rt.unwrap().block_on(test)
+}
+
+/// Nobody asks it to stop.
+fn go_on() -> Stopping {
+    let (stop, stopping) = Stopping::when_told();
+    std::mem::forget(stop);
+    stopping
 }
 
 /// Read in either place, one after the other: what passes, what the filter refuses, what cannot be read, and what is over
@@ -78,7 +89,7 @@ fn a_dict_becomes_a_record_or_two_marks() {
             }
             drop(give);
             assert!(metadata.used() > 0);
-            run(judge(most), take, out, place).await;
+            run(judge(most), take, out, place, go_on()).await;
             assert_eq!(metadata.used(), 0);
 
             let mut heard = heard(&mut frames).into_iter();
@@ -137,7 +148,7 @@ fn without_a_keeper_nothing_is_decided() {
             ends.push(end);
         }
         drop(give);
-        run(judge(1 << 20), take, out, Where::Here).await;
+        run(judge(1 << 20), take, out, Where::Here, go_on()).await;
         for end in ends {
             assert_eq!(end(), [End::GivenUp]);
         }
@@ -159,7 +170,7 @@ fn one_dict_at_a_time() {
         }
         let one = used(&metadata) / 5;
         drop(give);
-        let run = tokio::spawn(run(judge(1 << 20), take, out, Where::Here));
+        let run = tokio::spawn(run(judge(1 << 20), take, out, Where::Here, go_on()));
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
@@ -170,5 +181,100 @@ fn one_dict_at_a_time() {
         }
         run.await.unwrap();
         assert_eq!(used(&metadata), 0);
+    });
+}
+
+/// SPEC 8.2: after a stop it reads for a bounded time. What is left is given up, which leaves no trace: no record, and no mark,
+/// since nobody read it. While nobody asks it to stop each is read, however long that takes.
+#[test]
+fn after_a_stop_it_reads_for_a_moment_only() {
+    assert_eq!((BEGIN, READ), (SEC, 2 * SEC));
+    // How long a dict takes in ms, when the stop comes, how many of 20 are read then, and when it is over
+    for (long, stop, read, over) in [
+        (0, Some(0), 20, 0),
+        // Begun at 0, 0.3, 0.6 and 0.9 s
+        (300, Some(0), 4, 1200),
+        (300, Some(3000), 14, 4200),
+        // The one that is being read at the end of the second is still waited for, and at the end of the next no longer
+        (1900, Some(0), 1, 1900),
+        (2100, Some(0), 0, 2000),
+        (1 << 30, Some(500), 0, 2500),
+        (1900, None, 20, 38_000),
+    ] {
+        sift_net::sim::run(async {
+            let began = tokio::time::Instant::now();
+            let metadata = Metadata::new(&Budgets::default());
+            let (out, mut frames) = Outbox::new(100, 1 << 20);
+            let (give, take) = mpsc::channel(20);
+            let mut ends = Vec::new();
+            for n in 0..20 {
+                // Every other one would be refused
+                let name = ["plum", "quokkel"][n % 2];
+                let (fetched, end) = torrent(&dict(&format!("{name} {n}")), &metadata);
+                give.try_send(fetched).unwrap();
+                ends.push(end);
+            }
+            drop(give);
+            let (tell, stopping) = Stopping::when_told();
+            let telling = tokio::spawn(async move {
+                match stop {
+                    Some(at) => tokio::time::sleep(Duration::from_millis(at)).await,
+                    None => std::future::pending().await,
+                }
+                tell.send_replace(true);
+                std::future::pending::<()>().await
+            });
+            let place = Where::Slow(Duration::from_millis(long));
+            run(judge(1 << 20), take, out, place, stopping).await;
+            let what = format!("{long} ms, stop at {stop:?}");
+            assert_eq!(began.elapsed().as_millis(), over, "{what}");
+            telling.abort();
+            assert_eq!(metadata.used(), 0, "{what}");
+            let ends: Vec<_> = ends.iter().map(|end| end()).collect();
+            let given_up = |end: &Vec<End>| end[..] == [End::GivenUp];
+            assert!(ends.iter().all(|end| end.len() == 1), "{what}");
+            assert!(!ends[..read].iter().any(given_up), "{what}");
+            assert!(ends[read..].iter().all(given_up), "{what}");
+            let heard = heard(&mut frames);
+            let marks = |m: &&ToKeeper| matches!(m, ToKeeper::Refused(_));
+            let marks = heard.iter().filter(marks).count();
+            assert_eq!(marks, read / 2 * 2, "{what}");
+            assert_eq!(heard.len() - marks, read.div_ceil(2), "{what}");
+        });
+    }
+}
+
+/// The time counts from the stop, also when the keeper takes nothing at that moment.
+#[test]
+fn a_stop_is_noticed_while_the_keeper_is_slow() {
+    sift_net::sim::run(async {
+        let metadata = Metadata::new(&Budgets::default());
+        // Room for one message
+        let (out, mut frames) = Outbox::new(1, 1 << 20);
+        let (give, take) = mpsc::channel(20);
+        let mut ends = Vec::new();
+        for n in 0..20 {
+            let (fetched, end) = torrent(&dict(&format!("plum {n}")), &metadata);
+            give.try_send(fetched).unwrap();
+            ends.push(end);
+        }
+        drop(give);
+        let (tell, stopping) = Stopping::when_told();
+        let keeper = tokio::spawn(async move {
+            tokio::time::sleep(SEC).await;
+            tell.send_replace(true);
+            tokio::time::sleep(3 * SEC / 2).await;
+            while let Some((frame, _)) = frames.recv().await {
+                drop(frame);
+            }
+        });
+        run(judge(1 << 20), take, out, Where::Here, stopping).await;
+        keeper.await.unwrap();
+        // One was sent and one waited for its place. The others came too late
+        let given_up = ends.iter().map(|end| end()[..] == [End::GivenUp]);
+        let given_up: Vec<_> = given_up.collect();
+        assert_eq!(given_up.iter().position(|given_up| *given_up), Some(2));
+        assert!(given_up[2..].iter().all(|given_up| *given_up));
+        assert_eq!(metadata.used(), 0);
     });
 }

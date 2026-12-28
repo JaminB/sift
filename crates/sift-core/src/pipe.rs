@@ -226,6 +226,11 @@ pub struct Met {
     pub peers: u16,
 }
 
+impl Met {
+    /// The crawler tells no more nodes apart. The keeper takes no larger number, whatever it is sent.
+    pub const MOST_NODES: u16 = 16;
+}
+
 /// Torrents that are stored and were samples again, each with how often (SPEC 7). The crawler's filter over the stored
 /// hashes takes a few others for one of them, so the keeper drops what it does not know, without a word.
 #[derive(Clone, PartialEq, Eq)]

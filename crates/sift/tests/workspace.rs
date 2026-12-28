@@ -764,7 +764,7 @@ fn lines_with<'a>(source: &'a str, words: &[&str]) -> Vec<&'a str> {
 /// (SPEC 6.4). Its caller seals the process behind a tunnel.
 const OPENS: [&str; 5] = [
     "way_out::{Road, filter},",
-    "match way_out::open(settings, stopping.leave(), sandbox::no_more_sockets).await {",
+    "let open = async || way_out::open(&settings, stopping.leave(), sandbox::no_more_sockets).await;",
     "let tunnel = Wireguard::open(config).await?;",
     "let socks = Socks::open(*at, login.and_then(Login::from_message)).await?;",
     "let direct = Direct::open(understood, settings.dns, leave).await?;",
@@ -1033,6 +1033,28 @@ fn random_selects(source: &str) -> usize {
     let code = source.lines().filter(|l| !l.trim().starts_with("//"));
     let code: String = code.flat_map(str::split_whitespace).collect();
     code.matches("select!").count() - code.matches("select!{biased;").count()
+}
+
+/// `RandomState` asks the system for its key. A `HashMap` may have one, since nothing follows from its order, but a table in which
+/// others fall out made a long run differ from its seed (issue #130). Its key is passed in (`keyed.rs`).
+#[test]
+fn no_table_of_the_crawler_has_a_key_of_its_own() {
+    let dir = root().join("crates");
+    for f in shipped_sources(&crates()["sift-crawler"]) {
+        if !tests_only(&dir, &f) {
+            assert!(!keys_itself(&read(&f)), "{}", f.display());
+        }
+    }
+    assert!(keys_itself("keys: RandomState::new(),"));
+    assert!(keys_itself("let keys = std::hash::RandomState::default();"));
+    assert!(!keys_itself(
+        "//! `RandomState` asks\nkeys: Keyed::new(key),"
+    ));
+}
+
+fn keys_itself(source: &str) -> bool {
+    let mut code = source.lines().filter(|l| !l.trim().starts_with("//"));
+    code.any(|l| l.contains("RandomState"))
 }
 
 /// A second way to make a `Contact` would be a way around the address filter.

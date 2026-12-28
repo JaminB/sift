@@ -15,7 +15,11 @@ struct Bench {
     seconds: Arc<AtomicU64>,
     said: Arc<Mutex<Vec<Event>>>,
     failed: Arc<Mutex<Option<files::Error>>>,
+    /// Is called whenever the writer asks for the time, which it does before each commit and each file.
+    looks: Arc<Mutex<Option<Look>>>,
 }
+
+type Look = Box<dyn FnMut() + Send>;
 
 impl Bench {
     fn new() -> Bench {
@@ -23,6 +27,7 @@ impl Bench {
             seconds: Arc::default(),
             said: Arc::default(),
             failed: Arc::default(),
+            looks: Arc::default(),
         }
     }
 
@@ -46,6 +51,9 @@ impl Bench {
 
 impl Around for Bench {
     fn now(&self) -> Now {
+        if let Some(look) = &mut *self.looks.lock().unwrap() {
+            look();
+        }
         let running = Duration::from_secs(self.seconds.load(Ordering::Relaxed));
         Now {
             wall: at(running.as_secs()),
@@ -272,6 +280,48 @@ fn a_disk_that_takes_nothing_for_a_minute_ends_it() {
         Event::StoreNotSaved(kind),
     ];
     assert_eq!(*bench.said.lock().unwrap(), said);
+}
+
+/// Sift says so when what was found last is lost, and not when a file was only held for a moment.
+#[test]
+fn a_last_commit_that_fails_is_told_when_the_time_is_up() {
+    let dir = Dir::new("storing-last");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let mut tries = |limit: Duration, works_at: u32| {
+        let mut n = 0;
+        work.commit_by(Instant::now() + limit, |_, _| {
+            n += 1;
+            if n == works_at { Ok(()) } else { Err(disk()) }
+        });
+        (n, bench.failed.lock().unwrap().take())
+    };
+    assert_eq!(tries(Duration::ZERO, 1), (1, None));
+    assert_eq!(tries(Duration::from_secs(120), 3), (3, None));
+    assert_eq!(tries(Duration::ZERO, 3), (1, Some(disk())));
+    let (n, failed) = tries(4 * MOMENT, 1000);
+    assert!((1..=4).contains(&n) && failed == Some(disk()), "{n}");
+}
+
+/// SPEC 8.2: at the end the store is saved, and then the node cache.
+#[test]
+fn the_store_is_saved_before_the_node_cache() {
+    let dir = Dir::new("storing-order");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
+    assert!(work.take(Job::Nodes(b"plum".to_vec())));
+    let nodes = dir.0.join("nodes.bin");
+    // Whoever writes a file asks for the time first: once for the store and once for the cache
+    let there = Arc::new(Mutex::new(Vec::new()));
+    let (seen, file) = (there.clone(), nodes.clone());
+    let look = move || seen.lock().unwrap().push(file.exists());
+    *bench.looks.lock().unwrap() = Some(Box::new(look));
+    work.last(Instant::now());
+    assert_eq!(*there.lock().unwrap(), [false, false]);
+    assert!(nodes.exists());
+    drop(work);
+    assert_eq!(held(&dir).len(), 1);
 }
 
 /// It is read by the next start only, so once in five minutes is enough.

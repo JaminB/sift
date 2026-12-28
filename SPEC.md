@@ -141,7 +141,10 @@ can have them, not that they are true (5.1). It can lie about the rest, and send
 only a filtered torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the
 store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
 
-With a record go two small numbers: how many different nodes sampled the hash (16 at most) and how many peers were named for it. Of
+**What was refused before the keeper does not store.** It drops a record if either of its hashes has a mark in the do-not-fetch set. The log has no word of it: a line would tell that a refused torrent was among these. Without the set or the key
+it stores none.
+
+With a record go two small numbers: how many different nodes sampled the hash (16 at most, and the keeper takes a larger number for 16) and how many peers were named for it. Of
 torrents that are stored and were met again there is a message of its own: up to 1,024 hashes, each with how often it was a sample, added up
 over a minute. No message has room for an address with a torrent. The keeper drops a hash that it does not know, without a word: the crawler asks
 a filter that can be wrong. The node cache goes back in pieces, every 10 minutes and at the end, and the keeper keeps it only if it is
@@ -1013,7 +1016,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour; or for 8 and 9 | egress address; the name |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour, or after 30 s at least if the way out was lost before the answer (6.5); or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26), and a second question for them is not worth it (8.3) | as 2, plus interest in that info-hash |
@@ -1324,6 +1327,8 @@ Facts and unknowns:
   minute before the next, then of 2, 4 and so on up to 1 hour, so 9 times in an outage of 4 hours. The pause is short again only
   when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it, and not before 2 hours after the last pause was over: a way
   out that was up for 10 s and down for 70 s in turn had it asked for every 2 minutes before, and 10 times in 6 hours with this.
+* **A loss while the names are being looked up** is no attempt: nobody could answer. So the list is asked for again as soon as the way out is back, unless a node answers first, and the pause does not grow. Otherwise a first start on an
+  unsteady line sat idle for up to an hour. Between two such times there are at least 30 s, so a line that comes and goes has each name asked for twice a minute at most, and only while it is lost during every look-up.
 * The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
   if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one that answered takes the place of the oldest of
   the /16 that has most of them, or of its own /16 if that has as many: one every 5 s at most, but at once if its /16 has fewer. So a crowded /16 can fill
@@ -1525,7 +1530,7 @@ first and about 11 s at most from the second at 0.3 s a round trip [EST, from th
 | C peer-find | `get_peers` to the sampling node; budgeted lookup as fallback, 4,096 of which wait | ranked, 5,000 with the questions under way | C asks nobody until one is fetched, so none is dropped |
 | D rank | order by expected success: which torrent (below), and which of its peers (H3) | to E | n/a |
 | E fetch | connect, handshakes, size check, pieces, hash check | verified dicts, 256 | fetch workers wait |
-| F parse, filter, derive | CPU pool | records, 1,024 | F waits |
+| F parse, filter, derive | one dict at a time, on the one thread it has | records, 1,024 | F waits |
 | G write | single writer, group commit | n/a | n/a |
 
 Rules that keep it from deadlocking (a known failure of bounded queues with feedback loops in another
@@ -1543,11 +1548,20 @@ up, for 131,072 hashes at most, and more are left out.
 meanwhile refusals, events and the last message are read on. When it is full the pipe waits, and with it F and E, and nothing is thrown away. Only a Sift that is
 ending waits for no room there: what is left out was never told as stored, and is met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
 
-**Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; drain F; G commits
+**Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; F reads for a moment longer (below); G commits
 what was refused, then the store, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
-F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up. If a loss was over before
+F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up and asked for again (6.5). If a loss was over before
 the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
+
+**F at the end.** 64 MiB of dicts can wait for F (8.4). The three kinds that were tried, of 4 MiB each and all allowed by the limits of 13, took 185, 258 and 611 ms to read and filter [measured, release build, one machine],
+so 64 MiB of them take 3 to 10 s, and the review of #24 reckoned with up to 38 s for the worst [EST]. The keeper waits 10 s for the crawler, and 3 s when Windows shuts down (3). So after a stop F begins no dict later than 1 s, and waits for the one it is reading until 2 s
+at most. The rest is given up: wiped, not stored and not marked, since nobody knows what it is, and met again. A thread that is still reading after the 2 s cannot be halted; it has nobody to tell and ends with the process, which does not wait for it, and
+its dict is then not wiped but goes with the memory of the process. The node cache goes out behind this, whatever waited. Time in which the keeper is slow to take what F hands over counts too. Only a stop has this limit: after a loss of the way out F reads all that is there.
+
+**Dicts that take long, while Sift runs.** F reads one after the other, so whoever sends such dicts holds up the others. What bounds it is that he has to send them: F gets through 6.5 MiB a second of the slowest kind above, and 1.7 by the 38 s, so to keep it busy
+takes 14 to 55 Mbit/s without a pause, and each torrent is read once, whether it is kept or refused. No other dict waits for more than what is there before it, so 38 s: that is 64 MiB at most, and half of that in dicts over 512 KiB, and the turns by /16
+(stage C) decide whose torrents are fetched. The workers wait meanwhile, and A to D go on. Nothing is lost by it but time.
 
 **The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
 different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
@@ -1724,7 +1738,7 @@ a torrent only when it has nothing to do, and tries its peers one after the othe
   one miss is forgiven: a good peer that somebody names for an invented torrent cannot give it, and falls behind only the other good ones; the second miss in a row puts it where its last connection does.
   So naming good peers for invented torrents does spoil them, two torrents for each peer, until they give a dict again, and a gang's own peer wastes two connections for each good dict it gives.
 * **What is remembered:** 500,000 peers by address and port, in 4 MB of memory and never on disk, with no word of any torrent. A /24 has 8 places, under a key made
-  per run. When they are taken, the oldest of those of least use goes, and one of less use than all of them is not taken in. So invented peers push out nobody who gave something.
+  per run from the same random numbers as everything else, so that a run in the simulator repeats from its seed. When they are taken, the oldest of those of least use goes, and one of less use than all of them is not taken in. So invented peers push out nobody who gave something.
 * **The wait for a connection** is four times the median of the successful ones, from 0.4 to 2 s (H12). Each /16 has one voice in that median, its latest, and the last 256 of them count;
   below 32 the wait is 2 s. One attempt in 16 always waits 2 s, and the median of the last 17
   /16 networks that connected in such an attempt counts too: the longer of the two medians decides. So Sift notices that its way out became slower, since whoever connects after the usual wait is heard only there.
@@ -2016,15 +2030,15 @@ packets lost, default budgets; the keeper takes everything at once]. Datagrams s
 
 | World | Seeds | For each torrent, over the hour | In five minutes, lowest and highest |
 | --- | --- | --- | --- |
-| nodes give other samples every 10 minutes | 3 | 17.6 to 18.1 | 6 and 257 |
-| the same, and the walk has its first hour (8.2) | 1 | 18.3 | 12 and 369 |
-| nodes give the same samples for 6 hours | 1 | 36.3 | no torrent in the last ten minutes |
+| nodes give other samples every 10 minutes | 3 | 17.6 to 18.0 | 6 and 319 |
+| the same, and the walk has its first hour (8.2) | 3 | 17.5 to 18.6 | 10 and 564 |
+| nodes give the same samples for 6 hours | 3 | 34.5 to 36.5 | hardly a torrent in the last 20 minutes |
 
 So it is under 40 over the hour and not in every part of it. Between minute 30 and 40 few torrents came in every run with other samples. By then the share of hashes that exist among those that were asked about had fallen from
-about 37% to 18%, and five minutes later it was over 50%; the queue to E, 5,000 long, holds what was found some three minutes before, so the torrents follow later. Why the share falls and rises again was not found out; the
+about 37% to between 12% and 17%, and five minutes later it was 47% to 64%; the queue to E, 5,000 long, holds what was found some three minutes before, so the torrents follow later. Why the share falls and rises again was not found out; the
 walk's and stage C's memory of ten minutes to an hour (8.2) is one suspect. Whether the real DHT does the same is not known (#43).
 
-Memory in that run: the test process had 648 MB after the hour and 1,164 MB after three. By the sizes of their tables 408 and 815 MB of that belong to the emission check, which keeps every hash and every connection of a run. What is left, about 240 and 350 MB, holds
+Memory in that run: the test process had about 650 MB after the hour and 1,164 MB after three. By the sizes of their tables 408 and 815 MB of that belong to the emission check, which keeps every hash and every connection of a run. What is left, about 240 and 350 MB, holds
 the simulated DHT as well as the crawler, so it is no measurement of Sift, and nothing here shows that Sift alone stays under 256 MiB. Every queue stayed within its limit (13).
 
 ### 8.6 Storage and index
@@ -2567,7 +2581,8 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
 | Nodes listened to although they want to be asked again within 6 hours | once in 6 hours each, 65,536 of them | what they name is left out; their hashes are taken |
 | DHT nodes kept to start from | 2,000, one of each /24 | the oldest of the most crowded /16 makes room, every 5 s at most, or at once for one of a rarer /16 (6.5) |
-| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours (6.5) | waits |
+| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours; 30 s when the way out was lost during the last time (6.5) | waits |
+| Time F reads on after a stop (8.2) | no dict is begun after 1 s, and none is waited for after 2 s | given up, neither stored nor marked |
 | `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | Hashes that wait for the node that sampled them | 50,000, and 128 of one /24 (8.2) | the /16 with the most loses its worst; of a /24 the new one is left out |
 | Nodes that sampled a hash and are asked in one round / told apart when they are counted | 4, each of another /16 / 16 | of more, the one whose /16 waits with the most is left out / not counted |

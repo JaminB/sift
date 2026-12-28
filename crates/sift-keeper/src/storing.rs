@@ -166,6 +166,12 @@ impl Queue {
         });
     }
 
+    /// Whether more may come.
+    #[cfg(test)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.with(|waiting, _| !waiting.over && waiting.end.is_none())
+    }
+
     /// When Sift ends, if it does already.
     fn end(&self) -> Option<Instant> {
         self.with(|waiting, _| waiting.end)
@@ -348,9 +354,21 @@ impl<A: Around> Work<A> {
 
     /// The last commit, and what was found last. The store first: the node cache can be written again by the next run.
     fn last(&mut self, end: Instant) {
+        self.commit_by(end, |records, now| records.commit(now).map(|_| ()));
+        if self.nodes.is_some() {
+            self.save_nodes(self.writer.around.now());
+        }
+    }
+
+    /// Tries until then, and at least once. Sift does not end as if all were well when it is in vain.
+    fn commit_by(
+        &mut self,
+        end: Instant,
+        mut commit: impl FnMut(&mut Records, Now) -> Result<(), files::Error>,
+    ) {
         loop {
             let now = self.writer.around.now();
-            let Err(e) = self.writer.records.commit(now) else {
+            let Err(e) = commit(&mut self.writer.records, now) else {
                 self.after(Ok(()), now);
                 break;
             };
@@ -360,9 +378,6 @@ impl<A: Around> Work<A> {
                 break;
             }
             std::thread::sleep(MOMENT);
-        }
-        if self.nodes.is_some() {
-            self.save_nodes(self.writer.around.now());
         }
     }
 

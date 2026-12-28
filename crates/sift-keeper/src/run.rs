@@ -2,7 +2,7 @@
 
 use crate::{
     config::{self, Config, Egress},
-    crawler::{Crawler, Limits, Sink, Stopper},
+    crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper},
     deny::{Deny, Now, install_key},
     files::{self, Data, Kept, Loaded},
     log::{Event, Log},
@@ -23,7 +23,7 @@ use sift_core::{
         self, Again, Bootstrap, Counter, Fetched, Met, NodesPart, Part, ProxyWay, Settings, Start,
         Unchecked, Wanted,
     },
-    record::Record,
+    record::{Hashes, Record},
 };
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
@@ -106,7 +106,7 @@ pub(crate) fn with_keys(
     events.into_iter().for_each(|event| desk.write(event));
     let (records, events) = Records::open(&data, config.store.dir.as_deref(), desk.now())?;
     events.into_iter().for_each(|event| desk.write(event));
-    start.set(Part::Stored, stored(&records, fresh()?)?);
+    start.set(Part::Stored, stored(&records)?);
     desk.with(|inside| {
         inside.key = start.settings.install_key.clone();
         inside.deny = Some(deny);
@@ -146,14 +146,7 @@ pub(crate) fn with_keys(
         });
         ended
     });
-    if let Some(failed) = desk.with(|inside| inside.failed.take()).flatten() {
-        return Err(failed.into());
-    }
-    ended??;
-    if desk.with(|inside| inside.not_offline) == Some(true) {
-        return Err(Event::NotOffline.to_string().into());
-    }
-    Ok(())
+    desk.outcome(ended)
 }
 
 /// Lets the writer end, also when the crawler could not be started.
@@ -173,7 +166,8 @@ fn fresh() -> Result<[u8; 32], Box<dyn Error>> {
 
 /// The filter of what is in the store, so that the crawler does not fetch it again. Its salt is new each time: whoever knew it
 /// could make hashes that the filter takes for stored ones.
-fn stored(records: &Records, fresh: [u8; 32]) -> Result<Wiped, files::Error> {
+fn stored(records: &Records) -> Result<Wiped, Box<dyn Error>> {
+    let fresh = fresh()?;
     let (a, b) = fresh.split_at(16);
     let number = |of: &[u8]| of[..8].iter().fold(0, |n, b| n << 8 | u64::from(*b));
     let known = records.known([number(a), number(b)])?;
@@ -265,7 +259,7 @@ struct Desk {
 struct Inside {
     log: Log,
     deny: Option<Deny>,
-    /// Of the node cache.
+    /// Of the node cache, and of the marks.
     key: Option<InstallKey>,
     /// What came of the next node cache. None once it is longer than one can be.
     nodes: Option<Vec<u8>>,
@@ -276,6 +270,17 @@ struct Inside {
     failed: Option<files::Error>,
     /// The system would not take the right to open connections from this process, so Sift ends.
     not_offline: bool,
+}
+
+impl Inside {
+    /// By either hash of a hybrid. Without the key or the set nobody can say that it is not, and then it is.
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool {
+        let (Some(key), Some(deny)) = (&self.key, &self.deny) else {
+            return true;
+        };
+        let mut both = [Some(hashes.key()), hashes.other()].into_iter().flatten();
+        both.any(|hash| deny.holds(&Mark::of(key, &hash)))
+    }
 }
 
 impl Desk {
@@ -298,6 +303,18 @@ impl Desk {
 
     fn with<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> Option<T> {
         self.inside.lock().ok().map(|mut inside| f(&mut inside))
+    }
+
+    /// What Sift ends with. What could not be saved goes before what became of the crawler: it may be why that was stopped.
+    fn outcome(&self, ended: Result<Result<(), Fault>, NotRun>) -> Result<(), Box<dyn Error>> {
+        if let Some(failed) = self.with(|inside| inside.failed.take()).flatten() {
+            return Err(failed.into());
+        }
+        ended??;
+        if self.with(|inside| inside.not_offline) == Some(true) {
+            return Err(Event::NotOffline.to_string().into());
+        }
+        Ok(())
     }
 
     fn write(&self, event: Event) {
@@ -459,7 +476,16 @@ impl Sink for Desk {
         }
         say(sandbox::WORDS);
     }
+    /// A crawler that behaves sends none that was refused before, and no such number. One that was taken over can. Not a word of it
+    /// in the log: that would say that a refused torrent is among these (SPEC 4.1).
     fn record(&mut self, record: Record, met: Met) {
+        if self.with(|inside| inside.knows_as_refused(&record.hashes)) != Some(false) {
+            return;
+        }
+        let met = Met {
+            nodes: met.nodes.min(Met::MOST_NODES),
+            ..met
+        };
         let ending = || self.stopper.asked();
         self.queue.record(record, met, SystemTime::now(), ending);
     }

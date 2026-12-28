@@ -69,6 +69,10 @@ struct Through {
     names: BTreeMap<String, Vec<SocketAddrV4>>,
     /// Names that were looked up or asked, and when.
     asked: Mutex<Vec<(Duration, String)>>,
+    /// What a look-up gave.
+    found: Mutex<Vec<SocketAddrV4>>,
+    /// The way out is lost for a moment just as a packet comes in, or while a name is looked up, which then fails.
+    flaps: bool,
 }
 
 impl Through {
@@ -79,6 +83,8 @@ impl Through {
             far: false,
             names: BTreeMap::new(),
             asked: Mutex::default(),
+            found: Mutex::default(),
+            flaps: false,
         }
     }
 
@@ -97,7 +103,12 @@ impl Transport for Through {
     }
 
     async fn recv(&self) -> (SocketAddrV4, Vec<u8>) {
-        self.sim.recv().await
+        let packet = self.sim.recv().await;
+        if self.flaps {
+            self.sim.set(State::Lost);
+            self.sim.set(State::Ready);
+        }
+        packet
     }
 
     async fn connect(&self, to: Contact) -> io::Result<SimStream> {
@@ -130,8 +141,16 @@ impl Road for Through {
         assert!(!self.far);
         let found = self.note(name).to_vec();
         sleep(SEC).await;
+        if self.flaps {
+            self.sim.set(State::Lost);
+            self.sim.set(State::Ready);
+            return vec![];
+        }
         let at = |at: &SocketAddrV4| filter.allow(SocketAddrV4::new(*at.ip(), port));
-        found.iter().filter_map(at).collect()
+        let found: Vec<_> = found.iter().filter_map(at).collect();
+        let mut all = self.found.lock().unwrap();
+        all.extend(found.iter().map(|at| at.addr()));
+        found
     }
 
     fn send_named(&self, name: &Name, port: u16, packet: &[u8]) -> Result<(), Lost> {
@@ -193,6 +212,7 @@ fn host(seed: u64, looks: &Arc<Mutex<Vec<Look>>>) -> Host {
         wall: Box::new(move || WALL + began.elapsed()),
         place: Where::Here,
         plain: false,
+        rows: None,
         look: Box::new(move |look| looks.lock().unwrap().push(look.clone())),
     }
 }
@@ -215,7 +235,7 @@ const QUEUE: (usize, usize) = (1024, 32 << 20);
 
 impl Run {
     fn new(sim: &Sim, way: Through, start: Start, seed: u64, queue: (usize, usize)) -> Self {
-        Self::with(sim, way, start, seed, queue, false)
+        Self::with(sim, way, start, seed, queue, |_| {})
     }
 
     fn with(
@@ -224,7 +244,7 @@ impl Run {
         start: Start,
         seed: u64,
         queue: (usize, usize),
-        plain: bool,
+        change: impl FnOnce(&mut Host),
     ) -> Self {
         let sieve = crate::sieve(&start).unwrap();
         let (out, frames) = Outbox::new(queue.0, queue.1);
@@ -232,7 +252,7 @@ impl Run {
         let (heard, looks) = (Arc::default(), Arc::default());
         let way = Arc::new(way);
         let mut host = host(seed, &looks);
-        host.plain = plain;
+        change(&mut host);
         let (pause, takes) = watch::channel(Duration::ZERO);
         let crawl = run(way.clone(), start, sieve, out, stopping, host);
         Self {
@@ -510,6 +530,56 @@ fn a_run_repeats_from_its_seed() {
     assert!(once.0 != whole(6).0);
 }
 
+/// Each minute of a run: how much the keeper heard by then, and all that was sent in it. Not as a whole, which would be hundreds of
+/// megabytes.
+fn minutes(c: Config, rows: Option<usize>, long: u64) -> Vec<(usize, Vec<u8>)> {
+    let (seed, dht) = (c.seed, Dht::new(c));
+    simulate(async {
+        let sim = sim(&dht, seed);
+        let change = |host: &mut Host| host.rows = rows;
+        let run = Run::with(&sim, Through::new(&sim), first(&dht), seed, QUEUE, change);
+        let mut minutes = Vec::new();
+        for minute in 1..=long {
+            run.until(60 * minute).await;
+            let mut sum = Sha1::new();
+            for sent in sim.take_sent() {
+                sum.update(format!("{sent:?}"));
+            }
+            minutes.push((run.heard().len(), sum.finalize().to_vec()));
+        }
+        run.end().await;
+        minutes
+    })
+}
+
+/// Issue #130: which networks share a row of the table of peers follows from a key, and shows only once a row is full. Here that is
+/// after a minute, since there are few rows.
+#[test]
+fn a_run_repeats_also_when_its_tables_are_full() {
+    let run = || minutes(endless(11), Some(8), 2);
+    let once = run();
+    assert!(once.last().unwrap().0 > 100);
+    assert!(once == run());
+    // The table does make a difference
+    assert!(once != minutes(endless(11), None, 2));
+}
+
+/// The same with the table as it is. With a key of the system's two such runs were no longer the same in the twelfth minute.
+#[test]
+#[ignore = "takes minutes; what came of it is in #130"]
+fn a_run_of_twenty_minutes_repeats_from_its_seed() {
+    let c = || Config {
+        seed: 11,
+        sybil_nets: 1,
+        torrents: 20_000,
+        peers: 20_000,
+        ..Config::default()
+    };
+    let once = minutes(c(), None, 20);
+    assert!(once.last().unwrap().0 > 1000);
+    assert!(once == minutes(c(), None, 20));
+}
+
 /// SPEC 8.2, asked at every stage: before the first answer, while torrents are fetched, with the keeper behind so that dicts
 /// wait to be read, and while the way out is lost. It ends within the 2 s for the connections, and the keeper hears of each
 /// dict that was there.
@@ -538,10 +608,10 @@ fn it_ends_in_order_whenever_it_is_asked() {
                 sim.set(State::Lost);
             }
             if pause > 0 {
-                // It catches up a little later
+                // It catches up while F still reads
                 let pause = run.pause.clone();
                 tokio::spawn(async move {
-                    sleep(SEC).await;
+                    sleep(SEC / 2).await;
                     pause.send_replace(Duration::ZERO);
                 });
             }
@@ -561,6 +631,35 @@ fn it_ends_in_order_whenever_it_is_asked() {
         assert_eq!(at >= 9, dicts > 20, "{what}: {dicts}");
         // The worker that has nothing to do yet is not waited for
         assert!(at > 1 || took < SEC, "{what}: {took:?}");
+    }
+}
+
+/// SPEC 8.2: the keeper waits 10 s for the end, and 3 s when Windows shuts down. So what waits to be read is not all read, and
+/// the node cache goes out all the same, also behind a dict that takes for ever. While Sift runs F takes its time.
+#[test]
+fn dicts_that_take_long_to_read_do_not_hold_up_the_end() {
+    for (each, enough) in [(SEC / 2, true), (3 * SEC / 2, true), (FOREVER, false)] {
+        let dht = Dht::new(endless(4));
+        simulate(async {
+            let sim = sim(&dht, 4);
+            let slow = |host: &mut Host| host.place = Where::Slow(each);
+            let run = Run::with(&sim, Through::new(&sim), first(&dht), 4, QUEUE, slow);
+            run.until(90).await;
+            let before = Sorted::of(run.heard()).records.len();
+            assert_eq!(before > 30, enough, "{before}");
+            let looks = run.looks.clone();
+            let (took, heard) = run.end().await;
+            // 1 s in which one is begun, and 1 s more for that one
+            assert!(took <= 2 * SEC + SEC / 10, "{each:?}: {took:?}");
+            assert!(matches!(heard.last(), Some(ToKeeper::NodesWhole)));
+            let all = Sorted::of(heard);
+            assert!(Cache::read(&all.caches[0], &key()).is_some());
+            let dicts = looks.lock().unwrap().last().unwrap().crew.dicts as usize;
+            assert!(all.records.len() <= before + 3, "{before}");
+            assert!(all.records.len() + 200 < dicts, "{dicts} were there");
+            // Nobody knows what the others are
+            assert_eq!(all.marks.len(), 0);
+        });
     }
 }
 
@@ -837,6 +936,141 @@ fn names_are_asked_for_only_when_nobody_is_known() {
     }
 }
 
+/// SPEC 12: a name of the list that leads to Sift's own address leads nowhere.
+#[test]
+fn a_name_does_not_lead_to_sifts_own_address() {
+    let dht = Dht::new(easy(6));
+    let hosts = dht.bootstrap(2);
+    let found = |own: Option<Ipv4Addr>| {
+        simulate(async {
+            let sim = sim(&dht, 6);
+            let mut start = start(&[]);
+            let named =
+                |name, at: &SocketAddrV4| Bootstrap::Named(Name::new(name).unwrap(), at.port());
+            start.settings.bootstrap =
+                vec![named("a.example", &hosts[0]), named("b.example", &hosts[1])];
+            let mut way = Through::new(&sim);
+            *way.own.lock().unwrap() = own;
+            way.names = [("a.example", hosts[0]), ("b.example", hosts[1])]
+                .map(|(name, at)| (name.to_owned(), vec![at]))
+                .into();
+            let run = Run::new(&sim, way, start, 6, QUEUE);
+            run.until(10).await;
+            let found = run.way.found.lock().unwrap().clone();
+            run.end().await;
+            found
+        })
+    };
+    assert_eq!(found(None), hosts);
+    assert_eq!(found(Some(*hosts[0].ip())), hosts[1..]);
+}
+
+/// A proxy asks for the owner's names what Sift sends to them, and that is held to the rate like every other question.
+#[test]
+fn nodes_with_names_are_asked_no_faster_than_others() {
+    let dht = Dht::new(easy(6));
+    simulate(async {
+        let sim = sim(&dht, 6);
+        let mut start = start(&[]);
+        let named = |n| Bootstrap::Named(Name::new(&format!("n{n}.example")).unwrap(), 1);
+        start.settings.bootstrap = (0..100).map(named).collect();
+        let mut way = Through::new(&sim);
+        way.far = true;
+        let run = Run::new(&sim, way, start, 6, QUEUE);
+        run.until(20).await;
+        let asked: Vec<_> = run.way.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 100);
+        // 25 a second at the start, each after a pause that is up to twice as long as the mean
+        let took = asked[99].0 - asked[0].0;
+        assert!((3 * SEC..6 * SEC).contains(&took), "{took:?}");
+        run.end().await;
+    });
+}
+
+/// What is taken out of the socket in the moment in which the way out is lost was asked before that, and counts no longer.
+#[test]
+fn an_answer_that_comes_with_a_loss_is_not_heard() {
+    let answers = |flaps: bool| {
+        let dht = Dht::new(easy(6));
+        simulate(async {
+            let sim = sim(&dht, 6);
+            let mut way = Through::new(&sim);
+            way.flaps = flaps;
+            let run = Run::new(&sim, way, first(&dht), 6, QUEUE);
+            run.until(30).await;
+            let counts = Sorted::of(run.end().await.1).counts;
+            assert!(counts[&(Counter::QueriesSent as u8)] > 3);
+            let heard = counts.get(&(Counter::AnswersHeard as u8));
+            heard.copied().unwrap_or(0)
+        })
+    };
+    assert_eq!(answers(true), 0);
+    assert!(answers(false) > 100);
+}
+
+/// SPEC 6.5: a first start on a line that comes and goes. A loss while the names are looked up costs no attempt, and the owner's
+/// resolver is asked every 30 s at most.
+#[test]
+fn a_loss_does_not_use_up_the_look_up_of_the_list() {
+    for far in [false, true] {
+        let dht = Dht::new(easy(6));
+        let host = dht.bootstrap(1)[0];
+        simulate(async {
+            let sim = sim(&dht, 6);
+            let mut start = start(&[]);
+            let name = Name::new("a.example").unwrap();
+            start.settings.bootstrap = vec![Bootstrap::Named(name, host.port())];
+            let mut way = Through::new(&sim);
+            way.far = far;
+            way.names = [("a.example".to_owned(), vec![host])].into();
+            let run = Run::new(&sim, way, start, 6, QUEUE);
+            // Lost each time while the name is on its way, for five minutes
+            while sim.now() < 300 * SEC {
+                let before = run.way.asked.lock().unwrap().len();
+                sleep(SEC / 1000).await;
+                if run.way.asked.lock().unwrap().len() > before {
+                    sim.set(State::Lost);
+                    sleep(SEC).await;
+                    sim.set(State::Ready);
+                }
+            }
+            let asked: Vec<_> = {
+                let asked = run.way.asked.lock().unwrap();
+                asked.iter().map(|(at, _)| *at).collect()
+            };
+            assert_eq!(asked.len(), 10, "{asked:?}");
+            assert!(asked.windows(2).all(|two| {
+                let pause = two[1] - two[0];
+                (30 * SEC..31 * SEC).contains(&pause)
+            }));
+            assert!(Sorted::of(run.heard()).records.is_empty());
+            // The line holds
+            run.until(400).await;
+            assert_eq!(run.way.asked.lock().unwrap().len(), 11);
+            assert!(!Sorted::of(run.heard()).records.is_empty(), "{far}");
+            run.end().await;
+        });
+    }
+}
+
+/// A look-up that ends because the way out was lost is seen before the loss itself is. It is no answer either.
+#[test]
+fn a_look_up_that_fails_with_the_loss_is_no_attempt() {
+    let dht = Dht::new(easy(6));
+    simulate(async {
+        let sim = sim(&dht, 6);
+        let mut start = start(&[]);
+        start.settings.bootstrap = vec![Bootstrap::Named(Name::new("a.example").unwrap(), 1)];
+        let mut way = Through::new(&sim);
+        way.flaps = true;
+        let run = Run::new(&sim, way, start, 6, QUEUE);
+        run.until(100).await;
+        // At 0, 30, 60 and 90 s, and not at 0 and 60
+        assert_eq!(run.way.asked.lock().unwrap().len(), 4);
+        run.end().await;
+    });
+}
+
 /// Nobody there at all: the list is asked for again after a pause that grows, and the names with it.
 #[test]
 fn a_list_that_leads_nowhere_is_tried_again_and_again() {
@@ -956,7 +1190,9 @@ fn hour(c: Config, seed: u64, budget: Budget, plain: bool, fives: u64) -> Vec<Pa
         );
         let mut start = first(&dht);
         start.settings.budget = budget;
-        let mut run = Run::with(&sim, Through::new(&sim), start, seed, QUEUE, plain);
+        let mut run = Run::with(&sim, Through::new(&sim), start, seed, QUEUE, |host| {
+            host.plain = plain;
+        });
         let mut parts = Vec::new();
         for n in 1..=fives {
             let (mut asked, mut records, mut refused, mut real) = (0, 0, 0, 0);

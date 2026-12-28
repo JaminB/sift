@@ -146,6 +146,10 @@ fn tables(at: &Path, count: u64) -> R<()> {
     let tx = db.begin_read()?;
     let all = [
         (
+            "crowd",
+            tx.open_table(T::<&[u8; 34], ()>::new("crowd"))?.stats()?,
+        ),
+        (
             "hashes",
             tx.open_table(T::<&[u8; 20], u64>::new("hashes"))?.stats()?,
         ),
@@ -219,7 +223,7 @@ pub fn measure(o: &Options) -> R<()> {
     let start = Instant::now();
     let (mut adding, mut storing) = (0.0, 0.0);
     let (mut hashes, mut unsound) = (Vec::new(), 0);
-    let threads = 4;
+    let threads = 2;
     for chunk in (0..count).step_by(8_000) {
         measure::room(&o.data, o.floor * measure::GB)?;
         let of = |t: u64| (chunk..count.min(chunk + 8_000)).filter(move |n| n % threads == t);
@@ -321,6 +325,8 @@ pub fn measure(o: &Options) -> R<()> {
         (written() - before) as f64 / 20e3
     );
 
+    crate::crowd::measure(&mut store, &o.data, o.floor)?;
+
     let snapshot = store.shelf().snapshot()?;
     let start = Instant::now();
     for _ in 0..2_000 {
@@ -347,6 +353,11 @@ pub fn measure(o: &Options) -> R<()> {
     let start = Instant::now();
     let mut store = Store::open(opener(&at, &now))?;
     println!("opened after a kill in {:.0} ms", ms(start));
+    if !o.compact {
+        // The rest needs room for everything twice
+        drop(store);
+        return Ok(std::fs::remove_file(&at)?);
+    }
 
     let start = Instant::now();
     for h in hashes.iter().step_by(10) {

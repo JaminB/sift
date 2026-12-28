@@ -6,10 +6,12 @@
 
 pub mod budget;
 pub mod courtesy;
+pub mod crawl;
 pub mod dial;
 pub mod dicts;
 pub mod discover;
 pub mod fetch;
+pub mod judge;
 pub mod open;
 pub mod pace;
 pub mod panel;
@@ -19,38 +21,98 @@ pub mod pipe;
 pub mod queries;
 pub mod repute;
 pub mod retry;
+pub mod teller;
 pub mod turn;
 pub mod usual;
 pub mod way_out;
 mod window;
 
+use crawl::Host;
 use pipe::{Outbox, Stopping, Wishes};
-use sift_core::pipe::{Part, Start};
+use sift_core::pipe::{Event, Part, Settings, Start};
 use sift_filter::{rules::RuleSet, sieve::Sieve};
+use sift_sys::sandbox;
 use std::{
-    future::{Future, poll_fn},
+    future::{Future, pending, poll_fn},
     pin::pin,
     sync::Arc,
     task::Poll,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
+use way_out::Way;
 
-/// The crawl, which is not built yet: waits until it is asked to stop. It opens no way out, so a wish for a file is answered
-/// with just that. Without a rule set there is none (SPEC 4.9): the
-/// keeper starts no crawler then, and one that was started all the same ends at once.
-pub async fn work(start: Start, out: Outbox, mut stopping: Stopping, wishes: Wishes) {
-    let Some(_sieve) = sieve(&start) else {
+/// Between two tries to open the way out, when the system refuses, as on a machine without a network.
+const AGAIN: Duration = Duration::from_secs(10);
+
+/// The crawl, until it is asked to stop. Without a rule set there is none (SPEC 4.9): the keeper starts no crawler then, and
+/// one that was started all the same ends at once. The same without the key, the do-not-fetch set or the filter over the
+/// stored hashes, when there is a way out. When none was chosen it opens no socket, and says so to whoever wishes for a file.
+pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, wishes: Wishes) {
+    let Some(sieve) = sieve(&start) else {
         return;
     };
-    let mut stop = pin!(stopping.wait());
-    let mut files = pin!(fetch::serve(None, SystemTime::now, wishes, &out));
-    poll_fn(|cx| {
-        if stop.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(());
+    let mut settings = std::mem::take(&mut start.settings);
+    let mut stop = stopping.clone();
+    let opened = until(stop.wait(), open(&settings, &stopping, &out)).await;
+    let Some(opened) = opened else { return };
+    let Some(way) = opened else {
+        let mut stop = stopping.clone();
+        let none = fetch::serve(None, SystemTime::now, wishes, &out);
+        until(stop.wait(), none).await;
+        return;
+    };
+    // Wiped here: the way out has what it needs of them
+    (settings.tunnel, settings.proxy) = (None, None);
+    start.settings = settings;
+    let crawl = async {
+        let (out, stopping, host) = (out.clone(), stopping.clone(), Host::system());
+        match &way {
+            Way::Wireguard(way) => crawl::run(way.clone(), start, sieve, out, stopping, host).await,
+            Way::Direct(way) => crawl::run(way.clone(), start, sieve, out, stopping, host).await,
+            Way::Socks(way) => crawl::run(way.clone(), start, sieve, out, stopping, host).await,
         }
-        files.as_mut().poll(cx)
+    };
+    // What is asked for is given up at once when Sift stops, and the crawl ends in its own order
+    let mut stop = stopping.clone();
+    let beside = async {
+        let files = fetch::serve(Some(&way), SystemTime::now, wishes, &out);
+        let told = async {
+            let _ = way.report(&out).await;
+            pending::<()>().await
+        };
+        until(stop.wait(), until(files, told)).await;
+        pending::<()>().await
+    };
+    until(crawl, beside).await;
+}
+
+/// Opens the way out, and tries again for as long as the system refuses. None if none was chosen.
+async fn open(settings: &Settings, stopping: &Stopping, out: &Outbox) -> Option<Way> {
+    let mut told = false;
+    loop {
+        match way_out::open(settings, stopping.leave(), sandbox::no_more_sockets).await {
+            Ok(way) => return way,
+            Err(_) if told => {}
+            Err(_) => {
+                told = true;
+                // A keeper that is gone is noticed elsewhere
+                let _ = out.event(Event::WayOutLost).await;
+            }
+        }
+        tokio::time::sleep(AGAIN).await;
+    }
+}
+
+/// Runs `work` until it is done, or until `end` is. None if that came first.
+async fn until<T>(end: impl Future, work: impl Future<Output = T>) -> Option<T> {
+    let (mut end, mut work) = (pin!(end), pin!(work));
+    poll_fn(|cx| {
+        if end.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        work.as_mut().poll(cx).map(Some)
     })
-    .await;
+    .await
 }
 
 /// The filter, out of the rule set the keeper handed over. The keeper checked who made it.

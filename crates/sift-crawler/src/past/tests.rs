@@ -1,12 +1,7 @@
 use super::*;
-use crate::panel::Share;
+use crate::{panel::Share, tests::fetched};
 use sift_store::deny::Set;
-use sift_wire::{
-    addr::Filter,
-    id::NodeId,
-    krpc::Samples,
-    peer::{Fetch, PeerId, Step},
-};
+use sift_wire::{addr::Filter, id::NodeId, krpc::Samples};
 use std::{collections::HashSet, net::SocketAddrV4};
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -125,29 +120,6 @@ fn a_kept_torrent_is_known_by_both_hashes() {
         [1, 2, 3].map(|n| p.look(&hash(n), HOUR)),
         [Look::Stored, Look::Stored, Look::New]
     );
-}
-
-/// A dict of one piece as a peer sends it, taken in by a real [`Fetch`].
-fn fetched(dict: &[u8], asked: InfoHash) -> Verified {
-    let (mut fetch, _) = Fetch::new(asked, &PeerId([1; 20]), 1000);
-    let mut say = |bytes: &[u8]| fetch.receive(bytes).expect("a good peer");
-    say(&[
-        b"\x13BitTorrent protocol",
-        &[0, 0, 0, 0, 0, 16, 0, 0][..],
-        &asked.0,
-        &[2; 20],
-    ]
-    .concat());
-    let message = |id: u8, head: &str, body: &[u8]| {
-        let len = (head.len() + body.len() + 2) as u32;
-        [&len.to_be_bytes()[..], &[20, id], head.as_bytes(), body].concat()
-    };
-    let hello = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", dict.len());
-    say(&message(0, &hello, &[]));
-    match say(&message(1, "d8:msg_typei1e5:piecei0ee", dict)) {
-        Step::Done(dict) => dict,
-        other => panic!("{other:?}"),
-    }
 }
 
 /// And by the same two as if it had been refused.

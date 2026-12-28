@@ -31,34 +31,95 @@ fn leave() -> Leave {
 fn without_the_owners_words_there_is_no_way_out() {
     live(async {
         let mut settings = Settings::default();
-        assert!(open(&mut settings, leave()).await.unwrap().is_none());
+        assert!(open(&settings, leave(), never).await.unwrap().is_none());
         settings.direct = Understood::read("yes");
-        assert!(open(&mut settings, leave()).await.unwrap().is_none());
-        // Not built into this yet
-        settings.tunnel = Some(b"invented".to_vec().into());
-        assert!(open(&mut settings, leave()).await.unwrap().is_none());
+        assert!(open(&settings, leave(), never).await.unwrap().is_none());
 
-        let mut settings = Settings {
+        let settings = Settings {
             direct: Understood::read("my address is visible"),
             ..Settings::default()
         };
-        let Some(Way::Direct(way)) = open(&mut settings, leave()).await.unwrap() else {
+        let Some(Way::Direct(way)) = open(&settings, leave(), never).await.unwrap() else {
             panic!("another way out");
         };
         assert_eq!(*way.state().borrow(), State::Ready);
     });
 }
 
-/// A name of a host can lead to this machine itself, or to its router.
+/// Only a tunnel has its one socket.
+fn never() -> io::Result<()> {
+    panic!("sealed")
+}
+
+const TUNNEL: &str = "[Interface]\nPrivateKey = {key}\nAddress = 10.9.8.7/32\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:{port}\n";
+
+/// Its other end is a socket of this machine that never answers. The seal comes when there is a socket, and a tunnel that
+/// could not be sealed is none.
 #[test]
-fn a_fetch_does_not_connect_to_this_machine() {
-    let (now, own) = watch::channel(None);
+fn a_tunnel_is_sealed_once_it_is_open() {
+    live(async {
+        let end = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = end.local_addr().unwrap().port().to_string();
+        let key = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=";
+        let config = TUNNEL.replace("{port}", &port).replace("{key}", key);
+        let settings = |config: &str| Settings {
+            tunnel: Some(config.as_bytes().to_vec().into()),
+            ..Settings::default()
+        };
+        let bad = open(&settings("invented"), leave(), never).await;
+        assert_eq!(bad.err().unwrap().kind(), io::ErrorKind::InvalidData);
+
+        let settings = settings(&config);
+        let refused = || Err(io::ErrorKind::PermissionDenied.into());
+        let failed = open(&settings, leave(), refused).await;
+        assert_eq!(
+            failed.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let mut sealed = 0;
+        let seal = || {
+            sealed += 1;
+            Ok(())
+        };
+        let way = open(&settings, leave(), seal).await.unwrap().unwrap();
+        let Way::Wireguard(way) = way else {
+            panic!("another way out");
+        };
+        assert_eq!(sealed, 1);
+        assert_eq!(*way.state().borrow(), State::Lost);
+        assert_eq!(way.own(), Some([10, 9, 8, 7].into()));
+        // Without a tunnel that is there, and without a name server in its config
+        let name = Name::new("a.example").unwrap();
+        assert!(way.resolve(&name, 1, &filter(None)).await.is_empty());
+    });
+}
+
+/// Nobody may have Sift connect to itself, or to the owner's proxy.
+#[test]
+fn what_is_sifts_own_is_refused() {
     let at = |text: &str| text.parse().unwrap();
     let (ours, other) = (at("185.0.0.9:443"), at("185.0.0.10:443"));
-    assert!(without_own(&own).allow(ours).is_some());
-    now.send_replace(Some(*ours.ip()));
-    assert!(without_own(&own).allow(ours).is_none());
-    assert!(without_own(&own).allow(other).is_some());
+    assert!(filter(None).allow(ours).is_some());
+    let own = filter(Some([185, 0, 0, 9].into()));
+    assert!(own.allow(ours).is_none());
+    assert!(own.allow(other).is_some());
+    live(async {
+        let settings = Settings {
+            proxy: Some(ProxyWay {
+                at: Proxy::new("127.0.0.1:1".parse().unwrap()).unwrap(),
+                login: None,
+            }),
+            ..Settings::default()
+        };
+        let Some(Way::Socks(way)) = open(&settings, leave(), never).await.unwrap() else {
+            panic!("another way out");
+        };
+        assert_eq!(way.own(), Some([127, 0, 0, 1].into()));
+        let name = Name::new("a.example").unwrap();
+        assert!(way.far() && way.resolve(&name, 1, &filter(None)).await.is_empty());
+        assert!(way.send_named(&name, 1, b"").is_err());
+    });
 }
 
 /// Says that it sees Sift at home.
@@ -192,15 +253,15 @@ fn the_keeper_hears_of_every_loss_and_why_it_is_the_last() {
 fn a_proxy_is_the_way_out_when_it_is_chosen_and_is_told_of() {
     live(async {
         let at = Proxy::new("127.0.0.1:1".parse().unwrap()).unwrap();
-        let mut settings = Settings {
+        let settings = Settings {
             proxy: Some(ProxyWay {
                 at,
                 login: Some(Login::read(b"plum\npear").unwrap()),
             }),
             ..Settings::default()
         };
-        let way = open(&mut settings, leave()).await.unwrap().unwrap();
-        assert!(matches!(way, Way::Socks(_)) && settings.proxy.is_none());
+        let way = open(&settings, leave(), never).await.unwrap().unwrap();
+        assert!(matches!(way, Way::Socks(_)));
         let (out, mut frames) = Outbox::new(100, 10_000);
         // Windows tries again for 2 s before it says so
         let _ = timeout(5 * SEC, way.report(&out)).await;

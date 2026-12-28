@@ -135,7 +135,7 @@ impl<O: Order> Walk<O> {
                     self.log.hashes.extend(hashes);
                 }
                 Heard::Question(_) => self.log.harvest += 1,
-                Heard::Nothing => {}
+                Heard::Named(_) | Heard::Nothing => {}
             }
         }
         true

@@ -170,11 +170,13 @@ fn each_wish_gets_an_answer() {
         let none = vec![ToKeeper::Fetched(Fetched::NoWayOut); 3];
         assert_eq!(asked(None).await, none);
 
-        let mut settings = Settings {
+        let settings = Settings {
             direct: Understood::read("my address is visible"),
             ..Settings::default()
         };
-        let way = way_out::open(&mut settings, may_leave()).await.unwrap();
+        let way = way_out::open(&settings, may_leave(), || Ok(()))
+            .await
+            .unwrap();
         // Lost on a machine without a network
         let heard = asked(way.as_ref()).await;
         let none = [Fetched::NoAddress, Fetched::Lost].map(ToKeeper::Fetched);
@@ -183,14 +185,16 @@ fn each_wish_gets_an_answer() {
         let port = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = port.local_addr().unwrap().to_string();
         drop(port);
-        let mut settings = Settings {
+        let settings = Settings {
             proxy: Some(ProxyWay {
                 at: Proxy::new(at.parse().unwrap()).unwrap(),
                 login: None,
             }),
             ..Settings::default()
         };
-        let way = way_out::open(&mut settings, may_leave()).await.unwrap();
+        let way = way_out::open(&settings, may_leave(), || Ok(()))
+            .await
+            .unwrap();
         let heard = asked(way.as_ref()).await;
         assert_eq!(heard[0], ToKeeper::Fetched(Fetched::Lost));
     });

@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+const MET: Met = Met { nodes: 1, peers: 2 };
 const SHORT: Duration = Duration::from_millis(300);
 
 fn record(size: u32) -> Record {
@@ -129,7 +130,7 @@ fn a_keeper_that_goes_or_repeats_itself_stops_the_crawl() {
         let (mut to, from, end) = crawler(async |_, out: Outbox, mut stopping: Stopping, _| {
             stopping.wait().await;
             // Soon nobody takes it any longer, and this must not wait for ever
-            while out.record(record(1)).await != Err(NotSent::Gone) {}
+            while out.record(record(1), MET).await != Err(NotSent::Gone) {}
         });
         send_start(&mut to);
         if repeat {
@@ -149,7 +150,7 @@ fn a_full_pipe_makes_the_crawl_wait_and_loses_nothing() {
     static SENT: AtomicU32 = AtomicU32::new(0);
     let (mut to, mut from, end) = crawler(async |_, out: Outbox, _, _| {
         for n in 0..ALL {
-            out.record(record(n)).await.unwrap();
+            out.record(record(n), MET).await.unwrap();
             SENT.fetch_add(1, Ordering::SeqCst);
         }
     });
@@ -162,7 +163,7 @@ fn a_full_pipe_makes_the_crawl_wait_and_loses_nothing() {
     }
     assert!((QUEUE as u32..ALL).contains(&before), "{before}");
 
-    let mut want: Vec<_> = (0..ALL).map(|n| ToKeeper::Record(record(n))).collect();
+    let mut want: Vec<_> = (0..ALL).map(|n| ToKeeper::Record(record(n), MET)).collect();
     want.insert(0, ToKeeper::Ready);
     want.push(ToKeeper::Done);
     assert!(hear(&mut from) == want);
@@ -182,20 +183,24 @@ fn the_queue_is_bounded_in_bytes_too() {
 }
 
 async fn queue_bounded_in_bytes() {
-    let len = ToKeeper::Record(record(1)).frame().unwrap().bytes().len();
+    let len = ToKeeper::Record(record(1), MET)
+        .frame()
+        .unwrap()
+        .bytes()
+        .len();
     let (out, mut frames) = Outbox::new(QUEUE, 2 * len);
-    out.record(record(1)).await.unwrap();
-    out.record(record(2)).await.unwrap();
-    let third = tokio::time::timeout(SHORT, out.record(record(3)));
+    out.record(record(1), MET).await.unwrap();
+    out.record(record(2), MET).await.unwrap();
+    let third = tokio::time::timeout(SHORT, out.record(record(3), MET));
     assert!(third.await.is_err());
     // Given up while it waited, so it is not in the queue; the next one is
     drop(frames.recv().await);
-    out.record(record(4)).await.unwrap();
+    out.record(record(4), MET).await.unwrap();
     let mut sizes = Vec::new();
     while let Ok((frame, _)) = frames.try_recv() {
         let mut d = Decoder::default();
         d.feed(frame.bytes());
-        if let Ok(Some(ToKeeper::Record(r))) = d.next() {
+        if let Ok(Some(ToKeeper::Record(r, _))) = d.next() {
             sizes.push(r.derived.total);
         }
     }
@@ -218,7 +223,7 @@ fn room_is_given_back_only_once_it_is_written() {
     const ALL: usize = 10_000;
     let (out, frames) = Outbox::new(1, ALL);
     let room = out.room.clone();
-    block_on(async { out.record(record(1)).await.unwrap() });
+    block_on(async { out.record(record(1), MET).await.unwrap() });
     drop(out);
     assert!(write(Looks(room.clone(), ALL), frames).is_some());
     assert_eq!(room.available_permits(), ALL);
@@ -230,13 +235,13 @@ fn a_record_that_is_too_long_is_given_back_as_such() {
         let (out, _frames) = Outbox::new(1, 10_000);
         let mut r = record(1);
         r.name = "x".repeat(5000);
-        assert_eq!(out.record(r).await, Err(NotSent::TooLong));
+        assert_eq!(out.record(r, MET).await, Err(NotSent::TooLong));
         // One within every limit but that of the pipe. Nothing of it was queued
         let mut r = record(1);
         let path = "x".repeat(1024);
         r.files[0].path = [path.as_str(); 32].join("/");
         r.files = vec![r.files[0].clone(); 512];
-        assert_eq!(out.record(r).await, Err(NotSent::TooLong));
+        assert_eq!(out.record(r, MET).await, Err(NotSent::TooLong));
         assert_eq!(out.room.available_permits(), 10_000);
     });
 }

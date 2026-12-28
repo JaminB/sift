@@ -22,8 +22,8 @@ const ROUNDS: usize = 2;
 /// Ports drawn for one socket. The ways out use a few hundred of 16,384, and another program seldom more.
 const TRIES: usize = 100;
 
-/// Bytes nobody can guess, from the system.
-pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
+/// Bytes nobody can guess, from the system. For the crawler too: all that Sift sends by chance comes from here (SPEC 6.6).
+pub fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut out = [0; N];
     getrandom::getrandom(&mut out)
         .map_err(|_| io::Error::other("the system gives no random numbers"))?;

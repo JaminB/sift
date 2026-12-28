@@ -20,6 +20,9 @@
 //! let _ = ToKeeper::Event("a name");
 //! ```
 //!
+//! That a torrent was met again is told with [`Again`], its hash and how often. What the crawler knows of the nodes that said
+//! so has no place in it (SPEC 10.1).
+//!
 //! The keeper cannot open a connection, so it asks the crawler for the files of SPEC 6.2 that come by HTTPS. It names one of
 //! a closed list and no address. What comes back is [`Unchecked`].
 
@@ -32,8 +35,10 @@ use crate::{
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
+    dns::Name,
     egress::{Prefix4, Resolver, Understood, YES_LASTS},
     http::Day,
+    id::InfoHash,
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
@@ -50,6 +55,10 @@ const INFO_DICT_BYTES: u64 = 4 << 20;
 pub const MAX_TUNNEL: usize = 64 << 10;
 /// What `egress.forbid` may hold.
 pub const MAX_FORBID: usize = 32;
+/// What `bootstrap.nodes` may hold (SPEC 6.5).
+pub const MAX_BOOTSTRAP: usize = 32;
+/// The longest name of a host, written out.
+const MAX_HOST: usize = 255;
 /// What is long goes in pieces of this size.
 const PIECE: usize = 1 << 20;
 
@@ -110,11 +119,13 @@ closed! {
     ///
     /// A counter of refusals by reason must be sent as a sum over many: sent one by one, next to its mark, it would tell
     /// the reason of each (SPEC 4.4).
+    ///
+    /// None says how many info dicts were fetched. Less the number of records it would be the number of refusals, and whether
+    /// Sift may show that is not decided.
     Counter {
         QueriesSent = 1,
         AnswersHeard = 2,
         PeersTried = 3,
-        InfoDictsFetched = 4,
     }
 }
 
@@ -206,6 +217,67 @@ impl fmt::Debug for Unchecked {
     }
 }
 
+/// How a torrent was met before its info dict was here. Claims of strangers, and numbers only (SPEC 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Met {
+    /// So many addresses had it among their samples.
+    pub nodes: u16,
+    /// So many peers one node named.
+    pub peers: u16,
+}
+
+/// Torrents that are stored and were samples again, each with how often (SPEC 7). The crawler's filter over the stored
+/// hashes takes a few others for one of them, so the keeper drops what it does not know, without a word.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Again(Vec<(InfoHash, u16)>);
+
+impl Again {
+    /// So many go into one message.
+    pub const MOST: usize = 1024;
+    const EACH: usize = 20 + 2;
+
+    /// None if there are too many or none, or one was met no time.
+    pub fn new(met: Vec<(InfoHash, u16)>) -> Option<Self> {
+        let fine = (1..=Self::MOST).contains(&met.len()) && met.iter().all(|(_, n)| *n > 0);
+        fine.then_some(Self(met))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (InfoHash, u16)> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+impl fmt::Debug for Again {
+    /// Without the hashes: one that is not stored may have been refused.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} met again", self.0.len())
+    }
+}
+
+/// What goes over the pipe of the next `nodes.bin`: see [`nodes`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct NodesPart(Vec<u8>);
+
+impl NodesPart {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for NodesPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
+/// The messages that hand a node cache over: its pieces, and that it is whole.
+pub fn nodes_frames(cache: &[u8]) -> impl Iterator<Item = Frame> + '_ {
+    let pieces = cache.chunks(PIECE);
+    let pieces = pieces.map(|p| ToKeeper::Nodes(NodesPart(p.to_vec())));
+    let all = pieces.chain([ToKeeper::NodesWhole]);
+    all.map(|message| message.frame().expect("a piece fits"))
+}
+
 // Nothing but the 32 keyed bytes.
 const _: () = assert!(size_of::<Mark>() == 32);
 
@@ -217,8 +289,8 @@ const _: () = assert!(size_of::<Mark>() == 32);
 pub enum ToKeeper {
     /// The start message was read whole. Comes first.
     Ready,
-    /// A torrent the filter let through.
-    Record(Record),
+    /// A torrent the filter let through, and how it was met.
+    Record(Record, Met),
     /// One it did not.
     Refused(Mark),
     /// This many more.
@@ -232,13 +304,18 @@ pub enum ToKeeper {
     Piece(Unchecked),
     /// What came of it. The file is the pieces before this.
     Fetched(Fetched),
+    Again(Again),
+    /// Of the next `nodes.bin`. More follows.
+    Nodes(NodesPart),
+    /// The pieces before this are all of it.
+    NodesWhole,
 }
 
 impl ToKeeper {
     pub fn frame(&self) -> Result<Frame, TooLong> {
         let kind = match self {
             Self::Ready => 1,
-            Self::Record(_) => 2,
+            Self::Record(..) => 2,
             Self::Refused(_) => 3,
             Self::Count(..) => 4,
             Self::Event(_) => 5,
@@ -246,11 +323,18 @@ impl ToKeeper {
             Self::NoSandbox => 7,
             Self::Piece(_) => 8,
             Self::Fetched(_) => 9,
+            Self::Again(_) => 10,
+            Self::Nodes(_) => 11,
+            Self::NodesWhole => 12,
         };
         Frame::new::<Self>(kind, |w| {
             match self {
-                Self::Ready | Self::Done | Self::NoSandbox => {}
-                Self::Record(r) => r.write(w, MAX_RECORD)?,
+                Self::Ready | Self::Done | Self::NoSandbox | Self::NodesWhole => {}
+                Self::Record(r, met) => {
+                    r.write(w, MAX_RECORD)?;
+                    w.raw(&met.nodes.to_le_bytes());
+                    w.raw(&met.peers.to_le_bytes());
+                }
                 Self::Refused(m) => w.raw(m.bytes()),
                 Self::Count(c, n) => {
                     w.u8(*c as u8);
@@ -260,6 +344,14 @@ impl ToKeeper {
                 Self::Piece(p) if p.len() > PIECE => return Err(TooLong),
                 Self::Piece(p) => w.raw(&p.0),
                 Self::Fetched(f) => w.u8(*f as u8),
+                Self::Again(again) => {
+                    for (hash, times) in again.iter() {
+                        w.raw(&hash.0);
+                        w.raw(&times.to_le_bytes());
+                    }
+                }
+                Self::Nodes(p) if p.0.len() > PIECE => return Err(TooLong),
+                Self::Nodes(p) => w.raw(&p.0),
             }
             Ok(())
         })
@@ -269,12 +361,13 @@ impl ToKeeper {
 impl Message for ToKeeper {
     fn cap(kind: u8) -> Option<usize> {
         Some(match kind {
-            1 | 6 | 7 => 0,
-            2 => MAX_RECORD,
+            1 | 6 | 7 | 12 => 0,
+            2 => MAX_RECORD + 4,
             3 => 32,
             4 => 5,
             5 | 9 => 1,
-            8 => PIECE,
+            8 | 11 => PIECE,
+            10 => Again::MOST * Again::EACH,
             _ => return None,
         })
     }
@@ -282,7 +375,12 @@ impl Message for ToKeeper {
     fn read(kind: u8, r: &mut Reader) -> Option<Self> {
         Some(match kind {
             1 => Self::Ready,
-            2 => Self::Record(Record::read(r)?),
+            2 => {
+                let record = Record::read(r)?;
+                let mut number = || r.array().map(u16::from_le_bytes);
+                let (nodes, peers) = (number()?, number()?);
+                Self::Record(record, Met { nodes, peers })
+            }
             3 => Self::Refused(Mark::from_pipe(r.array()?)),
             4 => Self::Count(Counter::read(r.u8()?)?, r.u32()?),
             5 => Self::Event(Event::read(r.u8()?)?),
@@ -290,6 +388,15 @@ impl Message for ToKeeper {
             7 => Self::NoSandbox,
             8 => Self::Piece(Unchecked(r.rest().to_vec())),
             9 => Self::Fetched(Fetched::read(r.u8()?)?),
+            10 => {
+                let mut met = Vec::with_capacity(r.left() / Again::EACH);
+                while r.left() > 0 {
+                    met.push((InfoHash(r.array()?), u16::from_le_bytes(r.array()?)));
+                }
+                Self::Again(Again::new(met)?)
+            }
+            11 => Self::Nodes(NodesPart(r.rest().to_vec())),
+            12 => Self::NodesWhole,
             _ => return None,
         })
     }
@@ -327,6 +434,14 @@ pub struct ProxyWay {
     pub login: Option<Login>,
 }
 
+/// A node of the owner's bootstrap list (SPEC 6.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bootstrap {
+    At(SocketAddrV4),
+    /// Looked up through the way out, and only when the list is needed.
+    Named(Name, u16),
+}
+
 /// The short part of the start message.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Settings {
@@ -342,6 +457,8 @@ pub struct Settings {
     pub dns: Option<Resolver>,
     /// Where Sift must never be seen, at most [`MAX_FORBID`] of them.
     pub forbid: Vec<Prefix4>,
+    /// Whom to ask when no node is known, at most [`MAX_BOOTSTRAP`] of them.
+    pub bootstrap: Vec<Bootstrap>,
     pub budget: Budget,
 }
 
@@ -379,6 +496,22 @@ impl Settings {
         for prefix in &self.forbid {
             w.raw(&prefix.network().octets());
             w.u8(prefix.bits());
+        }
+        if self.bootstrap.len() > MAX_BOOTSTRAP {
+            return Err(TooLong);
+        }
+        w.u8(self.bootstrap.len() as u8);
+        for node in &self.bootstrap {
+            // An empty name stands for an address
+            let (name, ip, port) = match node {
+                Bootstrap::At(at) => (String::new(), Some(at.ip()), at.port()),
+                Bootstrap::Named(name, port) => (name.text(), None, *port),
+            };
+            w.bytes(name.as_bytes(), MAX_HOST)?;
+            if let Some(ip) = ip {
+                w.raw(&ip.octets());
+            }
+            w.raw(&port.to_be_bytes());
         }
         let b = &self.budget;
         w.u32(b.queries);
@@ -437,6 +570,11 @@ impl Settings {
         }
         let prefix = |_| Prefix4::new(r.array::<4>()?.into(), r.u8()?);
         let forbid = (0..count).map(prefix).collect::<Option<_>>()?;
+        let count = usize::from(r.u8()?);
+        if count > MAX_BOOTSTRAP {
+            return None;
+        }
+        let bootstrap = (0..count).map(|_| bootstrap(r)).collect::<Option<_>>()?;
         let budget = Budget {
             queries: r.u32()?,
             connections: r.u32()?,
@@ -451,9 +589,24 @@ impl Settings {
             proxy,
             dns,
             forbid,
+            bootstrap,
             budget,
         })
     }
+}
+
+fn bootstrap(r: &mut Reader) -> Option<Bootstrap> {
+    let name = r.text(MAX_HOST)?;
+    let ip = if name.is_empty() {
+        Some(r.array::<4>()?.into())
+    } else {
+        None
+    };
+    let port = u16::from_be_bytes(r.array()?);
+    Some(match ip {
+        Some(ip) => Bootstrap::At(SocketAddrV4::new(ip, port)),
+        None => Bootstrap::Named(Name::new(name)?, port),
+    })
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -619,8 +772,8 @@ pub enum ToCrawler {
 impl Message for ToCrawler {
     fn cap(kind: u8) -> Option<usize> {
         Some(match kind {
-            // The fields around the tunnel config take less than 1 KiB
-            SETTINGS => MAX_TUNNEL + 1024,
+            // The other fields around the tunnel config take less than 1 KiB
+            SETTINGS => MAX_TUNNEL + 1024 + MAX_BOOTSTRAP * (4 + MAX_HOST + 2),
             PART => 1 + 4,
             PIECES => PIECE,
             GO | STOP => 0,

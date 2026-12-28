@@ -13,8 +13,10 @@ use sift_core::{
     caught,
     mark::Mark,
     pipe::{
-        Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Start, ToKeeper, Unchecked, Wanted,
+        Again, Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Met, Start, ToKeeper, Unchecked,
+        Wanted,
         frame::{Bad, Decoder, Frame, TooLong},
+        nodes_frames,
     },
     record::Record,
 };
@@ -77,10 +79,10 @@ impl Outbox {
     }
 
     /// A torrent the filter let through.
-    pub async fn record(&self, record: Record) -> Result<(), NotSent> {
-        let message = ToKeeper::Record(record);
+    pub async fn record(&self, record: Record, met: Met) -> Result<(), NotSent> {
+        let message = ToKeeper::Record(record, met);
         let frame = message.frame();
-        if let (Err(TooLong), ToKeeper::Record(record)) = (&frame, message) {
+        if let (Err(TooLong), ToKeeper::Record(record, _)) = (&frame, message) {
             record.wipe();
         }
         self.put(frame?).await
@@ -97,6 +99,19 @@ impl Outbox {
     /// Add up first and call this now and then: it waits as the others do, and the stages that send packets must not.
     pub async fn count(&self, counter: Counter, more: u32) -> Result<(), NotSent> {
         self.send(ToKeeper::Count(counter, more)).await
+    }
+
+    /// Stored torrents that were samples again.
+    pub async fn again(&self, met: Again) -> Result<(), NotSent> {
+        self.send(ToKeeper::Again(met)).await
+    }
+
+    /// The next `nodes.bin`.
+    pub async fn nodes(&self, cache: &[u8]) -> Result<(), NotSent> {
+        for frame in nodes_frames(cache) {
+            self.put(frame).await?;
+        }
+        Ok(())
     }
 
     pub async fn event(&self, event: Event) -> Result<(), NotSent> {

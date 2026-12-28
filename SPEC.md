@@ -128,7 +128,7 @@ within the default size limit for info dicts makes a longer one. Under a higher 
 UTF-8 grows when it is cleaned, up to three times: it is refused whole before it is queued, and marked like any other.
 The keeper believes nothing it
 reads there: a message that makes no sense ends the crawler, events are let through at 6 a minute and 200 a day and the rest
-counted (more would wash the log away), and nothing is queued between the pipe and the writer, so a crawler that floods only waits. The two sets
+counted (more would wash the log away), and what is queued between the pipe and the writer of the store has an end (8.2), so a crawler that floods only waits. The two sets
 arrive as copies in the start message, which says of each part whether it is there: an empty do-not-fetch set is not a
 missing one (4.9). The crawler opens no file, and it gets none of the keeper's environment (on Windows
 only `SystemRoot`, which its sockets need) and does not start in its directory.
@@ -141,8 +141,14 @@ can have them, not that they are true (5.1). It can lie about the rest, and send
 only a filtered torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the
 store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
 
-Still to be added to the pipe, each with its issue: the node
-cache on its way back at shutdown (8.2), and the files of an update (#65).
+With a record go two small numbers: how many different nodes sampled the hash (16 at most) and how many peers were named for it. Of
+torrents that are stored and were met again there is a message of its own: up to 1,024 hashes, each with how often it was a sample, added up
+over a minute. No message has room for an address with a torrent. The keeper drops a hash that it does not know, without a word: the crawler asks
+a filter that can be wrong. The node cache goes back in pieces, every 10 minutes and at the end, and the keeper keeps it only if it is
+whole and sealed (6.5). It is the only message with addresses. The bootstrap list is part of the start message. **How many info dicts were fetched the crawler does not say:** beside the
+number of torrents that were stored it would tell how many were refused, and whether Sift may show that is an open question.
+
+Still to be added to the pipe: the files of an update (#65).
 
 If either process ends, so does the other. A keeper that is gone, however it went, takes the crawler along at once on
 Linux and Windows, where the system sees to it (below). On macOS it closes the pipe, and the crawler then has 5 s to
@@ -1022,7 +1028,7 @@ nothing for it and asks no service what its address is.
   again when there is a way.
 * Another address of this machine than before, as when a VPN comes or goes, is a loss too, though a short one: what was open
   is broken. The keeper's last yes does not count for the new address, nor does the next one, which can come from a look before the change: Sift goes on with the second.
-  The filter of addresses then has to refuse the new address too (12; the wiring is #24).
+  The filter of addresses then refuses the new address too (12), also as a node that is known already and as a peer that waits.
 * Between two looks the system sends as it likes.
 * When the system has no socket to spare, the look says nothing and changes nothing. Each connection takes one, and
   nothing raises the system's limit of open files. macOS allows 256 for a program unless told otherwise, Linux often 1,024. With a
@@ -1097,8 +1103,7 @@ Mote measures: how many of them relay UDP, without which nothing can be crawled.
 * A proxy on this machine (`127.0.0.0/8`) is taken. What that program sends, and where to, is outside Sift's control.
 * The time limit for a connection (13) covers up to four round trips to the proxy: to connect, the greeting, the login and the
   request, the last with the proxy's own attempt in it. In `direct` mode it covers one, to the peer.
-* The filter of addresses has to refuse the proxy's own address too, or a node could have the proxy connect to itself (12;
-  the wiring is #24).
+* The filter of addresses refuses the proxy's own address too, or a node could have the proxy connect to itself (12).
 
 Facts and unknowns:
 
@@ -1258,7 +1263,7 @@ goal 1, and goal 1 outranks goal 2. `rules.auto = false` turns it off; `sift rul
 `sift rules import <file>` do it by hand. Program updates are never automatic.
 
 What is there of it is the fetch itself, for this and for updates. The schedule, the switch, the commands, the comparison of versions and the writing are #66,
-and until the crawler opens a way out it answers every wish with "no way out" and sends nothing.
+and nothing asks for a file until then. Without a way out the crawler answers every wish with "no way out".
 
 * **Where to:** HTTPS only, to a host and path written in the program. A redirect can choose one of the three hosts of row 8 and
   nothing else: another host, another port, an address, `http` or a form that programs read differently ends the fetch, and
@@ -1426,9 +1431,19 @@ instead of blocking, since candidates are replaceable; only E to G block, since 
 Feedback (reputation, rate control) travels as shared counters, never as queue messages. A to F run in the
 crawler and G in the keeper; the pipe between them (3) is F's queue.
 
+**One loop runs A to D** and everything that is sent as a datagram, on one thread; the workers of E are tasks beside it, and F
+has a thread of its own, on which it reads one dict at a time. The loop never waits for E, F or the pipe, so packets are taken in all the time. Counts,
+sightings and the node cache go to the pipe once a minute through a task of their own; while that one waits for a slow keeper they are added
+up, for 131,072 hashes at most, and more are left out.
+
+**G has a queue of its own in the keeper**, of 64 MiB, between the pipe and the one thread that writes the store. A commit can take seconds and a full disk is tried for a minute (4.9);
+meanwhile refusals, events and the last message are read on. When it is full the pipe waits, and with it F and E, and nothing is thrown away. Only a Sift that is
+ending waits for no room there: what is left out was never told as stored, and is met again. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
+
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; drain F; G commits
-the store, then the index, then writes the node cache; exit. On loss of egress, A, C and E stop at once and
-F and G drain. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
+what was refused, then the store, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
+F and G drain. After it everything goes on by itself: open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up. If a loss was over before
+the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 
 **The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
@@ -1822,7 +1837,7 @@ not in the panel, so in a DHT with very crowded /16 networks the numbers are too
   there: 295,000 of 312,500 from the second day on, and as many after 96 hours [simulated: the first world below]. Those first sampled just one day ago would be few from the third day on, and mostly hashes that hardly any node holds. Left out are hashes
   that come and are gone within a day, and those that Sift meets less than once a day.
 * **Time until decided**: within how many seconds half and 95% of the torrents were decided that were decided in the last 24 hours, in steps, from their first sample. Those that are not decided are not in it. The crawler does not see the commit of the index, so this ends when the filter has spoken. **Time to
-  searchable** goes on to the commit, and only the keeper can measure it, for the torrents it stores: the crawler has to send with each record how many seconds ago the hash was first sampled (#24, #42).
+  searchable** goes on to the commit, and only the keeper can measure it, for the torrents it stores: the crawler has to send with each record how many seconds ago the hash was first sampled. It does not yet: nothing would read it (#42).
 
 It counts what BEP 51 nodes can show, not the whole DHT, and every hash that was there at some time in the 24 hours, not only those that still are.
 

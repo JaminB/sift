@@ -207,3 +207,40 @@ fn an_answer_is_a_sign_of_life_and_a_strangers_packet_is_none() {
     b.hear(B, b"d1:eli204e2:Noe1:t4:\x02\0\0\x001:y1:ee");
     assert_eq!(alive.count(), 2);
 }
+
+/// A node of the bootstrap list that the proxy looks up: where it is nobody knows, so its transaction id is all it needs.
+#[test]
+fn whoever_was_asked_by_name_answers_from_anywhere_once() {
+    let mut b = Bench::new();
+    b.ask("185.0.0.1:1", 1, SEC);
+    let ask = |b: &mut Bench, numbers: &[u64]| {
+        let ticket = b.q.pace.sent(false, SEC, 0);
+        let mut numbers = [7, 7, 7].iter().chain(numbers);
+        let packet = b.open.ask_named(ticket, SEC, || *numbers.next().unwrap());
+        krpc::asked(&packet).unwrap().0[0]
+    };
+    // The ids of the open questions are taken
+    assert_eq!(ask(&mut b, &[1, 2]), 2);
+    assert_eq!(ask(&mut b, &[1, 2, 3]), 3);
+    // Nor does another question get one of these
+    b.count = 1;
+    b.ask("185.0.9.1:1", 2, 2 * SEC);
+    assert!(matches!(
+        b.hear("185.0.9.1:1", &answer(4)),
+        Heard::Answer(..)
+    ));
+
+    assert!(b.open.named());
+    let before = b.open.alive().count();
+    assert!(matches!(b.hear("185.7.7.7:7", &answer(2)), Heard::Named(n) if n.is_empty()));
+    assert_eq!(b.open.alive().count(), before + 1);
+    assert!(matches!(b.hear("185.7.7.7:7", &answer(2)), Heard::Nothing));
+    // An error says nothing, and too late is too late
+    assert_eq!(b.open.next(), Some(SEC + TIMEOUT));
+    assert!(b.open.late(SEC + TIMEOUT).is_some());
+    assert!(!b.open.named());
+    assert!(matches!(b.hear("185.7.7.7:7", &answer(3)), Heard::Nothing));
+    ask(&mut b, &[3]);
+    b.open.clear();
+    assert!(!b.open.named());
+}

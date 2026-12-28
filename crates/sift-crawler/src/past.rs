@@ -12,7 +12,7 @@ use sift_core::{
     info::both_hashes,
     mark::{InstallKey, Mark},
 };
-use sift_store::deny::View;
+use sift_store::{deny::View, known::Known};
 use sift_wire::{id::InfoHash, peer::Verified};
 use std::time::Duration;
 
@@ -21,6 +21,17 @@ pub trait Stored {
     fn holds(&self, hash: &InfoHash) -> bool;
     /// One that was handed to the keeper just now.
     fn add(&mut self, hash: &InfoHash);
+}
+
+impl Stored for Known {
+    fn holds(&self, hash: &InfoHash) -> bool {
+        Known::holds(self, hash)
+    }
+
+    fn add(&mut self, hash: &InfoHash) {
+        // Without room it is fetched again when it is met again, and the keeper finds that it has it
+        let _ = self.insert(hash);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

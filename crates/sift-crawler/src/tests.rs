@@ -1,6 +1,10 @@
 use super::*;
 use sift_core::pipe::{Fetched, ToKeeper, Wanted};
 use sift_filter::rules::{Draft, Then};
+use sift_wire::{
+    id::InfoHash,
+    peer::{Fetch, PeerId, Step, Verified},
+};
 use std::{
     pin::pin,
     task::{Context, Poll, Waker},
@@ -20,6 +24,29 @@ pub fn rule_set() -> Vec<u8> {
     let mut draft = Draft::new([7; 32], 1, [0, 0, 1]);
     draft.whole("quokkel", Then::Refuse, false).unwrap();
     draft.finish().unwrap()
+}
+
+/// A dict of one piece as a peer sends it, taken in by a real [`Fetch`].
+pub fn fetched(dict: &[u8], asked: InfoHash) -> Verified {
+    let (mut fetch, _) = Fetch::new(asked, &PeerId([1; 20]), u32::MAX);
+    let mut say = |bytes: &[u8]| fetch.receive(bytes).expect("a good peer");
+    say(&[
+        b"\x13BitTorrent protocol",
+        &[0, 0, 0, 0, 0, 16, 0, 0][..],
+        &asked.0,
+        &[2; 20],
+    ]
+    .concat());
+    let message = |id: u8, head: &str, body: &[u8]| {
+        let len = (head.len() + body.len() + 2) as u32;
+        [&len.to_be_bytes()[..], &[20, id], head.as_bytes(), body].concat()
+    };
+    let hello = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", dict.len());
+    say(&message(0, &hello, &[]));
+    match say(&message(1, "d8:msg_typei1e5:piecei0ee", dict)) {
+        Step::Done(dict) => dict,
+        other => panic!("{other:?}"),
+    }
 }
 
 /// It ends by itself without one, and with one only when it is asked to.

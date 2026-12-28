@@ -62,10 +62,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let crawler = Crawler::default();
     signals::stop(crawler.stopper())?;
     // A keeper whose output was closed goes on all the same
-    let _ = writeln!(
-        io::stdout(),
-        "Sift is running. It does not crawl yet and sends nothing. Ctrl+C ends it."
-    );
+    let _ = writeln!(io::stdout(), "Sift is running. Ctrl+C ends it.");
     let program = std::env::current_exe()?;
     sift_keeper::run::run(&places, crawler, &program, cli::CRAWLER)
 }

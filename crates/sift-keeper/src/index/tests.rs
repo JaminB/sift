@@ -323,6 +323,39 @@ fn trouble_with_the_store_is_not_told_as_that_of_the_index() {
 }
 
 #[test]
+fn one_made_anew_answers_the_same() {
+    let dir = Dir::new("index-asked");
+    let mut records = store(&dir, 0..30);
+    let mut w = worker(&dir, &records);
+    w.step();
+    add(&mut records, 30..40);
+    records.delete(hash(5));
+    records.commit(at(0)).unwrap();
+    w.step();
+    news(&w);
+    let answers = |w: &Worker| {
+        let index = lock(&w.shared).index.clone().unwrap();
+        let find = |text| {
+            let mut found = index.find(text, 100).unwrap();
+            found.sort_unstable();
+            found
+        };
+        ["zither", "w5", "w31", "w3", "mkv", "zither mkv"].map(find)
+    };
+    let (before, old) = (answers(&w), files(&dir));
+    // More often than after damage
+    for _ in 0..4 {
+        lock(&w.shared).asked = true;
+        assert_eq!(w.step(), PACE);
+        assert_eq!(news(&w), [Event::IndexMade(Why::Asked)]);
+        assert_eq!((state(&w), &answers(&w)), (State::Ready, &before));
+    }
+    let left = files(&dir);
+    let lists = |p: &&PathBuf| p.extension().is_none_or(|e| e != "json");
+    assert!(!old.iter().filter(lists).any(|p| left.contains(p)));
+}
+
+#[test]
 fn falls_are_counted_and_forgotten_after_a_good_end() {
     let dir = Dir::new("index-falls");
     let records = store(&dir, 0..5);
@@ -381,6 +414,8 @@ fn the_thread_follows_answers_and_ends() {
     assert_eq!(open.find("zither", 100).unwrap().len(), 49);
     assert_eq!(open.find("w2", 100).unwrap(), [Id(2)]);
     wait(&|| index.bytes() > 0);
+    index.anew();
+    wait(&|| index.news() == [Event::IndexMade(Why::Asked)]);
     assert_eq!(format!("{index:?}"), "Indexer");
     index.stop();
 }

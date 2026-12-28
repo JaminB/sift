@@ -567,7 +567,10 @@ Deletion is honest about its limits. After the commit no read finds the torrent 
 its hash are still in the bytes of `store.redb`**, in pages that are free, until redb happens to use them again; nothing says
 when. A test shows that they are there. Tantivy drops deleted documents at a merge. A purge therefore forces a merge of the
 affected index segments, and `sift compact` writes the store into a new file, which holds only what is stored (tested over
-all its bytes), and takes the old one away. The disk may still hold the old file's blocks: Sift does not write over them.
+all its bytes), and takes the old one away. In the index (8.6) the torrent is found no more from its next commit on, 30 s later at most
+if nothing is wrong; until then whoever searches gets an id for which the store has nothing. Its words stay in the files until a merge that Tantivy makes by
+itself, which may never come, or until the purge asks for it: then every file that has something of a deleted torrent is written
+anew and the old one removed. A test looks for the words in the files before and after. The disk may still hold the old file's blocks: Sift does not write over them.
 A deletion also removes the copy that an upgrade keeps (8.8), which has the torrent too. Backups and filesystem snapshots are outside Sift's reach; the
 docs say so.
 
@@ -633,6 +636,9 @@ content in either direction.
 | `store.redb` damaged as a whole, of a newer Sift, open to other accounts, or held by another program for 5 s | does not start; what is in it is left as it is, and Sift says what can be done | nothing to search |
 | Single torrents in `store.redb` damaged (8.6) | goes on without them; counted | those are left out |
 | The do-not-fetch set or the store cannot be saved (a full disk) | tried again every 5 s; after 60 s it is stopped, and Sift ends | until then |
+| `index/` missing, damaged, of another store or version (8.6) | goes on | what the new index has by then; the answer has to say so (#37) |
+| `index/` cannot be written (a full disk) | goes on, until the store fails too | what it had |
+| `index/` damaged for the third time in a run, or Sift ended in it three times | goes on | none until the next start |
 | Filter panics on an input | that torrent is refused; counted | that item left out |
 
 **Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
@@ -656,7 +662,7 @@ version, and never one that is older than what was used before:
 * There is no API yet, so today a start without a rule set ends Sift. With the API (9) the keeper stays, to say `503 rules`.
 
 **A panic in the filter** refuses the torrent it was reading, and the crawler goes on. The release is built with
-`panic = "unwind"`, and there are two places that stop a panic: around the reading of one torrent, and around redb (below). The engine
+`panic = "unwind"`, and there are three places that stop a panic: around the reading of one torrent, around redb and around Tantivy (both below). The engine
 it happened in is thrown away, which wipes what it held, and so is the message, which can quote a name. Not wiped is what
 the standard library leaves behind when it puts a long message together (seen with names from 137 bytes on), and what
 stood on the stack: that stays in the crawler's memory until something else is written there. The torrent is
@@ -669,6 +675,17 @@ changed since. All of the store's work with it goes through one function that ca
 transaction that was open is used on, and it has to be opened again before anything else. Where that fails, Sift ends
 with words that name `store.redb` and say what can be done: put a copy back, or move the file away and begin a new
 store. Running out of stack, which redb also can at such a file, still ends the process at once.
+
+**A panic in Tantivy** counts as damage too, and the index is made anew. It has threads of its own, where nobody can catch one:
+
+* The thread that takes torrents in, and the one that merges, hand it back as an error. The hook knows them by their names, says
+  nothing, and the index is made anew. These two and the keeper's own thread for the index are where a panic does not end the keeper.
+* In the third, which writes the lists of files, a panic ends the process, whatever a hook does. The hook then writes one byte into
+  `index.fell` and says that it was in the search index, that the next start makes a new one and that no torrent is lost. The next
+  start does so. After three such ends without a good one in between there is no index in the run that follows, so that Sift does not end again
+  and again. A test panics in a thread of each name, in a process of its own.
+* The files are mapped into memory (8.6), and a place on the disk that cannot be read then ends the process at once, without a word.
+  So each start reads all files first, with calls that can fail. What goes bad while Sift runs is not covered.
 
 The other way was that a panic ends the crawler and its hash is marked before the next start. It was not taken: then the
 keeper would have to be told of every torrent before it is read; and whoever finds a name that panics could end every
@@ -1423,9 +1440,10 @@ Feedback (reputation, rate control) travels as shared counters, never as queue m
 crawler and G in the keeper; the pipe between them (3) is F's queue.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; drain F; G commits
-the store, then the index, then writes the node cache; exit. On loss of egress, A, C and E stop at once and
+the store, then the index, then writes the node cache; exit. (A purge that is under way holds the index up until its merges are done. The process may end
+without it: that is the hard kill below.) On loss of egress, A, C and E stop at once and
 F and G drain. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
-(the index is rebuilt from the store's commit mark at start).
+(at the next start the index goes on from the mark in its last commit, 8.6). The index follows every 30 s in a thread of its own.
 
 **The walk of stage A.** A node waits to be asked in one of three lists. In the first are those that two others named, from
 different /16 networks, those that answered in an earlier interval, and the first ones of a run. In the second are those that one other
@@ -1899,6 +1917,33 @@ committed it says so, and those rows go. A mark of another store, or of a later 
 has to be built anew. One document per torrent: the name with positions (phrase queries), path tokens without positions,
 and fast fields for size, counts, dates, type and risk. The index is derived and can be rebuilt (`sift reindex`).
 
+* **What is in it:** the words of the name, with their places; the words of the paths without places, up to 32,768 a torrent; the endings of the files; and the numbers
+  by which a search sorts and narrows. No text to show, no info-hash, and no field for how many share it (7). The id leads to the record in the store. An
+  id that the store no longer has is left out by whoever searches.
+* **It comes only from the store**, which holds what the filter let through (4.1): no function of the index takes a record from anywhere else, and a scan
+  of the sources looks who names Tantivy.
+* **Words** (`words.rs`) are runs of letters and digits, made small, in one form (NFKD, and NFC for what is left), without the accents of Latin, Greek,
+  Cyrillic, Hebrew and Arabic. In other scripts marks are part of the word. Runs of a script without spaces are
+  their overlapping pairs, and the last letter alone, so that a single letter is found as the start of a word. Of a word the first 64 characters count, in what is asked too. It is
+  not the filter's normaliser (4.2): that one takes signs and digits for letters and gives several readings, and a search for `s` would
+  find `5`. The version of these rules is in each commit, and another one has the index made anew.
+* **When it was last seen** follows only after a day: a sighting has the whole torrent indexed again, and most say nothing that
+  moves it in a list. The record has the exact time.
+* **One writer,** a thread of the keeper's. It commits every 30 s if there is anything, and every 200,000 torrents while it catches up. Tantivy has one
+  thread to take in and one to merge. What waits for it is held to 4 MiB of text. Nothing here is waited for by the keeper's main thread, and
+  whoever searches sees the last commit and waits for nobody.
+* **Damage is looked for, not waited for.** Tantivy believes its files. So each start holds every file to its checksum
+  before it is used. The two lists of files have none of Tantivy's, so Sift puts one behind them. A file that is missing, cut off, changed or open to other accounts
+  means that the index is made anew; files that belong to nothing are removed. While Sift runs, the index is made anew twice at most.
+  In the tests each kind of file is taken away, emptied, cut, blanked and changed in single bits, and an index in memory is cut off after every step that reaches
+  the disk, as by a kill and by a power cut: it always went on from its last commit. A real process was killed with real files 8 times.
+* **Files:** Tantivy's own way to the disk makes files that all accounts can read, keeps lock files, and puts temporary ones there. Sift gives
+  it one of its own (`disk.rs`): owner-only, each file synced, the lists written beside and renamed. Only the mapping is Tantivy's.
+* **Mapped, not read.** Tantivy without a mapping reads the lists of words whole, about 140 bytes a torrent, 1.4 GB with 10 M [EST]. Mapped they are the
+  system's to keep or to drop. The price is in 4.9.
+* **Windows:** a file that a search still uses can be removed all the same (tried on Windows 11, NTFS). One that another program holds, such as a virus scanner, cannot. A purge
+  is then not done, and it is tried every second.
+
 **The stored-hash filter** is what the crawler has instead of the store: a Bloom filter over all stored hashes, 10 bits for
 each and 7 looked at, with room for an eighth and a million more, and further parts after that, up to 100 M hashes. The
 keeper makes it at each start with a new random salt and keeps no copy. Measured, it takes 0.8% of the hashes that are not
@@ -1985,7 +2030,7 @@ owner searches.
   more) through Tantivy's fuzzy term query, and the answer says which word was changed.
 * **Other scripts.** Words are split by Unicode rules and folded (case, marks). Runs in scripts written
   without spaces are indexed as overlapping pairs of characters: no dictionary, so the binary stays small.
-  The cost in index size is measured at M2 [UNK].
+  @PAIRS@
 * **Saved searches.** Up to 32 queries, kept in the store. Each index commit runs them over the new documents
   only, and the interface and `/v1/watches` show how many are new. Nothing leaves the machine: no mail, no
   webhook. A saved query is checked as in 4.6.
@@ -2217,6 +2262,7 @@ Data directory: `%LOCALAPPDATA%\sift`, `~/Library/Application Support/sift`, `$X
 | File | Holds | Sensitive |
 | --- | --- | --- |
 | `store.redb`, `index/` | accepted torrents, and what was deleted until the file is compacted (4.5); owner-only. In the folder of `store.dir` if that is set, which then has a `sift.lock` too | the owner's index |
+| `index.fell` | how often Sift ended in the search index (4.9); owner-only, gone after a good end | no |
 | `store.redb.new`, `store.redb.old` | a store being written; the one before an upgrade (8.8); owner-only | as the store |
 | `shape.redb` | daily counts for the plates (10.4) | no address, id or hash |
 | `deny.bin`, `files.bin` | the do-not-fetch set (4.4); marked file identities, if 4.11 is built | not listable |
@@ -2354,6 +2400,10 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Saved searches | 32 | `400` |
 | Record on the pipe (3) | 16 MiB; none is longer unless the size limit for info dicts was raised. The keeper takes about 45 MB to read one, its bytes included (measured) | refused |
 | Records and sightings waiting for a commit (8.6) | 16 MiB, and one record more. Deletions and what the index says are not held to it, since they must not be refused: who deletes many commits in between | the keeper commits before it takes more |
+| A word in the index (8.6) | 64 characters | the rest of it is left out, also when it is asked for |
+| Words of the paths of one torrent in the index | 32,768; the name's are all taken | the rest is left out, and the log has how many torrents that were |
+| Text waiting for the index's thread / memory of that thread | 4 MiB, or one torrent that is larger / 32 MiB | the writer of the index waits / writes a segment |
+| The index is made anew after damage / Sift ends in it (4.9) | twice in a run / 3 times | no search until the next start |
 | Another program holding `store.redb` when it is opened | for 5 s, and 0.3 s when it is opened again while Sift runs | the store is not opened |
 | File list read from the store | 16 MiB unpacked, looked at before memory is taken | that torrent counts as damaged (8.6) |
 | Stored-hash filter | 100 M hashes, 125 MB | more are not added: a stored torrent may be fetched again and is then a sighting |
@@ -2487,6 +2537,8 @@ loopback, so an accidental public send fails the build.
   keeps any part of what was not synced; an error at each step, also one that is told although the work was done; a full
   disk. And on a real one: a keeper killed again and again while it adds, sights and deletes. Each time all torrents and all their
   numbers are held against a model, so that one sighting too few or too many shows.
+* **The index** in the same way, against the store as its model: cut off after each step, its files damaged, a full disk, a store that is
+  older, another one, or written anew (8.6). After each, the ids in both have to be the same.
 * **Interface:** the pure layout functions and words under vitest with a coverage gate; the rules of 10.1 as tests;
   every screen and plate run by hand in a real browser at 1280 and 390 px, and recorded as run.
 * **Benchmarks** (not gates): ingest and query on 1 M and 10 M synthetic torrents.
@@ -2559,7 +2611,7 @@ the packet table or the filter's order says so in its description.
 
 ## 17. Dependencies (intended; each confirmed by the licence check)
 
-tokio, axum, serde, toml, redb, tantivy, miniz_oxide, sha1, sha2, socket2, rand, rustls over the `Transport` with webpki-roots (rule
+tokio, axum, serde, toml, redb, tantivy, unicode-normalization and crc32fast (both for the index), miniz_oxide, sha1, sha2, socket2, rand, rustls over the `Transport` with webpki-roots (rule
 and program updates only, so they too go through the tunnel), boringtun and smoltcp (6.4; boringtun brings ring, whose C
 and assembly seal the packets), ring for Ed25519 signatures (not aws-lc-rs as Mote: ring is there already, and aws-lc-rs
 would add a second library of C and assembly for one function), and on Linux the seccompiler crate (Landlock without
@@ -2567,7 +2619,13 @@ exceptions is three calls, so it needs none). No BitTorrent or DHT crate. No cod
 licence (rusty-magnet shows none). The normaliser's table is made from Unicode's data files (4.2), under the Unicode
 licence v3: its notice is in `NOTICE`, and `sift licenses` prints it. miniz_oxide packs the
 lists of files: zstd is 5.0% smaller, and a large C library that would read what strangers wrote (8.6). A Unicode crate is not used there, since it would
-bring a Unicode version of its own.
+bring a Unicode version of its own. The index does use one, since a word that a new version folds otherwise only has it made anew.
+
+**Tantivy with one feature.** Without its usual ones it brings no zstd, which is C, no lz4, no stemmers and no stop words. The keeper turns on `mmap` (8.6), which
+adds memmap2, fs4, tempfile and what they need. In all it is 112 crates more in the lock file, 98 of them built for some system. Nobody we import has vetted them, and neither
+have we: `supply-chain/config.toml` says for each what needs it, whether it has `unsafe`, and what its build script does. Those scripts were read. The code is in
+both processes, since they are one program, but the crawler never calls it; one crate (inventory) runs a little code of its own before
+`main` in both, which notes types in a list.
 
 **HTTPS without hyper.** What is needed is one GET with one answer per connection. rustls with webpki-roots adds five crates (rustls,
 rustls-webpki, rustls-pki-types, webpki-roots, once_cell). hyper with what joins it to rustls and to a stream that is not

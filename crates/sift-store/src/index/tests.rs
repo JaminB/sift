@@ -324,6 +324,18 @@ fn torrents_are_found_by_the_words_of_name_and_paths() {
     assert_eq!(index.count().unwrap(), 3);
 }
 
+/// Tantivy's own query for it looks at the first 50 words of a segment that begin so, and leaves the rest out in silence.
+#[test]
+fn a_single_letter_finds_all_words_that_begin_with_it() {
+    let pair = |n: u32| format!("\u{4e00}{} ", char::from_u32(0x4e00 + n).unwrap());
+    let first: String = (1..=60).map(pair).collect();
+    let store = store_with(&[named(&first, 1), named(&pair(61), 2)]);
+    let (index, _writer) = begin(&Folder::default(), &store.shelf());
+    assert_eq!(find(&index, "\u{4e00}"), [0, 1]);
+    assert_eq!(find(&index, "\u{4e3d}"), [1]);
+    assert!(find(&index, "\u{4e3e}").is_empty());
+}
+
 #[test]
 fn the_numbers_of_a_torrent_are_its_own() {
     let mut r = with_files(

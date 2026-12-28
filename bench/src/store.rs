@@ -25,7 +25,7 @@ use std::{
 };
 
 /// A torrent as Sift would store it. Its files have the identities that `generate.rs` guesses at.
-fn sound(shape: &Shape, n: u64) -> Record {
+pub fn sound(shape: &Shape, n: u64) -> Record {
     let (mut r, of, _) = shape.record(n);
     if r.single {
         // Such a torrent has the name of its file
@@ -124,7 +124,7 @@ impl Backend for Counted {
     }
 }
 
-const HEARD: Sighting = Sighting {
+pub const HEARD: Sighting = Sighting {
     times: 1,
     nodes: 1,
     peers: Some(20),

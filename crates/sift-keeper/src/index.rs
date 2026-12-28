@@ -61,6 +61,8 @@ pub enum Why {
     Other,
     /// Sift ended in it the last time.
     Fell,
+    /// The owner said so.
+    Asked,
 }
 
 impl fmt::Display for Why {
@@ -70,6 +72,7 @@ impl fmt::Display for Why {
             Why::Damaged => "the old one was damaged",
             Why::Other => "the old one does not go with store.redb or with this version",
             Why::Fell => "Sift ended while it worked with the old one",
+            Why::Asked => "you asked for it",
         })
     }
 }
@@ -104,6 +107,8 @@ struct Shared {
     /// For the store.
     mark: Option<Mark>,
     purge: Option<Purge>,
+    /// The owner wants a new one.
+    asked: bool,
     bytes: u64,
 }
 
@@ -174,6 +179,16 @@ impl Indexer {
     /// writes the files anew that have something of a deleted torrent.
     pub fn purge(&self) {
         lock(&self.shared).purge = Some(Purge::Asked);
+        self.wake();
+    }
+
+    /// Makes a new index, for `sift reindex`. Until it is done a search does not find all. Not once it is [`State::Off`].
+    pub fn anew(&self) {
+        lock(&self.shared).asked = true;
+        self.wake();
+    }
+
+    fn wake(&self) {
         if let Some(wake) = &self.wake {
             let _ = wake.send(());
         }
@@ -237,6 +252,7 @@ impl Worker {
                 news: Vec::new(),
                 mark: None,
                 purge: None,
+                asked: false,
                 bytes: 0,
             })),
             stop: Arc::default(),
@@ -287,6 +303,9 @@ impl Worker {
 
     /// Does all that there is to do and says how long to wait for the next time.
     fn step(&mut self) -> Duration {
+        if std::mem::take(&mut lock(&self.shared).asked) {
+            self.begin_anew(Why::Asked);
+        }
         let mut done = self.work();
         if THREAD_FELL.swap(false, Ordering::Relaxed) {
             done = Err(Fault::Damaged);
@@ -324,11 +343,15 @@ impl Worker {
             return PACE;
         }
         self.anew += 1;
+        self.begin_anew(why);
+        Duration::ZERO
+    }
+
+    fn begin_anew(&mut self, why: Why) {
         self.wipe = Some(why);
-        self.index = None;
+        (self.index, self.writer) = (None, None);
         let mut shared = lock(&self.shared);
         (shared.index, shared.state) = (None, State::Starting);
-        Duration::ZERO
     }
 
     fn work(&mut self) -> Result<Duration, Fault> {

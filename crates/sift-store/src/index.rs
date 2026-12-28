@@ -33,6 +33,7 @@ use sift_core::{
 use std::{
     collections::{BTreeSet, HashSet},
     fmt, io,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
 };
@@ -47,7 +48,7 @@ use tantivy::{
     },
     index::SegmentComponent,
     indexer::{IndexWriterOptions, LogMergePolicy, NoMergePolicy},
-    query::{BooleanQuery, PhrasePrefixQuery, Query, TermQuery},
+    query::{BooleanQuery, Query, RangeQuery, TermQuery},
     schema::{
         Document, FAST, Field, INDEXED, IndexRecordOption, Schema, TextFieldIndexing, TextOptions,
     },
@@ -560,8 +561,10 @@ pub fn asks(field: Field, asked: &Asked) -> Box<dyn Query> {
             Box::new(TermQuery::new(term, IndexRecordOption::WithFreqs))
         }
         Asked::Start(start) => {
-            let term = Term::from_field_text(field, start);
-            Box::new(PhrasePrefixQuery::new(vec![term]))
+            // Its own query for this stops after 50 words. No word has the last of all characters in it
+            let [from, to] = ["", "\u{10ffff}"].map(|end| start.clone() + end);
+            let [from, to] = [from, to].map(|text| Term::from_field_text(field, &text));
+            Box::new(RangeQuery::new(Bound::Included(from), Bound::Excluded(to)))
         }
     }
 }

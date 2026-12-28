@@ -66,6 +66,7 @@ fn every_event_is_one_line_that_the_second_guard_leaves_alone() {
         Event::IndexMade(Why::Damaged),
         Event::IndexMade(Why::Other),
         Event::IndexMade(Why::Fell),
+        Event::IndexMade(Why::Asked),
         Event::IndexNotSaved(io::ErrorKind::StorageFull),
         Event::IndexSavedAgain,
         Event::IndexOff,

@@ -862,7 +862,7 @@ const JUDGED: [&str; 9] = [
     "info::Unfiltered,",
     "let read = Unfiltered::parse(dict, self.most).ok();",
     "let passed = read.and_then(|dict| self.sieve.filter(dict).ok());",
-    "record: passed.map(|cleared| cleared.record()),",
+    "let record = cleared.record();",
     "let Fetched {",
     "match out.record(record, met).await {",
     // The pipe, which takes nothing but a record
@@ -1167,7 +1167,7 @@ fn one_file_knows_boringtun() {
 /// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
 /// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
 /// would have no types that keep an address or a refused name out.
-const STORE: [(&str, &str); 7] = [
+const STORE: [(&str, &str); 8] = [
     ("sift-keeper/src/records.rs", "sift_store::records"),
     ("sift-keeper/src/records/disk.rs", "sift_store::records"),
     ("sift-store/src/records.rs", "redb"),
@@ -1175,6 +1175,8 @@ const STORE: [(&str, &str); 7] = [
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
     ("sift-store/src/records/tally.rs", "redb"),
+    // The counts behind the plates, in a file of their own: numbers only
+    ("sift-store/src/shape.rs", "redb"),
 ];
 
 #[test]
@@ -2561,6 +2563,107 @@ fn the_panel_is_not_told_what_was_refused() {
         tells_refusals("// The refused and the stored ones too"),
         None
     );
+}
+
+/// SPEC 10.1, 10.4: the counts behind the plates have no room for an address, an id or a hash, on their way or in the file. The
+/// crawler makes them of addresses, so there it is said by name what may be kept, and only the place of a node goes in.
+#[test]
+fn the_counts_behind_the_plates_know_no_node_and_no_torrent() {
+    let all = crates();
+    for (name, file) in [
+        ("sift-core", "src/shape.rs"),
+        ("sift-store", "src/shape.rs"),
+        ("sift-keeper", "src/shape.rs"),
+    ] {
+        let source = read(&all[name].join(file));
+        assert_eq!(knows_whom(&source), None, "{name}");
+    }
+    let counts = read(&all["sift-crawler"].join("src/counts.rs"));
+    let fields = kept_fields(&counts);
+    assert_eq!(fields, COUNTED);
+    // Nor what became of a torrent. `shape.redb` may not say it, or what was taken out of the store could be worked out
+    assert_eq!(tells_refusals(&counts), None);
+    let core = read(&all["sift-core"].join("src/shape.rs"));
+    assert_eq!(tells_refusals(&core), None);
+
+    for bad in [
+        "pub last: Option<Contact>,",
+        "use std::net::Ipv4Addr;",
+        "first: InfoHash,",
+        "by: BTreeMap<NodeId, u32>,",
+        "record: &Record,",
+        "at: SocketAddrV4,",
+        "mark: Mark,",
+    ] {
+        assert!(knows_whom(bad).is_some(), "{bad}");
+    }
+    assert_eq!(knows_whom("// a Contact\nlet n = Snapshot::of(1);"), None);
+    for (from, to) in [
+        (
+            "    drawn: u64,",
+            "    drawn: u64,\n    last: Vec<Contact>,",
+        ),
+        ("    pub block: u16,", "    pub block: u32,"),
+        (
+            "struct Dots(Vec<Minute>);",
+            "struct Dots(Vec<Minute>, Vec<NodeId>);",
+        ),
+    ] {
+        assert!(counts.contains(from), "{from}");
+        assert_ne!(kept_fields(&counts.replace(from, to)), COUNTED, "{to}");
+    }
+}
+
+/// All that is kept of an answer: the bodies of the structs in `counts.rs`.
+const COUNTED: [&str; 6] = [
+    "struct Sieve { words: Vec<u64>, bits: u32, }",
+    "struct Dot { pub id: [u8; 3], pub load: u8, pub block: u16, pub answered: bool, }",
+    "struct Minute { at: u64, dots: [(Vec<Dot>, u64); 2], }",
+    "struct Dots(Vec<Minute>);",
+    "struct Counts { keyed: Keyed, hour: u64, tally: Tally, any: bool, today: Sieve, named_today: Sieve, this_hour: Sieve, \
+     named_this_hour: Sieve, dots: Dots, drawn: u64, }",
+    "struct Kinds(Arc<[AtomicU64; 4]>);",
+];
+
+fn kept_fields(source: &str) -> Vec<String> {
+    let code = code(source);
+    let structs = code.split("struct ").skip(1);
+    structs
+        .map(|rest| {
+            // With a body in braces, or with one in brackets on one line
+            let braces = rest
+                .find('{')
+                .filter(|at| rest.find('(').is_none_or(|b| *at < b));
+            let end = match braces {
+                Some(_) => rest.find('}'),
+                None => rest.find('\n').map(|n| n - 1),
+            };
+            let whole = &rest[..=end.expect("an end")];
+            let words: Vec<_> = whole.split_whitespace().collect();
+            format!("struct {}", words.join(" "))
+        })
+        .collect()
+}
+
+/// The first word outside the comments that names a node or a torrent.
+fn knows_whom(source: &str) -> Option<&'static str> {
+    const WORDS: [&str; 14] = [
+        "Contact",
+        "Ipv4Addr",
+        "Ipv6Addr",
+        "IpAddr",
+        "SocketAddr",
+        "SocketAddrV4",
+        "SocketAddrV6",
+        "NodeId",
+        "InfoHash",
+        "V2Hash",
+        "Hashes",
+        "Record",
+        "Mark",
+        "Place",
+    ];
+    names(&code(source), &WORDS)
 }
 
 /// The first word outside the comments that would tell the two ends of a torrent apart.

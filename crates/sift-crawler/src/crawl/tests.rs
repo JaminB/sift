@@ -9,6 +9,7 @@ use sift_core::{
     mark::Mark,
     pipe::{Budget, Met, Settings, ToKeeper, frame::Decoder},
     record::Record,
+    shape::{Figures, Snapshot, Table},
 };
 use sift_net::{
     gate::Lost,
@@ -216,6 +217,7 @@ fn host(seed: u64, looks: &Arc<Mutex<Vec<Look>>>) -> Host {
         wall: Box::new(move || WALL + began.elapsed()),
         place: Where::Here,
         plain: false,
+        counting: true,
         rows: None,
         look: Box::new(move |look| looks.lock().unwrap().push(look.clone())),
     }
@@ -334,6 +336,8 @@ struct Sorted {
     again: Vec<(InfoHash, u16)>,
     caches: Vec<Vec<u8>>,
     counts: BTreeMap<u8, u64>,
+    figures: Vec<Figures>,
+    shapes: Vec<Snapshot>,
 }
 
 impl Sorted {
@@ -347,6 +351,8 @@ impl Sorted {
                 ToKeeper::Nodes(part) => cache.extend_from_slice(part.bytes()),
                 ToKeeper::NodesWhole => all.caches.push(std::mem::take(&mut cache)),
                 ToKeeper::Count(c, n) => *all.counts.entry(c as u8).or_default() += u64::from(n),
+                ToKeeper::Figures(figures) => all.figures.push(figures),
+                ToKeeper::Shape(shape) => all.shapes.push(shape),
                 other => panic!("{other:?}"),
             }
         }
@@ -532,6 +538,44 @@ fn a_run_repeats_from_its_seed() {
     assert!(once.0.len() > 1000 && once.1.len() > 50);
     assert!(once == whole(5));
     assert!(once.0 != whole(6).0);
+}
+
+/// SPEC 10.1: no packet for a picture. The same crawl sends the same bytes at the same moments, whether anything is counted or
+/// not, past the full hour in which most of it is told. And the keeper hears of each torrent all the same.
+#[test]
+fn counting_changes_nothing_that_is_sent() {
+    let run = |counting: bool| {
+        let dht = Dht::new(easy(5));
+        simulate(async {
+            let sim = sim(&dht, 5);
+            let change = |host: &mut Host| host.counting = counting;
+            let run = Run::with(&sim, Through::new(&sim), first(&dht), 5, QUEUE, change);
+            run.until(3700).await;
+            let heard = Sorted::of(run.end().await.1);
+            (sim.take_sent(), heard)
+        })
+    };
+    let ((sent, on), (without, off)) = (run(true), run(false));
+    assert!(sent.len() > 5000, "{}", sent.len());
+    assert!(sent == without);
+    assert_eq!(on.records.len(), off.records.len());
+    assert!(off.shapes.is_empty() && off.figures.is_empty());
+    assert_eq!(off.counts.get(&(Counter::SamplesHeard as u8)), None);
+    assert!(on.counts[&(Counter::SamplesHeard as u8)] > 1000);
+    // After the hour and at the end
+    assert_eq!((on.shapes.len(), on.figures.len()), (2, 1));
+    assert_eq!(on.figures[0].hours, 1);
+    let day = (WALL.as_secs() / 86_400) as u32;
+    assert!(on.shapes.iter().all(|s| s.day == day));
+    let nodes = |table| {
+        let cells = on.shapes[1].table(table).iter();
+        cells.filter_map(|c| c.at_least()).sum::<u32>()
+    };
+    // Each of these nodes has a /16 of its own, so none of those has five
+    assert_eq!(nodes(Table::Blocks), 0);
+    assert!(nodes(Table::Clients) > 200);
+    assert!(nodes(Table::Loads) > 200);
+    assert!(nodes(Table::Reach) > 200);
 }
 
 /// Each minute of a run: how much the keeper heard by then, and all that was sent in it. Not as a whole, which would be hundreds of

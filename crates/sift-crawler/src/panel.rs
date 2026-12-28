@@ -13,7 +13,10 @@
 //! so a /16 has [`NET_HOUR`] answers an hour that count.
 
 use crate::{courtesy::net, discover::Found, peers::FIRST};
-use sift_core::mark::InstallKey;
+use sift_core::{
+    mark::InstallKey,
+    shape::{Figures, Share, WAITS, two_digits},
+};
 use sift_wire::id::InfoHash;
 use std::{fmt, time::Duration};
 
@@ -42,13 +45,6 @@ const FEW: f64 = 50.0 * OFF[1];
 const FEW_HOLD_IT: f64 = 0.75;
 /// The first digits in which rough numbers are said.
 const ROUGH: [u32; 3] = [1, 2, 5];
-/// The steps for the time until a hash is decided, in seconds. The last one is all that is longer than a week.
-const WAITS: [u32; 15] = [
-    1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 18_000, 86_400, 604_800, LONGER,
-];
-/// Stands for more than a week in [`Figures::waits`].
-pub const LONGER: u32 = u32::MAX;
-
 /// A hash that is followed. 12 bytes, none of which is the hash, or of any use without the key.
 #[derive(Clone, Copy, Default)]
 struct Followed {
@@ -121,39 +117,6 @@ impl Seen {
         let twice = ((self.twice as f64).sqrt() + 3f64.sqrt()).powi(2);
         FEW_HOLD_IT * (self.once as f64).powi(2) / (2.0 * twice)
     }
-}
-
-/// A share that is only roughly told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Share {
-    /// Under 2 of a thousand, and nothing more is known.
-    LessThan2,
-    /// Of a thousand: 2, 5, 10, 20 and so on. The true one is between half of it and twice as much.
-    About(u32),
-}
-
-/// What may be told of the panel. Nothing in it is about a single hash or a part of the hashes, and nothing says how many torrents
-/// were refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Figures {
-    /// The hours it is made of, 24 at most.
-    pub hours: u8,
-    /// Hashes sampled in them, and of these the ones sampled once. In two digits.
-    pub seen: u64,
-    pub once: u64,
-    /// Hashes that nodes could have shown in these hours, at least: there can be many times as many, and nothing here shows it (SPEC
-    /// 8.5). The first is harder to push up by inventing hashes, the second is Chao's estimate for the whole time. In two digits,
-    /// rounded down.
-    pub live_at_least: [u64; 2],
-    /// `seen` as a share of the second of these, in percent. As there are at least so many, this is what was seen at most. Invented
-    /// hashes push it down. None when nothing was seen.
-    pub coverage_at_most: Option<u8>,
-    /// Of the hashes that were sampled in the last day and first sampled before that, how many are decided by now. So those that come
-    /// and are gone within a day are not in it. None while there are too few, and in the first day.
-    pub decided: Option<Share>,
-    /// In how many seconds from the first sample half and 95% of the torrents were decided that were decided in the last day,
-    /// at most, or [`LONGER`]. It ends with the decision and not with the index, which the crawler does not see.
-    pub waits: Option<[u32; 2]>,
 }
 
 pub struct Panel {
@@ -487,11 +450,6 @@ fn number(bytes: &[u8]) -> u64 {
 
 fn seconds(now: Duration) -> u32 {
     now.as_secs().try_into().unwrap_or(u32::MAX)
-}
-
-fn two_digits(n: u64) -> u64 {
-    let of = 10u64.pow(n.checked_ilog10().unwrap_or(0).saturating_sub(1));
-    n / of * of
 }
 
 #[cfg(test)]

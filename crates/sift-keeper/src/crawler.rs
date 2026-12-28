@@ -27,6 +27,7 @@ use sift_core::{
         frame::{Bad, Decoder, Frame},
     },
     record::Record,
+    shape::{Figures, Kinds, Snapshot},
 };
 use sift_sys::sandbox::{self, Child};
 use sift_wire::http::Day;
@@ -58,6 +59,10 @@ pub trait Sink: Send + 'static {
     fn refused(&mut self, mark: Mark);
     /// `more` is the crawler's word: add it so that it cannot overflow.
     fn count(&mut self, counter: Counter, more: u32);
+    /// For the plates (SPEC 10.4), and as little to be believed as the rest.
+    fn figures(&mut self, figures: Figures);
+    fn shape(&mut self, snapshot: Snapshot);
+    fn kinds(&mut self, kinds: Kinds);
     fn event(&mut self, event: Event);
     /// So many events were left out, because they came too fast.
     fn events_lost(&mut self, number: u64);
@@ -849,6 +854,9 @@ fn tell(sink: &mut impl Sink, meter: &mut Meter, message: ToKeeper, now: Duratio
         ToKeeper::NodesWhole => sink.nodes_whole(),
         ToKeeper::Refused(m) => sink.refused(m),
         ToKeeper::Count(c, more) => sink.count(c, more),
+        ToKeeper::Figures(figures) => sink.figures(figures),
+        ToKeeper::Shape(snapshot) => sink.shape(snapshot),
+        ToKeeper::Kinds(kinds) => sink.kinds(kinds),
         ToKeeper::Event(e) => {
             if let Some(lost) = meter.take(now) {
                 if lost > 0 {

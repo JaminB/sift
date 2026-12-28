@@ -3,14 +3,11 @@
 //!
 //! What waits, is asked about or is being fetched is with [`Peers`](crate::peers::Peers), which looks there first.
 
-use crate::{
-    discover::Found,
-    panel::{Figures, Panel},
-    retry::Retry,
-};
+use crate::{discover::Found, panel::Panel, retry::Retry};
 use sift_core::{
     info::both_hashes,
     mark::{InstallKey, Mark},
+    shape::Figures,
 };
 use sift_store::{deny::View, known::Known};
 use sift_wire::{id::InfoHash, peer::Verified};

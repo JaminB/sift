@@ -19,6 +19,7 @@ use sift_core::{
         frame::{Bad, Frame},
     },
     record::Record,
+    shape::{Figures, Kinds, Snapshot},
 };
 use sift_crawler::{
     fetch,
@@ -799,6 +800,9 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
     fn count(&mut self, _: Counter, more: u32) {
         self.note(|s| s.counted = s.counted.saturating_add(more.into()));
     }
+    fn figures(&mut self, _: Figures) {}
+    fn shape(&mut self, _: Snapshot) {}
+    fn kinds(&mut self, _: Kinds) {}
     fn event(&mut self, event: Event) {
         self.note(|s| match event {
             // Whether it comes depends on the machine

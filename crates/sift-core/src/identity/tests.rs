@@ -348,6 +348,47 @@ fn a_file_that_shares_a_piece_has_none_in_v1() {
     }
 }
 
+/// The four ways in which the largest file can lie, and what a weaker kind would do for it (issue #42).
+#[test]
+fn how_the_largest_file_lies() {
+    let of = |files: &[Source], kind| {
+        let bytes = Out::Dict(info(files, PIECE, kind)).encode();
+        let read = parse_within(&bytes, 64 << 20).unwrap();
+        let cleared = read.filter(&mut Pass(0)).unwrap();
+        lies(&cleared, &cleared.record())
+    };
+    let large = |over| {
+        file(
+            "a large.mkv",
+            bytes(1, (LARGE as usize).next_multiple_of(PIECE) + over),
+        )
+    };
+    let small = |len| file("b small.txt", bytes(2, len));
+    // It ends with a piece, or the torrent ends with it
+    assert_eq!(of(&[large(0), small(9)], V1), Some(Lies::Own));
+    assert_eq!(of(&[small(PIECE), large(5)], V1), Some(Lies::Own));
+    assert_eq!(
+        of(&[large(5), fill(".pad/1", PIECE - 5), small(9)], V1),
+        Some(Lies::Own)
+    );
+    // The next one begins in its last piece
+    assert_eq!(of(&[large(5), small(9)], V1), Some(Lies::ButTheEnd));
+    assert_eq!(of(&[small(9), large(0)], V1), Some(Lies::Inside));
+    // Without a last piece nothing would be left of a file this short, and small ones have none anyway
+    assert_eq!(
+        of(&[file("x.exe", bytes(3, 100)), small(9)], V1),
+        Some(Lies::Other)
+    );
+    assert_eq!(
+        of(&[small(PIECE + 5), file("c.txt", bytes(4, 7))], V1),
+        Some(Lies::Other)
+    );
+    // A hybrid by its v1 half
+    let padded = [large(5), fill(".pad/1", PIECE - 5), small(9)];
+    assert_eq!(of(&padded, HYBRID), Some(Lies::Own));
+    assert_eq!(of(&[large(5), small(9)], V2), None);
+}
+
 /// What claims to be padding and may be something else is a file like any other.
 #[test]
 fn a_program_that_is_called_padding_has_one() {

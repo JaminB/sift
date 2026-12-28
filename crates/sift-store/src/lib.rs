@@ -6,3 +6,4 @@
 pub mod deny;
 pub mod known;
 pub mod records;
+pub mod shape;

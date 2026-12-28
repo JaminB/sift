@@ -8,11 +8,13 @@
 
 use crate::{
     budget::Held,
+    counts::Kinds,
     dicts::{Fetched, First, first},
     past::End,
     pipe::{NotSent, Outbox, Stopping},
 };
 use sift_core::{
+    identity::{self, Lies},
     info::Unfiltered,
     mark::{InstallKey, Mark},
     pipe::Met,
@@ -55,12 +57,14 @@ pub struct Judge {
     pub key: InstallKey,
     /// The longest info dict.
     pub most: usize,
+    pub kinds: Kinds,
 }
 
 /// What came of a dict. The marks are there for both ends: a record can still be too long for the pipe.
 struct Judged {
     /// Only if the filter passed it.
     record: Option<Record>,
+    lies: Option<Lies>,
     kept: End,
     marks: [Mark; 2],
 }
@@ -72,8 +76,14 @@ impl Judge {
     fn judge(&mut self, dict: &Verified, _room: &Held) -> Judged {
         let read = Unfiltered::parse(dict, self.most).ok();
         let passed = read.and_then(|dict| self.sieve.filter(dict).ok());
+        let kept = passed.map(|cleared| {
+            let record = cleared.record();
+            (identity::lies(&cleared, &record), record)
+        });
+        let (lies, record) = kept.unzip();
         Judged {
-            record: passed.map(|cleared| cleared.record()),
+            record,
+            lies: lies.flatten(),
             kept: End::kept(dict),
             marks: Mark::both(&self.key, dict),
         }
@@ -139,6 +149,7 @@ async fn read_until(
     stopping: Stopping,
 ) {
     let mut since = Since { stopping, at: None };
+    let kinds = judge.kinds.clone();
     loop {
         let First::Two(Some(fetched)) = first(since.after(BEGIN), dicts.recv()).await else {
             return;
@@ -179,7 +190,12 @@ async fn read_until(
             nodes: sampled.into(),
             peers: seen,
         };
-        claim.end(since.during(hand_over(judged, met, out)).await);
+        let lies = judged.lies;
+        let end = since.during(hand_over(judged, met, out)).await;
+        if matches!(end, End::Kept(_)) {
+            kinds.count(lies);
+        }
+        claim.end(end);
     }
 }
 
@@ -189,6 +205,7 @@ async fn hand_over(judged: Judged, met: Met, out: &Outbox) -> End {
         record,
         kept,
         marks,
+        ..
     } = judged;
     if let Some(record) = record {
         match out.record(record, met).await {

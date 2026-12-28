@@ -1,11 +1,14 @@
-//! What the keeper hears of beside torrents (SPEC 3): how often stored ones were met again, a few counts, and the next
-//! `nodes.bin`.
+//! What the keeper hears of beside torrents (SPEC 3): how often stored ones were met again, a few counts, those for the
+//! plates (SPEC 10.2), and the next `nodes.bin`.
 //!
 //! The stages that send packets must not wait for the keeper. So they add up in a [`Batch`] and offer it once a minute; while
 //! the keeper is behind, it goes on growing up to its limits.
 
 use crate::pipe::{NotSent, Outbox};
-use sift_core::pipe::{Again, Counter};
+use sift_core::{
+    pipe::{Again, Counter},
+    shape::{Figures, Kinds, Snapshot},
+};
 use sift_wire::id::InfoHash;
 use std::collections::BTreeMap;
 use tokio::sync::mpsc;
@@ -22,6 +25,10 @@ pub struct Batch {
     again: BTreeMap<InfoHash, u16>,
     counts: [u32; COUNTERS.len()],
     nodes: Option<Vec<u8>>,
+    figures: Option<Figures>,
+    kinds: Option<Kinds>,
+    /// The newest of each day, of two days at most: one that ended and the one that began.
+    shapes: Vec<Snapshot>,
 }
 
 impl Batch {
@@ -47,6 +54,23 @@ impl Batch {
         self.nodes = Some(cache);
     }
 
+    pub fn figures(&mut self, figures: Figures) {
+        self.figures = Some(figures);
+    }
+
+    pub fn kinds(&mut self, kinds: Kinds) {
+        self.kinds = Some(kinds);
+    }
+
+    /// Takes the place of an older one of its day.
+    pub fn shape(&mut self, snapshot: Snapshot) {
+        self.shapes.retain(|s| s.day != snapshot.day);
+        self.shapes.push(snapshot);
+        if self.shapes.len() > 2 {
+            self.shapes.remove(0);
+        }
+    }
+
     /// `nodes.bin` comes last: at the end the keeper writes it last (SPEC 8.2).
     async fn send(self, out: &Outbox) -> Result<(), NotSent> {
         let mut again = self.again.into_iter().peekable();
@@ -58,6 +82,15 @@ impl Batch {
             if sum > 0 {
                 out.count(*counter, sum).await?;
             }
+        }
+        if let Some(figures) = self.figures {
+            out.figures(figures).await?;
+        }
+        if let Some(kinds) = self.kinds {
+            out.kinds(kinds).await?;
+        }
+        for shape in self.shapes {
+            out.shape(shape).await?;
         }
         match self.nodes {
             Some(cache) => out.nodes(&cache).await,

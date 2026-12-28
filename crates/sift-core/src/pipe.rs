@@ -32,6 +32,7 @@ use crate::{
     mark::{InstallKey, Mark},
     nodes,
     record::{self, Record},
+    shape::{self, Figures, Kinds, Snapshot},
 };
 use frame::{Bad, Frame, Message, Reader, TooLong, Writer};
 use sift_wire::{
@@ -39,6 +40,7 @@ use sift_wire::{
     egress::{Prefix4, Resolver, Understood, YES_LASTS},
     http::Day,
     id::InfoHash,
+    krpc,
     socks::{Login, MAX_LOGIN, Proxy},
     wiped::Wiped,
 };
@@ -126,6 +128,20 @@ closed! {
         QueriesSent = 1,
         AnswersHeard = 2,
         PeersTried = 3,
+        /// Hashes in answers, as often as they came: known or new, kept or refused.
+        SamplesHeard = 4,
+    }
+}
+
+impl Counter {
+    /// More than a crawler can come to in an hour with the highest budgets (SPEC 8.4). What says more is not believed.
+    pub const fn most_an_hour(self) -> u64 {
+        const QUESTIONS: u64 = 400 * 3600;
+        match self {
+            Self::QueriesSent | Self::AnswersHeard => QUESTIONS,
+            Self::PeersTried => 300 * 3600,
+            Self::SamplesHeard => QUESTIONS * krpc::MAX_SAMPLES as u64,
+        }
     }
 }
 
@@ -314,6 +330,12 @@ pub enum ToKeeper {
     Nodes(NodesPart),
     /// The pieces before this are all of it.
     NodesWhole,
+    /// What there is to say of the coverage panel, once an hour (SPEC 8.5).
+    Figures(Figures),
+    /// Counts of nodes since the day began, or since the crawler did (SPEC 10.4).
+    Shape(Snapshot),
+    /// Once an hour from the first day of a run on, of all torrents that passed the filter in it.
+    Kinds(Kinds),
 }
 
 impl ToKeeper {
@@ -331,6 +353,9 @@ impl ToKeeper {
             Self::Again(_) => 10,
             Self::Nodes(_) => 11,
             Self::NodesWhole => 12,
+            Self::Figures(_) => 13,
+            Self::Shape(_) => 14,
+            Self::Kinds(_) => 15,
         };
         Frame::new::<Self>(kind, |w| {
             match self {
@@ -357,6 +382,13 @@ impl ToKeeper {
                 }
                 Self::Nodes(p) if p.0.len() > PIECE => return Err(TooLong),
                 Self::Nodes(p) => w.raw(&p.0),
+                Self::Figures(f) => f.write(w),
+                Self::Shape(s) => {
+                    w.reserve(4 + shape::BYTES);
+                    w.u32(s.day);
+                    w.raw(&s.bytes());
+                }
+                Self::Kinds(k) => w.raw(&k.all()),
             }
             Ok(())
         })
@@ -373,6 +405,9 @@ impl Message for ToKeeper {
             5 | 9 => 1,
             8 | 11 => PIECE,
             10 => Again::MOST * Again::EACH,
+            13 => Figures::BYTES,
+            14 => 4 + shape::BYTES,
+            15 => 3,
             _ => return None,
         })
     }
@@ -402,6 +437,9 @@ impl Message for ToKeeper {
             }
             11 => Self::Nodes(NodesPart(r.rest().to_vec())),
             12 => Self::NodesWhole,
+            13 => Self::Figures(Figures::read(r)?),
+            14 => Self::Shape(Snapshot::of(r.u32()?, r.rest())?),
+            15 => Self::Kinds(Kinds::read(r.array()?)?),
             _ => return None,
         })
     }

@@ -245,7 +245,7 @@ impl Data {
             Found::Bytes(bytes) if let Some(value) = parse(&bytes) => Loaded::Fine(value),
             _ if !file.replaceable() => return Err(Error::Unreadable(name)),
             _ => {
-                rename(&path, &self.unused(file, now), name)?;
+                rename(&path, &self.unused(name, now), name)?;
                 Loaded::SetAside
             }
         };
@@ -254,9 +254,9 @@ impl Data {
     }
 
     /// `<name>.unusable-<seconds>`, with a number behind it when that is taken: an older one is never written over.
-    fn unused(&self, file: Kept, now: SystemTime) -> PathBuf {
+    pub(crate) fn unused(&self, name: &str, now: SystemTime) -> PathBuf {
         let time = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let name = format!("{}.unusable-{time}", file.name());
+        let name = format!("{name}.unusable-{time}");
         let mut path = self.dir.join(&name);
         for n in 2.. {
             if fs::symlink_metadata(&path).is_err() {

@@ -245,7 +245,7 @@ fn survived<T>(work: impl FnOnce() -> T) -> Option<T> {
     caught(work)
 }
 
-fn guarded<T>(work: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
+pub(crate) fn guarded<T>(work: impl FnOnce() -> Result<T, Fault>) -> Result<T, Fault> {
     survived(work).unwrap_or(Err(Fault::Damaged))
 }
 
@@ -304,7 +304,7 @@ fn open(backend: Box<dyn Backend>) -> Result<Database, Fault> {
 
 /// Reads the whole file first and holds each page to its checksum. Only this finds all damage: redb trusts a file that was
 /// closed well, and may end the process at one that was changed since.
-fn open_checked(backend: Box<dyn Backend>) -> Result<Database, Fault> {
+pub(crate) fn open_checked(backend: Box<dyn Backend>) -> Result<Database, Fault> {
     open_with(backend, true)
 }
 
@@ -320,7 +320,7 @@ fn open_with(backend: Box<dyn Backend>, check: bool) -> Result<Database, Fault> 
         .create_with_backend(Disk(backend))?)
 }
 
-fn begin(db: &Database) -> Result<WriteTransaction, Fault> {
+pub(crate) fn begin(db: &Database) -> Result<WriteTransaction, Fault> {
     let mut tx = db.begin_write()?;
     // Else redb reads the whole file after a kill before it opens
     tx.set_quick_repair(true);
@@ -1212,4 +1212,4 @@ fn row(len: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

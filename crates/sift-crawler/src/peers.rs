@@ -32,14 +32,13 @@ use crate::{
     discover::Found,
     open::Asked,
     pace::Ticket,
-    panel::Figures,
     past::{End, Look, Past, Stored},
     queries::{Queries, Wait},
     turn::{Need, Turn},
 };
 use line::{Line, MOVES, Rank};
 use near::{Names, Near, net16};
-use sift_core::pipe::Met;
+use sift_core::{pipe::Met, shape::Figures};
 use sift_wire::{
     addr::Contact,
     id::InfoHash,

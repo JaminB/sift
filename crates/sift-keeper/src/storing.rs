@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! reader of the pipe  --[queue]-->  this thread  -->  store.redb, then nodes.bin
+//!                                                       store.redb  -->  thread of the index  -->  index/
 //! ```
 //!
 //! **Each record is filtered here, right before it is stored** (SPEC 3, 4.1). The crawler did so already, but one that was
@@ -19,6 +20,7 @@ use crate::records::{Done, Not, Sighting};
 use crate::{
     deny::Now,
     files::{self, Data, Kept},
+    index::{self, Indexer},
     log::Event,
     records::Records,
     saving::{AGAIN, Failing, Turn},
@@ -251,6 +253,8 @@ pub trait Around {
     fn knows_as_refused(&self, hashes: &Hashes) -> bool;
     /// The filter refused this one here: it is marked.
     fn bar(&self, hashes: &Hashes);
+    /// No more of these will come: they can be saved.
+    fn save_the_rest(&self);
 }
 
 /// Has the files, and is alone with them.
@@ -271,12 +275,17 @@ struct Work<A> {
     /// Running time of the last write of it.
     wrote: Option<Duration>,
     nodes_fail: bool,
+    /// It follows the store by itself. Without one nothing is found, and the crawl goes on.
+    index: Option<Indexer>,
 }
 
 impl<A: Around> Writer<A> {
     /// Until the queue is closed and empty, or the disk took nothing for a minute.
     pub fn run(self, queue: &Queue) {
+        let index = self.records.index();
+        let index = index.map_err(|e| self.around.log(Event::IndexNotSaved(e.kind())));
         let mut work = Work {
+            index: index.ok(),
             writer: self,
             queue: queue.clone(),
             failing: Failing::default(),
@@ -410,13 +419,11 @@ impl<A: Around> Work<A> {
     }
 
     fn tick(&mut self) -> bool {
+        self.hear_the_index();
         let now = self.writer.around.now();
         let go_on = match self.writer.records.tick(now) {
             Ok(None) => true,
-            Ok(Some(done)) => {
-                // Here the search index will read on from where it was (issue #36)
-                self.committed(done, now)
-            }
+            Ok(Some(done)) => self.committed(done, now),
             Err(e) => self.after(Err(e), now),
         };
         let due = |wrote| now.running.saturating_sub(wrote) >= NODES;
@@ -433,6 +440,16 @@ impl<A: Around> Work<A> {
             Ok(done) => self.committed(done, now),
             Err(e) => self.after(Err(e), now),
         }
+    }
+
+    /// What it has, the store need not tell it again.
+    fn hear_the_index(&mut self) {
+        let Some(index) = &self.index else { return };
+        if let Some(mark) = index.told() {
+            self.writer.records.indexed(mark);
+        }
+        let news = index.news().into_iter();
+        news.for_each(|event| self.writer.around.log(event));
     }
 
     /// After each commit that went well, wherever it was done.
@@ -458,11 +475,21 @@ impl<A: Around> Work<A> {
         true
     }
 
-    /// The last commit, and what was found last. The store first: the node cache can be written again by the next run.
+    /// The last commit, and what was found last. The store first: the node cache can be written again by the next run. The
+    /// index loses nothing when it is not waited for to its end, so the marks do not wait behind it.
     fn last(&mut self, end: Instant) {
+        self.hear_the_index();
         self.commit_by(end, |records, now| records.commit(now));
+        self.writer.around.save_the_rest();
         if self.nodes.is_some() {
             self.save_nodes(self.writer.around.now());
+        }
+        self.hear_the_index();
+        if let Some(index) = self.index.take() {
+            index.stop(
+                end.saturating_duration_since(Instant::now())
+                    .max(index::LAST),
+            );
         }
     }
 

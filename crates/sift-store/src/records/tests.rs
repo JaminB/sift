@@ -9,9 +9,9 @@ use sift_core::{
 use std::sync::{Arc, Mutex};
 
 /// 2027, in seconds.
-pub(super) const NOW: u64 = 1_800_000_000;
+pub(crate) const NOW: u64 = 1_800_000_000;
 
-pub(super) struct Rng(pub u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     pub fn next(&mut self) -> u64 {
@@ -28,7 +28,7 @@ impl Rng {
 
 /// A disk in memory. It knows what was synced, so its power can go at any moment, and it can fail.
 #[derive(Debug, Clone, Default)]
-pub(super) struct Ram(Arc<Mutex<State>>);
+pub(crate) struct Ram(Arc<Mutex<State>>);
 
 #[derive(Debug, Default)]
 struct State {
@@ -195,17 +195,17 @@ impl Backend for Ram {
     }
 }
 
-pub(super) fn empty() -> Ram {
+pub(crate) fn empty() -> Ram {
     let ram = Ram::default();
     make(ram.disk(), 77).unwrap();
     ram
 }
 
-pub(super) fn open_at(ram: &Ram) -> Store {
+pub(crate) fn open_at(ram: &Ram) -> Store {
     Store::open(ram.opener()).unwrap()
 }
 
-pub(super) const ONCE: Sighting = Sighting {
+pub(crate) const ONCE: Sighting = Sighting {
     times: 1,
     nodes: 1,
     peers: None,
@@ -225,7 +225,7 @@ const WORDS: [&str; 10] = [
 ];
 const PIECE: u64 = 16_384;
 
-pub(super) fn file(path: String, length: u64) -> File {
+pub(crate) fn file(path: String, length: u64) -> File {
     File {
         path,
         length,
@@ -237,7 +237,7 @@ pub(super) fn file(path: String, length: u64) -> File {
 
 /// An invented torrent, another for each `n`: of each kind, with one file or some, and with identities that few others
 /// share.
-pub(super) fn torrent(n: u64) -> Record {
+pub(crate) fn torrent(n: u64) -> Record {
     let mut rng = Rng(n);
     let mut word = || WORDS[rng.below(WORDS.len())];
     let name = format!("{} {} {}", word(), word(), word());
@@ -1039,7 +1039,7 @@ fn a_family_is_what_claims_the_same_main_file() {
     // The mixed one is of the family of the v1 torrent whose bytes it brings, and of no hybrid
     assert_eq!(family(4), [3, 5]);
     assert_eq!(family(5), [4]);
-    assert_eq!(family(99), []);
+    assert!(family(99).is_empty());
     // Claims are counted whoever makes them, and say where it is the main file
     let claims = snapshot.claims(&Print::V2([1; 16]), 99).unwrap();
     let claims: Vec<_> = claims.iter().map(|c| (c.id.0, c.main)).collect();
@@ -1364,6 +1364,18 @@ fn a_check_finds_all_damage_that_matters() {
         }
     }
     assert!(refused > 100, "{refused}");
+}
+
+/// As damage could have it: these changes were forgotten.
+pub(crate) fn forget(ram: &Ram, changes: u64) {
+    let db = open(ram.disk()).unwrap();
+    let tx = db.begin_write().unwrap();
+    tx.open_table(META)
+        .unwrap()
+        .insert(META_FORGOTTEN, changes)
+        .unwrap();
+    tx.commit().unwrap();
+    db.close().unwrap();
 }
 
 #[test]
@@ -1805,6 +1817,37 @@ fn what_changed_after_the_mark_is_not_forgotten() {
     let s = store.shelf().snapshot().unwrap();
     assert_eq!(s.changed(&mark, None, 0), Ok(Some(vec![])));
     assert_eq!(s.changed(&mark, None, 1), Ok(Some(vec![Id(0)])));
+}
+
+/// An index from before, put back, says less than the last one did. What that had is forgotten all the same, so the older one
+/// is not told of a few changes as if they were all.
+#[test]
+fn what_was_forgotten_stays_so_when_an_older_mark_comes() {
+    let mut store = open_at(&empty());
+    (1..4).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    let mut marks = Vec::new();
+    for n in 1..4 {
+        store.sight(torrent(n).hashes.key(), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+        marks.push(store.shelf().snapshot().unwrap().mark().unwrap());
+    }
+    let asked = |store: &Store, mark: &Mark| {
+        let s = store.shelf().snapshot().unwrap();
+        s.changed(mark, None, 9).unwrap()
+    };
+    assert_eq!(asked(&store, &marks[0]), Some(vec![Id(1), Id(2)]));
+    for told in [1, 0] {
+        store.indexed(marks[told]);
+        store.commit().unwrap();
+        assert_eq!(asked(&store, &marks[0]), None, "{told}");
+        assert_eq!(asked(&store, &marks[1]), Some(vec![Id(2)]));
+    }
+    // One with all torrents and fewer changes, as an index has it that is not done with them
+    let both = marks[2].with_changes_of(&marks[1]);
+    assert_eq!((both.next, both.change), (marks[2].next, marks[1].change));
+    assert_eq!(marks[1].with_changes_of(&marks[2]), marks[1]);
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!((s.has(Id(2)), s.has(Id(3))), (Ok(true), Ok(false)));
 }
 
 /// No torrent has the same hash twice, but one can be sent.
@@ -2524,7 +2567,7 @@ fn a_torrent_that_cannot_be_read_keeps_its_row() {
         let new = Ram::default();
         assert_eq!(
             renew(ram.disk(), new.disk()).unwrap().torrents,
-            missing.into()
+            u64::from(missing)
         );
         assert_eq!(all(&open_at(&new).shelf()).unwrap().there.len(), 59);
     }

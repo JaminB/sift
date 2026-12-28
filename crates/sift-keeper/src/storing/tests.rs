@@ -22,6 +22,8 @@ struct Bench {
     refused: Arc<Mutex<Vec<Hashes>>>,
     /// Is called whenever the writer asks whether a torrent was refused before.
     asked: Arc<Mutex<Option<Look>>>,
+    /// Is called when the marks of the writer are to be saved.
+    rest: Arc<Mutex<Option<Look>>>,
 }
 
 type Look = Box<dyn FnMut() + Send>;
@@ -36,6 +38,7 @@ impl Bench {
             known: Arc::default(),
             refused: Arc::default(),
             asked: Arc::default(),
+            rest: Arc::default(),
         }
     }
 
@@ -54,6 +57,7 @@ impl Bench {
             nodes: None,
             wrote: None,
             nodes_fail: false,
+            index: None,
         }
     }
 }
@@ -87,6 +91,12 @@ impl Around for Bench {
 
     fn bar(&self, hashes: &Hashes) {
         self.refused.lock().unwrap().push(*hashes);
+    }
+
+    fn save_the_rest(&self) {
+        if let Some(rest) = &mut *self.rest.lock().unwrap() {
+            rest();
+        }
     }
 }
 
@@ -150,6 +160,82 @@ fn held(dir: &Dir) -> Vec<(u32, u32, u32, u64)> {
     all
 }
 
+/// It has a thread of its own, begun and ended with this one.
+#[test]
+fn the_index_follows_the_store_and_is_heard() {
+    let dir = Dir::new("storing-index");
+    let bench = Bench::new();
+    let run = |wait_for: Option<Event>| {
+        let work = bench.work(&dir);
+        let (queue, writer) = (work.queue, work.writer);
+        queue.begin();
+        for n in 0..3 {
+            queue.record(torrent(n, 0), MET, at(5), never);
+        }
+        thread::scope(|scope| {
+            scope.spawn(|| writer.run(&queue));
+            let began = Instant::now();
+            let said = |e| bench.said.lock().unwrap().contains(&e);
+            // Judged only once the writer can end, or a failure would wait for it for good
+            while !wait_for.is_none_or(said) && began.elapsed().as_secs() < 30 {
+                thread::sleep(MOMENT);
+            }
+            queue.close(Duration::from_secs(5), Instant::now());
+            assert!(wait_for.is_none_or(said));
+        });
+    };
+    use crate::index::{State, Why};
+    run(Some(Event::IndexMade(Why::None)));
+    // The next one goes on with that index, and takes over what the last run left at the end
+    bench.said.lock().unwrap().clear();
+    run(None);
+    assert_eq!(*bench.said.lock().unwrap(), []);
+    let work = bench.work(&dir);
+    let index = work.writer.records.index().unwrap();
+    let began = Instant::now();
+    while index.state() != State::Ready {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(MOMENT);
+    }
+    assert_eq!(index.news(), []);
+    let found = index.index().unwrap().find("plum", 10).unwrap();
+    assert_eq!(found.len(), 3);
+    // What it says that it has, the store does not tell again
+    let mut work = work;
+    let mark = work.writer.records.shelf().snapshot().unwrap().mark();
+    work.writer.records.delete(hash(1));
+    work.writer.records.commit(bench.now()).unwrap();
+    index.purge().unwrap();
+    while index.purged() != Some(crate::index::Purge::Done) {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(MOMENT);
+    }
+    work.index = Some(index);
+    assert!(work.tick());
+    work.last(Instant::now());
+    let shelf = work.writer.records.shelf().snapshot().unwrap();
+    assert_eq!(shelf.changed(&mark.unwrap(), None, 9), Ok(None));
+    assert_eq!(*bench.failed.lock().unwrap(), None);
+}
+
+/// Such as when another one has it already.
+#[test]
+fn without_an_index_the_store_is_written_all_the_same() {
+    let dir = Dir::new("storing-no-index");
+    let bench = Bench::new();
+    let work = bench.work(&dir);
+    let other = work.writer.records.index().unwrap();
+    work.queue.begin();
+    work.queue.record(torrent(1, 0), MET, at(5), never);
+    work.queue.close(Duration::from_secs(5), Instant::now());
+    let queue = work.queue.clone();
+    work.writer.run(&queue);
+    assert!(other.stop(Duration::from_secs(60)));
+    let said = bench.said.lock().unwrap().clone();
+    assert_eq!(said, [Event::IndexNotSaved(io::ErrorKind::AlreadyExists)]);
+    assert_eq!(held(&dir).len(), 1);
+}
+
 #[test]
 fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     let dir = Dir::new("storing");
@@ -169,8 +255,10 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     queue.wait(Duration::from_secs(600));
     assert_eq!(held(&dir), [(1, 10, 3, 9), (2, 3, 3, 6)]);
     assert_eq!(fs::read(dir.0.join("nodes.bin")).unwrap(), b"two");
-    // Nothing of what came of a torrent is said
-    assert!(bench.said.lock().unwrap().is_empty() && bench.failed.lock().unwrap().is_none());
+    // Nothing of what came of a torrent is said. That there is a new index comes in time or not
+    let made = Event::IndexMade(crate::index::Why::None);
+    assert!(bench.said.lock().unwrap().iter().all(|e| *e == made));
+    assert_eq!(*bench.failed.lock().unwrap(), None);
     // Too late for that one, and nobody waits
     queue.record(torrent(4, 0), MET, at(9), never);
     assert_eq!(held(&dir).len(), 2);
@@ -583,13 +671,14 @@ fn at_the_end_it_commits_before_it_filters_what_waits() {
     let bench = Bench::new();
     let mut work = bench.work(&dir);
     assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
-    let shelf = work.writer.records.shelf();
     let counts = Arc::new(Mutex::new(Vec::new()));
-    let seen = counts.clone();
-    *bench.asked.lock().unwrap() = Some(Box::new(move || {
-        let count = shelf.snapshot().unwrap().count().unwrap();
-        seen.lock().unwrap().push(count);
-    }));
+    for hook in [&bench.asked, &bench.rest] {
+        let (shelf, seen) = (work.writer.records.shelf(), counts.clone());
+        *hook.lock().unwrap() = Some(Box::new(move || {
+            let count = shelf.snapshot().unwrap().count().unwrap();
+            seen.lock().unwrap().push(count);
+        }));
+    }
     let queue = work.queue.clone();
     for n in [2, 3] {
         queue.record(torrent(n, 0), MET, at(1), never);
@@ -597,10 +686,15 @@ fn at_the_end_it_commits_before_it_filters_what_waits() {
     queue.close(Duration::from_secs(60), Instant::now());
     work.run();
     drop(work);
-    // It holds the file open
+    // They hold the file open
     *bench.asked.lock().unwrap() = None;
-    // Once, and not before each
-    assert_eq!(*counts.lock().unwrap(), [1, 1]);
+    *bench.rest.lock().unwrap() = None;
+    // Once, and not before each. Then all of it, and the marks of what was refused meanwhile
+    assert_eq!(*counts.lock().unwrap(), [1, 1, 3]);
+    // Those do not wait for the index, which can take what is left of the time and loses nothing
+    let source = include_str!("../storing.rs");
+    let at = |what| source.find(what).unwrap();
+    assert!(at("around.save_the_rest();") < at("index.stop("));
     assert_eq!(held(&dir).len(), 3);
 }
 

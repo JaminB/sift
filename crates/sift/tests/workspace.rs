@@ -492,14 +492,15 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 23] = [
+const MAY_OPEN_SOCKETS: [&str; 24] = [
     // Finds a port of 127.0.0.1 that nobody listens on
     "sift-crawler/src/fetch/tests.rs",
     // The far end of a tunnel, on 127.0.0.1
     "sift-crawler/src/way_out/tests.rs",
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
-    // Starts itself, to be killed while it writes to the store
+    // Start themselves, to be killed while they write to the index or the store
+    "sift-keeper/src/index/tests.rs",
     "sift-keeper/src/records/tests.rs",
     // The far end, on 127.0.0.1
     "sift-net/src/direct/tests.rs",
@@ -1165,16 +1166,25 @@ fn one_file_knows_boringtun() {
 }
 
 /// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
-/// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
-/// would have no types that keep an address or a refused name out.
-const STORE: [(&str, &str); 7] = [
+/// index takes what it has from there and from nowhere else. The crawler has the crate too, for its copy of the
+/// do-not-fetch set, and must not get at the rest. A second way to redb or Tantivy would have no types that keep an address
+/// or a refused name out.
+const STORE: [(&str, &str); 13] = [
+    ("sift-keeper/src/index.rs", "sift_store::index"),
+    ("sift-keeper/src/index/disk.rs", "tantivy"),
     ("sift-keeper/src/records.rs", "sift_store::records"),
     ("sift-keeper/src/records/disk.rs", "sift_store::records"),
+    ("sift-store/src/index.rs", "tantivy"),
+    ("sift-store/src/index/sealed.rs", "tantivy"),
+    // Reads the words of an index, for tests
+    ("sift-store/src/index/testkit.rs", "tantivy"),
     ("sift-store/src/records.rs", "redb"),
     ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
     ("sift-store/src/records/tally.rs", "redb"),
+    // Looks for refused words in what `sift run` left
+    ("sift/tests/processes/whole.rs", "sift_store::index"),
 ];
 
 #[test]
@@ -1235,6 +1245,8 @@ fn names_the_store(source: &str) -> Option<&'static str> {
     let code = split(source).0;
     let words = [
         "redb",
+        "tantivy",
+        "sift_store::index",
         "sift_store::records",
         "sift_store::*",
         "sift_store as",
@@ -1392,10 +1404,16 @@ const STORES: &str = "fn store(&mut self, record: Record, met: Met, at: SystemTi
     = self.put(|records, around| { known = around.knows_as_refused(&hashes); match known { true => Ok(()), false \
     => records.add(&record, sighting, at), } }); if known { record.wipe(); } go_on }";
 
-/// Who makes a filter, who asks it for a record, and who puts one into the store or takes one out of it, in the keeper and
-/// in the program. Whoever adds a line that takes a record out and shows it, or anything made of it, asks
-/// `Sieve::once_more` first (SPEC 4.6).
-const RECORDS: [(&str, &str); 7] = [
+/// Who makes a filter, who asks it for a record, and who puts one into the store or takes one out of it, in the keeper, in
+/// the program and in the store itself. Whoever adds a line that takes a record out and shows it, or anything made of it,
+/// asks `Sieve::once_more` first (SPEC 4.6).
+///
+/// These take one out without the filter, since they show nobody anything:
+/// * `index.rs` makes the search index of what was filtered when it was stored. After a change of rules the index holds what
+///   the present rules have not read, until the re-scan (issue 38). Whoever shows a hit filters it first.
+/// * `read.rs` works out signals and families, and gives numbers and ids.
+/// * `records.rs` deletes, and looks whether a torrent is there already.
+const RECORDS: [(&str, &str); 14] = [
     (
         "sift-keeper/src/crawler.rs",
         "ToKeeper::Record(r, met) => sink.record(r, met),",
@@ -1424,6 +1442,28 @@ const RECORDS: [(&str, &str); 7] = [
         "sift-keeper/src/storing.rs",
         "false => records.add(&record, sighting, at),",
     ),
+    (
+        "sift-store/src/index.rs",
+        "let Some(record) = readable(from.record(id))? else {",
+    ),
+    (
+        "sift-store/src/records.rs",
+        "let record = self.record(*id)?.ok_or(Fault::Damaged)?;",
+    ),
+    ("sift-store/src/records.rs", "match self.record(id)? {"),
+    ("sift-store/src/records.rs", "match self.record(id)? {"),
+    (
+        "sift-store/src/records/read.rs",
+        "let record = self.record(id)?;",
+    ),
+    (
+        "sift-store/src/records/read.rs",
+        "let Some(own) = self.record(id)? else {",
+    ),
+    (
+        "sift-store/src/records/read.rs",
+        "let Some(other) = readable(self.record(claim.id))?.flatten() else {",
+    ),
 ];
 
 /// What two threads share in the writer, which looks like a switch and is none.
@@ -1438,7 +1478,7 @@ const QUEUED: [&str; 3] = [
 fn nothing_is_stored_but_past_the_filter() {
     let mut found = Vec::new();
     let all = root().join("crates");
-    for name in ["sift", "sift-keeper"] {
+    for name in ["sift", "sift-keeper", "sift-store"] {
         for f in shipped_sources(&crates()[name]) {
             if name == "sift" && !f.starts_with(crates()[name].join("src")) || tests_only(&all, &f)
             {
@@ -1744,21 +1784,22 @@ const GUARDS: &str = "fn asked<T>( &mut self, ask: impl FnOnce(&mut Engine) -> R
 
 /// Which files stop a panic, and which say what one does. Everywhere else it has to end the process (SPEC 4.9): the state
 /// it leaves is one that nobody thought of.
-const PANICS: [(&str, &str); 8] = [
+const PANICS: [(&str, &str); 9] = [
     ("sift-core/src/caught.rs", "catch_unwind"),
     ("sift-crawler/src/pipe.rs", "set_hook"),
     ("sift-filter/src/sieve.rs", "caught("),
     ("sift-keeper/src/run.rs", "set_hook"),
     // Ends the rule compiler without the message, which can quote a rule
     ("sift-rules/src/main.rs", "set_hook"),
-    // redb's, at a file that something else has changed
+    // Tantivy's and redb's, at a file that something else has changed
+    ("sift-store/src/index.rs", "caught("),
     ("sift-store/src/records.rs", "caught("),
     ("sift/tests/processes.rs", "catch_unwind"),
     ("sift/tests/processes.rs", "caught("),
 ];
 
 #[test]
-fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
+fn only_a_panic_of_the_filter_or_of_a_store_is_survived() {
     let mut found = Vec::new();
     for dir in crates().values() {
         for f in shipped_sources(dir) {
@@ -1786,6 +1827,12 @@ fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
         functions(&of("sift-store", "records.rs"), "caught("),
         [SURVIVED]
     );
+    let index = of("sift-store", "index.rs");
+    assert_eq!(functions(&index, "caught("), [SURVIVED]);
+    // Neither the thread that writes the index nor whoever searches gets at Tantivy but through that
+    assert_eq!(unguarded(&index), INNER);
+    let bare = index.replacen("self.with(Self::sweep)", "self.sweep()", 1);
+    assert_ne!(unguarded(&bare), INNER);
     let reading = of("sift-store", "records/read.rs");
     assert!(closes_after_a_panic(&reading));
     let careless = reading.replacen("self.close();", "", 1);
@@ -1810,6 +1857,47 @@ fn only_a_panic_of_the_filter_or_of_redb_is_survived() {
     assert!(unwinds(&manifest));
 }
 
+/// A panic in a thread that is not known to be Sift's is taken for one of the search index's, which is then made anew. So
+/// each thread of the keeper's process has a name, and it is on that list.
+#[test]
+fn every_thread_of_the_keeper_is_known_by_its_name() {
+    let own = read(&crates()["sift-keeper"].join("src/index.rs"));
+    let list = own.split("\nconst OWN: ").nth(1).unwrap();
+    let list = list.split("];").next().unwrap().split('=').nth(1).unwrap();
+    let known: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+    assert!(known.contains(&"main") && known.len() > 5, "{known:?}");
+    let mut found = vec!["main".to_owned()];
+    for name in ["sift-keeper", "sift"] {
+        for f in shipped_sources(&crates()[name].join("src")) {
+            let (names, unnamed) = threads(&read(&f));
+            assert_eq!(unnamed, 0, "{}", f.display());
+            found.extend(names);
+        }
+    }
+    found.sort();
+    let mut known: Vec<_> = known.into_iter().map(str::to_owned).collect();
+    known.sort();
+    assert_eq!(found, known);
+    let bad = "thread::spawn(f); scope.spawn(g); Builder::new().spawn(h); named(\"x\")\n.spawn(i)";
+    assert_eq!(threads(bad), (vec!["x".to_owned()], 3));
+}
+
+/// The names that threads are given in this source, and how many are begun without one.
+fn threads(source: &str) -> (Vec<String>, usize) {
+    let code = code(source);
+    let mut names = Vec::new();
+    for way in [".name(\"", "named(\""] {
+        let named = code.split(way).skip(1);
+        names.extend(named.map(|rest| rest.split('"').next().unwrap().to_owned()));
+    }
+    let begun = [".spawn(", "::spawn(", ".spawn_scoped("];
+    let begun: usize = begun.iter().map(|way| code.matches(way).count()).sum();
+    // The crawler is a process
+    let begun = begun - code.matches("command.spawn()").count();
+    let unnamed = begun.saturating_sub(names.len());
+    (names, unnamed)
+}
+
 /// The one way through redb for all that works with the store.
 const SURVIVED: &str = "fn survived<T>(work: impl FnOnce() -> T) -> Option<T> { caught(work) }";
 
@@ -1819,6 +1907,28 @@ const GUARDED: [(&str, &str); 3] = [
     ("records/renew.rs", "make_as(backend, store, SCHEMA)"),
     ("records/renew.rs", "renewed(old, new)"),
 ];
+
+/// What can be called from outside without [`SURVIVED`] in `index.rs`: it makes a query or a number, or looks at a name.
+const INNER: [&str; 4] = ["kind_number", "is_name", "is_own", "asks"];
+
+/// The public functions that do not go through it, by themselves or through one that does.
+fn unguarded(source: &str) -> Vec<String> {
+    let code = code(source);
+    let mut found = Vec::new();
+    for part in code.split("pub fn ").skip(1) {
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let body = part.split("\n    }\n").next().unwrap();
+        let body = body.split("\n}\n").next().unwrap();
+        let ways = ["guarded(||", "self.with(", "self.look("];
+        if !ways.iter().any(|way| body.contains(way)) {
+            found.push(name);
+        }
+    }
+    found
+}
 
 /// Whether this call stands in the file once, and there in a `guarded`.
 fn is_guarded(source: &str, call: &str) -> bool {
@@ -2902,6 +3012,8 @@ fn the_scans_see_what_they_look_for() {
         "use sift_store::*;",
         "use sift_store as other;",
         "use redb::Database;",
+        "use sift_store::{deny::View, index::Index};",
+        "fn a(i: &tantivy::Index) {}",
     ] {
         assert!(names_the_store(bad).is_some(), "{bad}");
     }

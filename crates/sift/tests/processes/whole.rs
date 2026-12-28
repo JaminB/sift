@@ -14,12 +14,14 @@ use sift_keeper::{
     crawler::Crawler,
     deny::{Deny, Now, install_key},
     files::Data,
+    index::State,
     places::Places,
     records::Records,
     testkit::{Signer, rule_set},
 };
 use sift_wire::id::InfoHash;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -105,6 +107,17 @@ fn play_with(home: &str, until: bool, program: &Path, argument: &str) -> ! {
         eprintln!("{why}");
     }
     process::exit(i32::from(ended.is_err()));
+}
+
+/// Every word in the files of the index in this folder.
+fn words(dir: &Path) -> BTreeSet<String> {
+    let files = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let files = files.filter(|path| path.extension().is_some_and(|end| end == "term"));
+    files
+        .flat_map(|path| sift_store::index::testkit::words(fs::read(path).unwrap()))
+        .collect()
 }
 
 /// Ended however the test ends, and its crawler with it.
@@ -282,6 +295,7 @@ pub fn finds_and_keeps() {
     let want = [
         "deny.bin",
         "install.key",
+        "meta.json",
         "nodes.bin",
         "sift.log",
         "store.redb",
@@ -323,12 +337,35 @@ pub fn finds_and_keeps() {
     assert_eq!(before, first);
     let once = [
         "a new store.redb was begun",
+        "a new search index is made from store.redb: there was none. No torrent is lost, and until it is done a search does not find all",
         "the way out is lost: nothing is sent but to bring it back",
         "the way out is ready",
     ];
     for line in first {
         assert!(second.contains(&line) || once.contains(&&*line), "{line}");
     }
+
+    // The words of the index are looked at by themselves, since its bytes do not show them. The kept one comes into it 30 s
+    // later or at the next start, so it may not be there before the index has followed once more
+    let folder = home.0.join("data/index");
+    let mut found = words(&folder);
+    let data = Arc::new(Data::open(&home.0.join("data")).unwrap());
+    let (records, _) = Records::open(&data, None, now).unwrap();
+    let index = records.index().unwrap();
+    let began = std::time::Instant::now();
+    while index.state() != State::Ready {
+        assert!(began.elapsed().as_secs() < 90);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(index.stop(std::time::Duration::from_secs(90)));
+    found.append(&mut words(&folder));
+    assert!(["plum", "marble"].iter().all(|word| found.contains(*word)));
+    let bad: Vec<_> = world::WORDS.iter().flat_map(|w| w.split(' ')).collect();
+    assert!(
+        !found
+            .iter()
+            .any(|word| bad.iter().any(|b| word.contains(b)))
+    );
 }
 
 /// How many lies there are, and which of them the keeper has to find out by itself.

@@ -434,7 +434,8 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
     log.events_lost(4);
     log.finish(Duration::ZERO);
     let text = fs::read_to_string(places.data.join("sift.log")).unwrap();
-    let said: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+    let lines = text.lines().filter(|line| !of_a_new_index(line));
+    let said: Vec<_> = lines.map(|l| l.split_once(' ').unwrap().1).collect();
     assert_eq!(
         said[1..],
         [
@@ -482,7 +483,7 @@ fn the_crawler_hears_after_each_look_whether_packets_may_leave() {
     // The next run knows it
     assert_eq!(watch(&[Sign::NoVpn], &over), [false]);
     // What the config says needs one look and no word
-    assert_eq!(watch(&[Sign::Tunnel, Sign::Vpn], &over), []);
+    assert!(watch(&[Sign::Tunnel, Sign::Vpn], &over).is_empty());
     let log = fs::read_to_string(dir.0.join("sift.log")).unwrap();
     assert_eq!(log.matches("sift go-on").count(), 2);
     assert!(log.contains("Sift's own tunnel"));
@@ -711,6 +712,11 @@ fn writing(desk: &Desk, data: &Arc<Data>) -> thread::JoinHandle<()> {
     thread::spawn(move || writer.run(&queue))
 }
 
+/// Its thread may say so before Sift ends or not. It says nothing of a torrent.
+fn of_a_new_index(line: &str) -> bool {
+    line.ends_with(&Event::IndexMade(index::Why::None).to_string())
+}
+
 /// What the store has of it: how often it was seen, and by how many nodes.
 fn seen(data: &Arc<Data>, hash: &InfoHash) -> Option<(u32, u32)> {
     let (records, _) = Records::open(data, None, now()).unwrap();
@@ -741,7 +747,12 @@ fn a_torrent_known_as_refused_is_not_stored() {
         let dir = Dir::new(&format!("run-known-{n}"));
         let (data, mut desk, _crawler) = set_on_desk(&dir);
         desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
-        let before = fs::read(dir.0.join("sift.log")).unwrap();
+        let log = || {
+            let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+            let lines = text.lines().filter(|line| !of_a_new_index(line));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let before = log();
         desk.refused(Mark::of(&InstallKey::new(KEY), &refused));
         let writing = writing(&desk, &data);
         let mut record = sift_core::testkit::record("plum", 1);
@@ -751,7 +762,7 @@ fn a_torrent_known_as_refused_is_not_stored() {
         writing.join().unwrap();
         let stored = seen(&data, &hashes.key()).is_some();
         assert_eq!(stored, kept, "{n}");
-        assert_eq!(fs::read(dir.0.join("sift.log")).unwrap(), before, "{n}");
+        assert_eq!(log(), before, "{n}");
     }
 }
 
@@ -939,8 +950,8 @@ fn refusals_are_saved_before_the_store() {
 }
 
 /// The writer refuses something after the marks were saved, and another program holds the file: the save is tried again for
-/// as long as the end has, and not once. After a failure it is. The writer has ended by then, and the queue was closed a second
-/// time, as in `with_keys`.
+/// as long as the end has, and not once. After a failure it is. It has as long also when the writer has ended by then, and the queue
+/// was closed a second time.
 #[test]
 fn what_the_writer_refused_last_is_saved_too() {
     let dir = Dir::new("run-rest");
@@ -956,7 +967,7 @@ fn what_the_writer_refused_last_is_saved_too() {
     let looking = desk.clone();
     let (done, ended) = mpsc::channel();
     let ending = thread::spawn(move || {
-        desk.save_the_rest();
+        Around::save_the_rest(&desk);
         done.send(()).unwrap();
     });
     // Many tries long
@@ -974,7 +985,7 @@ fn what_the_writer_refused_last_is_saved_too() {
     looking.with(|inside| inside.failed = Some(why));
     let _held = Held::new(&dir);
     let began = Instant::now();
-    looking.save_the_rest();
+    Around::save_the_rest(&looking);
     assert!(began.elapsed() < Duration::from_secs(60));
 }
 

@@ -23,6 +23,7 @@ sift-filter = { path = "../sift-filter" }
 sift-store = { path = "../sift-store" }
 sift-sys = { path = "../sift-sys" }
 sift-wire = { path = "../sift-wire" }
+tantivy = { version = "0.27.0", default-features = false, features = ["mmap"] }
 toml = { version = "1.1.8", default-features = false, features = ["parse"] }
 
 [dev-dependencies]

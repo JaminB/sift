@@ -7,9 +7,11 @@ mod crash;
 mod crowd;
 mod engine;
 mod generate;
+mod index;
 mod measure;
 mod parts;
 mod report;
+mod rounds;
 mod sqlite;
 mod store;
 mod tantive;
@@ -50,7 +52,7 @@ struct Options {
     compact: bool,
 }
 
-const USAGE: &str = "sift-bench all|make|report|variants|store [--torrents N] [--rounds N] [--kills N] [--data DIR] \
+const USAGE: &str = "sift-bench all|make|report|variants|store|index|rounds|large [--torrents N] [--rounds N] [--kills N] [--data DIR] \
     [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] \
     [--seconds N] [--quiet PERCENT] [--compact yes|no]";
 
@@ -437,6 +439,22 @@ fn main() -> R<()> {
             let _alone = alone(&o.data, "run.lock")?;
             store::measure(&o)
         }
+        "index" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            index::measure(&o)
+        }
+        "large" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            rounds::large(&o)
+        }
+        "rounds" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            rounds::measure(&o)
+        }
+        "index-read" => index::read(&options(rest)?),
         _ => Err(USAGE.into()),
     }
 }

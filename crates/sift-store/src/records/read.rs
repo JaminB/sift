@@ -4,7 +4,7 @@ use super::{
     CHANGED, Fault, HASHES, Id, LISTS, META, META_USED, Mark, Numbers, PRINTS, RECORDS, SEEN, Seen,
     TITLES,
     crowd::{CROWD, Rows},
-    guarded, has, number, pack, readable,
+    forgotten, guarded, has, number, pack, readable,
     renew::{Left, left},
     short, survived, with_id,
 };
@@ -192,6 +192,11 @@ impl Snapshot {
         })
     }
 
+    /// Whether there is a torrent under this id, readable or not.
+    pub fn has(&self, id: Id) -> Result<bool, Fault> {
+        self.read(|tx| Ok(tx.open_table(RECORDS)?.get(id.0)?.is_some()))
+    }
+
     pub fn record(&self, id: Id) -> Result<Option<Record>, Fault> {
         self.read(|tx| record(&tx.open_table(RECORDS)?, &tx.open_table(LISTS)?, id.0))
     }
@@ -329,10 +334,11 @@ impl Snapshot {
     }
 
     /// The torrents behind `after` that an index with this mark has and that were seen again, were deleted or may have other
-    /// marks since, at most so many. Of a change that concerns many torrents it hears over several commits. New ones it finds with [`ids`](Self::ids) from [`Mark::next`] on.
+    /// marks since, at most so many. Of a change that concerns many torrents it hears over several commits. New ones it
+    /// finds with [`ids`](Self::ids) from [`Mark::next`] on.
     ///
-    /// `None` when the index is not one of this store or is ahead of it, since an older copy was put back: then it has to
-    /// be built anew.
+    /// `None` when the index has to be built anew: it is not one of this store; it is ahead of it, since an older copy of
+    /// the store was put back; or it is an older copy itself, and what changed after it was already forgotten.
     pub fn changed(
         &self,
         since: &Mark,
@@ -341,6 +347,11 @@ impl Snapshot {
     ) -> Result<Option<Vec<Id>>, Fault> {
         let now = self.mark()?;
         if since.store != now.store || since.next > now.next || since.change > now.change {
+            return Ok(None);
+        }
+        let forgotten = self.read(|tx| forgotten(&tx.open_table(META)?))?;
+        // Not over what there is, or a wrong number would have it built anew for ever
+        if since.change < forgotten.min(now.change) {
             return Ok(None);
         }
         let from = after.map_or(0, |id| id.0.saturating_add(1));

@@ -37,7 +37,7 @@
 //!
 //! Nothing here opens a file. The keeper hands over something that can be read and written ([`Backend`]).
 
-mod crowd;
+pub(crate) mod crowd;
 mod pack;
 mod read;
 mod renew;
@@ -97,6 +97,9 @@ const META_BATCH: &str = "last commit";
 const META_USED: &str = "used";
 /// Over the store's number and the two next ones ([`check`]). They have no other seal, and a wrong one would lose something.
 const META_CHECK: &str = "check of the numbers";
+/// The change up to which the rows of `changed` were given away, since an index said that it has them. Not there when none
+/// were. An index with an older mark than that cannot be told what it missed.
+const META_FORGOTTEN: &str = "changes forgotten";
 /// How far the round is in which an index is told of all torrents (`crowd.rs`). Not there when there is none.
 const META_ROUND: &str = "round";
 /// What was left out of this file when it was written, until that was told. Not there when it is nothing.
@@ -365,6 +368,22 @@ impl Mark {
     /// The first id the index does not have. Those from here on are new to it.
     pub fn next(&self) -> Id {
         Id(self.next)
+    }
+
+    /// For an index that has as many changes as this, and only the torrents before this id.
+    pub fn before(self, next: Id) -> Self {
+        Self {
+            next: next.0.min(self.next),
+            ..self
+        }
+    }
+
+    /// For an index that has the torrents of this one, but only the changes of that one.
+    pub fn with_changes_of(self, older: &Self) -> Self {
+        Self {
+            change: older.change.min(self.change),
+            ..self
+        }
     }
 }
 
@@ -696,6 +715,12 @@ fn with_id<const N: usize, const M: usize>(of: &[u8; N], id: u64) -> [u8; M] {
     out
 }
 
+/// Has no seal of its own. When it is wrong an index is built anew for nothing, or, if it is too low and a copy of the
+/// index from before was put back as well, that index keeps torrents that were deleted.
+fn forgotten(meta: &impl ReadableTable<&'static str, u64>) -> Result<u64, Fault> {
+    Ok(meta.get(META_FORGOTTEN)?.map_or(0, |n| n.value()))
+}
+
 fn number(meta: &impl ReadableTable<&'static str, u64>, name: &str) -> Result<u64, Fault> {
     Ok(meta.get(name)?.ok_or(Fault::Damaged)?.value())
 }
@@ -818,6 +843,7 @@ impl<'t> Writing<'t> {
         if numbers.anew {
             // An index that is built anew needs none of it
             changed.retain(|_, _| false)?;
+            meta.remove(META_FORGOTTEN)?;
             meta.remove(META_ROUND)?;
         }
         Ok(Self {
@@ -865,6 +891,10 @@ impl<'t> Writing<'t> {
                 Change::Indexed(mark) => {
                     if mark.store == self.store {
                         self.changed.retain(|_, change| change >= mark.change)?;
+                        // One that is higher than any change is damage, and would have an index made anew each time
+                        let before = Some(forgotten(&self.meta)?).filter(|b| *b <= self.change);
+                        let now = mark.change.min(self.change).max(before.unwrap_or(0));
+                        self.meta.insert(META_FORGOTTEN, now)?;
                     }
                 }
             }
@@ -1212,4 +1242,4 @@ fn row(len: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

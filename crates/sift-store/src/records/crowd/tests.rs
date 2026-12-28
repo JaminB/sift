@@ -22,7 +22,7 @@ use std::{
 const PIECE: u64 = 16_384;
 
 /// The name of a release, another title for each `n`.
-fn film(n: usize) -> String {
+pub(crate) fn film(n: usize) -> String {
     let word = ["Glass", "Marble", "Velvet", "Copper"][n % 4];
     let letters: String = n.to_string().bytes().map(|b| char::from(b + 49)).collect();
     format!("{word} {letters} 2011 1080p BluRay")
@@ -30,7 +30,7 @@ fn film(n: usize) -> String {
 
 /// A torrent with its hash made of `n`. `program` is the v1 identity of its `a.exe`, which is its main file unless there
 /// is a `film` of so many pieces beside it.
-fn made(n: u32, name: &str, program: Option<u8>, film: u64) -> Record {
+pub(crate) fn made(n: u32, name: &str, program: Option<u8>, film: u64) -> Record {
     let mut files = Vec::new();
     if program.is_some() {
         files.push(file("a.exe".into(), 4 * PIECE));
@@ -138,7 +138,7 @@ impl Index {
 }
 
 /// The signals of every torrent, from rows that are not the store's but made here of its torrents.
-fn truth(store: &Store) -> BTreeMap<u64, Risk> {
+pub(crate) fn truth(store: &Store) -> BTreeMap<u64, Risk> {
     struct Plain(BTreeSet<Key>);
     impl Plain {
         fn class(&self, group: &Group, class: u8) -> impl Iterator<Item = &Key> {
@@ -298,7 +298,7 @@ fn no_mark_passes_between_hybrids_that_contradict_each_other() {
 
 /// Work by chance on few titles and programs, so that verdicts come and go all the time, with commits in any place and an
 /// index that looks now and then.
-fn turmoil(seed: u64, steps: usize) -> Vec<(Record, bool)> {
+pub(crate) fn turmoil(seed: u64, steps: usize) -> Vec<(Record, bool)> {
     let mut rng = Rng(seed);
     (0..steps)
         .map(|_| {
@@ -321,7 +321,7 @@ fn turmoil(seed: u64, steps: usize) -> Vec<(Record, bool)> {
         .collect()
 }
 
-fn apply(store: &mut Store, (r, there): &(Record, bool)) {
+pub(crate) fn apply(store: &mut Store, (r, there): &(Record, bool)) {
     if *there {
         add(store, r);
     } else {

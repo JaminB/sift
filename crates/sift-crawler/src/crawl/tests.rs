@@ -743,8 +743,13 @@ fn nothing_is_sent_to_an_address_of_sifts_own() {
                 sim.set(State::Ready);
             }
             run.until(120).await;
-            run.end().await;
-            sim.take_sent()
+            let counts = Sorted::of(run.end().await.1).counts;
+            let sent = sim.take_sent();
+            // Nor is it counted as sent
+            let datagram = |s: &&Sent| matches!(s.what, What::Datagram(_));
+            let asked = sent.iter().filter(datagram).count() as u64;
+            assert_eq!(counts[&(Counter::QueriesSent as u8)], asked);
+            sent
         })
     };
     let count = |sent: &[Sent], ip: Ipv4Addr, from: Duration| {

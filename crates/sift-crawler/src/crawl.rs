@@ -363,10 +363,9 @@ impl<T: Road> Crawl<T> {
         let (asked, ticket) = self.next(now)?;
         let to = asked.to;
         let packet = self.open.ask(asked, ticket, now, &mut self.random);
-        self.batch.count(Counter::QueriesSent, 1);
-        if self.may(to) {
-            // An error means that the way out is lost, which the next look finds
-            let _ = self.way.send(to, &packet);
+        // An error means that the way out is lost, which the next look finds
+        if self.may(to) && self.way.send(to, &packet).is_ok() {
+            self.batch.count(Counter::QueriesSent, 1);
         }
         Ok(())
     }
@@ -464,8 +463,9 @@ impl<T: Road> Crawl<T> {
         let (name, port) = names.pop_front()?;
         let ticket = self.queries.pace.sent(false, now, (self.random)() as u32);
         let packet = self.open.ask_named(ticket, now, &mut self.random);
-        self.batch.count(Counter::QueriesSent, 1);
-        let _ = self.way.send_named(&name, port, &packet);
+        if self.way.send_named(&name, port, &packet).is_ok() {
+            self.batch.count(Counter::QueriesSent, 1);
+        }
         Some(Ok(()))
     }
 

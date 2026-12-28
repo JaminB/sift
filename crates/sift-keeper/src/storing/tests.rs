@@ -128,8 +128,8 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     // The third is not there: deleted in the meantime, or taken for stored by the crawler's filter by mistake
     let again = Again::new(vec![(hash(1), 7), (hash(3), 1)]).unwrap();
     queue.again(again, at(9), never);
-    queue.nodes(b"one".to_vec(), never);
-    queue.nodes(b"two".to_vec(), never);
+    queue.nodes(b"one".to_vec());
+    queue.nodes(b"two".to_vec());
     queue.close(Duration::from_secs(60));
     work.writer.run(&queue);
     queue.wait(Duration::from_secs(600));
@@ -159,6 +159,46 @@ fn a_store_that_is_full_is_committed_and_given_the_same_again() {
     drop(work);
     let times = 3 + 1024 * (lots as u32 + 2);
     assert_eq!(held(&dir), [(0, times, 3, 1), (1, 3, 3, 1)]);
+}
+
+/// A record with a short path can have much text elsewhere: names of keys, the publisher.
+#[test]
+fn all_text_of_a_record_counts() {
+    let bare = torrent(1, 0);
+    let text = || "x".repeat(512);
+    let full = Record {
+        source: Some(text()),
+        publisher: Some(text()),
+        publisher_url: Some(text()),
+        other_keys: (0..16).map(|_| text()).collect(),
+        ..bare.clone()
+    };
+    assert!(weight(&full) >= weight(&bare) + 19 * 512 + 16 * size_of::<String>());
+    let queue = Queue::default();
+    for _ in 0..10_000 {
+        queue.record(full.clone(), MET, at(1), || true);
+    }
+    let waiting = queue.with(|waiting, _| waiting.jobs.len());
+    assert!(waiting * 19 * 512 < BYTES, "{waiting}");
+}
+
+/// One waits at most, the newest, and it is there also when Sift ends with a full queue.
+#[test]
+fn the_last_node_cache_is_never_left_out() {
+    let queue = Queue::default();
+    let large = torrent(1, 4 << 20);
+    queue.nodes(b"one".to_vec());
+    for _ in 0..40 {
+        queue.record(large.clone(), MET, at(1), || true);
+    }
+    queue.nodes(b"two".to_vec());
+    queue.with(|waiting, _| {
+        let nodes = waiting.jobs.iter().filter_map(|(job, _)| match job {
+            Job::Nodes(bytes) => Some(&bytes[..]),
+            _ => None,
+        });
+        assert_eq!(nodes.collect::<Vec<_>>(), [b"two"]);
+    });
 }
 
 /// The reader of the pipe goes on while there is room, waits then, and does not when Sift ends.

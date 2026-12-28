@@ -485,7 +485,7 @@ impl Sink for Desk {
             Cache::read(&bytes, key).is_some().then_some(bytes)
         });
         if let Some(bytes) = whole.flatten() {
-            self.queue.nodes(bytes, || self.stopper.asked());
+            self.queue.nodes(bytes);
         }
     }
     fn refused(&mut self, mark: Mark) {

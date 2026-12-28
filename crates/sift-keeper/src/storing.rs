@@ -31,6 +31,7 @@ use std::{
 };
 
 /// What may wait here. One record can be near a tenth of it, and at 5 torrents a second it is room for minutes.
+/// The node cache is not counted.
 const BYTES: usize = 64 << 20;
 /// What a message takes beside its text, so that small ones have an end too.
 const EACH: usize = 1 << 10;
@@ -73,10 +74,19 @@ impl Queue {
         self.push(Job::Again(again, now), 32 << 10, ending);
     }
 
-    /// The whole of the node cache, already looked at.
-    pub fn nodes(&self, bytes: Vec<u8>, ending: impl Fn() -> bool) {
-        let len = bytes.len();
-        self.push(Job::Nodes(bytes), len, ending);
+    /// The whole of the node cache, already looked at. It takes the place of one that still waits, so there is one at most, and
+    /// it needs no room: the last one says how long each node is to be let alone, and nobody can find that out again.
+    pub fn nodes(&self, bytes: Vec<u8>) {
+        self.with(|mut waiting, changed| {
+            if waiting.over || waiting.end.is_some() {
+                return;
+            }
+            waiting
+                .jobs
+                .retain(|(job, _)| !matches!(job, Job::Nodes(_)));
+            waiting.jobs.push_back((Job::Nodes(bytes), 0));
+            changed.notify_all();
+        });
     }
 
     /// Waits for room, but not when Sift is `ending`.
@@ -169,10 +179,19 @@ impl Queue {
     }
 }
 
-/// About what a record takes in memory.
+/// What a record takes in memory, but for what the allocator adds.
 fn weight(record: &Record) -> usize {
     let paths: usize = record.files.iter().map(|f| f.path.len()).sum();
-    paths + size_of_val(&*record.files) + record.name.len()
+    let others = [&record.source, &record.publisher, &record.publisher_url];
+    let texts = others.into_iter().flatten().chain(&record.other_keys);
+    let texts: usize = texts.map(String::len).sum();
+    let endings = &record.derived.extensions;
+    let lists = size_of_val(&*record.files)
+        + size_of_val(&*record.other_keys)
+        + size_of_val(&*record.identities)
+        + size_of_val(&**endings);
+    let endings: usize = endings.iter().map(|e| e.name.len()).sum();
+    size_of::<Record>() + record.name.len() + paths + texts + endings + lists
 }
 
 /// What the writer needs of the rest of the keeper.

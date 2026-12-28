@@ -1142,7 +1142,8 @@ Facts and unknowns:
     once, hears no, goes on with handshakes over the old socket, and says in the state of the tunnel that a new address
     needs a new crawler. When the tunnel has been lost for about a minute in that state, the crawler ends with a reason
     of its own and the keeper starts another at once, with growing pauses. That is no crash and does not count as one.
-    An endpoint that was only silent costs such a start too: nothing tells the two apart.
+    An endpoint that was only silent costs such a start too: nothing tells the two apart. Not built yet: until then the tunnel stays
+    lost and sends nothing, and the owner has to start Sift anew (#128).
   * Run by hand: on Linux without the sandbox, between two network namespaces, connecting again was enough. The tunnel was
     lost 8 s after the address was gone and back 10 s after a new one was there, or 15 s after when there had been none
     for 35 s. On Windows only the choice of the new address was tried, on one machine. On macOS it follows from the
@@ -1438,11 +1439,11 @@ up, for 131,072 hashes at most, and more are left out.
 
 **G has a queue of its own in the keeper**, of 64 MiB, between the pipe and the one thread that writes the store. A commit can take seconds and a full disk is tried for a minute (4.9);
 meanwhile refusals, events and the last message are read on. When it is full the pipe waits, and with it F and E, and nothing is thrown away. Only a Sift that is
-ending waits for no room there: what is left out was never told as stored, and is met again. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
+ending waits for no room there: what is left out was never told as stored, and is met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; drain F; G commits
 what was refused, then the store, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
-F and G drain. After it everything goes on by itself: open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up. If a loss was over before
+F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up. If a loss was over before
 the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
 

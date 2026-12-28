@@ -316,8 +316,7 @@ impl<T: Road> Crawl<T> {
                 Event::Packet(from, data) => self.hear(from, &data),
                 Event::Idle(worker) => self.worker = Some(worker),
                 // The way out can be lost while the names are looked up. Then this is no answer, and the next look says so
-                Event::Found(nodes)
-                    if nodes.is_empty() && self.state.has_changed().unwrap_or(false) => {}
+                Event::Found(_) if self.state.has_changed().unwrap_or(false) => {}
                 Event::Found(nodes) => {
                     self.names = None;
                     self.walk.bootstrap(nodes);

@@ -457,11 +457,15 @@ impl<O: Order> Discover<O> {
         if now < from {
             return Err(from);
         }
-        // A look-up can take longer than the pause, and then this is said again while it goes on
-        self.before.get_or_insert(self.lost_pause);
+        // A look-up can take longer than the pause. What is said again while it goes on is no new attempt
+        let pause = self.before.unwrap_or_else(|| {
+            let pause = self.lost_pause;
+            self.lost_pause = (pause * 2).min(LOST_MOST);
+            pause
+        });
+        self.before = Some(pause);
         self.owed = false;
-        self.lost = now.saturating_add(self.lost_pause);
-        self.lost_pause = (self.lost_pause * 2).min(LOST_MOST);
+        self.lost = now.saturating_add(pause);
         self.back.clear();
         Ok(())
     }

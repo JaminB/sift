@@ -875,6 +875,7 @@ fn the_pause_between_two_bootstraps_grows_and_no_single_network_shortens_it() {
     let mut pauses = vec![];
     let mut lost = |b: &mut Bench| {
         assert!(matches!(b.next(now), Next::Lost));
+        b.d.bootstrap([]);
         let Next::Wait(until) = b.next(now) else {
             panic!("twice at once");
         };
@@ -961,6 +962,13 @@ fn a_list_lost_with_the_way_out_is_asked_for_again_at_once() {
     assert!(matches!(b.next(1020 * SEC), Next::Lost));
     b.d.bootstrap([]);
     assert_eq!(until(&mut b, 1021 * SEC), 1140 * SEC);
+    // One that takes as long and ends by itself is one attempt too: the next pause is the double of its own, not more
+    assert!(matches!(b.next(1140 * SEC), Next::Lost));
+    assert!(matches!(b.next(1380 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert!(matches!(b.next(1620 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert_eq!(until(&mut b, 1621 * SEC), (1620 + 480) * SEC);
 }
 
 /// The same with nodes that are known and may all be gone: nobody waits a second time for them to be silent. If one of them
@@ -1340,7 +1348,11 @@ fn the_bootstrap_list_is_asked_for_when_few_networks_are_known() {
             match b.next(now) {
                 Next::Ask(..) => {}
                 Next::Wait(until) => now = until.min(now + SEC),
-                Next::Lost => lost.push((now - SEC).as_secs()),
+                Next::Lost => {
+                    lost.push((now - SEC).as_secs());
+                    // As its caller does, also with nobody in it
+                    b.d.bootstrap([]);
+                }
             }
         }
         lost

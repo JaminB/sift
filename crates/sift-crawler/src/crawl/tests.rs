@@ -1085,7 +1085,11 @@ fn a_look_up_that_fails_with_the_loss_is_no_attempt() {
     simulate(async {
         let sim = sim(&dht, 6);
         let mut start = start(&[]);
-        start.settings.bootstrap = vec![Bootstrap::Named(Name::new("a.example").unwrap(), 1)];
+        // With an address of nobody in the list there is something to hand over, and it is no answer all the same
+        start.settings.bootstrap = vec![
+            Bootstrap::At("185.0.0.9:9".parse().unwrap()),
+            Bootstrap::Named(Name::new("a.example").unwrap(), 1),
+        ];
         let mut way = Through::new(&sim);
         way.flaps = true;
         let run = Run::new(&sim, way, start, 6, QUEUE);

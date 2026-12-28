@@ -1809,6 +1809,37 @@ fn what_changed_after_the_mark_is_not_forgotten() {
     assert_eq!(s.changed(&mark, None, 1), Ok(Some(vec![Id(0)])));
 }
 
+/// An index from before, put back, says less than the last one did. What that had is forgotten all the same, so the older one
+/// is not told of a few changes as if they were all.
+#[test]
+fn what_was_forgotten_stays_so_when_an_older_mark_comes() {
+    let mut store = open_at(&empty());
+    (1..4).for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+    let mut marks = Vec::new();
+    for n in 1..4 {
+        store.sight(torrent(n).hashes.key(), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+        marks.push(store.shelf().snapshot().unwrap().mark().unwrap());
+    }
+    let asked = |store: &Store, mark: &Mark| {
+        let s = store.shelf().snapshot().unwrap();
+        s.changed(mark, None, 9).unwrap()
+    };
+    assert_eq!(asked(&store, &marks[0]), Some(vec![Id(1), Id(2)]));
+    for told in [1, 0] {
+        store.indexed(marks[told]);
+        store.commit().unwrap();
+        assert_eq!(asked(&store, &marks[0]), None, "{told}");
+        assert_eq!(asked(&store, &marks[1]), Some(vec![Id(2)]));
+    }
+    // One with all torrents and fewer changes, as an index has it that is not done with them
+    let both = marks[2].with_changes_of(&marks[1]);
+    assert_eq!((both.next, both.change), (marks[2].next, marks[1].change));
+    assert_eq!(marks[1].with_changes_of(&marks[2]), marks[1]);
+    let s = store.shelf().snapshot().unwrap();
+    assert_eq!((s.has(Id(2)), s.has(Id(3))), (Ok(true), Ok(false)));
+}
+
 /// No torrent has the same hash twice, but one can be sent.
 #[test]
 fn a_hash_that_is_there_twice_counts_once() {

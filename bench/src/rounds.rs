@@ -5,7 +5,7 @@
 use crate::{
     Options, R,
     crowd::{Maker, film},
-    generate::{NOW, Shape},
+    generate::{NOW, Shape, file},
     index::{mapped, open_store, own_memory, watched},
     measure,
     parts::ms,
@@ -14,13 +14,14 @@ use crate::{
 };
 use sift_core::{
     identity::{Identity, Print},
-    record::Record,
+    record::{Hashes, Record},
     testkit,
 };
 use sift_store::{
-    index::{Index, Writer},
+    index::{Index, SEEN_AGAIN, Writer},
     records::{FileBackend, Id, Not, Store, make},
 };
+use sift_wire::id::InfoHash;
 use std::{path::Path, time::Instant};
 
 /// Of the program that nearly all have, and of one that as many have as are told of at once.
@@ -166,9 +167,11 @@ impl Bench<'_> {
 
     /// Until the store has nothing more to tell.
     fn settle(&mut self) -> R<()> {
-        while self.store.waits() {
+        let mut later = false;
+        while self.store.waits() || later {
             self.store.commit()?;
             let done = self.writer.follow(&self.store.shelf(), |_| true)?;
+            later = done.later;
             if let Some(mark) = done.mark {
                 self.store.indexed(mark);
             }
@@ -292,5 +295,95 @@ pub fn measure(o: &Options) -> R<()> {
     drop((s, index, b));
     std::fs::remove_dir_all(&dir)?;
     std::fs::remove_file(&at)?;
+    Ok(())
+}
+
+/// A torrent with so many words in its paths, all different, of so many letters.
+fn wide(n: u64, words: usize, letters: usize) -> Record {
+    let mut rng = Rng::new(9, n);
+    let (mut files, mut path) = (Vec::new(), String::new());
+    for word in 0..words {
+        let mut text = format!("{word:03x}");
+        while text.len() < letters {
+            text.push(char::from(b'a' + rng.below(26) as u8));
+        }
+        if path.len() + text.len() > 240 {
+            files.push(file(std::mem::take(&mut path), 100));
+        }
+        path.push_str(&text);
+        path.push(' ');
+    }
+    files.push(file(path, 100));
+    let mut r = testkit::torrent(&format!("Quill {n}"), files);
+    let mut hash = [7; 20];
+    hash[..8].copy_from_slice(&n.to_le_bytes());
+    r.hashes = Hashes::V1(InfoHash(hash));
+    r
+}
+
+/// What torrents with very many words cost the index, once each has to be written anew.
+pub fn large(o: &Options) -> R<()> {
+    let (at, dir) = (o.data.join("store.redb"), o.data.join("index"));
+    for (words, letters, count) in [
+        (200, 6, 20_000),
+        (32_768, 3, 300),
+        (32_768, 7, 300),
+        (32_768, 60, 150),
+    ] {
+        std::fs::create_dir_all(&dir)?;
+        measure::room(&o.data, o.floor * measure::GB)?;
+        let mut open = std::fs::File::options();
+        let file = open.read(true).write(true).create_new(true).open(&at)?;
+        make(Box::new(FileBackend::new(file)), 1)?;
+        let mut store = open_store(&at)?;
+        for n in 0..count {
+            assert!(add(&mut store, &wide(n, words, letters))?);
+        }
+        store.commit()?;
+        let index = Index::make(mapped(&dir)?)?;
+        let mut writer = Writer::new(&index)?;
+        let start = Instant::now();
+        let done = writer.follow(&store.shelf(), |_| true)?;
+        let made = ms(start) / count as f64;
+        println!(
+            "{count} torrents with {words} words of {letters}: {made:.2} ms each when new, {} cut, {} bytes each",
+            done.cut,
+            measure::size(&dir)? / count
+        );
+        // A day later all are written anew, and then all are told of again
+        for (what, at) in [
+            ("written anew", NOW + SEEN_AGAIN),
+            ("only read", NOW + SEEN_AGAIN),
+        ] {
+            for n in 0..count {
+                let one = wide(n, 1, 3).hashes.key();
+                if store.sight(one, HEARD, at) == Err(Not::Full) {
+                    store.commit()?;
+                    assert_eq!(store.sight(one, HEARD, at), Ok(()));
+                }
+            }
+            store.commit()?;
+            let (mut times, mut changed) = (Vec::new(), 0);
+            loop {
+                let start = Instant::now();
+                let done = writer.follow(&store.shelf(), |_| true)?;
+                times.push(ms(start));
+                changed += done.changed;
+                if !done.later {
+                    break;
+                }
+            }
+            let sum: f64 = times.iter().sum();
+            let most = times.iter().copied().fold(0.0, f64::max);
+            println!(
+                "  {what}: {changed} changed in {} follows, {:.2} ms a torrent, the longest follow {most:.0} ms",
+                times.len(),
+                sum / count as f64
+            );
+        }
+        drop((index, writer, store));
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::remove_file(&at)?;
+    }
     Ok(())
 }

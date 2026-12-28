@@ -83,6 +83,8 @@ pub enum Event {
     IndexSavedAgain,
     /// It failed too often and is left alone until the next start.
     IndexOff,
+    /// There is a folder in its place that Sift did not make.
+    IndexNotOurs,
     /// So many torrents since the start have more words in their paths than the index takes.
     IndexCut(u64),
     /// The crawler says so.
@@ -159,6 +161,9 @@ impl fmt::Display for Event {
             Event::IndexSavedAgain => f.write_str("the search index is up to date again"),
             Event::IndexOff => f.write_str(
                 "the search index failed again and again: there is no search until the next start. The crawl goes on, and no torrent is lost",
+            ),
+            Event::IndexNotOurs => f.write_str(
+                "Sift did not make the folder index/, or it is a link, so it was left as it is: there is no search. Move it away and start Sift again",
             ),
             Event::IndexCut(n) => write!(
                 f,

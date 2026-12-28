@@ -58,8 +58,14 @@ use words::Asked;
 /// The form of the index: its fields and what is put into them. Goes up with every change to either.
 pub const FORM: u32 = 1;
 
-/// Different words of the paths of one torrent. A name is always taken whole: it is short.
+/// Different words of the paths of one torrent, and the bytes of them. A name is always taken whole: it is short.
 pub const MOST_PATH_WORDS: usize = 32_768;
+pub const MOST_PATH_BYTES: usize = 256 << 10;
+/// Text that one [`Writer::follow`] writes anew because numbers changed. What is left keeps its old numbers until the next.
+/// New torrents and deletions are not held to it.
+pub const RENEWED: usize = if cfg!(test) { 2_000 } else { 8 << 20 };
+/// So many bytes of names and paths take as long to read and compare as one takes to be written anew.
+const READING: usize = 12;
 
 /// Memory for torrents that are not in a file yet. When it is full they are written out, so more of it makes fewer and
 /// larger pieces to merge.
@@ -219,6 +225,14 @@ fn lines(resolution: Resolution) -> u64 {
         Resolution::P1080 => 1080,
         Resolution::P1440 => 1440,
         Resolution::P2160 => 2160,
+    }
+}
+
+/// Tantivy would pack the documents in a thread of its own, in which a panic ends the process. There is nothing to pack.
+fn settings() -> IndexSettings {
+    IndexSettings {
+        docstore_compress_dedicated_thread: false,
+        ..IndexSettings::default()
     }
 }
 
@@ -382,7 +396,7 @@ fn path_words<'a>(paths: impl Iterator<Item = &'a str>) -> (String, bool) {
                 if there.contains(word) {
                     return true;
                 }
-                cut = there.len() >= MOST_PATH_WORDS;
+                cut = there.len() >= MOST_PATH_WORDS || out.len() + word.len() >= MOST_PATH_BYTES;
                 if !cut {
                     there.insert(word.to_owned());
                     spaced(&mut out, word);
@@ -423,8 +437,11 @@ fn read_label(text: &str) -> Option<Mark> {
 /// in the folder is left from a commit or a merge that was cut off.
 ///
 /// `dir` should read with calls that can fail, and not map the files: a page that the disk cannot give ends a process that
-/// has it mapped.
-pub fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
+/// has it mapped. `go_on` is asked before each MiB: with many torrents this takes a while. `None` after a `false`.
+pub fn check(
+    dir: Box<dyn Directory>,
+    mut go_on: impl FnMut() -> bool,
+) -> Result<Option<BTreeSet<PathBuf>>, Fault> {
     guarded(|| {
         let index = tantivy::Index::open(Sealed::new(dir.clone()))?;
         // It removes what this list names, and its checksum keeps nobody from writing another
@@ -434,11 +451,13 @@ pub fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
         }
         let files = files(&index)?;
         for path in files.iter().filter(|p| !is_list(p)) {
-            if !sound(&*dir, path)? {
-                return Err(Fault::Damaged);
+            match sound(&*dir, path, &mut go_on)? {
+                None => return Ok(None),
+                Some(false) => return Err(Fault::Damaged),
+                Some(true) => {}
             }
         }
-        Ok(files)
+        Ok(Some(files))
     })
 }
 
@@ -448,6 +467,33 @@ pub fn is_name(path: &Path) -> bool {
     let one = matches!(parts.next(), Some(Component::Normal(name)) if name == path.as_os_str());
     one && parts.next().is_none()
 }
+
+/// Whether an index makes files with such a name. Others in the folder are somebody else's.
+pub fn is_own(path: &Path) -> bool {
+    let Some(name) = path.to_str().filter(|_| !is_list(path)) else {
+        return is_list(path);
+    };
+    let Some((id, end)) = name.split_once('.') else {
+        return false;
+    };
+    let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    let kind = match end.strip_suffix(".del") {
+        Some(n) => !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()),
+        None => ENDS.contains(&end),
+    };
+    id.len() == 32 && id.bytes().all(hex) && kind
+}
+
+/// Of the files of Tantivy's, but for the one of what was deleted, which has a number in its name.
+const ENDS: [&str; 7] = [
+    "term",
+    "idx",
+    "pos",
+    "fieldnorm",
+    "fast",
+    "store",
+    "store.temp",
+];
 
 const LISTS: [&str; 2] = ["meta.json", ".managed.json"];
 
@@ -476,16 +522,23 @@ fn files(index: &tantivy::Index) -> Result<BTreeSet<PathBuf>, Fault> {
     Ok(all)
 }
 
-fn sound(dir: &dyn Directory, path: &Path) -> Result<bool, Fault> {
+fn sound(
+    dir: &dyn Directory,
+    path: &Path,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<Option<bool>, Fault> {
     const PIECE: usize = 1 << 20;
     let (footer, body) =
         Footer::extract_footer(dir.open_read(path)?).map_err(|e| Fault::from(&e))?;
     let mut sum = crc32fast::Hasher::new();
     for from in (0..body.len()).step_by(PIECE) {
+        if !go_on() {
+            return Ok(None);
+        }
         let piece = body.read_bytes_slice(from..body.len().min(from + PIECE));
         sum.update(&piece.map_err(|e| Fault::from(&e))?);
     }
-    Ok(sum.finalize() == footer.crc)
+    Ok(Some(sum.finalize() == footer.crc))
 }
 
 /// An open index, for all who search. Cheap to clone. What it sees is the last commit, and nobody waits for the writer.
@@ -509,9 +562,8 @@ impl Index {
     pub fn make(dir: Box<dyn Directory>) -> Result<Self, Fault> {
         guarded(|| {
             let dir = Sealed::new(dir);
-            let settings = IndexSettings::default();
             Self::of(
-                tantivy::Index::create(dir.clone(), schema().0, settings)?,
+                tantivy::Index::create(dir.clone(), schema().0, settings())?,
                 dir,
             )
         })
@@ -522,7 +574,7 @@ impl Index {
         guarded(|| {
             let dir = Sealed::new(dir);
             let index = Self::of(tantivy::Index::open(dir.clone())?, dir)?;
-            if index.index.schema() != schema().0 {
+            if index.index.schema() != schema().0 || *index.index.settings() != settings() {
                 return Err(Fault::Behind);
             }
             index.mark()?;
@@ -702,11 +754,13 @@ pub struct Followed {
     /// For [`Records::indexed`](crate::records::Store::indexed): the store can forget what changed before this. `None` when
     /// it has nothing to forget.
     pub mark: Option<Mark>,
-    /// It has all that was in the store when it began. If not, it was told to stop.
+    /// It has each torrent that was in the store when it began, and none that was deleted before. If not, it was told to stop.
     pub all: bool,
     pub added: u64,
     pub changed: u64,
-    /// Torrents of which some path words were left out ([`MOST_PATH_WORDS`]).
+    /// Some torrents still have older numbers ([`RENEWED`]), and the next call goes on with them.
+    pub later: bool,
+    /// Torrents of which some path words were left out ([`MOST_PATH_WORDS`], [`MOST_PATH_BYTES`]).
     pub cut: u64,
     /// Torrents that the store has and cannot read. They are not found.
     pub unreadable: u64,
@@ -715,7 +769,7 @@ pub struct Followed {
 /// The one writer of an index.
 ///
 /// It has three threads of Tantivy's: one that makes words into files, one that merges files, and one that keeps the list of
-/// them. The first two end their work with an error when they panic. **The third ends the process**, whoever waits for it.
+/// them. A fourth is turned off ([`settings`]). The first two end their work with an error when they panic. **The third ends the process**, whoever waits for it.
 pub struct Writer {
     index: Index,
     /// The same index behind a gate, which is closed when this writer goes.
@@ -725,6 +779,32 @@ pub struct Writer {
     writer: Option<IndexWriter<Waiting>>,
     mark: Option<Mark>,
     room: Arc<Room>,
+    /// Not there when the last follow came to the end of the changes.
+    pass: Option<Pass>,
+    /// Bytes of text, those only read by their share. For [`RENEWED`].
+    spent: usize,
+}
+
+/// A way through the changes that takes more than one [`Writer::follow`]. Only in memory: a new writer begins it again and
+/// sees what is right already.
+#[derive(Debug, Clone, Copy)]
+struct Pass {
+    /// The state of the store when it began, which the index has when it ends. What changed later is for the next one, also
+    /// before the place it has come to.
+    began: Mark,
+    /// Up to there the index is rid of all that was deleted.
+    rid: Mark,
+    /// The last torrent it came to.
+    after: Id,
+}
+
+/// How a way through the changes ended.
+enum End {
+    All,
+    /// It was told to stop.
+    Told,
+    /// Enough was written, and this was the last torrent.
+    Full(Id),
 }
 
 impl fmt::Debug for Writer {
@@ -747,6 +827,17 @@ fn writer(index: &tantivy::Index, merges: bool) -> Result<IndexWriter<Waiting>, 
         .num_merge_threads(1)
         .build();
     let writer = index.writer_with_options(options)?;
+    // Tantivy counts what is done, and a new writer begins with the number of the last commit. A merge applies what was
+    // deleted up to the last commit, so it would take the first deletion of this writer for an older one. Then it is lost:
+    // a file that lost something in that commit already is passed over, since it says that it is at this number, while the
+    // merged file goes on behind the deletion, as another file of the merge does (`advance_deletes`, `merge`). A merge can
+    // begin with any commit, the one that was cut off with the last process first of all.
+    //
+    // So that number is used up here, for nothing. Every other one that a writer gives is given once and is higher than any in
+    // the files: those of its own commits come from the same count, and one that failed is in no file that counts. All
+    // writers begin here, also after an error and for a purge; `rollback` and `delete_all_documents`, which set the count
+    // back, are not used. And a purge looks at what it made.
+    writer.run(Vec::new())?;
     if merges {
         let mut policy = LogMergePolicy::default();
         policy.set_del_docs_ratio_before_merge(DELETED);
@@ -776,6 +867,8 @@ impl Writer {
                 mark: index.mark()?,
                 index: index.clone(),
                 room: Arc::default(),
+                pass: None,
+                spent: 0,
             })
         })
     }
@@ -819,16 +912,20 @@ impl Writer {
         // What changes from here on is for the next time, though some of it is read already. That does no harm: a torrent
         // that is taken over twice is there once
         let now = shelf.snapshot()?.mark()?;
+        self.writer()?;
         let mut done = Followed::default();
         let since = self.mark.unwrap_or(now.before(Id(0)));
         if since == now && self.mark.is_some() {
             done.all = true;
             return Ok(done);
         }
-        if !self.changed(shelf, since, now, go_on, &mut done)? {
+        let Some(had) = self.changed(shelf, since, now, go_on, &mut done)? else {
             self.commit(since)?;
             return Ok(done);
-        }
+        };
+        // With all torrents, and the changes it has
+        let (all, now) = (now, now.with_changes_of(&had));
+        done.later = now != all;
         let mut next = since.next();
         let mut together = 0;
         while next < now.next() {
@@ -870,8 +967,11 @@ impl Writer {
         Ok(done)
     }
 
-    /// What it has and what was seen again, was deleted or may have other marks since. `false` when it was told to stop.
-    /// Commits in between say `since`, as if nothing were done: what was done is seen to be right the next time.
+    /// What it has and what was seen again, was deleted or may have other marks since. Gives the state of the store whose
+    /// changes it has then, which is an older one when there was more to write than [`RENEWED`]. `None` when it was told to
+    /// stop.
+    ///
+    /// What was deleted goes at once, all of it: a purge counts on that.
     fn changed(
         &mut self,
         shelf: &Shelf,
@@ -879,29 +979,70 @@ impl Writer {
         now: Mark,
         go_on: &mut dyn FnMut(Way) -> bool,
         done: &mut Followed,
-    ) -> Result<bool, Fault> {
+    ) -> Result<Option<Mark>, Fault> {
         let way = Way {
             next: since.next(),
             end: now.next(),
         };
-        let (mut after, mut together) = (None, 0);
+        let mut go_on = || go_on(way);
+        self.spent = 0;
+        let pass = self.pass.take();
+        let rid = pass.map_or(since, |pass| since.with_changes_of(&pass.rid));
+        let end = self.each(shelf, since, rid, None, &mut go_on, done, Self::rid)?;
+        if matches!(end, End::Told) {
+            return Ok(None);
+        }
+        let after = pass.map(|pass| pass.after);
+        let began = pass.map_or(now, |pass| pass.began);
+        let end = self.each(shelf, since, since, after, &mut go_on, done, Self::renew)?;
+        Ok(match end {
+            End::All => Some(began),
+            End::Told => None,
+            End::Full(after) => {
+                self.pass = Some(Pass {
+                    began,
+                    rid: now,
+                    after,
+                });
+                Some(since)
+            }
+        })
+    }
+
+    /// Does this with every torrent behind `after` that changed after `from`. Commits in between say `since`, as if nothing
+    /// were done: what was done is seen to be right the next time.
+    #[expect(clippy::too_many_arguments, reason = "two callers, side by side")]
+    fn each(
+        &mut self,
+        shelf: &Shelf,
+        since: Mark,
+        from: Mark,
+        mut after: Option<Id>,
+        go_on: &mut dyn FnMut() -> bool,
+        done: &mut Followed,
+        work: impl Fn(&mut Self, &Snapshot, &Searcher, Id, &mut Followed) -> Result<bool, Fault>,
+    ) -> Result<End, Fault> {
+        let mut together = 0;
         loop {
             let snapshot = shelf.snapshot()?;
-            let ids = snapshot.changed(&since, after, PAGE)?;
+            let ids = snapshot.changed(&from, after, PAGE)?;
             let ids = ids.ok_or(Fault::Behind)?;
             let searcher = self.index.reader.searcher();
             for id in &ids {
-                if !go_on(way) {
-                    return Ok(false);
+                if !go_on() {
+                    return Ok(End::Told);
                 }
-                if self.renew(&snapshot, &searcher, *id, done)? {
+                if work(self, &snapshot, &searcher, *id, done)? {
                     done.changed += 1;
                     together += 1;
+                }
+                if self.spent >= RENEWED {
+                    return Ok(End::Full(*id));
                 }
             }
             drop(searcher);
             if ids.len() < PAGE {
-                return Ok(true);
+                return Ok(End::All);
             }
             after = ids.last().copied();
             if together >= CHANGED_TOGETHER {
@@ -909,6 +1050,27 @@ impl Writer {
                 together = 0;
             }
         }
+    }
+
+    /// Takes out a torrent that the store does not have any more. `false` when there was nothing to do.
+    fn rid(
+        &mut self,
+        from: &Snapshot,
+        searcher: &Searcher,
+        id: Id,
+        _: &mut Followed,
+    ) -> Result<bool, Fault> {
+        if from.has(id)? || self.index.moving(searcher, id)?.is_none() {
+            return Ok(false);
+        }
+        self.delete(id)?;
+        Ok(true)
+    }
+
+    fn delete(&mut self, id: Id) -> Result<(), Fault> {
+        let term = Term::from_field_u64(self.index.fields.id, id.0);
+        self.writer()?.delete_term(term);
+        Ok(())
     }
 
     /// Brings a torrent up to date that the index has. `false` when there was no need to: the store tells of all whose marks
@@ -920,7 +1082,15 @@ impl Writer {
         id: Id,
         done: &mut Followed,
     ) -> Result<bool, Fault> {
+        // Gone already, or it is told of again
+        if !from.has(id)? {
+            return Ok(false);
+        }
         let now = torrent(from, id, done)?;
+        if let Some(Torrent { record, .. }) = &now {
+            let paths: usize = record.files.iter().map(|f| f.path.len()).sum();
+            self.spent += (record.name.len() + paths) / READING;
+        }
         let good = match (self.index.moving(searcher, id)?, &now) {
             (Some(has), Some(now)) => has.will_do_for(&Moving::of(&now.risk, now.seen)),
             (has, now) => has.is_none() && now.is_none(),
@@ -928,8 +1098,7 @@ impl Writer {
         if good {
             return Ok(false);
         }
-        let term = Term::from_field_u64(self.index.fields.id, id.0);
-        self.writer()?.delete_term(term);
+        self.delete(id)?;
         if let Some(now) = now {
             self.add(id, &now, done)?;
         }
@@ -939,6 +1108,7 @@ impl Writer {
     fn add(&mut self, id: Id, torrent: &Torrent, done: &mut Followed) -> Result<(), Fault> {
         let made = document(&self.index.fields, id, torrent);
         done.cut += u64::from(made.cut);
+        self.spent += made.bytes;
         let room = self.room.take(made.bytes);
         let writer = self.writer()?;
         if writer.add_document(Waiting(made.doc, room)).is_err() {
@@ -957,14 +1127,20 @@ impl Writer {
         Ok(self.index.reader.reload()?)
     }
 
-    /// Writes every file anew that has something of a deleted torrent, so that its words are in none, and removes the old
-    /// ones. First [`follow`](Self::follow) has to have come to the end after the store was rid of the torrent.
+    /// Writes every file anew that has something of a torrent that the index was rid of, and removes the old ones. So for a
+    /// torrent that is to go, the store has to be rid of it first, then a [`follow`](Self::follow) has to say
+    /// [`all`](Followed::all), then this comes. What the store deletes later is for the next purge.
     ///
-    /// `false` when an old file is still there, since another program holds it: ask [`swept`](Self::swept) a little later.
-    /// The old blocks on the disk are not written over.
+    /// `true` when the words of such a torrent are in no file that this index knows of. Files that a process left behind when
+    /// it was cut off it may not know: whoever has the folder removes what [`Index::files`] does not name. `false` when an
+    /// old file is still there, since another program holds it: ask [`swept`](Self::swept) a little later. The old blocks on
+    /// the disk are not written over.
+    ///
+    /// How Tantivy counts what is deleted is not promised by it, so the result is held against the store. If the index still
+    /// has a torrent that it should not, or one twice, that is [`Fault::Damaged`], and it is to be made anew.
     ///
     /// Needs room for the largest file once more. Searching goes on meanwhile, following does not.
-    pub fn purge(&mut self) -> Result<bool, Fault> {
+    pub fn purge(&mut self, shelf: &Shelf) -> Result<bool, Fault> {
         self.with(|this| {
             // A merge that is under way has read what is to go. It ends first, and none begins
             let old = this.writer()?;
@@ -981,8 +1157,55 @@ impl Writer {
             alone.wait_merging_threads()?;
             this.writer = Some(writer(&this.own, true)?);
             this.index.reader.reload()?;
+            if !this.is_rid(shelf)? {
+                return Err(Fault::Damaged);
+            }
             this.sweep()
         })
+    }
+
+    /// Whether every torrent in the files is there once and in the store too, or was deleted from that after the last
+    /// [`follow`](Self::follow). One bit for each id, and no torrent is read.
+    fn is_rid(&self, shelf: &Shelf) -> Result<bool, Fault> {
+        let end = self.mark.map_or(0, |mark| mark.next().0);
+        let mut there = vec![0_u64; (end / 64 + 1) as usize];
+        let of = |id: u64| ((id / 64) as usize, 1 << (id % 64));
+        for segment in self.index.reader.searcher().segment_readers() {
+            let ids = segment.fast_fields().u64("id")?;
+            for doc in 0..segment.max_doc() {
+                let id = ids.first(doc).filter(|id| *id < end);
+                let Some((at, bit)) = id.map(of) else {
+                    return Ok(false);
+                };
+                if segment.is_deleted(doc) || there[at] & bit != 0 {
+                    return Ok(false);
+                }
+                there[at] |= bit;
+            }
+        }
+        let mut next = Id(0);
+        while next.0 < end {
+            let ids = shelf.snapshot()?.ids(next, PAGE)?;
+            let Some(last) = ids.last() else { break };
+            next = Id(last.0.saturating_add(1));
+            for (at, bit) in ids.iter().filter(|id| id.0 < end).map(|id| of(id.0)) {
+                there[at] &= !bit;
+            }
+        }
+        // After the ids, so that one that goes in this moment is in the one or the other
+        let mut after = None;
+        while let Some(mark) = &self.mark {
+            let ids = shelf.snapshot()?.changed(mark, after, PAGE)?;
+            let ids = ids.ok_or(Fault::Behind)?;
+            for (at, bit) in ids.iter().map(|id| of(id.0)) {
+                there[at] &= !bit;
+            }
+            after = ids.last().copied();
+            if ids.len() < PAGE {
+                break;
+            }
+        }
+        Ok(there.iter().all(|bits| *bits == 0))
     }
 
     /// Removes files that the index does not need any more. `true` when none is left.

@@ -1582,6 +1582,47 @@ fn only_a_panic_of_the_filter_or_of_a_store_is_survived() {
     assert!(unwinds(&manifest));
 }
 
+/// A panic in a thread that is not known to be Sift's is taken for one of the search index's, which is then made anew. So
+/// each thread of the keeper's process has a name, and it is on that list.
+#[test]
+fn every_thread_of_the_keeper_is_known_by_its_name() {
+    let own = read(&crates()["sift-keeper"].join("src/index.rs"));
+    let list = own.split("\nconst OWN: ").nth(1).unwrap();
+    let list = list.split("];").next().unwrap().split('=').nth(1).unwrap();
+    let known: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+    assert!(known.contains(&"main") && known.len() > 5, "{known:?}");
+    let mut found = vec!["main".to_owned()];
+    for name in ["sift-keeper", "sift"] {
+        for f in shipped_sources(&crates()[name].join("src")) {
+            let (names, unnamed) = threads(&read(&f));
+            assert_eq!(unnamed, 0, "{}", f.display());
+            found.extend(names);
+        }
+    }
+    found.sort();
+    let mut known: Vec<_> = known.into_iter().map(str::to_owned).collect();
+    known.sort();
+    assert_eq!(found, known);
+    let bad = "thread::spawn(f); scope.spawn(g); Builder::new().spawn(h); named(\"x\")\n.spawn(i)";
+    assert_eq!(threads(bad), (vec!["x".to_owned()], 3));
+}
+
+/// The names that threads are given in this source, and how many are begun without one.
+fn threads(source: &str) -> (Vec<String>, usize) {
+    let code = code(source);
+    let mut names = Vec::new();
+    for way in [".name(\"", "named(\""] {
+        let named = code.split(way).skip(1);
+        names.extend(named.map(|rest| rest.split('"').next().unwrap().to_owned()));
+    }
+    let begun = [".spawn(", "::spawn(", ".spawn_scoped("];
+    let begun: usize = begun.iter().map(|way| code.matches(way).count()).sum();
+    // The crawler is a process
+    let begun = begun - code.matches("command.spawn()").count();
+    let unnamed = begun.saturating_sub(names.len());
+    (names, unnamed)
+}
+
 /// The one way through redb for all that works with the store.
 const SURVIVED: &str = "fn survived<T>(work: impl FnOnce() -> T) -> Option<T> { caught(work) }";
 
@@ -1593,7 +1634,7 @@ const GUARDED: [(&str, &str); 3] = [
 ];
 
 /// What can be called from outside without [`SURVIVED`] in `index.rs`: it makes a query or a number, or looks at a name.
-const INNER: [&str; 3] = ["kind_number", "is_name", "asks"];
+const INNER: [&str; 4] = ["kind_number", "is_name", "is_own", "asks"];
 
 /// The public functions that do not go through it, by themselves or through one that does.
 fn unguarded(source: &str) -> Vec<String> {

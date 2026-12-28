@@ -58,6 +58,7 @@ Each part is a process of its own.
 
 `rounds` measures what the marks of others cost that index (SPEC 5.3): nearly all torrents claim one program, and a film that
 comes or goes changes the marks of them all (`src/rounds.rs`). In the end it compares each score with the store's.
+`large` measures torrents with very many words in their paths, and what they cost when they are written anew.
 
 The torrents are invented, and `src/generate.rs` says what is assumed about them. What each engine was set to, and why, is
 at the top of `src/sqlite.rs` and `src/tantive.rs`.

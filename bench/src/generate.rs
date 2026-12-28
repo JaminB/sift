@@ -239,7 +239,7 @@ fn kind(kind: Kind) -> u64 {
     }
 }
 
-fn file(path: String, length: u64) -> File {
+pub fn file(path: String, length: u64) -> File {
     File {
         path,
         length,

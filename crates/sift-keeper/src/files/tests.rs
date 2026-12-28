@@ -93,7 +93,7 @@ impl Drop for Held {
 }
 
 /// A link to a folder. On Windows a junction, which needs no special right.
-fn link(from: &Path, to: &Path) {
+pub(crate) fn link(from: &Path, to: &Path) {
     #[cfg(unix)]
     std::os::unix::fs::symlink(to, from).unwrap();
     #[cfg(windows)]

@@ -52,7 +52,7 @@ struct Options {
     compact: bool,
 }
 
-const USAGE: &str = "sift-bench all|make|report|variants|store|index|rounds [--torrents N] [--rounds N] [--kills N] [--data DIR] \
+const USAGE: &str = "sift-bench all|make|report|variants|store|index|rounds|large [--torrents N] [--rounds N] [--kills N] [--data DIR] \
     [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] \
     [--seconds N] [--quiet PERCENT] [--compact yes|no]";
 
@@ -443,6 +443,11 @@ fn main() -> R<()> {
             let o = options(rest)?;
             let _alone = alone(&o.data, "run.lock")?;
             index::measure(&o)
+        }
+        "large" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            rounds::large(&o)
         }
         "rounds" => {
             let o = options(rest)?;

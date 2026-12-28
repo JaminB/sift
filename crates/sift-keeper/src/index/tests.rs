@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     deny::Now,
-    files::tests::{Dir, loosen},
+    files::tests::{Dir, link, loosen},
     records::Records,
 };
 use sift_core::{
@@ -76,11 +76,24 @@ fn finds(worker: &Worker, text: &str) -> usize {
     index.find(text, 1_000).unwrap().len()
 }
 
+fn names(dir: &Dir) -> Vec<String> {
+    let name = |p: &PathBuf| p.file_name().unwrap().to_str().unwrap().to_owned();
+    files(dir).iter().map(name).collect()
+}
+
 fn files(dir: &Dir) -> Vec<PathBuf> {
     let all = fs::read_dir(dir.0.join("index")).unwrap();
     let mut all: Vec<_> = all.map(|e| e.unwrap().path()).collect();
     all.sort();
     all
+}
+
+fn wait(done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Of one kind, such as `term`.
@@ -133,11 +146,12 @@ fn its_files_are_the_owners_alone_and_no_others_are_there() {
     }
     drop(w);
     // One that others can open is not gone on with, and what does not belong there goes
-    fs::write(dir.0.join("index/stray.idx"), "x").unwrap();
+    let stray = dir.0.join(format!("index/{}.idx", "0".repeat(32)));
+    fs::write(&stray, "x").unwrap();
     let mut w = worker(&dir, &records);
     w.step();
     assert_eq!(news(&w), []);
-    assert!(!dir.0.join("index/stray.idx").exists());
+    assert!(!stray.exists());
     drop(w);
     for open in [of(&dir, "term"), dir.0.join("index/meta.json")] {
         loosen(&open);
@@ -155,7 +169,7 @@ fn no_name_leads_out_of_the_folder() {
     use tantivy::directory::Directory as _;
     let dir = Dir::new("index-out");
     let own = dir.0.join("index");
-    disk::make(&own).unwrap();
+    assert!(disk::make(&own).unwrap());
     let out = dir.0.join("other");
     fs::write(&out, "x").unwrap();
     for folder in [Folder::plain(&own), Folder::mapped(&own).unwrap()] {
@@ -217,6 +231,10 @@ fn a_damaged_index_is_made_anew_and_after_the_third_time_left_alone() {
     }
     assert_eq!((state(&w), news(&w)), (State::Off, vec![Event::IndexOff]));
     assert!(lock(&w.shared).index.is_none());
+    // What it could not go on with is not there for the next start either
+    assert_eq!(w.step(), PACE);
+    assert_eq!(names(&dir), [disk::OURS]);
+    assert_eq!(news(&w), []);
     // The next start tries again
     let mut w = worker(&dir, &records);
     w.step();
@@ -320,7 +338,7 @@ fn a_purge_leaves_no_file_with_the_words() {
         })
         .unwrap();
     let left = files(&dir);
-    let lists = |p: &&PathBuf| p.extension().is_none_or(|e| e != "json");
+    let lists = |p: &&PathBuf| p.extension().is_some_and(|e| e != "json");
     assert!(!old.iter().filter(lists).any(|p| left.contains(p)));
     assert_eq!((finds(&w, "w7"), finds(&w, "zither")), (0, 29));
 }
@@ -452,7 +470,7 @@ fn one_made_anew_answers_the_same() {
         assert_eq!((state(&w), &answers(&w)), (State::Ready, &before));
     }
     let left = files(&dir);
-    let lists = |p: &&PathBuf| p.extension().is_none_or(|e| e != "json");
+    let lists = |p: &&PathBuf| p.extension().is_some_and(|e| e != "json");
     assert!(!old.iter().filter(lists).any(|p| left.contains(p)));
 }
 
@@ -480,13 +498,231 @@ fn falls_are_counted_and_forgotten_after_a_good_end() {
             assert_eq!((news(&w), state(&w)), (vec![], State::Ready));
         } else {
             assert_eq!((news(&w), state(&w)), (vec![Event::IndexOff], State::Off));
+            // Stopped before the files went: the next start does not open them
+            w.stop.store(true, Ordering::Relaxed);
+            end(&mut w);
+            assert!(fell.exists());
+            let mut w = worker(&dir, &records);
+            assert_eq!(state(&w), State::Off);
             end(&mut w);
         }
     }
     assert!(!fell.exists());
+    assert_eq!(names(&dir), [disk::OURS]);
+    let mut w = worker(&dir, &records);
+    w.step();
+    assert_eq!(news(&w), [Event::IndexMade(Why::None)]);
+    assert_eq!(state(&w), State::Ready);
+}
+
+/// The words of what is deleted would stay in them, and whoever asked would wait for ever.
+#[test]
+fn a_purge_is_answered_when_there_is_no_index() {
+    let dir = Dir::new("index-off-purge");
+    let mut records = store(&dir, 0..30);
+    worker(&dir, &records).step();
+    fs::write(dir.0.join(FELL), b"fwfwf").unwrap();
+    let index = records.index().unwrap();
+    wait(|| index.state() == State::Off);
+    for n in [7, 8] {
+        records.delete(hash(n));
+        records.commit(at(0)).unwrap();
+        index.purge().unwrap();
+        wait(|| index.purged() == Some(Purge::Done));
+        assert_eq!(names(&dir), [disk::OURS]);
+        assert!(!dir.0.join(PURGE).exists());
+    }
+    index.stop();
+    // Also where there never was a folder
+    let dir = Dir::new("index-off-none");
+    let records = store(&dir, 0..5);
+    fs::write(dir.0.join(FELL), b"fwfwf").unwrap();
+    let mut w = worker(&dir, &records);
+    lock(&w.shared).purge = Some(Purge::Asked);
+    assert_eq!(w.step(), PACE);
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_cannot_go_yet_goes_later_and_the_purge_waits_for_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = Dir::new("index-off-held");
+    let records = store(&dir, 0..5);
+    worker(&dir, &records).step();
+    fs::write(dir.0.join(FELL), b"fwfwf").unwrap();
+    let mut w = worker(&dir, &records);
+    lock(&w.shared).purge = Some(Purge::Asked);
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(of(&dir, "term"))
+        .unwrap();
+    assert_eq!(w.step(), SOON);
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+    drop(held);
+    assert_eq!(w.step(), PACE);
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+}
+
+/// It can be the owner's, or a link to anything.
+#[test]
+fn a_folder_that_sift_did_not_make_is_left_alone_and_said() {
+    let (dir, out) = (Dir::new("index-theirs"), Dir::new("index-theirs-out"));
+    let records = store(&dir, 0..5);
+    let own = dir.0.join("index");
+    for linked in [false, true] {
+        let place = if linked { &out.0 } else { &own };
+        if linked {
+            link(&own, &out.0);
+        } else {
+            fs::create_dir(&own).unwrap();
+        }
+        fs::write(place.join("thesis.txt"), "mine").unwrap();
+        let mut w = worker(&dir, &records);
+        lock(&w.shared).purge = Some(Purge::Asked);
+        w.step();
+        assert_eq!(
+            (state(&w), news(&w)),
+            (State::Off, vec![Event::IndexNotOurs])
+        );
+        assert_eq!((w.step(), news(&w)), (PACE, vec![]));
+        // Nobody knows what is in there
+        assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+        assert_eq!(fs::read_dir(place).unwrap().count(), 1);
+        assert_eq!(fs::read(place.join("thesis.txt")).unwrap(), b"mine");
+        if !linked {
+            fs::remove_dir_all(&own).unwrap();
+        }
+    }
+    fs::remove_dir(&own)
+        .or_else(|_| fs::remove_file(&own))
+        .unwrap();
     let mut w = worker(&dir, &records);
     w.step();
     assert_eq!(state(&w), State::Ready);
+}
+
+/// Of the owner's in a folder that is Sift's. It stays, and stops nothing.
+#[test]
+fn a_folder_in_the_folder_does_no_harm() {
+    let dir = Dir::new("index-sub");
+    let mut records = store(&dir, 0..20);
+    worker(&dir, &records).step();
+    let theirs = [dir.0.join("index/sub"), dir.0.join("index/thesis.txt")];
+    fs::create_dir(&theirs[0]).unwrap();
+    fs::write(&theirs[1], "mine").unwrap();
+    let mut w = worker(&dir, &records);
+    w.step();
+    assert_eq!((state(&w), news(&w)), (State::Ready, vec![]));
+    records.delete(hash(7));
+    records.commit(at(0)).unwrap();
+    lock(&w.shared).purge = Some(Purge::Asked);
+    assert_eq!(w.step(), PACE);
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+    lock(&w.shared).asked = true;
+    w.step();
+    assert_eq!(finds(&w, "zither"), 19);
+    assert!(theirs.iter().all(|path| path.exists()));
+}
+
+#[test]
+fn a_purge_that_was_asked_for_is_done_after_a_new_start() {
+    let dir = Dir::new("index-purge-again");
+    let mut records = store(&dir, 0..30);
+    worker(&dir, &records).step();
+    let old = files(&dir);
+    records.delete(hash(7));
+    records.commit(at(0)).unwrap();
+    let asked = Indexer {
+        shared: worker(&dir, &records).shared,
+        asking: worker(&dir, &records).asking,
+        stop: Arc::default(),
+        wake: None,
+        thread: None,
+    };
+    asked.purge().unwrap();
+    // Killed here
+    drop(asked);
+    let mut w = worker(&dir, &records);
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+    w.step();
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+    let left = files(&dir);
+    let term = |p: &&PathBuf| p.extension().is_some_and(|e| e == "term");
+    assert!(!old.iter().filter(term).any(|p| left.contains(p)));
+    // Once
+    assert!(!dir.0.join(PURGE).exists());
+    assert_eq!(lock(&worker(&dir, &records).shared).purge, None);
+    // One that was asked for while another was under way keeps its note
+    note(&dir.0.join(PURGE), b'p').unwrap();
+    lock(&w.shared).purge = Some(Purge::Asked);
+    w.end_purge();
+    assert!(dir.0.join(PURGE).exists());
+}
+
+/// The store forgets nothing, if what it is told is lost before it asks.
+#[test]
+fn what_the_store_can_forget_is_kept_until_it_asks() {
+    let dir = Dir::new("index-told");
+    let records = store(&dir, 0..5);
+    let mut w = worker(&dir, &records);
+    w.step();
+    let mark = lock(&w.shared).mark;
+    assert!(mark.is_some());
+    w.step();
+    assert_eq!(lock(&w.shared).mark, mark);
+}
+
+/// With many torrents the files are read for longer than a system waits that shuts down.
+#[test]
+fn a_start_that_is_stopped_does_not_read_on() {
+    let dir = Dir::new("index-stop");
+    let records = store(&dir, 0..5);
+    worker(&dir, &records).step();
+    let mut w = worker(&dir, &records);
+    w.stop.store(true, Ordering::Relaxed);
+    assert_eq!(w.step(), PACE);
+    assert_eq!((state(&w), news(&w)), (State::Starting, vec![]));
+    assert!(lock(&w.shared).index.is_none());
+    w.stop.store(false, Ordering::Relaxed);
+    w.step();
+    assert_eq!((state(&w), news(&w)), (State::Ready, vec![]));
+}
+
+/// What a writer deletes first after a restart, with the merge that the last process did not come to the end of.
+#[test]
+fn what_is_deleted_after_a_restart_is_gone_after_the_purge() {
+    for run in 0..3 {
+        let dir = Dir::new(&format!("index-restart-{run}"));
+        let mut records = store(&dir, 0..20);
+        let mut w = worker(&dir, &records);
+        let turn = |w: &mut Worker, records: &mut Records| {
+            w.step();
+            if let Some(mark) = lock(&w.shared).mark.take() {
+                records.indexed(mark);
+            }
+        };
+        turn(&mut w, &mut records);
+        for from in (20..38).step_by(3) {
+            add(&mut records, from..from + 3);
+            turn(&mut w, &mut records);
+        }
+        records.delete(hash(23));
+        add(&mut records, 38..41);
+        turn(&mut w, &mut records);
+        drop(w);
+        records.delete(hash(24));
+        add(&mut records, 41..42);
+        let index = records.index().unwrap();
+        index.purge().unwrap();
+        wait(|| index.purged() == Some(Purge::Done));
+        assert_eq!(index.news(), [], "{run}");
+        let open = index.index().unwrap();
+        assert_eq!(open.find("w24", 10).unwrap(), []);
+        assert_eq!(open.count(), Ok(40));
+        index.stop();
+    }
 }
 
 #[test]
@@ -494,14 +730,7 @@ fn the_thread_follows_answers_and_ends() {
     let dir = Dir::new("index-thread");
     let mut records = store(&dir, 0..50);
     let index = records.index().unwrap();
-    let began = Instant::now();
-    let wait = |done: &dyn Fn() -> bool| {
-        while !done() {
-            assert!(began.elapsed() < Duration::from_secs(60));
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    wait(&|| index.state() == State::Ready);
+    wait(|| index.state() == State::Ready);
     assert_eq!(index.news(), [Event::IndexMade(Why::None)]);
     assert_eq!(index.news(), []);
     assert!(index.told().is_some() && index.told().is_none());
@@ -509,14 +738,14 @@ fn the_thread_follows_answers_and_ends() {
     records.delete(hash(1));
     records.commit(at(0)).unwrap();
     // Does not wait for the next round
-    index.purge();
-    wait(&|| index.purged() == Some(Purge::Done));
+    index.purge().unwrap();
+    wait(|| index.purged() == Some(Purge::Done));
     let open = index.index().unwrap();
     assert_eq!(open.find("zither", 100).unwrap().len(), 49);
     assert_eq!(open.find("w2", 100).unwrap(), [Id(2)]);
-    wait(&|| index.bytes() > 0);
+    wait(|| index.bytes() > 0);
     index.anew();
-    wait(&|| index.news() == [Event::IndexMade(Why::Asked)]);
+    wait(|| index.news() == [Event::IndexMade(Why::Asked)]);
     assert_eq!(format!("{index:?}"), "Indexer");
     index.stop();
 }
@@ -553,11 +782,15 @@ fn each_of_tantivys_threads_has_a_fate_and_no_other() {
         ("thrd-tantivy-index17", Some(Fall::Alone)),
         ("merge_thread_0", Some(Fall::Alone)),
         ("segment_updater", Some(Fall::All)),
-        ("main", None),
-        ("index", None),
-        ("", None),
+        ("docstore-compressor-thread", Some(Fall::All)),
+        ("one that is not there yet", Some(Fall::All)),
+        ("", Some(Fall::All)),
     ] {
-        assert_eq!(fall(name), expected, "{name}");
+        assert_eq!(fall(Some(name)), expected, "{name}");
+    }
+    assert_eq!(fall(None), Some(Fall::All));
+    for name in OWN {
+        assert_eq!(fall(Some(name)), None, "{name}");
     }
 }
 
@@ -613,7 +846,7 @@ fn as_another_process() {
         .spawn(panics)
         .unwrap()
         .join();
-    index.purge();
+    index.purge().unwrap();
     let began = Instant::now();
     while began.elapsed() < Duration::from_secs(20) {
         for event in index.news() {
@@ -645,8 +878,9 @@ fn a_panic_in_a_thread_of_tantivys_is_survived_or_said_and_remembered() {
     }
     let dir = Dir::new("index-panic-all");
     drop(store(&dir, 0..10));
-    for n in 1..=2 {
-        let (out, said) = ends("segment_updater", &dir);
+    // The second is one that Sift does not know
+    for (n, role) in (1..).zip(["segment_updater", "docstore-compressor-thread"]) {
+        let (out, said) = ends(role, &dir);
         assert_eq!(out.status.code(), Some(101), "{said}");
         assert!(said.contains("the folder index/"), "{said}");
         assert!(!said.contains("vorpalgrindle"));

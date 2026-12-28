@@ -74,6 +74,13 @@ pub fn end_on_panic() {
     }));
 }
 
+const NO_THREAD: &str = "the system gives no more threads";
+
+/// Each thread has a name, or a panic in it is taken for one of the search index's.
+fn named(name: &str) -> thread::Builder {
+    thread::Builder::new().name(name.to_owned())
+}
+
 /// Runs until the crawler has ended. `program` with `argument` is the crawler. Without a rule set there is none.
 pub fn run(
     places: &Places,
@@ -110,16 +117,20 @@ pub(crate) fn with_keys(
     let (stopper, mut looker) = (crawler.stopper(), Looker::open());
     let ended = thread::scope(|scope| {
         let looking = desk.clone();
-        scope.spawn(move || {
-            looking.save_until(&wait, LOOK);
-        });
+        named("saving")
+            .spawn_scoped(scope, move || {
+                looking.save_until(&wait, LOOK);
+            })
+            .expect(NO_THREAD);
         let (looking, mut memory) = (desk.clone(), Memory::new(data.clone()));
         let egress = &config.egress;
-        scope.spawn(move || {
-            let sign = || Sign::of(egress, || looker.look());
-            let may_leave = |until| stopper.may_leave(until);
-            looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
-        });
+        named("watching")
+            .spawn_scoped(scope, move || {
+                let sign = || Sign::of(egress, || looker.look());
+                let may_leave = |until| stopper.may_leave(until);
+                looking.watch_the_way(&no_more, LOOKED, &mut memory, may_leave, sign);
+            })
+            .expect(NO_THREAD);
         // Dropped at the end, also by a panic, so that these threads end
         let _done = (done, looked);
         let ended = crawler.run(program, argument, start, desk.clone(), Limits::default());
@@ -267,10 +278,11 @@ impl Desk {
         let (telling, end) = mpsc::channel::<()>();
         let desk = self.clone();
         // Not waited for longer than a moment: a terminal that is halted would keep Sift from ending
-        thread::spawn(move || {
+        let tells = move || {
             let _telling = telling;
             told.iter().for_each(|event| desk.tell(event));
-        });
+        };
+        named("telling").spawn(tells).expect(NO_THREAD);
         loop {
             // What the look finds can be over by the time it is written down, so a yes counts from here
             let looked = Instant::now();

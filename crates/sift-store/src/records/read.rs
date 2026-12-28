@@ -192,6 +192,11 @@ impl Snapshot {
         })
     }
 
+    /// Whether there is a torrent under this id, readable or not.
+    pub fn has(&self, id: Id) -> Result<bool, Fault> {
+        self.read(|tx| Ok(tx.open_table(RECORDS)?.get(id.0)?.is_some()))
+    }
+
     pub fn record(&self, id: Id) -> Result<Option<Record>, Fault> {
         self.read(|tx| record(&tx.open_table(RECORDS)?, &tx.open_table(LISTS)?, id.0))
     }

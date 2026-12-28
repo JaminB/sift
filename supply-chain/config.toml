@@ -720,7 +720,7 @@ notes = "Not audited by us and not read; exempted because macros in the tree of 
 [[exemptions.tantivy]]
 version = "0.27.0"
 criteria = "safe-to-deploy"
-notes = "Not audited by us. Read was what the index of SPEC 8.6 rests on: how its writer, its threads, its merges, its commits and its clean-up of files work, what it writes and what it does after an error or a panic. How it packs and searches was not read. Exempted because it is the search index that SPEC 8.6 names. It has unsafe code of its own."
+notes = "Not audited by us. Read was what the index of SPEC 8.6 rests on: how its writer, its four threads (the one that packs stored texts is turned off), its count of operations, its merges, its commits and its clean-up of files work, what it writes and what it does after an error or a panic. How it packs and searches was not read. Exempted because it is the search index that SPEC 8.6 names. It has unsafe code of its own."
 
 [[exemptions.tantivy-bitpacker]]
 version = "0.27.0"

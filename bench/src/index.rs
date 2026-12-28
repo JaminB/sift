@@ -90,9 +90,13 @@ pub fn mapped(dir: &Path) -> R<Box<MmapDirectory>> {
 }
 
 fn follow(writer: &mut Writer, shelf: &Shelf) -> R<()> {
-    let done = writer.follow(shelf, |_| true)?;
-    assert!(done.all && done.unreadable == 0);
-    Ok(())
+    loop {
+        let done = writer.follow(shelf, |_| true)?;
+        assert!(done.all && done.unreadable == 0);
+        if !done.later {
+            return Ok(());
+        }
+    }
 }
 
 /// Middle, and the slowest but one in twenty, of a page of 25 by when it was first seen, with the number of all that match.
@@ -266,7 +270,7 @@ pub fn measure(o: &Options) -> R<()> {
     let stored = there(&store)?;
     let each = |n: u64| n as f64 / stored;
     let start = Instant::now();
-    let (done, most, room) = watched(&dir, || writer.purge());
+    let (done, most, room) = watched(&dir, || writer.purge(&store.shelf()));
     println!(
         "purge: {} in {:.0} s, own memory at most {most:.0} MiB, folder at most {:.0} bytes a torrent, then {:.0}",
         done?,
@@ -294,7 +298,7 @@ pub fn read(o: &Options) -> R<()> {
     let dir = o.data.join("index");
     let before = own_memory();
     let start = Instant::now();
-    check(mapped(&dir)?)?;
+    check(mapped(&dir)?, || true)?;
     println!("read through in {:.1} s", start.elapsed().as_secs_f64());
     let start = Instant::now();
     let index = Index::open(mapped(&dir)?)?;

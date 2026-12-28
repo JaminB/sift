@@ -375,6 +375,14 @@ impl Mark {
             ..self
         }
     }
+
+    /// For an index that has the torrents of this one, but only the changes of that one.
+    pub fn with_changes_of(self, older: &Self) -> Self {
+        Self {
+            change: older.change.min(self.change),
+            ..self
+        }
+    }
 }
 
 /// A record on its way in, already in the form it is stored in.

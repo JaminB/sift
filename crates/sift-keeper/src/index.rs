@@ -6,12 +6,15 @@
 //! there already. When the disk is full it stays behind, and is tried again for as long as Sift runs.
 //!
 //! **It does not try for ever what goes wrong each time.** An index that was made anew twice in one run and is damaged again
-//! is left alone until the next start: there is no search then, and the crawl goes on. The same after the third time that
-//! Tantivy ended the whole process (below).
+//! is given up until the next start: its files go, there is no search then, and the crawl goes on. The same after the third
+//! time that Tantivy ended the whole process (below).
+//!
+//! **A folder that Sift did not make is left as it is** (`disk.rs`), and then there is no search either.
 //!
 //! **Panics.** Those in this thread are caught where Tantivy is called. Tantivy has three threads of its own. Two hand their
 //! work back as failed, so the hook lets them ([`fell`]), and the index is made anew. In the third a panic ends the process,
-//! whatever a hook does. Then the hook notes it in `index.fell` first, and the next start makes the index anew.
+//! whatever a hook does. Then the hook notes it in `index.fell` first, and the next start makes the index anew. The same for
+//! any thread that is not known to be Sift's ([`OWN`]): it can be one that a new version of Tantivy brings.
 
 mod disk;
 
@@ -51,6 +54,8 @@ const UNREAD: u32 = 3;
 /// How often Tantivy may end the process before Sift goes on without a search.
 const FALLS: usize = 3;
 const FELL: &str = "index.fell";
+/// There from the moment a purge is asked for until it is done, so that a new start goes on with it.
+const PURGE: &str = "index.purge";
 
 /// Why an index is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +94,7 @@ pub enum State {
         end: u64,
     },
     Ready,
-    /// Until the next start. There is no search.
+    /// Until the next start. There is no search, and the files of the index go, but for those in a folder that is not Sift's.
     Off,
 }
 
@@ -99,7 +104,7 @@ pub enum Purge {
     Asked,
     /// Under way. Who asks now is not served by it, and it is [`Asked`](Self::Asked) again.
     Begun,
-    /// The words of what was deleted are in no file of the index.
+    /// The words of what was deleted are in no file of the index, or there is no index.
     Done,
 }
 
@@ -152,6 +157,7 @@ impl Drop for Held {
 /// [`told`](Self::told) to [`Records::indexed`](crate::records::Records::indexed) and [`news`](Self::news) to the log.
 pub struct Indexer {
     shared: Arc<Mutex<Shared>>,
+    asking: Arc<Mutex<PathBuf>>,
     stop: Arc<AtomicBool>,
     wake: Option<Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -173,6 +179,7 @@ impl Indexer {
         let place = Held(place);
         let mut worker = Worker::new(place.0.dir(), shelf);
         let (shared, stop) = (worker.shared.clone(), worker.stop.clone());
+        let asking = worker.asking.clone();
         let (wake, woken) = mpsc::channel();
         lock(&AT).insert(worker.fell.clone());
         let thread = thread::Builder::new().name("index".into()).spawn(move || {
@@ -181,6 +188,7 @@ impl Indexer {
         })?;
         Ok(Self {
             shared,
+            asking,
             stop,
             wake: Some(wake),
             thread: Some(thread),
@@ -212,9 +220,15 @@ impl Indexer {
 
     /// Rids the files of the words of everything that the store has deleted by now (#38). It takes over what is new, then
     /// writes the files anew that have something of a deleted torrent.
-    pub fn purge(&self) {
+    ///
+    /// It is noted on the disk first, so this waits for the disk, and a Sift that is started again goes on with it by
+    /// itself. After an error it is done all the same, but not after a new start.
+    pub fn purge(&self) -> io::Result<()> {
+        let at = lock(&self.asking);
+        let noted = note(&at, b'p');
         lock(&self.shared).purge = Some(Purge::Asked);
         self.wake();
+        noted
     }
 
     /// Makes a new index, for `sift reindex`. Until it is done a search does not find all. Not once it is [`State::Off`].
@@ -257,6 +271,8 @@ impl Drop for Indexer {
 struct Worker {
     dir: PathBuf,
     fell: PathBuf,
+    /// The path of the note that a purge is asked for. Held while it is written or removed, so that neither undoes the other.
+    asking: Arc<Mutex<PathBuf>>,
     shelf: Shelf,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
@@ -270,6 +286,8 @@ struct Worker {
     unread: u32,
     /// The last step went wrong, which was said.
     failing: bool,
+    /// It is [`State::Off`], and nothing of it is left.
+    gone: bool,
     /// Torrents of which not all words were taken, and how many were said last.
     cut: u64,
     cut_said: u64,
@@ -280,6 +298,7 @@ impl Worker {
         Self {
             dir: place.join("index"),
             fell: place.join(FELL),
+            asking: Arc::new(Mutex::new(place.join(PURGE))),
             shelf,
             shared: Arc::new(Mutex::new(Shared {
                 index: None,
@@ -297,6 +316,7 @@ impl Worker {
             anew: 0,
             unread: 0,
             failing: false,
+            gone: false,
             cut: 0,
             cut_said: 0,
         }
@@ -304,7 +324,7 @@ impl Worker {
 
     fn run(&mut self, woken: &Receiver<()>) {
         self.look_back();
-        while !self.stop.load(Ordering::Relaxed) && lock(&self.shared).state != State::Off {
+        while !self.stop.load(Ordering::Relaxed) {
             let wait = self.step();
             if woken.recv_timeout(wait) == Err(RecvTimeoutError::Disconnected) {
                 break;
@@ -312,14 +332,21 @@ impl Worker {
         }
         // It waits for a thread of Tantivy's, so it comes before the note goes
         self.writer = None;
-        let _ = files::remove(&self.fell);
+        // An index that is given up but still there has it for the next start
+        if lock(&self.shared).state != State::Off || self.gone {
+            let _ = files::remove(&self.fell);
+        }
     }
 
-    /// What the last runs left in `index.fell`: an `f` for each fall, and a `w` when the files went after it.
+    /// What the last runs left: a purge that was not done, and in `index.fell` an `f` for each fall, and a `w` when the files
+    /// went after it.
     fn look_back(&mut self) {
+        if files::there(&lock(&self.asking)) {
+            lock(&self.shared).purge = Some(Purge::Asked);
+        }
         let notes = std::fs::read(&self.fell).unwrap_or_default();
         if notes.iter().filter(|n| **n == b'f').count() >= FALLS {
-            self.off();
+            self.off(Event::IndexOff);
         } else if notes.last() == Some(&b'f') {
             self.wipe = Some(Why::Fell);
         }
@@ -329,15 +356,56 @@ impl Worker {
         lock(&self.shared).news.push(event);
     }
 
-    fn off(&mut self) {
+    fn off(&mut self, why: Event) {
         (self.index, self.writer) = (None, None);
         let mut shared = lock(&self.shared);
         (shared.index, shared.state) = (None, State::Off);
-        shared.news.push(Event::IndexOff);
+        shared.news.push(why);
+    }
+
+    /// Once it is [`State::Off`]: removes its files, or the next start would open the same ones, and the words of what is
+    /// deleted would stay in them. Then a purge has nothing to do.
+    ///
+    /// In a folder that is not Sift's nothing is removed, and a purge stays asked for: nobody can say what is in there.
+    fn give_up(&mut self) -> Duration {
+        if !self.gone {
+            match disk::keep_only(&self.dir, |_| false) {
+                Ok(false) => return PACE,
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return SOON,
+                _ => self.gone = true,
+            }
+            let _ = files::remove(&self.fell);
+        }
+        lock(&self.shared).begin_purge();
+        self.end_purge();
+        PACE
+    }
+
+    fn end_purge(&self) {
+        let at = lock(&self.asking);
+        let mut shared = lock(&self.shared);
+        shared.end_purge();
+        let done = shared.purge == Some(Purge::Done);
+        drop(shared);
+        if done {
+            // If it stays, the next start does one that is not needed
+            let _ = files::remove(&at);
+        }
     }
 
     /// Does all that there is to do and says how long to wait for the next time.
     fn step(&mut self) -> Duration {
+        let wait = if lock(&self.shared).state == State::Off {
+            self.give_up()
+        } else {
+            self.go_on()
+        };
+        let bytes = disk::bytes(&self.dir).unwrap_or(0);
+        lock(&self.shared).bytes = bytes;
+        wait
+    }
+
+    fn go_on(&mut self) -> Duration {
         if std::mem::take(&mut lock(&self.shared).asked) {
             self.begin_anew(Why::Asked);
         }
@@ -345,18 +413,15 @@ impl Worker {
         if THREAD_FELL.swap(false, Ordering::Relaxed) {
             done = Err(Fault::Damaged);
         }
-        let wait = match done {
+        match done {
             Ok(wait) => {
-                if std::mem::take(&mut self.failing) {
+                if self.index.is_some() && std::mem::take(&mut self.failing) {
                     self.say(Event::IndexSavedAgain);
                 }
                 wait
             }
             Err(fault) => self.after(fault),
-        };
-        let bytes = disk::bytes(&self.dir).unwrap_or(0);
-        lock(&self.shared).bytes = bytes;
-        wait
+        }
     }
 
     fn after(&mut self, fault: Fault) -> Duration {
@@ -374,8 +439,8 @@ impl Worker {
             Fault::Damaged => Why::Damaged,
         };
         if self.anew >= ANEW {
-            self.off();
-            return PACE;
+            self.off(Event::IndexOff);
+            return Duration::ZERO;
         }
         self.anew += 1;
         self.begin_anew(why);
@@ -391,7 +456,9 @@ impl Worker {
 
     fn work(&mut self) -> Result<Duration, Fault> {
         if self.index.is_none() {
-            let index = self.bring_up()?;
+            let Some(index) = self.bring_up()? else {
+                return Ok(PACE);
+            };
             lock(&self.shared).index = Some(index.clone());
             self.index = Some(index);
         }
@@ -425,20 +492,24 @@ impl Worker {
         if !(purge && all) || self.stop.load(Ordering::Relaxed) {
             return Ok(PACE);
         }
-        writer.purge()?;
+        writer.purge(&self.shelf)?;
         // Nothing of Tantivy's runs now. What is still there it could not remove, or does not know of
         let needed = index.files()?;
-        if disk::keep_only(&self.dir, |name| needed.contains(name)).is_err() {
+        if !disk::keep_only(&self.dir, |name| needed.contains(name)).unwrap_or(false) {
             return Ok(SOON);
         }
-        lock(&self.shared).end_purge();
+        self.end_purge();
         Ok(PACE)
     }
 
-    /// Opens what is there, once every byte of it was read, or begins anew.
-    fn bring_up(&mut self) -> Result<index::Index, Fault> {
+    /// Opens what is there, once every byte of it was read, or begins anew. `None` when it was told to stop, and when the
+    /// folder is not Sift's, which is the end of it.
+    fn bring_up(&mut self) -> Result<Option<index::Index>, Fault> {
         let io = |e: io::Error| Fault::Io(e.kind());
-        disk::make(&self.dir).map_err(io)?;
+        if !disk::make(&self.dir).map_err(io)? {
+            self.off(Event::IndexNotOurs);
+            return Ok(None);
+        }
         if let Some(why) = self.wipe {
             disk::keep_only(&self.dir, |_| false).map_err(io)?;
             if why == Why::Fell {
@@ -447,20 +518,23 @@ impl Worker {
         }
         let anew = self.wipe.take();
         if files::there(&self.dir.join("meta.json")) {
-            let needed = match index::check(Box::new(Folder::plain(&self.dir))) {
+            let go_on = || !self.stop.load(Ordering::Relaxed);
+            let needed = match index::check(Box::new(Folder::plain(&self.dir)), go_on) {
                 Err(Fault::Io(_)) if self.unread + 1 >= UNREAD => Err(Fault::Damaged),
                 checked => checked,
             };
             self.unread = if needed.is_ok() { 0 } else { self.unread + 1 };
-            let needed = needed?;
+            let Some(needed) = needed? else {
+                return Ok(None);
+            };
             disk::keep_only(&self.dir, |name| needed.contains(name)).map_err(io)?;
-            return index::Index::open(self.mapped().map_err(io)?);
+            return index::Index::open(self.mapped().map_err(io)?).map(Some);
         }
         // Cut off before there was a list
         disk::keep_only(&self.dir, |_| false).map_err(io)?;
         let index = index::Index::make(self.mapped().map_err(io)?)?;
         self.say(Event::IndexMade(anew.unwrap_or(Why::None)));
-        Ok(index)
+        Ok(Some(index))
     }
 
     fn mapped(&self) -> io::Result<Box<Folder>> {
@@ -483,23 +557,44 @@ pub(crate) enum Fall {
     All,
 }
 
-/// The names are Tantivy's. A test panics in one of each kind.
-fn fall(thread: &str) -> Option<Fall> {
-    if thread.starts_with("thrd-tantivy-index") || thread.starts_with("merge_thread_") {
-        return Some(Fall::Alone);
+/// The names of Sift's own threads in this process. A scan of the sources looks that each has one of these.
+const OWN: [&str; 9] = [
+    "main",
+    "signals",
+    "index",
+    "saving",
+    "watching",
+    "telling",
+    "to crawler",
+    "from crawler",
+    "ending",
+];
+
+/// The names in the first line are Tantivy's. A test panics in one of each kind.
+fn fall(thread: Option<&str>) -> Option<Fall> {
+    match thread {
+        Some(name)
+            if name.starts_with("thrd-tantivy-index") || name.starts_with("merge_thread_") =>
+        {
+            Some(Fall::Alone)
+        }
+        Some(name) if OWN.contains(&name) => None,
+        // `segment_updater`, and whatever else may come. Taken for one of Sift's, it would end the next run too, and the next
+        _ => Some(Fall::All),
     }
-    (thread == "segment_updater").then_some(Fall::All)
 }
 
-/// For the panic hook, in the thread that panicked. `None` when that is none of Tantivy's.
+/// For the panic hook, in the thread that panicked. `None` when that is one of Sift's, or there was no index yet.
 pub(crate) fn fell() -> Option<Fall> {
-    let fall = fall(thread::current().name()?)?;
+    let at = lock(&AT);
+    if at.is_empty() {
+        return None;
+    }
+    let fall = fall(thread::current().name())?;
     match fall {
         Fall::Alone => THREAD_FELL.store(true, Ordering::Relaxed),
-        Fall::All => {
-            // The next start would else open the same files
-            note_all(&lock(&AT));
-        }
+        // The next start would else open the same files
+        Fall::All => note_all(&at),
     }
     Some(fall)
 }
@@ -512,12 +607,16 @@ fn note_all(at: &BTreeSet<PathBuf>) {
 
 fn note(at: &Path, what: u8) -> io::Result<()> {
     let open = || OpenOptions::new().append(true).open(at);
-    let mut file = match open() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => owner_only::create(at)?,
-        file => file?,
+    let (mut file, new) = match open() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (owner_only::create(at)?, true),
+        file => (file?, false),
     };
     file.write_all(&[what])?;
-    file.sync_all()
+    file.sync_all()?;
+    match at.parent() {
+        Some(dir) if new => files::sync_folder(dir),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

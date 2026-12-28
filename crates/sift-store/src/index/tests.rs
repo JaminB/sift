@@ -9,7 +9,12 @@ use sift_core::{
     testkit,
 };
 use sift_wire::id::InfoHash;
-use std::{collections::BTreeMap, io::Write, ops::Range};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    ops::Range,
+    time::{Duration, Instant},
+};
 use tantivy::{
     directory::{
         AntiCallToken, CompositeFile, DirectoryLock, FileHandle, FileSlice, Lock, OwnedBytes,
@@ -38,6 +43,17 @@ struct State {
     panics: Option<&'static str>,
     /// Nothing can be deleted, as on Windows while another program holds a file.
     held: bool,
+    /// Where merges wait, and how many files they were about to write.
+    halted: Option<Halt>,
+    merging: usize,
+    /// Every name that was ever written.
+    names: BTreeSet<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Halt {
+    BeforeReading,
+    BeforeWriting,
 }
 
 impl fmt::Debug for Folder {
@@ -78,6 +94,7 @@ impl Folder {
     fn put(&self, path: &Path, bytes: Vec<u8>) -> io::Result<()> {
         self.step()?;
         self.with(|s| {
+            s.names.insert(path.to_owned());
             let used: usize = s.now.values().map(Vec::len).sum();
             if s.room.is_some_and(|room| used + bytes.len() > room) {
                 return Err(io::ErrorKind::StorageFull.into());
@@ -86,6 +103,12 @@ impl Folder {
             s.since.push((path.to_owned(), Some(bytes)));
             Ok(())
         })
+    }
+
+    fn halt(&self, here: Halt) {
+        while merges() && self.with(|s| s.halted == Some(here)) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// One way in which the disk can look after a power cut: of what was not synced any part can be there.
@@ -106,6 +129,12 @@ impl Folder {
         });
         Self::of(files)
     }
+}
+
+/// Whether this is Tantivy's thread for it.
+fn merges() -> bool {
+    let thread = std::thread::current();
+    thread.name().is_some_and(|n| n.starts_with("merge_thread"))
 }
 
 /// What was written is there from `terminate` on, and before that as an empty file.
@@ -129,6 +158,7 @@ impl TerminatingWrite for Writing {
 
 impl Directory for Folder {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        self.halt(Halt::BeforeReading);
         let panics = self.with(|s| s.panics);
         let name = path.to_str().unwrap();
         assert!(!panics.is_some_and(|part| name.contains(part)), "planted");
@@ -156,6 +186,10 @@ impl Directory for Folder {
         Ok(self.with(|s| s.now.contains_key(path)))
     }
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
+        if merges() {
+            self.with(|s| s.merging += 1);
+        }
+        self.halt(Halt::BeforeWriting);
         if self.with(|s| s.now.contains_key(path)) {
             return Err(OpenWriteError::FileAlreadyExists(path.to_owned()));
         }
@@ -189,6 +223,18 @@ impl Directory for Folder {
 
 fn on(_: Way) -> bool {
     true
+}
+
+fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
+    super::check(dir, || true).map(Option::unwrap)
+}
+
+fn wait(done: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// What the keeper does at a start: goes on with what is there, or begins anew. Says which.
@@ -425,6 +471,15 @@ fn as_many_path_words_as_may_be_and_no_more() {
     assert_eq!((words.split(' ').count(), cut), (MOST_PATH_WORDS, false));
     let (words, cut) = path_words([over.as_str()].into_iter());
     assert_eq!((words.split(' ').count(), cut), (MOST_PATH_WORDS, true));
+    // By their bytes too, with the spaces between them
+    let long = |n: usize| format!("x{n:04}{}/", "z".repeat(58));
+    let long: String = (0..MOST_PATH_BYTES / 64 - 2).map(long).collect();
+    let full = format!("{long}{}/", "y".repeat(64));
+    for (n, bytes) in [(63, MOST_PATH_BYTES), (64, MOST_PATH_BYTES - 64)] {
+        let last = "w".repeat(n);
+        let (words, cut) = path_words([full.as_str(), &last].into_iter());
+        assert_eq!((words.len(), cut), (bytes, n == 64));
+    }
     // It says how many torrents that was
     let long: Vec<String> = (0..5_000)
         .map(|n| (0..8).map(|m| format!("v{} ", n * 8 + m)).collect())
@@ -519,7 +574,7 @@ fn whoever_searches_does_not_wait_and_sees_one_state() {
             (0..30).for_each(|n| store.delete(hash(n)));
             store.commit().unwrap();
             writer.follow(&store.shelf(), on).unwrap();
-            writer.purge().unwrap();
+            writer.purge(&store.shelf()).unwrap();
             assert_eq!(searcher.num_docs(), 30);
             for segment in searcher.segment_readers() {
                 assert!(segment.fast_fields().u64("id")?.first(0).is_some());
@@ -956,12 +1011,12 @@ fn another_schema_is_no_index_of_this_sift() {
     let mut b = Schema::builder();
     b.add_u64_field("id", FAST);
     let folder = Folder::default();
-    tantivy::Index::create(
-        Sealed::new(folder.dir()),
-        b.build(),
-        IndexSettings::default(),
-    )
-    .unwrap();
+    tantivy::Index::create(Sealed::new(folder.dir()), b.build(), settings()).unwrap();
+    assert_eq!(Index::open(folder.dir()).err(), Some(Fault::Behind));
+    // Nor is one that works with a thread more
+    let folder = Folder::default();
+    let more = IndexSettings::default();
+    tantivy::Index::create(Sealed::new(folder.dir()), schema().0, more).unwrap();
     assert_eq!(Index::open(folder.dir()).err(), Some(Fault::Behind));
     assert_eq!(
         Index::open(Folder::default().dir()).err(),
@@ -1047,7 +1102,7 @@ fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
     );
     assert!(in_bytes(&folder, PATH));
 
-    assert_eq!(writer.purge(), Ok(true));
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
     let words = words_in(&folder);
     assert!(![NAME, PATH].iter().any(|word| words.contains(*word)));
     assert!(!in_bytes(&folder, PATH));
@@ -1063,7 +1118,7 @@ fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
     store.delete(InfoHash([202; 20]));
     store.commit().unwrap();
     writer.follow(&store.shelf(), on).unwrap();
-    assert_eq!(writer.purge(), Ok(true));
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
     assert!(words_in(&folder).is_empty());
 }
 
@@ -1110,7 +1165,7 @@ fn a_purge_says_when_an_old_file_is_still_there() {
     store.delete(InfoHash([201; 20]));
     store.commit().unwrap();
     writer.follow(&store.shelf(), on).unwrap();
-    assert_eq!(writer.purge(), Ok(false));
+    assert_eq!(writer.purge(&store.shelf()), Ok(false));
     assert!(words_in(&folder).contains(NAME));
     assert_eq!(writer.swept(), Ok(false));
     // It is found no more all the same
@@ -1299,14 +1354,17 @@ fn turn(store: &mut Store, writer: &mut Writer) -> Followed {
 
 /// Until the store has no more to tell. How many turns that took, and how many torrents were indexed anew.
 fn settle(store: &mut Store, writer: &mut Writer) -> (u64, u64) {
-    let (mut turns, mut changed) = (1, turn(store, writer).changed);
+    let (mut turns, mut changed) = (0, 0);
     // What an index says it has waits for a commit as well
-    while store.waits() {
-        changed += turn(store, writer).changed;
+    loop {
+        let done = turn(store, writer);
+        changed += done.changed;
         turns += 1;
+        if !store.waits() && !done.later {
+            return (turns, changed);
+        }
         assert!(turns < 1_000);
     }
-    (turns, changed)
 }
 
 fn told(store: &Store, mark: &Mark) -> usize {
@@ -1398,7 +1456,7 @@ fn what_is_deleted_during_a_round_goes_at_once() {
     let there = copies(&index);
     assert!(!there.contains_key(&1) && !there.contains_key(&140));
     assert_eq!(index.count(), Ok(153));
-    assert_eq!(writer.purge(), Ok(true));
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
     let words = words_in(&folder);
     assert!(!words.contains("vorpalgrindle") && !words.contains("quazzlemire"));
     // The round was not over
@@ -1448,23 +1506,322 @@ fn a_round_that_changes_nothing_writes_no_torrent() {
     assert_eq!(copies(&index), right(&store));
 }
 
+fn anew(store: &mut Store, torrents: Range<u64>, days: u64) {
+    for n in torrents {
+        let at = NOW + days * SEEN_AGAIN;
+        store.sight(hash(n), ONCE, at).unwrap();
+    }
+    store.commit().unwrap();
+}
+
+/// How many have the time of that day.
+fn of_day(index: &Index, days: u64) -> usize {
+    let at = NOW + days * SEEN_AGAIN;
+    has(index).iter().filter(|(_, seen)| *seen == at).count()
+}
+
+/// Whoever has torrents written anew for ever does not keep the index from what is new and what was deleted.
+#[test]
+fn what_is_written_anew_at_once_is_held_to_a_number_of_bytes() {
+    let mut store = store_of(0..300);
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    anew(&mut store, 0..300, 1);
+    let first = turn(&mut store, &mut writer);
+    assert!(first.later && first.all && first.changed < 150, "{first:?}");
+    assert_eq!(of_day(&index, 1), first.changed as usize);
+    // One that it has come past, one that is still to come, a new one, and all are seen another time
+    store.delete(hash(0));
+    store.delete(hash(299));
+    store.add(&torrent(300), ONCE, NOW).unwrap();
+    anew(&mut store, 1..299, 2);
+    let second = turn(&mut store, &mut writer);
+    assert!(second.later && second.all, "{second:?}");
+    assert_eq!((second.added, index.count()), (1, Ok(299)));
+    let ids: Vec<_> = has(&index).iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, (1..299).chain([300]).collect::<Vec<_>>());
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    // It went on where it was, and did not begin with the same ones again
+    let once = of_day(&index, 1);
+    assert_eq!(once, first.changed as usize - 1);
+    let mut turns = 2;
+    while turn(&mut store, &mut writer).later {
+        turns += 1;
+        assert!(turns < 40);
+    }
+    assert!(turns > 4, "{turns}");
+    agree(&index, &store.shelf());
+    assert_eq!(of_day(&index, 2), 298);
+    settle(&mut store, &mut writer);
+    assert_eq!(writer.follow(&store.shelf(), on).unwrap().mark, None);
+
+    // A new writer knows nothing of where the last one was, and what that did is not done again
+    anew(&mut store, 1..299, 3);
+    let first = turn(&mut store, &mut writer);
+    drop(writer);
+    let mut writer = Writer::new(&index).unwrap();
+    let (_, changed) = settle(&mut store, &mut writer);
+    assert_eq!(first.changed + changed, 298);
+    agree(&index, &store.shelf());
+}
+
+/// Told to stop in the middle of that it goes on all the same.
+#[test]
+fn a_stop_between_what_is_written_anew_loses_nothing() {
+    let mut store = store_of(0..200);
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    anew(&mut store, 0..200, 1);
+    assert!(turn(&mut store, &mut writer).later);
+    (0..200).step_by(9).for_each(|n| store.delete(hash(n)));
+    store.commit().unwrap();
+    for stop in [3, 210] {
+        let mut n = 0;
+        let go_on = |_| {
+            n += 1;
+            n < stop
+        };
+        let done = writer.follow(&store.shelf(), go_on).unwrap();
+        assert_eq!((done.all, done.mark), (false, None), "{stop}");
+    }
+    settle(&mut store, &mut writer);
+    agree(&index, &store.shelf());
+}
+
+/// Those that are read and found right cost time too.
+#[test]
+fn torrents_that_are_only_read_count_as_well() {
+    let paths: Vec<String> = (0..40)
+        .map(|n| format!("w{n}/{}", "z".repeat(200)))
+        .collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let all: Vec<_> = (1..60).map(|n| with_files("Long", n, &paths)).collect();
+    let mut store = store_with(&all);
+    let (_index, mut writer) = begin(&Folder::default(), &store.shelf());
+    for r in &all {
+        store.sight(r.hashes.key(), ONCE, NOW).unwrap();
+    }
+    let done = turn(&mut store, &mut writer);
+    assert_eq!((done.changed, done.later, done.all), (0, true, true));
+    let (_, changed) = settle(&mut store, &mut writer);
+    assert_eq!(changed, 0);
+}
+
+/// Seven files, of which one lost a torrent in the last commit, and with that commit begins a merge of all, which is cut
+/// off. The merge begins again with the next writer, whose first work is to delete another torrent of that file.
+#[test]
+fn what_a_new_writer_deletes_first_is_not_lost_in_a_merge() {
+    let turn = |store: &mut Store, writer: &mut Writer, torrents: Range<u64>| {
+        torrents.for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
+        turn(store, writer);
+    };
+    for run in 0..30 {
+        let mut store = store_of(0..20);
+        let folder = Folder::default();
+        let (index, mut writer) = begin(&folder, &store.shelf());
+        for from in (20..38).step_by(3) {
+            turn(&mut store, &mut writer, from..from + 3);
+        }
+        store.delete(hash(23));
+        folder.with(|s| s.halted = Some(Halt::BeforeReading));
+        turn(&mut store, &mut writer, 38..41);
+        drop((index, writer));
+        folder.with(|s| s.halted = None);
+
+        store.delete(hash(24));
+        store.add(&torrent(41), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+        check(folder.dir()).unwrap();
+        let index = Index::open(folder.dir()).unwrap();
+        let mut writer = Writer::new(&index).unwrap();
+        turn(&mut store, &mut writer, 42..43);
+        assert_eq!(writer.purge(&store.shelf()), Ok(true), "{run}");
+        agree(&index, &store.shelf());
+        assert!(!has(&index).iter().any(|(id, _)| *id == 24));
+    }
+}
+
+/// Whatever Tantivy does with what it was told to delete.
+#[test]
+fn a_purge_does_not_say_that_it_is_done_when_the_index_has_what_it_should_not() {
+    let mut store = store_of(0..30);
+    let plant = |writer: &mut Writer, store: &Store, n: u64, id: Id| {
+        let snapshot = store.shelf().snapshot().unwrap();
+        let record = torrent(n);
+        let planted = Torrent {
+            risk: snapshot.risk_of(&record).unwrap(),
+            seen: None,
+            record,
+        };
+        let mark = writer.mark.unwrap();
+        writer.add(id, &planted, &mut Followed::default()).unwrap();
+        writer.commit(mark).unwrap();
+    };
+    // One that the store deleted, one that is there twice, and one that never was
+    store.delete(hash(5));
+    store.commit().unwrap();
+    for (n, id) in [(5, Id(5)), (6, Id(6)), (7, Id(30)), (7, Id(u64::MAX - 1))] {
+        let (_index, mut writer) = begin(&Folder::default(), &store.shelf());
+        assert_eq!(writer.purge(&store.shelf()), Ok(true));
+        plant(&mut writer, &store, n, id);
+        assert_eq!(writer.purge(&store.shelf()), Err(Fault::Damaged), "{id:?}");
+        let gone = Fault::Io(io::ErrorKind::NotConnected);
+        assert_eq!(writer.follow(&store.shelf(), on), Err(gone));
+    }
+    // What goes from the store after the last look at it is nothing wrong, however much it is
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    (10..30).for_each(|n| store.delete(hash(n)));
+    store.add(&torrent(30), ONCE, NOW).unwrap();
+    store.commit().unwrap();
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    assert_eq!(index.count(), Ok(29));
+    // And an index that has nothing yet
+    let index = Index::make(Folder::default().dir()).unwrap();
+    let mut writer = Writer::new(&index).unwrap();
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+}
+
+/// A merge that began before has read the words that are to go, and would write them into a file that nobody asks for.
+#[test]
+fn a_purge_waits_for_the_merge_that_is_under_way() {
+    const NAME: &str = "vorpalgrindle";
+    let mut store = store_with(&[named(NAME, 201)]);
+    let folder = Folder::default();
+    let (index, mut writer) = begin(&folder, &store.shelf());
+    folder.with(|s| s.halted = Some(Halt::BeforeWriting));
+    for n in 0..7 {
+        store.add(&torrent(n), ONCE, NOW).unwrap();
+        turn(&mut store, &mut writer);
+    }
+    wait(|| folder.with(|s| s.merging > 0));
+    store.delete(InfoHash([201; 20]));
+    turn(&mut store, &mut writer);
+    let shelf = store.shelf();
+    std::thread::scope(|s| {
+        let purge = s.spawn(|| writer.purge(&shelf));
+        std::thread::sleep(Duration::from_millis(200));
+        let waits = !purge.is_finished();
+        folder.with(|s| s.halted = None);
+        assert!(waits);
+        assert_eq!(purge.join().unwrap(), Ok(true));
+    });
+    assert!(!words_in(&folder).contains(NAME));
+    agree(&index, &store.shelf());
+}
+
+/// Or they would go on with the files that were to go, and those could not be given back to the disk.
+#[test]
+fn who_searches_after_a_purge_has_the_new_files() {
+    let mut store = store_of(0..20);
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    store.delete(hash(3));
+    turn(&mut store, &mut writer);
+    let dead = || {
+        let count = |s: &Searcher| {
+            s.segment_readers()
+                .iter()
+                .map(|s| s.num_deleted_docs())
+                .sum::<u32>()
+        };
+        index.look(|searcher, _| Ok(count(searcher))).unwrap()
+    };
+    assert_eq!(dead(), 1);
+    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    assert_eq!(dead(), 0);
+}
+
+/// The files that the list before had go right after it. With a power cut in between, the old list could come back alone.
+#[test]
+fn no_file_goes_before_the_new_list_is_on_the_disk() {
+    let mut went = 0;
+    for step in 1..1_000 {
+        let mut store = store_of(0..20);
+        let folder = Folder::default();
+        let (index, mut writer) = begin(&folder, &store.shelf());
+        store.delete(hash(1));
+        turn(&mut store, &mut writer);
+        store.delete(hash(2));
+        store.commit().unwrap();
+        folder.with(|s| (s.steps, s.broken) = (0, step..usize::MAX));
+        let done = writer.follow(&store.shelf(), on);
+        drop((index, writer));
+        // Of all that was not synced only what went is on the disk
+        let cut = folder.with(|s| {
+            let mut files = s.safe.clone();
+            let gone = s.since.iter().filter(|(_, bytes)| bytes.is_none());
+            gone.for_each(|(path, _)| went += usize::from(files.remove(path).is_some()));
+            Folder::of(files)
+        });
+        assert!(check(cut.dir()).is_ok(), "{step}");
+        if done.is_ok() && folder.with(|s| s.steps < step) {
+            break;
+        }
+    }
+    assert!(went > 0);
+}
+
+#[test]
+fn a_check_hears_a_stop() {
+    let store = store_of(0..20);
+    let folder = Folder::default();
+    drop(begin(&folder, &store.shelf()));
+    let mut asked = 0;
+    let stop = super::check(folder.dir(), || {
+        asked += 1;
+        asked < 3
+    });
+    assert_eq!((stop, asked), (Ok(None), 3));
+}
+
+#[test]
+fn a_file_of_an_index_is_known_by_its_name() {
+    let id = "0123456789abcdef0123456789abcdef";
+    for end in ENDS.iter().copied().chain(["0.del", "4711.del"]) {
+        assert!(is_own(Path::new(&format!("{id}.{end}"))), "{end}");
+    }
+    assert!(LISTS.iter().all(|list| is_own(Path::new(list))));
+    for name in [
+        "thesis.txt",
+        "",
+        id,
+        "sift",
+        "stray.idx",
+        "META.JSON",
+        &format!("{id}.txt"),
+        &format!("{id}."),
+        &format!("{id}.del"),
+        &format!("{id}..del"),
+        &format!("{id}.1x.del"),
+        &format!("{id}.idx.bak"),
+        &format!("{id}0.idx"),
+        &format!("{}.idx", id.to_uppercase()),
+        &format!("a/{id}.idx"),
+        &format!("{}g.idx", &id[1..]),
+    ] {
+        assert!(!is_own(Path::new(name)), "{name}");
+    }
+}
+
 /// Work by chance on few titles and programs. The index looks now and then, is told to stop in the middle, dies and comes
 /// back from its files, while the store goes on, forgets and is written anew.
 #[test]
 fn after_any_work_the_index_says_what_the_store_does() {
-    let (mut changed, mut stopped, mut compared) = (0, 0, 0);
+    let (mut changed, mut stopped, mut compared, mut small) = (0, 0, 0, 0);
     for seed in 1..9 {
         let mut ram = empty();
         let mut store = open_at(&ram);
         let mut folder = Folder::default();
         let (mut index, mut writer) = begin(&folder, &store.shelf());
         let mut rng = Rng(seed + 90);
+        let mut next = 5_000;
         for step in turmoil(seed, 400) {
             apply(&mut store, &step);
             if rng.below(4) == 0 {
                 store.commit().unwrap();
             }
-            match rng.below(60) {
+            // Merges take their time, so that some are under way at any moment
+            let halted = (rng.below(3) > 0).then_some(Halt::BeforeReading);
+            folder.with(|s| s.halted = halted);
+            match rng.below(61) {
                 0..5 => {
                     let mut left = rng.below(60);
                     let shelf = store.shelf();
@@ -1499,7 +1856,38 @@ fn after_any_work_the_index_says_what_the_store_does() {
                     // The one before read another file
                     writer.follow(&store.shelf(), on).unwrap();
                 }
-                7 => assert_eq!(writer.purge(), Ok(true)),
+                7 => {
+                    folder.with(|s| s.halted = None);
+                    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+                }
+                // Many small files, and a stop with a merge under way. The next writer begins with one that is deleted
+                60.. => {
+                    small += 1;
+                    folder.with(|s| s.halted = Some(Halt::BeforeReading));
+                    for n in 0..9 {
+                        for n in next..next + 3 {
+                            store.add(&torrent(n), ONCE, NOW).unwrap();
+                        }
+                        next += 3;
+                        if n == 8 {
+                            store.delete(hash(next - 5));
+                        }
+                        turn(&mut store, &mut writer);
+                    }
+                    drop((index, writer));
+                    folder.with(|s| s.halted = None);
+                    store.delete(hash(next - 6));
+                    // Its file has the merge begin again before the deletion is committed
+                    store.add(&torrent(next), ONCE, NOW).unwrap();
+                    next += 1;
+                    store.commit().unwrap();
+                    let was;
+                    (index, writer, was) = bring_up(&mut folder, &store.shelf());
+                    assert!(was);
+                    let there = index.count().unwrap();
+                    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+                    assert_eq!(index.count(), Ok(there));
+                }
                 8 => {
                     settle(&mut store, &mut writer);
                     let copies = copies(&index);
@@ -1509,13 +1897,16 @@ fn after_any_work_the_index_says_what_the_store_does() {
                 _ => {}
             }
         }
+        folder.with(|s| s.halted = None);
         settle(&mut store, &mut writer);
         assert_eq!(copies(&index), right(&store));
         agree(&index, &store.shelf());
+        // The keeper goes by the names when it removes what is left
+        assert!(folder.with(|s| s.names.iter().all(|name| is_own(name))));
     }
     assert!(
-        changed > 300 && stopped > 20 && compared > 500,
-        "{changed} {stopped} {compared}"
+        changed > 200 && stopped > 20 && compared > 500 && small > 20,
+        "{changed} {stopped} {compared} {small}"
     );
 }
 

@@ -189,7 +189,7 @@ impl fmt::Debug for Torrent {
     }
 }
 
-type Ended = Arc<Mutex<Vec<(InfoHash, End)>>>;
+pub(crate) type Ended = Arc<Mutex<Vec<(InfoHash, End)>>>;
 
 /// While it exists its torrent is not looked for again. Say what came of it with [`end`](Self::end). One that is dropped, as
 /// by a task that panicked, counts as failed.
@@ -201,6 +201,23 @@ pub struct Claim {
 }
 
 impl Claim {
+    #[cfg(test)]
+    pub(crate) fn hash(&self) -> InfoHash {
+        self.hash
+    }
+
+    /// One without a round, for a test of the workers, and where its end is told.
+    #[cfg(test)]
+    pub(crate) fn alone(hash: InfoHash) -> (Self, Ended) {
+        let ended = Ended::default();
+        let claim = Self {
+            hash,
+            end: End::Failed,
+            ended: ended.clone(),
+        };
+        (claim, ended)
+    }
+
     pub fn end(mut self, end: End) {
         self.end = end;
     }

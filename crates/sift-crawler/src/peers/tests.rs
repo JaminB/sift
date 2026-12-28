@@ -1,69 +1,19 @@
 use super::*;
-use crate::{
-    discover::{self, Arrival, Discover, Step},
-    open::{Heard, Open},
-    turn::{Need, Turn, Turns},
+use crate::tests::crawl::{Crawl, Shelf, at, filter, key, past};
+use sift_core::{mark::Mark, pipe::Budget};
+use sift_net::sim::{
+    Link, Sim,
+    dht::{Config, Dht, Question},
+    emission::Rule,
+    run,
 };
-use sift_core::{
-    mark::{InstallKey, Mark},
-    pipe::Budget,
-};
-use sift_net::{
-    sim::{
-        Link, Rng, Sim,
-        dht::{Config, Dht, Question},
-        emission::Rule,
-        run,
-    },
-    transport::Transport,
-};
-use sift_store::deny::{Set, View};
 use sift_wire::{
-    addr::Filter,
     id::NodeId,
     krpc::{Node, Samples},
 };
 use std::collections::HashSet;
-use tokio::time::timeout;
 
 const SEC: Duration = Duration::from_secs(1);
-
-fn key() -> InstallKey {
-    InstallKey::new([7; 32])
-}
-
-fn filter() -> Filter {
-    Filter::new(vec![])
-}
-
-fn at(s: &str) -> Contact {
-    filter().allow(s.parse().unwrap()).unwrap()
-}
-
-/// The store of a test.
-#[derive(Default)]
-struct Shelf(HashSet<InfoHash>);
-
-impl Stored for Shelf {
-    fn holds(&self, hash: &InfoHash) -> bool {
-        self.0.contains(hash)
-    }
-
-    fn add(&mut self, hash: &InfoHash) {
-        self.0.insert(*hash);
-    }
-}
-
-fn past() -> Past<Shelf> {
-    let set: Vec<u8> = Set::new(0)
-        .pieces(&key())
-        .iter()
-        .flatten()
-        .copied()
-        .collect();
-    let denied = View::read(&set[..], &key()).unwrap();
-    Past::new(&key(), Shelf::default(), denied)
-}
 
 fn budgets(lookups: u32) -> Budgets {
     let b = Budget {
@@ -71,160 +21,6 @@ fn budgets(lookups: u32) -> Budgets {
         ..Budget::default()
     };
     Budgets::new(&b).unwrap()
-}
-
-/// The two stages together, as the wiring (#24) will have them.
-struct Crawl {
-    d: Discover,
-    p: Peers<Shelf>,
-    q: Queries,
-    open: Open<Tag>,
-    turns: Turns,
-    rng: Rng,
-    /// Of 256 hashes, how many are looked at. The same ones in every run.
-    panel: u16,
-    /// All nodes of the simulator are of a few /16, so the rule for the first minutes would never end in it.
-    small: bool,
-    /// Takes torrents as fast as they come, so none is dropped.
-    found: Vec<(InfoHash, Vec<Contact>, u16)>,
-    walked: u64,
-    stored: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Tag {
-    Walk(Step),
-    Peers(Who),
-}
-
-impl Crawl {
-    fn new(p: Peers<Shelf>, seed: u64) -> Self {
-        let mut rng = Rng::new(seed);
-        Self {
-            d: Discover::new(Arrival),
-            q: Queries::new(&Budgets::default(), &key()),
-            open: Open::new(NodeId(rng.bytes())),
-            turns: Turns::default(),
-            p,
-            rng,
-            panel: 256,
-            small: false,
-            found: vec![],
-            walked: 0,
-            stored: 0,
-        }
-    }
-
-    /// The next question, or when there may be one.
-    fn next(&mut self, now: Duration) -> Result<(Asked<Tag>, Ticket), Duration> {
-        let mut wait = Duration::MAX;
-        for turn in self.turns.order(self.need(now)) {
-            // Without H1 lookups are all there is, and have the turns of both
-            let ask = match turn {
-                Turn::Sampler if !self.p.sampler_first => Turn::Lookup,
-                turn => turn,
-            };
-            let rng = &mut self.rng;
-            let random = &mut || rng.number();
-            let ask = if turn == Turn::Walk {
-                match self.d.next(&mut self.q, now, random) {
-                    discover::Next::Ask(asked, ticket) => Ok((asked.tagged(Tag::Walk), ticket)),
-                    discover::Next::Wait(until) => Err(until),
-                    discover::Next::Lost => Err(Duration::MAX),
-                }
-            } else if self.d.quiet(now) {
-                Err(Duration::MAX)
-            } else {
-                match self.p.next(ask, &mut self.q, now, random) {
-                    Next::Ask(asked, ticket) => Ok((asked.tagged(Tag::Peers), ticket)),
-                    Next::Wait(until) => Err(until),
-                    Next::Nothing => Err(Duration::MAX),
-                }
-            };
-            match ask {
-                Ok(ask) => {
-                    self.turns.sent(turn);
-                    return Ok(ask);
-                }
-                Err(until) => wait = wait.min(until),
-            }
-        }
-        Err(wait)
-    }
-
-    fn need(&self, now: Duration) -> Need {
-        match self.small {
-            true => Need::Plain,
-            false => self.p.need(now),
-        }
-    }
-
-    async fn go(&mut self, sim: &Sim, end: Duration) {
-        let filter = filter();
-        while sim.now() < end {
-            let now = sim.now();
-            while let Some(asked) = self.open.late(now) {
-                match asked.tag {
-                    Tag::Walk(step) => self.d.silent(&asked.tagged(|_| step), now),
-                    Tag::Peers(who) => self.p.silent(&asked.tagged(|_| who), now),
-                }
-            }
-            while let Some(t) = self.p.best(now) {
-                self.found.push((t.hash, t.peers.clone(), t.seen));
-                // Nobody is asked about it again
-                t.claim.end(End::Kept);
-            }
-            let wait = match self.next(now) {
-                Ok((asked, ticket)) => {
-                    self.walked += u64::from(matches!(asked.tag, Tag::Walk(_)));
-                    let to = asked.to;
-                    let rng = &mut self.rng;
-                    let packet = self.open.ask(asked, ticket, now, || rng.number());
-                    sim.send(to, &packet).unwrap();
-                    continue;
-                }
-                Err(until) => until,
-            };
-            assert!(wait > now, "it would turn without end");
-            let until = self.open.next().map_or(wait, |n| n.min(wait)).min(end);
-            let heard = timeout(until.saturating_sub(now), sim.recv()).await;
-            let Ok((from, data)) = heard else { continue };
-            let now = sim.now();
-            match self.open.hear(from, &data, &filter, &mut self.q.pace) {
-                Heard::Answer(asked, answer, _) => match asked.tag {
-                    Tag::Walk(step) => {
-                        self.p.heard(now);
-                        let rng = &mut self.rng;
-                        let asked = asked.tagged(|_| step);
-                        let mut random = || rng.number();
-                        let found = self
-                            .d
-                            .answered(&asked, answer, &mut self.q, now, &mut random);
-                        if let Some(mut f) = found {
-                            let panel = self.panel;
-                            f.samples.hashes.retain(|h| u16::from(h.0[19]) < panel);
-                            self.stored += self.p.found(&f, now).len() as u64;
-                        }
-                    }
-                    Tag::Peers(who) => {
-                        self.d.heard(asked.to, now);
-                        self.p.answered(&asked.tagged(|_| who), answer, now);
-                    }
-                },
-                Heard::Question(hash) => self.p.harvested(hash, now),
-                Heard::Nothing => {}
-            }
-        }
-    }
-
-    /// Torrents that exist, with a peer that has them.
-    fn real(&self, dht: &Dht) -> usize {
-        let real = |(hash, peers, _): &&(InfoHash, Vec<Contact>, u16)| {
-            let swarm = dht.swarm(hash);
-            peers.iter().any(|p| swarm.contains(&p.addr()))
-        };
-        self.found.iter().filter(real).count()
-    }
 }
 
 /// The numbers of H1 (SPEC 8.3).
@@ -264,6 +60,7 @@ fn measure(c: Config, lookups: u32, h1: bool, lost: u32, panel: u16, end: Durati
         }
         let mut w = Crawl::new(p, seed);
         w.panel = panel;
+        w.h1 = h1;
         w.small = true;
         let nodes = dht.bootstrap(3).into_iter();
         w.d.bootstrap(nodes.map(|a| filter().allow(a).unwrap()));

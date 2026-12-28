@@ -6,6 +6,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+/// For the tests of the stages.
+pub mod crawl;
+
 /// The start message with this rule set.
 fn with(rules: &[u8]) -> Start {
     let mut start = Start::default();

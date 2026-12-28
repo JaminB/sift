@@ -3,6 +3,7 @@
 //! two stages decide is tested, and the simulator of `sift-net` does the rest.
 
 use super::*;
+use crate::tests::crawl::Tag;
 use std::{cmp::Reverse, collections::BinaryHeap, net::SocketAddrV4};
 
 const HONEST: u64 = 2_000_000;

@@ -220,8 +220,10 @@ fn what_was_handed_over_is_there_at_the_end_with_what_was_seen_of_it() {
     queue.wait(Duration::from_secs(600));
     assert_eq!(held(&dir), [(1, 10, 3, 9), (2, 3, 3, 6)]);
     assert_eq!(fs::read(dir.0.join("nodes.bin")).unwrap(), b"two");
-    // Nothing of what came of a torrent is said
-    assert!(bench.said.lock().unwrap().is_empty() && bench.failed.lock().unwrap().is_none());
+    // Nothing of what came of a torrent is said. That there is a new index comes in time or not
+    let made = Event::IndexMade(crate::index::Why::None);
+    assert!(bench.said.lock().unwrap().iter().all(|e| *e == made));
+    assert_eq!(*bench.failed.lock().unwrap(), None);
     // Too late for that one, and nobody waits
     queue.record(torrent(4, 0), MET, at(9), never);
     assert_eq!(held(&dir).len(), 2);

@@ -434,7 +434,8 @@ fn what_the_crawler_says_goes_to_the_log_and_so_does_how_it_ended() {
     log.events_lost(4);
     log.finish(Duration::ZERO);
     let text = fs::read_to_string(places.data.join("sift.log")).unwrap();
-    let said: Vec<_> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+    let lines = text.lines().filter(|line| !of_a_new_index(line));
+    let said: Vec<_> = lines.map(|l| l.split_once(' ').unwrap().1).collect();
     assert_eq!(
         said[1..],
         [
@@ -703,6 +704,11 @@ fn writing(desk: &Desk, data: &Arc<Data>) -> thread::JoinHandle<()> {
     thread::spawn(move || writer.run(&queue))
 }
 
+/// Its thread may say so before Sift ends or not. It says nothing of a torrent.
+fn of_a_new_index(line: &str) -> bool {
+    line.ends_with(&Event::IndexMade(index::Why::None).to_string())
+}
+
 /// What the store has of it: how often it was seen, and by how many nodes.
 fn seen(data: &Arc<Data>, hash: &InfoHash) -> Option<(u32, u32)> {
     let (records, _) = Records::open(data, None, now()).unwrap();
@@ -733,7 +739,12 @@ fn a_torrent_known_as_refused_is_not_stored() {
         let dir = Dir::new(&format!("run-known-{n}"));
         let (data, mut desk, _crawler) = set_on_desk(&dir);
         desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
-        let before = fs::read(dir.0.join("sift.log")).unwrap();
+        let log = || {
+            let text = fs::read_to_string(dir.0.join("sift.log")).unwrap();
+            let lines = text.lines().filter(|line| !of_a_new_index(line));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let before = log();
         desk.refused(Mark::of(&InstallKey::new(KEY), &refused));
         let writing = writing(&desk, &data);
         let mut record = sift_core::testkit::record("plum", 1);
@@ -743,7 +754,7 @@ fn a_torrent_known_as_refused_is_not_stored() {
         writing.join().unwrap();
         let stored = seen(&data, &hashes.key()).is_some();
         assert_eq!(stored, kept, "{n}");
-        assert_eq!(fs::read(dir.0.join("sift.log")).unwrap(), before, "{n}");
+        assert_eq!(log(), before, "{n}");
     }
 }
 

@@ -1,4 +1,5 @@
-//! The stages together, as the wiring (#24) will have them, in the simulator.
+//! The stages A to E together in the simulator, with what the tests and measurements of each stage turn off or look at. How
+//! they run in the program is in [`crate::crawl`].
 
 use crate::{
     budget::Budgets,
@@ -69,7 +70,7 @@ pub fn past() -> Past<Shelf> {
     Past::new(&key(), Shelf::default(), denied, Panel::small())
 }
 
-/// The two stages together, as the wiring (#24) will have them.
+/// The two stages together.
 pub struct Crawl {
     pub d: Discover,
     pub p: Peers<Shelf>,
@@ -347,7 +348,7 @@ impl Crawl {
                     }
                 },
                 Heard::Question(hash) => self.p.harvested(hash, now),
-                Heard::Nothing => {}
+                Heard::Named(_) | Heard::Nothing => {}
             }
         }
     }

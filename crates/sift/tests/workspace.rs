@@ -61,8 +61,13 @@ fn crates() -> BTreeMap<String, PathBuf> {
     all
 }
 
+/// In the order of their names, which a system need not list them in.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for p in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+    let all: BTreeSet<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    for p in all {
         if p.is_dir() {
             sources(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
@@ -487,9 +492,11 @@ const SOCKETS: [&str; 15] = [
     "include!",
 ];
 /// The files that may, each with its reason.
-const MAY_OPEN_SOCKETS: [&str; 21] = [
+const MAY_OPEN_SOCKETS: [&str; 23] = [
     // Finds a port of 127.0.0.1 that nobody listens on
     "sift-crawler/src/fetch/tests.rs",
+    // The far end of a tunnel, on 127.0.0.1
+    "sift-crawler/src/way_out/tests.rs",
     // Start the system's own tools for permissions and links
     "sift-keeper/src/files/tests.rs",
     // Starts itself, to be killed while it writes to the store
@@ -525,6 +532,8 @@ const MAY_OPEN_SOCKETS: [&str; 21] = [
     "sift/tests/processes.rs",
     // Starts itself as the keeper of the real crawler
     "sift/tests/processes/whole.rs",
+    // The proxy of that crawler, on 127.0.0.1, with a node and peers inside it
+    "sift/tests/processes/world.rs",
     // Holds these very names
     "sift/tests/workspace.rs",
 ];
@@ -751,31 +760,115 @@ fn lines_with<'a>(source: &'a str, words: &[&str]) -> Vec<&'a str> {
         .collect()
 }
 
-/// Nothing opens a way out by itself yet: `sift run` sends nothing. The change that starts the crawl takes this away.
-#[test]
-fn nothing_opens_a_way_out_yet() {
-    let dir = root().join("crates");
-    let mut files = Vec::new();
-    sources(&dir, &mut files);
-    files.retain(|f| !tests_only(&dir, f));
-    let opens = [
-        "Direct::open(",
-        "Socks::open(",
-        "Wireguard::open(",
+/// The one place where ways out are opened, each only when the settings name it: no second one, and none to fall back to
+/// (SPEC 6.4). Its caller seals the process behind a tunnel.
+const OPENS: [&str; 5] = [
+    "way_out::{Road, filter},",
+    "let open = async || way_out::open(&settings, stopping.leave(), sandbox::no_more_sockets).await;",
+    "let tunnel = Wireguard::open(config).await?;",
+    "let socks = Socks::open(*at, login.and_then(Login::from_message)).await?;",
+    "let direct = Direct::open(understood, settings.dns, leave).await?;",
+];
+
+fn opens(source: &str) -> Vec<&str> {
+    let words = [
+        "Direct::open",
+        "Socks::open",
+        "Wireguard::open",
         "way_out::open",
         "way_out::{",
         "way_out::*",
     ];
-    let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
-    let lines: Vec<_> = lines.iter().flat_map(|s| lines_with(s, &opens)).collect();
-    assert_eq!(
-        lines,
-        [
-            "let socks = Socks::open(at, login).await?;",
-            "let direct = Direct::open(understood, settings.dns, leave).await?;",
-        ]
-    );
+    lines_with(source, &words)
 }
+
+#[test]
+fn a_way_out_is_opened_in_one_place() {
+    let dir = root().join("crates");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    files.retain(|f| !tests_only(&dir, f));
+    let lines: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let lines: Vec<_> = lines.iter().flat_map(|s| opens(s)).collect();
+    assert_eq!(lines, OPENS);
+    let way = read(&crates()["sift-crawler"].join("src/way_out.rs"));
+    let found = functions(&way, "Direct::open(");
+    assert_eq!(found, [OPENED]);
+    // A plain way out behind a tunnel that failed, and one that is not sealed
+    for (from, to) in [
+        (
+            "Wireguard::open(config).await?;",
+            "match Wireguard::open(config).await { Ok(t) => t, Err(_) => return plain() };",
+        ),
+        ("        seal()?;\n", ""),
+        ("return Ok(None);", "return plain();"),
+    ] {
+        assert!(way.contains(from), "{from}");
+        let planted = way.replace(from, to);
+        assert_ne!(functions(&planted, "Direct::open("), [OPENED], "{to}");
+    }
+    assert_eq!(opens("let more = crate::way_out::open(&settings)").len(), 1);
+}
+
+const OPENED: &str = "\
+    pub async fn open( settings: &Settings, leave: Leave, seal: impl FnOnce() -> io::Result<()>, ) -> \
+    io::Result<Option<Way>> { let forbid = settings.forbid.clone(); if let Some(config) = &settings.tunnel { let \
+    (config, _) = tunnel::parse(config).map_err(|_| io::ErrorKind::InvalidData)?; let tunnel = \
+    Wireguard::open(config).await?; seal()?; let way = Arc::new(Guarded::new(tunnel, forbid)); return \
+    Ok(Some(Way::Wireguard(way))); } if let Some(ProxyWay { at, login }) = &settings.proxy { let login = \
+    login.as_ref().map(Login::message); let socks = Socks::open(*at, login.and_then(Login::from_message)).await?; \
+    return Ok(Some(Way::Socks(Arc::new(Guarded::new(socks, forbid))))); } let Some(understood) = settings.direct \
+    else { return Ok(None); }; let direct = Direct::open(understood, settings.dns, leave).await?; \
+    Ok(Some(Way::Direct(Arc::new(Guarded::new(direct, forbid))))) }";
+
+/// SPEC 4.1: a dict goes to the filter and nowhere else, and only what the filter let through goes to the keeper. The types
+/// say most of it: a record comes of `Cleared` alone. This holds the places.
+#[test]
+fn what_was_fetched_goes_through_the_filter_and_nowhere_else() {
+    let mut reads = Vec::new();
+    let dir = root().join("crates");
+    for f in shipped_sources(&crates()["sift-crawler"]) {
+        if !tests_only(&dir, &f) {
+            reads.extend(judged(&read(&f)).into_iter().map(str::to_owned));
+        }
+    }
+    assert_eq!(reads, JUDGED);
+    for bad in [
+        "out.record(record, met).await",
+        "let read = Unfiltered::parse(&dict, most)?;",
+        "let Fetched { dict, .. } = fetched;",
+        "std::fs::write(\"x\", fetched.dict.bytes())",
+    ] {
+        assert_eq!(judged(bad).len(), 1, "{bad}");
+    }
+}
+
+fn judged(source: &str) -> Vec<&str> {
+    let words = [
+        "Unfiltered",
+        ".filter(dict)",
+        ".record(",
+        "let Fetched {",
+        "= Fetched {",
+        "fetched.dict",
+        "ToKeeper::Record",
+    ];
+    lines_with(source, &words)
+}
+
+const JUDGED: [&str; 9] = [
+    // The worker's end
+    "let fetched = Fetched {",
+    "info::Unfiltered,",
+    "let read = Unfiltered::parse(dict, self.most).ok();",
+    "let passed = read.and_then(|dict| self.sieve.filter(dict).ok());",
+    "record: passed.map(|cleared| cleared.record()),",
+    "let Fetched {",
+    "match out.record(record, met).await {",
+    // The pipe, which takes nothing but a record
+    "let message = ToKeeper::Record(record, met);",
+    "if let (Err(TooLong), ToKeeper::Record(record, _)) = (&frame, message) {",
+];
 
 /// A name server for tests is on this machine, which the program never asks. As for the filter below.
 #[test]
@@ -940,6 +1033,28 @@ fn random_selects(source: &str) -> usize {
     let code = source.lines().filter(|l| !l.trim().starts_with("//"));
     let code: String = code.flat_map(str::split_whitespace).collect();
     code.matches("select!").count() - code.matches("select!{biased;").count()
+}
+
+/// `RandomState` asks the system for its key. A `HashMap` may have one, since nothing follows from its order, but a table in which
+/// others fall out made a long run differ from its seed (issue #130). Its key is passed in (`keyed.rs`).
+#[test]
+fn no_table_of_the_crawler_has_a_key_of_its_own() {
+    let dir = root().join("crates");
+    for f in shipped_sources(&crates()["sift-crawler"]) {
+        if !tests_only(&dir, &f) {
+            assert!(!keys_itself(&read(&f)), "{}", f.display());
+        }
+    }
+    assert!(keys_itself("keys: RandomState::new(),"));
+    assert!(keys_itself("let keys = std::hash::RandomState::default();"));
+    assert!(!keys_itself(
+        "//! `RandomState` asks\nkeys: Keyed::new(key),"
+    ));
+}
+
+fn keys_itself(source: &str) -> bool {
+    let mut code = source.lines().filter(|l| !l.trim().starts_with("//"));
+    code.any(|l| l.contains("RandomState"))
 }
 
 /// A second way to make a `Contact` would be a way around the address filter.
@@ -1318,7 +1433,7 @@ const HANDS_RULES: [(&str, &str); 5] = [
     // Puts together what came over the pipe
     (
         "sift-crawler/src/pipe.rs",
-        "Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Start, ToKeeper, Unchecked, Wanted,",
+        "Again, Counter, Event, Fetched, Gather, Heard, MAX_RECORD, Met, Start, ToKeeper, Unchecked,",
     ),
     (
         "sift-crawler/src/pipe.rs",
@@ -1334,8 +1449,8 @@ const HANDS_RULES: [(&str, &str); 5] = [
 /// The places in the keeper's run that look like a switch and are none: what two threads share.
 const SHARED: [&str; 3] = [
     "Arc, Mutex,",
-    "struct Desk(Arc<Mutex<Inside>>);",
-    "Self(Arc::new(Mutex::new(Inside {",
+    "inside: Arc<Mutex<Inside>>,",
+    "inside: Arc::new(Mutex::new(Inside {",
 ];
 
 fn hands_rules(source: &str) -> Vec<String> {

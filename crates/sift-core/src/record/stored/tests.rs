@@ -228,7 +228,11 @@ fn what_is_read_back_fits_the_pipe() {
         assert!(s.list.len() <= MAX_LIST);
         assert_eq!(back(&s).is_some_and(|b| b == r), fits, "{count}");
         if fits {
-            assert!(crate::pipe::ToKeeper::Record(r).frame().is_ok());
+            assert!(
+                crate::pipe::ToKeeper::Record(r, crate::pipe::Met { nodes: 0, peers: 0 })
+                    .frame()
+                    .is_ok()
+            );
         }
     }
 }

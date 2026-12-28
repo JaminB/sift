@@ -97,15 +97,19 @@ To come, with its issue: `ui/` (the interface).
 
 What was run, where, and what never was. Do not paper over them.
 
-* No Sift has ever sent a packet off the machine. `sift run` ends at once, since there is no key and no rule set yet (#40, SPEC 4.9). In
-  tests, with a key of their own, keeper and crawler start and wait for Ctrl+C: nothing is crawled or stored yet.
+* No Sift has ever sent a packet off the machine. `sift run` ends at once, since there is no key and no rule set yet (#40, SPEC 4.9). With both
+  it crawls: every packet of row 1 to 7 and 10 can then leave through the way out that `sift.toml` names. The first such run is the owner's (#43).
+* The whole of `sift run` (keeper, sandbox, crawl, filter, store) ran in one test only, in `socks5` mode, for seconds, with a proxy on
+  `127.0.0.1` that plays 60 nodes and 4 peers (`processes/world.rs`). In `wireguard` and `direct` mode the crawl never ran as a process, only its way
+  out did. Up to three hours of it ran in the simulator alone, without a pipe, a sandbox, a keeper or threads.
+* A crawler that crashes ends Sift: nothing starts it again. A VPN whose crawler has to be replaced after a change of address, and `pause` and `resume` by hand, are not built either (#128, #129).
+* Nothing looks at `store.max_gb` or at how full the disk is (#39): the store grows until the disk takes nothing for a minute, and then Sift ends.
 * A panic in the filter was tried with planted ones. No input is known that makes the engine panic.
 * On Windows, Ctrl+Break and a killed keeper or crawler were tried by hand with `sift run`; Ctrl+C typed into a console,
   closing its window, logging off and shutting down were not. Tests cover the signals on Linux and macOS.
 * The sandbox (SPEC 3) was tried on Windows 11, on Linux under WSL (glibc and musl) and in CI. Never on Wine, in a Docker
-  container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. No whole
-  crawl ran in it, since there is none yet: a system call that one needs and the list lacks fails with `EPERM`.
-  `no_more_sockets` is called in tests only, one of them with the tunnel; the crawler is to call it (#24).
+  container, on an old kernel (one without Landlock is imitated), on ARM, or with a socket to another machine. A
+  crawl ran in it for seconds only: a system call that a longer one needs and the list lacks fails with `EPERM`.
 * On macOS the crawler has no sandbox (issue #71): one that was taken over can open files and `/dev/tty`, start programs
   and outlive its keeper.
 * On Windows an abort of the crawler (no memory left, a heap found broken) starts `WerFault.exe`, whatever Sift asks for. No
@@ -122,7 +126,7 @@ What was run, where, and what never was. Do not paper over them.
 * The WireGuard tunnel (`sift-net/src/wireguard`) only ever met boringtun, the same code on both ends, on `127.0.0.1` or in
   memory: never another implementation, a provider or a real network. A change of this machine's address was run on Linux
   only, between two network namespaces and without the sandbox, which forbids what helped there; never on Windows or macOS, and never a real sleep.
-* `store.redb` is written by nothing yet: `sift run` opens no store until the crawl loop (#24) hands it records. It was cut off
+* `store.redb` was cut off
   at every step on a disk in memory and by killing processes, never by a real power cut, and never held more than 1 M
   invented torrents, and 100,000 since lists are packed with deflate. How small real lists get is not known. A file changed by another program can still end the keeper
   where redb runs out of stack at it.
@@ -136,7 +140,7 @@ What was run, where, and what never was. Do not paper over them.
   left-to-right override (U+202D), and screens whose line runs from right to left. No client was
   ever run to see what it shows.
 * The filter has only read invented names and a few books. How many real torrents it refuses for a name that is not UTF-8
-  (SPEC 4.2) is not known. Nothing runs it yet, and there is no rule set. Its speed was measured on one x86-64 desktop
+  (SPEC 4.2) is not known. There is no rule set yet. Its speed was measured on one x86-64 desktop
   with instructions for SHA-256; without them, or on a small machine, the worst torrent takes longer than SPEC 4.2 says.
 * The simulator has no NAT table, no fragments and no duplicated datagrams, and its limit per second is the only router in
   it. What passes there has not met a real network.
@@ -179,4 +183,5 @@ What was run, where, and what never was. Do not paper over them.
 * What a gang can take of the questions about peers and of the torrents to fetch (8.2) was measured in a model without packets, where every
   node, hash and peer is a number. There a gang whose hosts are in thousands
   of /16 networks gets most of both, and a first start among a gang is worse than later. The memory of the queues was measured once, on Windows.
+* How much memory the running crawler takes was never measured apart from the simulator around it (8.5).
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

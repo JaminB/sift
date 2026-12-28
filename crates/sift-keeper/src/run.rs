@@ -2,26 +2,35 @@
 
 use crate::{
     config::{self, Config, Egress},
-    crawler::{Crawler, Limits, Sink, Stopper},
-    deny::{Deny, Key, Now},
+    crawler::{Crawler, Fault, Limits, NotRun, Sink, Stopper},
+    deny::{Deny, Now, install_key},
     files::{self, Data, Kept, Loaded},
     log::{Event, Log},
     look::Looker,
     places::Places,
+    records::Records,
     rules::{self, Keys},
     saving::{Failing, Turn},
     sign::{Memory, Sign},
+    storing::{Around, Queue, Writer},
 };
+use ring::rand::{SystemRandom, generate};
 use sift_core::{
     caught,
     mark::{InstallKey, Mark},
-    pipe::{self, Counter, Fetched, Part, ProxyWay, Settings, Start, Unchecked, Wanted},
-    record::Record,
+    nodes::{self, Cache},
+    pipe::{
+        self, Again, Bootstrap, Counter, Fetched, Met, NodesPart, Part, ProxyWay, Settings, Start,
+        Unchecked, Wanted,
+    },
+    record::{Hashes, Record},
 };
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
 use sift_wire::{
+    dns::Name,
     egress::{LOOKED, YES_LASTS},
+    tunnel,
     wiped::Wiped,
 };
 use std::{
@@ -44,6 +53,9 @@ const LOOK: Duration = Duration::from_secs(1);
 const LAST_WORDS: Duration = Duration::from_secs(1);
 /// Between two tries of the last commit.
 const PAUSE: Duration = Duration::from_millis(250);
+/// How long the end waits at least for the last write of the store. Sift itself waits for it without a limit, but a system that
+/// shuts down does not.
+const LAST_WRITE: Duration = Duration::from_secs(1);
 
 /// Lets a panic end this process, in whatever thread it is, unless it was in the filter (SPEC 4.9). For the start of `main`.
 ///
@@ -89,14 +101,29 @@ pub(crate) fn with_keys(
     let (rules, events) = rules::load(&data, keys, SystemTime::now())?;
     events.into_iter().for_each(|event| desk.write(event));
     let rules = rules?;
-    let (mut start, deny, missing) = start(&config, &data, desk.now())?;
+    let (mut start, deny, events) = start(&config, &data, desk.now(), fresh()?)?;
     rules.hand_to(&mut start);
-    missing.into_iter().for_each(|event| desk.write(event));
-    desk.with(|inside| inside.deny = deny);
+    events.into_iter().for_each(|event| desk.write(event));
+    let (records, events) = Records::open(&data, config.store.dir.as_deref(), desk.now())?;
+    events.into_iter().for_each(|event| desk.write(event));
+    start.set(Part::Stored, stored(&records)?);
+    desk.with(|inside| {
+        inside.key = start.settings.install_key.clone();
+        inside.deny = Some(deny);
+    });
+    let writer = Writer {
+        records,
+        data: data.clone(),
+        around: desk.clone(),
+    };
     let (done, wait) = mpsc::channel::<()>();
     let (looked, no_more) = mpsc::channel::<()>();
     let (stopper, mut looker) = (crawler.stopper(), Looker::open());
+    let queue = desk.queue.clone();
+    queue.begin();
     let ended = thread::scope(|scope| {
+        scope.spawn(|| writer.run(&queue));
+        let _closed = Closed(&queue);
         let looking = desk.clone();
         scope.spawn(move || {
             looking.save_until(&wait, LOOK);
@@ -119,32 +146,58 @@ pub(crate) fn with_keys(
         });
         ended
     });
-    if let Some(failed) = desk.with(|inside| inside.failed.take()).flatten() {
-        return Err(failed.into());
+    desk.outcome(ended)
+}
+
+/// Lets the writer end, also when the crawler could not be started.
+struct Closed<'a>(&'a Queue);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.0.close(Duration::ZERO);
     }
-    ended??;
-    if desk.with(|inside| inside.not_offline) == Some(true) {
-        return Err(Event::NotOffline.to_string().into());
-    }
-    Ok(())
+}
+
+/// From the system, for a key or a salt.
+fn fresh() -> Result<[u8; 32], Box<dyn Error>> {
+    let bytes = generate(&SystemRandom::new()).map_err(|_| "the system gave no random numbers")?;
+    Ok(bytes.expose())
+}
+
+/// The filter of what is in the store, so that the crawler does not fetch it again. Its salt is new each time: whoever knew it
+/// could make hashes that the filter takes for stored ones.
+fn stored(records: &Records) -> Result<Wiped, Box<dyn Error>> {
+    let fresh = fresh()?;
+    let (a, b) = fresh.split_at(16);
+    let number = |of: &[u8]| of[..8].iter().fold(0, |n, b| n << 8 | u64::from(*b));
+    let known = records.known([number(a), number(b)])?;
+    let (head, parts) = known.pieces();
+    // Not wiped memory for a secret's sake, but the type of every part
+    Ok([&head[..]]
+        .into_iter()
+        .chain(parts)
+        .collect::<Vec<_>>()
+        .concat()
+        .into())
 }
 
 /// What the crawler is handed, the do-not-fetch set to go on with, and what the log has to say about it. The rule set
-/// comes from [`rules::load`]; the node cache and the stored-hash filter with the issues that make them.
-///
-/// The key is made by the issue that starts the crawl. Without one there is no set either, and nothing may be fetched.
+/// comes from [`rules::load`], and which torrents are stored from the store. `fresh` is the key of a first start.
 fn start(
     config: &Config,
     data: &Arc<Data>,
     now: Now,
-) -> Result<(Start, Option<Deny>, Vec<Event>), files::Error> {
-    let key = |bytes: &[u8]| bytes.try_into().ok().map(InstallKey::new);
-    let install_key = match data.load(Kept::InstallKey, now.wall, key)? {
-        Loaded::Fine(key) => Some(key),
-        Loaded::Missing | Loaded::SetAside => None,
-    };
+    fresh: [u8; 32],
+) -> Result<(Start, Deny, Vec<Event>), files::Error> {
+    let key = install_key(data, now.wall, fresh)?;
+    let install_key = key.key.clone();
     let tunnel = match &config.egress {
-        Egress::WireGuard { config } => Some(files::load_tunnel(config)?),
+        Egress::WireGuard { config } => {
+            let bytes = files::load_tunnel(config)?;
+            // Said here, where the owner is. The crawler could only say that there is no way out
+            tunnel::parse(&bytes).map_err(|_| files::Error::Unreadable(files::TUNNEL))?;
+            Some(bytes)
+        }
         _ => None,
     };
     let proxy = match &config.egress {
@@ -158,63 +211,110 @@ fn start(
         Egress::Direct { understood, dns } => (Some(understood), dns),
         _ => (None, None),
     };
-    let (mut deny, mut events) = (None, Vec::new());
-    if let Some(key) = install_key.clone() {
-        let an_hour = marks_an_hour(config.budget.queries, config.budget.connections);
-        let key = Key { key, made: false };
-        let (set, missing) = Deny::open(data.clone(), key, an_hour, now)?;
-        (deny, events) = (Some(set), missing);
-    }
+    let an_hour = marks_an_hour(config.budget.queries, config.budget.connections);
+    let (deny, mut events) = Deny::open(data.clone(), key, an_hour, now)?;
     let mut start = Start::new(Settings {
-        install_key,
+        install_key: Some(install_key.clone()),
         tunnel,
         direct,
         proxy,
         dns,
         forbid: config.forbid.clone(),
         budget: config.budget,
+        bootstrap: config.bootstrap.iter().filter_map(bootstrap).collect(),
     });
-    if let Some(deny) = &deny {
+    {
         let pieces = deny.pieces();
         let mut bytes = Wiped::with_capacity(pieces.bytes());
         pieces.iter().for_each(|piece| bytes.push(piece));
         start.set(Part::Denied, bytes);
     }
+    let cache = |bytes: &[u8]| Cache::read(bytes, &install_key).map(|_| bytes.to_vec());
+    match data.load(Kept::Nodes, now.wall, cache)? {
+        Loaded::Fine(bytes) => start.set(Part::Nodes, bytes.into()),
+        Loaded::Missing => {}
+        Loaded::SetAside => events.push(Event::SetAside(Kept::Nodes)),
+    }
     Ok((start, deny, events))
 }
 
-/// Where the crawler's messages end: the log, which outlives the crawler, and the do-not-fetch set. There is no store yet.
+/// The config has no other names: it was checked when it was read.
+fn bootstrap(node: &config::Node) -> Option<Bootstrap> {
+    Some(match node {
+        config::Node::Address(at) => Bootstrap::At(*at),
+        config::Node::Name { host, port } => Bootstrap::Named(Name::new(host)?, *port),
+    })
+}
+
+/// Where the crawler's messages end: the log, which outlives the crawler, and the do-not-fetch set, and the queue to
+/// the thread that has the store.
 #[derive(Clone)]
-struct Desk(Arc<Mutex<Inside>>);
+struct Desk {
+    inside: Arc<Mutex<Inside>>,
+    /// Not in there: whoever waits for room must not hold up the rest.
+    queue: Queue,
+    stopper: Stopper,
+}
 
 struct Inside {
     log: Log,
     deny: Option<Deny>,
+    /// Of the node cache, and of the marks.
+    key: Option<InstallKey>,
+    /// What came of the next node cache. None once it is longer than one can be.
+    nodes: Option<Vec<u8>>,
     began: Instant,
-    stopper: Stopper,
     /// How long refusals could not be saved.
     failing: Failing,
-    /// Why Sift ends: refusals could not be saved for too long.
+    /// Why Sift ends: refusals or torrents could not be saved for too long. The first of them.
     failed: Option<files::Error>,
     /// The system would not take the right to open connections from this process, so Sift ends.
     not_offline: bool,
 }
 
+impl Inside {
+    /// By either hash of a hybrid. Without the key or the set nobody can say that it is not, and then it is.
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool {
+        let (Some(key), Some(deny)) = (&self.key, &self.deny) else {
+            return true;
+        };
+        let mut both = [Some(hashes.key()), hashes.other()].into_iter().flatten();
+        both.any(|hash| deny.holds(&Mark::of(key, &hash)))
+    }
+}
+
 impl Desk {
     fn new(log: Log, stopper: Stopper) -> Self {
-        Self(Arc::new(Mutex::new(Inside {
-            log,
-            deny: None,
-            began: Instant::now(),
+        Self {
+            inside: Arc::new(Mutex::new(Inside {
+                log,
+                deny: None,
+                key: None,
+                nodes: Some(Vec::new()),
+                began: Instant::now(),
+                failing: Failing::default(),
+                failed: None,
+                not_offline: false,
+            })),
+            queue: Queue::default(),
             stopper,
-            failing: Failing::default(),
-            failed: None,
-            not_offline: false,
-        })))
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> Option<T> {
-        self.0.lock().ok().map(|mut inside| f(&mut inside))
+        self.inside.lock().ok().map(|mut inside| f(&mut inside))
+    }
+
+    /// What Sift ends with. What could not be saved goes before what became of the crawler: it may be why that was stopped.
+    fn outcome(&self, ended: Result<Result<(), Fault>, NotRun>) -> Result<(), Box<dyn Error>> {
+        if let Some(failed) = self.with(|inside| inside.failed.take()).flatten() {
+            return Err(failed.into());
+        }
+        ended??;
+        if self.with(|inside| inside.not_offline) == Some(true) {
+            return Err(Event::NotOffline.to_string().into());
+        }
+        Ok(())
     }
 
     fn write(&self, event: Event) {
@@ -304,16 +404,12 @@ impl Desk {
                     inside.log.write(Event::SavedAgain(Kept::Deny), now.wall);
                 }
                 (Some(Turn::Began), Err(e)) => {
-                    let kind = match e {
-                        files::Error::Io(_, kind) => kind,
-                        _ => io::ErrorKind::Other,
-                    };
-                    let event = Event::NotSaved(Kept::Deny, kind);
+                    let event = Event::NotSaved(Kept::Deny, e.kind());
                     inside.log.write(event, now.wall);
                 }
                 (Some(Turn::TooLong), Err(e)) if inside.failed.is_none() => {
                     inside.failed = Some(e);
-                    inside.stopper.stop();
+                    self.stopper.stop();
                 }
                 _ => {}
             }
@@ -338,7 +434,7 @@ impl Desk {
             },
         );
         if !saved {
-            self.with(|inside| inside.failed = why);
+            self.with(|inside| inside.failed = inside.failed.take().or(why));
         }
     }
 }
@@ -374,13 +470,50 @@ impl Sink for Desk {
             self.write(Event::NotOffline);
             self.with(|inside| {
                 inside.not_offline = true;
-                inside.stopper.stop();
+                self.stopper.stop();
             });
             return;
         }
         say(sandbox::WORDS);
     }
-    fn record(&mut self, _: Record) {}
+    /// A crawler that behaves sends none that was refused before, and no such number. One that was taken over can. Not a word of it
+    /// in the log: that would say that a refused torrent is among these (SPEC 4.1).
+    fn record(&mut self, record: Record, met: Met) {
+        if self.with(|inside| inside.knows_as_refused(&record.hashes)) != Some(false) {
+            return;
+        }
+        let met = Met {
+            nodes: met.nodes.min(Met::MOST_NODES),
+            ..met
+        };
+        let ending = || self.stopper.asked();
+        self.queue.record(record, met, SystemTime::now(), ending);
+    }
+    fn again(&mut self, again: Again) {
+        let ending = || self.stopper.asked();
+        self.queue.again(again, SystemTime::now(), ending);
+    }
+    fn nodes(&mut self, part: NodesPart) {
+        self.with(|inside| {
+            let nodes = inside.nodes.take();
+            let room = |n: &Vec<u8>| n.len() + part.bytes().len() <= nodes::LONGEST;
+            inside.nodes = nodes.filter(room).map(|mut nodes| {
+                nodes.extend_from_slice(part.bytes());
+                nodes
+            });
+        });
+    }
+    fn nodes_whole(&mut self) {
+        let whole = self.with(|inside| {
+            let bytes = inside.nodes.replace(Vec::new())?;
+            let key = inside.key.as_ref()?;
+            // The next start would set another one aside
+            Cache::read(&bytes, key).is_some().then_some(bytes)
+        });
+        if let Some(bytes) = whole.flatten() {
+            self.queue.nodes(bytes);
+        }
+    }
     fn refused(&mut self, mark: Mark) {
         let now = self.now();
         self.with(|inside| {
@@ -403,8 +536,31 @@ impl Sink for Desk {
     }
     /// Nothing asks for a file yet: that comes with the daily look for a new rule set (issue #66).
     fn fetched(&mut self, _: Wanted, _: Result<Unchecked, Fetched>) {}
+    /// What was refused comes first: it is little, and the one thing that must not be fetched again.
     fn finish(&mut self, limit: Duration) {
-        self.save_all(limit, Instant::now());
+        let began = Instant::now();
+        self.save_all(limit, began);
+        let left = limit.saturating_sub(began.elapsed());
+        self.queue.close(left);
+        // The rest of a write that is under way comes on top, as with the set
+        self.queue.wait(limit.max(LAST_WRITE));
+    }
+}
+
+impl Around for Desk {
+    fn now(&self) -> Now {
+        Desk::now(self)
+    }
+
+    fn log(&self, event: Event) {
+        self.write(event);
+    }
+
+    fn failed(&self, why: files::Error) {
+        self.with(|inside| {
+            inside.failed.get_or_insert(why);
+        });
+        self.stopper.stop();
     }
 }
 

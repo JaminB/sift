@@ -9,12 +9,12 @@
 use crate::{
     budget::{Budgets, lock},
     courtesy::{Place, Table, ip, net, place},
+    keyed::{Key, Keyed},
     window::Window,
 };
 use sift_wire::{addr::Contact, id::InfoHash};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    hash::{BuildHasher, RandomState},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -88,7 +88,8 @@ struct Ended {
 }
 
 impl Dials {
-    pub fn new(b: &Budgets) -> Self {
+    /// `key` is new in every run, and nobody else knows it.
+    pub fn new(b: &Budgets, key: Key) -> Self {
         Self {
             most: b.connections() as usize,
             // Twice as many as the best case of H12 needs
@@ -97,7 +98,7 @@ impl Dials {
             nets: HashMap::new(),
             leaving: VecDeque::new(),
             resting: Table::new(RESTING),
-            tried: Tried::new(TRIED_BITS, TRIED),
+            tried: Tried::new(key, TRIED_BITS, TRIED),
             ended: Arc::default(),
         }
     }
@@ -217,7 +218,7 @@ impl Drop for Guard {
 /// Up to 1 in 200 others is taken for one in here and passed over. The hash has a key of its own in every run, so nobody
 /// can aim at another.
 struct Tried {
-    keys: RandomState,
+    keys: Keyed,
     new: Vec<u64>,
     old: Vec<u64>,
     /// How many are in the new one, and may be.
@@ -227,10 +228,10 @@ struct Tried {
 
 impl Tried {
     /// `bits` is a power of two.
-    fn new(bits: u64, most: usize) -> Self {
+    fn new(key: Key, bits: u64, most: usize) -> Self {
         let empty = vec![0; bits as usize / 64];
         Self {
-            keys: RandomState::new(),
+            keys: Keyed::new(key),
             new: empty.clone(),
             old: empty,
             count: 0,
@@ -257,7 +258,7 @@ impl Tried {
     }
 
     fn bits(&self, to: Contact, hash: &InfoHash) -> [(usize, u64); 4] {
-        let h = self.keys.hash_one((place(to), hash));
+        let h = self.keys.hash((place(to), hash));
         let (start, step) = (h >> 32, h | 1);
         std::array::from_fn(|n| {
             let bit =

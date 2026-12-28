@@ -41,7 +41,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     future::{Future, poll_fn},
     io,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     pin::{Pin, pin},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     task::{Context, Poll},
@@ -136,6 +136,11 @@ impl Wireguard {
             names: Names::new(config.dns),
             driver,
         })
+    }
+
+    /// This end's address inside the tunnel, for the filter of addresses.
+    pub fn address(&self) -> Ipv4Addr {
+        *self.shared.core().own.ip()
     }
 
     pub fn counts(&self) -> Counts {

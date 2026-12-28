@@ -7,7 +7,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use sift_core::{
     info::{Filter, Place, Unfiltered},
-    pipe::{ToKeeper, frame::Decoder},
+    pipe::{Met, ToKeeper, frame::Decoder},
 };
 use sift_wire::{
     id::InfoHash,
@@ -95,7 +95,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(seen.all.contains(s.as_bytes()));
     }
     // The keeper takes it, and has the same. A dict of 1 MiB cannot give one that is too long
-    let sent = ToKeeper::Record(record);
+    let sent = ToKeeper::Record(record, Met { nodes: 1, peers: 9 });
     let mut pipe = Decoder::<ToKeeper>::default();
     pipe.feed(sent.frame().unwrap().bytes());
     assert!(pipe.next().unwrap() == Some(sent));

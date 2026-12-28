@@ -327,7 +327,7 @@ impl Drop for Data {
 
 /// The imported tunnel config in the data directory.
 pub const TUNNEL_NAME: &str = "tunnel.conf";
-const TUNNEL: &str = "the tunnel config";
+pub(crate) const TUNNEL: &str = "the tunnel config";
 const TUNNEL_MAX: u64 = 64 << 10;
 
 /// Reads the imported tunnel config, which holds a private key, wherever `egress.wireguard` says it is.

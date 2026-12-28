@@ -897,9 +897,12 @@ those hear that are called like media, and, where there is no campaign, only the
 No list of the groups that changed is kept. It would have no end (60 commits, each of 50 hybrids with 64 programs, left 12,479 groups in
 one), somebody would have to go last in it, and it would hold digests of programs and titles whose torrents are gone (4.5). A round is one number.
 
-What that costs, and what a gang can do with it: whoever makes enough verdicts change with each commit keeps the rounds going for ever. Then an
-index takes up to 3,000 torrents anew with each commit, about 0.6 s of its time in 10 s [EST], and never more. The marks of others still
-arrive: each torrent is told of before two rounds are over. A round takes 500 commits with 1 M torrents, about an hour and a half, and 5,000 with 10 M,
+What that costs, and what a gang can do with it: whoever makes enough verdicts change once in each round keeps the rounds going for ever, since one
+change too many for a commit has the round go round once more. Five torrents are enough that make a campaign of a program 1,100 stored torrents have, or 21 hybrids
+named as media with 64 programs each. Then an index writes about 2,000 torrents anew every 10 s, about 17 million a day. With changes in each commit
+as well it is up to 3,000, about 0.6 s of its time in 10 s [EST], and never more. The marks of others still arrive: each torrent is told of before two rounds are over.
+That holds while fewer than 2,000 new torrents arrive with each commit. They get the highest ids, so with more, about 200 a second,
+a round does not end while that lasts, and a torrent it has passed is not told of again until it does. The budget of the crawl gives about 5 a second. A round takes 500 commits with 1 M torrents, about an hour and a half, and 5,000 with 10 M,
 about 14 hours. Without a gang, too, a campaign with more than 1,000 stored copies takes a round. Until then results are ranked by the
 old copy; what a torrent's page shows is right at once. Where no index reads the list, it comes to one row of 16 bytes for each torrent,
 which `store.max_gb` does not count.
@@ -925,7 +928,10 @@ took 7 ms, and 103 more of 4 to 5 ms each ended the round; no index was there to
 * *Have an honest torrent marked:* not one whose title does not name media. But a film that honestly has a program beside it
   is marked when somebody publishes that program under five film titles (unless more than 20 torrents
   have it beside something), or four more torrents of the film without one. It was "unusual" already.
-* *Keep its own from being marked:* begin each name with the same word that says nothing ("Movies 2011 1080p BluRay Marble" is called "Movies"), so that all have one title; claim a common program in the other half of a hybrid, for one that lies beside a film; change one byte of the program for each title; cut it at another piece length; use names that
+  It can happen without a gang, too: names that begin with the same word that says nothing count as one title ("Disc 1 2011 [FLAC]", "Disc 1 2012 [FLAC]",
+  or "Movies 2011 ..."), so among enough of them an honest one with a program beside it can be the odd one out.
+* *Keep its own from being marked:* begin each name with the same word that says nothing ("Movies 2011 1080p BluRay Marble" is called "Movies"), so that all have one title; claim a common program in the other half of a hybrid, for one that lies beside a film; claim it in a second file
+  with the same v2 root, for a program beside a film whose campaign is known only from torrents with v2 alone; change one byte of the program for each title; cut it at another piece length; use names that
   do not look like releases; add a larger file; pack the program beside something in 21 torrents, which frees those that have it beside a film,
   not those that are it; or publish enough torrents of a title with programs that none is odd, each of which is then "unusual".
 * *Look like more titles than there are:* one film written in several ways ("Glass Harbor", "Glass Harbour", "NEW Glass Harbor") counts as several. So

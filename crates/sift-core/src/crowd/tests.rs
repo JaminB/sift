@@ -444,6 +444,54 @@ fn what_many_hybrids_have_beside_something_is_common_for_them() {
     assert_eq!(marks(&many[0], &Rows::of(&many)), []);
 }
 
+/// The common program lies in two files, and the program of the campaign is the second of them.
+#[test]
+fn each_file_with_the_common_program_is_cleared() {
+    let mut all: Vec<_> = FILMS[..5]
+        .iter()
+        .map(|f| torrent(f, &[("a.exe", 40, 0, 7)]))
+        .collect();
+    let beside = |n| {
+        torrent(
+            &format!("Quill {n}"),
+            &[("a.exe", 40, 5, 0), ("b.iso", 90, 0, 0)],
+        )
+    };
+    all.extend((0..COMMON as u32 + 1).map(beside));
+    let files = [
+        ("z.mkv", 900, 0, 0),
+        ("b.exe", 40, 5, 8),
+        ("c.exe", 40, 5, 7),
+    ];
+    let r = torrent(FILMS[6], &files);
+    let rows = Rows::of(all.iter().chain([&r]));
+    assert_eq!(marks(&r, &rows), [Sign::Elsewhere]);
+}
+
+/// A common program that is the main file clears nothing beside it.
+#[test]
+fn a_common_main_file_clears_no_other() {
+    let mut all: Vec<_> = FILMS[..5]
+        .iter()
+        .map(|f| torrent(f, &[("a.exe", 40, 0, 7)]))
+        .collect();
+    let beside = |n| {
+        torrent(
+            &format!("Quill {n}"),
+            &[("a.exe", 40, 5, 0), ("b.iso", 90, 0, 0)],
+        )
+    };
+    all.extend((0..COMMON as u32 + 1).map(beside));
+    let files = [
+        ("a.exe", 40, 5, 8),
+        ("b.exe", 40, 5, 7),
+        ("c.mkv", 39, 0, 0),
+    ];
+    let r = torrent(FILMS[6], &files);
+    let rows = Rows::of(all.iter().chain([&r]));
+    assert_eq!(marks(&r, &rows), [Sign::Campaign]);
+}
+
 /// Several files of one torrent can be the same program by one identity and differ by the other. Their order says nothing.
 #[test]
 fn the_order_of_files_decides_nothing() {

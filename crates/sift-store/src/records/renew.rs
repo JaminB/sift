@@ -376,7 +376,8 @@ impl Copy<'_> {
     /// another one, so as many as fit into memory are put in at a time.
     ///
     /// Of two torrents with one hash the first stays, as when the second is added. The second is written before that is known
-    /// and stays in the bytes of the file, but it is the same info dict as the first.
+    /// and stays in the bytes of the file. From an honest crawler it is the same info dict as the first; one that was taken over can
+    /// send two different records with one hash.
     fn sides_anew(&mut self) -> Result<(), Fault> {
         let tx = begin(self.to)?;
         // Made here, so that they are there when there is no torrent

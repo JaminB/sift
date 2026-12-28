@@ -61,8 +61,13 @@ fn crates() -> BTreeMap<String, PathBuf> {
     all
 }
 
+/// In the order of their names, which a system need not list them in.
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    for p in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+    let all: BTreeSet<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    for p in all {
         if p.is_dir() {
             sources(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {

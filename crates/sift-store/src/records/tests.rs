@@ -2410,6 +2410,50 @@ fn of_two_copies_the_rows_lead_to_the_first() {
     assert!(id(&store).is_some_and(|id| id < Id(60)));
 }
 
+/// The rows are mended before one of two copies is chosen, so what was seen is counted for the one they lead to then.
+#[test]
+fn a_sighting_goes_to_the_copy_the_rows_lead_to() {
+    let ram = Ram::of(sample().0);
+    let r = a_hybrid();
+    let [one, two] = [r.hashes.key(), r.hashes.other().unwrap()];
+    hide(&ram, &r);
+    let mut store = open_at(&ram);
+    store.add(&r, ONCE, NOW).unwrap();
+    assert_eq!(store.commit().unwrap().added, 1);
+    drop(store);
+    lose(&ram, &[two]);
+    let mut store = open_at(&ram);
+    store.add(&r, ONCE, NOW).unwrap();
+    let done = store.commit().unwrap();
+    assert_eq!((done.sighted, done.mended), (1, 1));
+    let s = store.shelf().snapshot().unwrap();
+    let first = s.id(&one).unwrap().unwrap();
+    assert_eq!(s.id(&two), Ok(Some(first)));
+    assert!(first < Id(60));
+    let times = |id| s.seen(id).unwrap().unwrap().times;
+    assert_eq!((times(first), times(Id(60))), (2, 1));
+}
+
+/// Each of two torrents that share a hash stays within reach of one.
+#[test]
+fn a_hybrid_takes_no_row_from_a_torrent_that_has_the_hash() {
+    let ram = Ram::of(sample().0);
+    let r = a_hybrid();
+    let [one, two] = [r.hashes.key(), r.hashes.other().unwrap()];
+    lose(&ram, &[two]);
+    sums_anew(&ram);
+    let mut store = open_at(&ram);
+    let mut other = torrent(900);
+    (other.hashes, other.identities) = (Hashes::V1(two), Vec::new());
+    store.add(&other, ONCE, NOW).unwrap();
+    store.add(&r, ONCE, NOW).unwrap();
+    let done = store.commit().unwrap();
+    assert_eq!((done.added, done.sighted, done.mended), (1, 1, 0));
+    let s = store.shelf().snapshot().unwrap();
+    assert!(s.id(&one).unwrap().is_some_and(|id| id < Id(60)));
+    assert_eq!(s.id(&two), Ok(Some(Id(60))));
+}
+
 /// What makes the rows anew has no record of a torrent that cannot be read. Its row is all that leads to it, and stays.
 /// When that is lost too, the answer is that nothing was found.
 #[test]

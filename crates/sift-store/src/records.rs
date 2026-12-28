@@ -946,6 +946,10 @@ impl<'t> Writing<'t> {
     }
 
     fn add(&mut self, new: &New, done: &mut Done) -> Result<(), Fault> {
+        // What has to be mended is so before one is chosen: the rows can lead to another copy after it
+        for hash in both(&new.hashes) {
+            self.find(&hash, true)?;
+        }
         for hash in both(&new.hashes) {
             let id = match self.find(&hash, true)? {
                 Found::Nothing => continue,
@@ -953,7 +957,8 @@ impl<'t> Writing<'t> {
             };
             match self.record(id)? {
                 Some(there) if there.hashes == new.hashes => {
-                    // The row of the other hash can be lost, also together with its sum
+                    // The row of the other hash can be lost, also together with its sum. One that leads to another torrent
+                    // with that hash stays, or that one would not be found any more
                     for hash in both(&new.hashes) {
                         if !matches!(self.find(&hash, true)?, Found::Torrent(_)) {
                             self.lead(&hash, id)?;

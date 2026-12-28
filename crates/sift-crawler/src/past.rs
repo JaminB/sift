@@ -70,6 +70,9 @@ impl<S: Stored> Past<S> {
     }
 
     /// Whether it was kept or refused before, for the panel (SPEC 8.5). Which of the two is not to be had here either.
+    ///
+    /// While the do-not-fetch set is full, one that was refused is with the retry filter, which does not say whether it was refused
+    /// or failed. It then counts as not decided when the panel meets it anew. A mark for that would be a list of refusals.
     pub fn decided(&self, hash: &InfoHash) -> bool {
         self.stored.holds(hash) || self.denied.holds(&Mark::of(&self.key, hash))
     }

@@ -30,8 +30,11 @@ const HOUR: u64 = 3600;
 const DAY: u8 = 24;
 const WINDOWS: [u8; 3] = [6, 12, DAY];
 
-/// With fewer decided ones nothing is said of them. A single one must not be seen to come.
-const FEW: f64 = 50.0;
+/// What is said of the decided ones is off by a factor between these.
+const OFF: [f64; 2] = [0.8, 1.25];
+/// With fewer than 50 decided ones nothing is said of them. A single one must not be seen to come, and that there are just as many
+/// neither, so the limit is held against the number that is off. That can take up to 79.
+const FEW: f64 = 50.0 * OFF[1];
 /// What is taken of Chao's number for the unseen ones. It is made for hashes that very many nodes could show. A hash is announced to
 /// eight, and then it is 8/7 of the truth. This stays under it down to four.
 const FEW_HOLD_IT: f64 = 0.75;
@@ -174,7 +177,7 @@ impl Panel {
         let part = part as f64 / 2f64.powi(32);
         Self {
             key,
-            off: 0.8 * (1.25f64 / 0.8).powf(part),
+            off: OFF[0] * (OFF[1] / OFF[0]).powf(part),
             share,
             rows: vec![[Followed::default(); ROW]; rows],
             hour: 0,

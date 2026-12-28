@@ -1758,7 +1758,7 @@ says]. As parts of all hashes that were there at some time in the 24 hours, or i
 | all nodes give samples, 200 questions a second | 1.00 | 1.00 | 1.00 | 0.92 | 1.06 |
 | 200,000 nodes | 0.41 | 0.80 to 0.82 | 0.97 | 0.73 | 1.16 |
 | 200,000 nodes, all give samples, 4 for a hash | 0.59 | 0.89 to 0.90 | 1.01 | 0.88 | 1.30 |
-| 1 to 8 nodes for a hash | 0.83 | 0.84 to 0.88 | 0.90 | 0.75 | 0.96 |
+| 1 to 8 nodes for a hash | 0.89 | 0.89 to 0.91 | 0.92 | 0.79 | 0.95 |
 | a node gives the same samples each time | 0.78 | 0.78 | 0.78 | 0.89 | 1.08 |
 | a fifth of the hashes replaced in a day | 0.93 | 0.93 to 0.96 | 0.97 | 0.88 | 1.07 |
 | all replaced in a day | 0.78 | 0.78 to 0.87 | 0.90 | 0.84 | 1.03 |
@@ -1785,8 +1785,9 @@ number. The higher one is worth nothing as soon as it is far from the lower. Who
 **Kept and refused are one number.** The panel is not told which it was, and a source scan keeps it so. But the number of stored torrents is no secret, and with the exact share of the decided ones the
 rest would be the refused. So the share is told only as 1, 2 or 5 with zeros behind it, in a thousand, after it was multiplied by a factor between 0.8 and 1.25 that is drawn for each run and told
 nobody: the true one is between half of it and twice as much. Without the factor it would be known exactly in the hour in which it goes from one step to the next. Nothing is told of fewer than 50 decided
-ones, and the numbers of hashes have two digits. What is left: over very many runs the factors even out, and within one run two changes of step say how the sum of both grew. Nothing is told for a
-part of the hashes, such as those with one prefix.
+ones, nor of up to 78, by the same factor, and the numbers of hashes have two digits. What is left: over very many runs the factors even out, and within one run two changes of step say how the sum of both grew. Nothing is told for a
+part of the hashes, such as those with one prefix. While the do-not-fetch set is full (4.4), a refused torrent that the panel meets anew counts as not decided, since the retry filter does not tell refused from failed;
+the share is a little too low then.
 
 Targets for milestone M3, to be measured, not promised. Draft 3's "at most 4 connects per torrent" is
 withdrawn: it needed 25% success where the best published figure is 9.6%.
@@ -2356,7 +2357,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Hashes known only from strangers' questions (6.8) | 256 at once, 4,096 a day, each looked up once a day | left out |
 | Hashes the panel follows (8.5) | places for 416,640 of 12 bytes, in rows of 32, one hash in 64 at first | half as many are followed, and each counts double |
 | Answers of one /16 that count for the panel / hashes of one answer | 32 an hour / 20 | not in the panel |
-| Decided hashes in the panel before anything is told of them | 50 | "too few to say" |
+| Decided hashes in the panel before anything is told of them | 50 to 79, by the factor of the run | "too few to say" |
 | Torrents that wait to be fetched, with the questions under way | 5,000 | nobody is asked about peers until one is fetched |
 | A hash given again in one answer | counts once | the rest ignored |
 | Peers kept of a torrent / of one address / addresses of one /24 | 32 / 4 / 4 | rest ignored |

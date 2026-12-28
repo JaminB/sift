@@ -254,9 +254,9 @@ fn there_is_room_for_twenty_million() {
 }
 
 /// With `decided` of 1,000 hashes decided, a minute after they were sampled.
-fn after_a_day(decided: u64) -> Figures {
+fn after_a_day(decided: u64, off: f64) -> Figures {
     let mut p = wide();
-    p.off = 1.0;
+    p.off = off;
     give(&mut p, 0..1000, Duration::ZERO);
     for n in 0..decided {
         p.decided(&hash(n), Duration::from_secs(60));
@@ -272,16 +272,19 @@ fn after_a_day(decided: u64) -> Figures {
 
 #[test]
 fn a_share_is_told_after_a_day_and_not_of_a_few() {
-    assert_eq!(after_a_day(49).decided, None);
-    assert_eq!(after_a_day(49).waits, None);
-    assert_eq!(after_a_day(50).decided, Some(50));
-    assert_eq!(after_a_day(50).waits, Some([60, 60]));
+    for (off, first) in [(1.25, 50), (1.0, 63), (0.8, 79)] {
+        let few = after_a_day(first - 1, off);
+        assert_eq!((few.decided, few.waits), (None, None));
+        let enough = after_a_day(first, off);
+        assert!(enough.decided.is_some(), "{off}");
+        assert_eq!(enough.waits, Some([60, 60]));
+    }
 }
 
 #[test]
 fn a_share_is_told_in_steps() {
-    let told = [60, 70, 72, 140, 141, 310, 320, 700, 710, 1000];
-    let told = told.map(|n| after_a_day(n).decided.unwrap());
+    let told = [63, 70, 72, 140, 141, 310, 320, 700, 710, 1000];
+    let told = told.map(|n| after_a_day(n, 1.0).decided.unwrap());
     assert_eq!(told, [50, 50, 100, 100, 100, 200, 500, 500, 1000, 1000]);
 }
 
@@ -293,7 +296,7 @@ fn a_share_is_off_by_what_nobody_is_told() {
         let mut p = Panel::with([key; 32], 0, 1);
         assert!((0.8..=1.25).contains(&p.off));
         offs.insert((p.off * 1e6) as u32);
-        for decided in (70..=10_000).step_by(7) {
+        for decided in (79..=10_000).step_by(7) {
             p.cohorts[0] = Cohort {
                 all: 10_000,
                 decided,

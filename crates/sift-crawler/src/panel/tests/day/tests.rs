@@ -62,7 +62,7 @@ fn days(w: &World, hours: u64, seed: u64) -> ([f64; 2], Panel) {
     let day = end - 24.0 * 3600.0;
     // All nodes are asked every six hours if there is time for it
     let period = (w.nodes as f64 * w.answer as f64 / 100.0 / w.rate).max(6.2 * 3600.0);
-    let mean = w.hashes as f64 * w.holders[1] as f64 / w.nodes as f64;
+    let mean = w.hashes as f64 * (w.holders[0] + w.holders[1]) as f64 / 2.0 / w.nodes as f64;
     // What a node holds goes by how far its neighbours are: the sum of eight waits
     let store = |node: u64| {
         let mut rng = Rng::new(node ^ seed << 40);

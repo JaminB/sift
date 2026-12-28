@@ -1592,8 +1592,8 @@ const GUARDED: [(&str, &str); 3] = [
     ("records/renew.rs", "renewed(old, new)"),
 ];
 
-/// What can be called from outside without [`SURVIVED`] in `index.rs`: it only makes a query, or a number.
-const INNER: [&str; 2] = ["kind_number", "asks"];
+/// What can be called from outside without [`SURVIVED`] in `index.rs`: it makes a query or a number, or looks at a name.
+const INNER: [&str; 3] = ["kind_number", "is_name", "asks"];
 
 /// The public functions that do not go through it, by themselves or through one that does.
 fn unguarded(source: &str) -> Vec<String> {

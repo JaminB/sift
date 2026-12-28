@@ -34,7 +34,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     fmt, io,
     ops::Bound,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Condvar, Mutex, PoisonError},
 };
 use tantivy::{
@@ -427,6 +427,11 @@ fn read_label(text: &str) -> Option<Mark> {
 pub fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
     guarded(|| {
         let index = tantivy::Index::open(Sealed::new(dir.clone()))?;
+        // It removes what this list names, and its checksum keeps nobody from writing another
+        let listed = index.directory().list_managed_files();
+        if !listed.iter().all(|path| is_name(path)) {
+            return Err(Fault::Damaged);
+        }
         let files = files(&index)?;
         for path in files.iter().filter(|p| !is_list(p)) {
             if !sound(&*dir, path)? {
@@ -435,6 +440,13 @@ pub fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
         }
         Ok(files)
     })
+}
+
+/// Whether this is the name of a file in the folder, and leads nowhere else.
+pub fn is_name(path: &Path) -> bool {
+    let mut parts = path.components();
+    let one = matches!(parts.next(), Some(Component::Normal(name)) if name == path.as_os_str());
+    one && parts.next().is_none()
 }
 
 const LISTS: [&str; 2] = ["meta.json", ".managed.json"];
@@ -746,7 +758,8 @@ fn writer(index: &tantivy::Index, merges: bool) -> Result<IndexWriter<Waiting>, 
 }
 
 impl Writer {
-    /// There may be only one at a time: a second is refused with [`Fault::Io`].
+    /// There may be only one at a time for an [`Index`] and its clones: a second is refused with [`Fault::Io`]. One that is
+    /// opened anew from the same folder does not know of it. That is for whoever has the folder: the keeper opens it once.
     pub fn new(index: &Index) -> Result<Self, Fault> {
         guarded(|| {
             let gate = index.dir.another();

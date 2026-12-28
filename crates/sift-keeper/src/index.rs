@@ -26,6 +26,7 @@ use sift_store::{
 };
 use sift_sys::owner_only;
 use std::{
+    collections::BTreeSet,
     fmt,
     fs::OpenOptions,
     io::{self, Write},
@@ -173,7 +174,7 @@ impl Indexer {
         let mut worker = Worker::new(place.0.dir(), shelf);
         let (shared, stop) = (worker.shared.clone(), worker.stop.clone());
         let (wake, woken) = mpsc::channel();
-        *lock(&AT) = Some(worker.fell.clone());
+        lock(&AT).insert(worker.fell.clone());
         let thread = thread::Builder::new().name("index".into()).spawn(move || {
             let _place = place;
             worker.run(&woken);
@@ -420,7 +421,8 @@ impl Worker {
             self.cut_said = self.cut;
             lock(&self.shared).news.push(Event::IndexCut(self.cut));
         }
-        if !(purge && all) {
+        // The callback was not asked when there was nothing to take over
+        if !(purge && all) || self.stop.load(Ordering::Relaxed) {
             return Ok(PACE);
         }
         writer.purge()?;
@@ -466,8 +468,9 @@ impl Worker {
     }
 }
 
-/// Where the hook notes a fall.
-static AT: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Where the hook notes a fall: for each index that this process had. It is one, but in tests. Which of several fell nobody
+/// can tell, and one that did not is only made anew.
+static AT: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 /// A thread of Tantivy's panicked that hands that back as a failure. A merge that failed so is not told to anybody else.
 static THREAD_FELL: AtomicBool = AtomicBool::new(false);
 
@@ -495,12 +498,16 @@ pub(crate) fn fell() -> Option<Fall> {
         Fall::Alone => THREAD_FELL.store(true, Ordering::Relaxed),
         Fall::All => {
             // The next start would else open the same files
-            if let Some(at) = &*lock(&AT) {
-                let _ = note(at, b'f');
-            }
+            note_all(&lock(&AT));
         }
     }
     Some(fall)
+}
+
+fn note_all(at: &BTreeSet<PathBuf>) {
+    for at in at {
+        let _ = note(at, b'f');
+    }
 }
 
 fn note(at: &Path, what: u8) -> io::Result<()> {

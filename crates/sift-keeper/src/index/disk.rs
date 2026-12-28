@@ -59,23 +59,40 @@ impl Folder {
         })
     }
 
-    fn at(&self, path: &Path) -> PathBuf {
-        self.dir.join(path)
+    /// Tantivy says which file it means, and takes some of the names from a list that is a file itself. None leads out of
+    /// the folder.
+    fn at(&self, path: &Path) -> io::Result<PathBuf> {
+        if !sift_store::index::is_name(path) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(self.dir.join(path))
     }
 
-    fn open(&self, path: &Path) -> io::Result<Arc<dyn FileHandle>> {
-        let file = File::open(self.at(path))?;
+    fn open(&self, path: &Path) -> io::Result<File> {
+        let file = File::open(self.at(path)?)?;
         // What others could read or put there is not gone on with. Nor is anything but a file
         if !file.metadata()?.is_file() || !owner_only::is(&file)? {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Ok(file)
+    }
+
+    fn handle(&self, path: &Path) -> io::Result<Arc<dyn FileHandle>> {
+        let file = self.open(path)?;
         let len = file.metadata()?.len() as usize;
         Ok(Arc::new(Plain(Mutex::new(file), len)))
     }
 
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.open(path)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// Beside the file, durable, and then under its name.
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let (path, new) = (self.at(path), files::temporary(&self.at(path)));
+        let path = self.at(path)?;
+        let new = files::temporary(&path);
         files::remove(&new)?;
         let mut file = owner_only::create(&new)?;
         file.write_all(bytes)?;
@@ -132,14 +149,16 @@ impl TerminatingWrite for Writing {
 
 impl Directory for Folder {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        self.at(path).map_err(|e| unread(e, path))?;
         match &self.maps {
             Some(maps) => maps.get_file_handle(path),
-            None => self.open(path).map_err(|e| unread(e, path)),
+            None => self.handle(path).map_err(|e| unread(e, path)),
         }
     }
 
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
-        fs::remove_file(self.at(path)).map_err(|e| match e.kind() {
+        let gone = self.at(path).and_then(fs::remove_file);
+        gone.map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => DeleteError::FileDoesNotExist(path.to_owned()),
             _ => DeleteError::IoError {
                 io_error: Arc::new(e),
@@ -149,11 +168,12 @@ impl Directory for Folder {
     }
 
     fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
-        Ok(files::there(&self.at(path)))
+        Ok(self.at(path).is_ok_and(|at| files::there(&at)))
     }
 
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
-        let file = owner_only::create(&self.at(path)).map_err(|e| match e.kind() {
+        let file = self.at(path).and_then(|at| owner_only::create(&at));
+        let file = file.map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => OpenWriteError::FileAlreadyExists(path.to_owned()),
             _ => OpenWriteError::wrap_io_error(e, path.to_owned()),
         })?;
@@ -161,7 +181,7 @@ impl Directory for Folder {
     }
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
-        fs::read(self.at(path)).map_err(|e| unread(e, path))
+        self.read(path).map_err(|e| unread(e, path))
     }
 
     fn atomic_write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {

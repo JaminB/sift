@@ -29,7 +29,9 @@ pub fn own_memory() -> f64 {
     let mut s = sysinfo::System::new();
     let own = sysinfo::get_current_pid().expect("a process");
     s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[own]), true);
-    s.process(own).map_or(0, |p| p.virtual_memory()) as f64 / 1048576.0
+    s.process(own)
+        .map_or(0, |p| measure::own(p.virtual_memory())) as f64
+        / 1048576.0
 }
 
 /// The most of it, and of the bytes in the folder, while this works.

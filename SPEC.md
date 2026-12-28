@@ -2190,7 +2190,8 @@ and fast fields for size, counts, dates, type and risk. The index is derived and
   whoever searches sees the last commit and waits for nobody.
 * **Damage is looked for, not waited for.** Tantivy believes its files. So each start holds every file to its checksum
   before it is used. The two lists of files have none of Tantivy's, so Sift puts one behind them. A file that is missing, cut off, changed or open to other accounts
-  means that the index is made anew; files that belong to nothing are removed. While Sift runs, the index is made anew twice at most.
+  means that the index is made anew; files that belong to nothing are removed. An index whose list names anything but files of its folder is made anew too, since Tantivy removes what that
+  list names, and no such name is ever followed. While Sift runs, the index is made anew twice at most.
   In the tests each kind of file is taken away, emptied, cut, blanked and changed in single bits, and an index in memory is cut off after every step that reaches
   the disk, as by a kill and by a power cut: it always went on from its last commit. Errors of the disk at each step never have it made anew. A real process was killed with real files 8 times.
 * **Files:** Tantivy's own way to the disk makes files that all accounts can read, keeps lock files, and puts temporary ones there. Sift gives

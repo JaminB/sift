@@ -139,12 +139,57 @@ fn its_files_are_the_owners_alone_and_no_others_are_there() {
     assert_eq!(news(&w), []);
     assert!(!dir.0.join("index/stray.idx").exists());
     drop(w);
-    loosen(&of(&dir, "term"));
-    let mut w = worker(&dir, &records);
-    assert_eq!(w.step(), Duration::ZERO);
-    w.step();
-    assert_eq!(news(&w), [Event::IndexMade(Why::Damaged)]);
-    assert_eq!(finds(&w, "zither"), 20);
+    for open in [of(&dir, "term"), dir.0.join("index/meta.json")] {
+        loosen(&open);
+        let mut w = worker(&dir, &records);
+        assert_eq!(w.step(), Duration::ZERO);
+        w.step();
+        assert_eq!(news(&w), [Event::IndexMade(Why::Damaged)]);
+        assert_eq!(finds(&w, "zither"), 20);
+    }
+}
+
+/// The list of what Tantivy may remove is a file, and whoever can write it could name any other.
+#[test]
+fn no_name_leads_out_of_the_folder() {
+    use tantivy::directory::Directory as _;
+    let dir = Dir::new("index-out");
+    let own = dir.0.join("index");
+    disk::make(&own).unwrap();
+    let out = dir.0.join("other");
+    fs::write(&out, "x").unwrap();
+    for folder in [Folder::plain(&own), Folder::mapped(&own).unwrap()] {
+        for name in [
+            out.as_path(),
+            Path::new("../other"),
+            Path::new("./../other"),
+            Path::new("a/b"),
+            Path::new(".."),
+            Path::new(""),
+        ] {
+            assert!(folder.delete(name).is_err(), "{name:?}");
+            assert!(folder.atomic_read(name).is_err(), "{name:?}");
+            assert!(folder.get_file_handle(name).is_err(), "{name:?}");
+            assert!(folder.open_write(name).is_err(), "{name:?}");
+            assert!(folder.atomic_write(name, b"y").is_err(), "{name:?}");
+            assert!(!folder.exists(name).unwrap(), "{name:?}");
+        }
+    }
+    assert_eq!(fs::read(&out).unwrap(), b"x");
+}
+
+/// Which of two fell nobody can tell, and to make both anew does no harm.
+#[test]
+fn a_fall_is_noted_for_every_index_there_was() {
+    let mut there = BTreeSet::new();
+    let dirs = ["index-two-a", "index-two-b"].map(Dir::new);
+    there.extend(dirs.iter().map(|dir| dir.0.join(FELL)));
+    // One whose folder is gone does not keep the others from it
+    there.insert(dirs[0].0.join("none").join(FELL));
+    note_all(&there);
+    for dir in &dirs {
+        assert_eq!(fs::read(dir.0.join(FELL)).unwrap(), b"f");
+    }
 }
 
 #[test]
@@ -351,6 +396,14 @@ fn a_purge_does_not_begin_once_sift_stops() {
     w.step();
     assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
     assert_eq!(finds(&w, "zither"), 39);
+    // Also when there is nothing to take over, so nobody was asked on the way
+    records.delete(hash(8));
+    records.commit(at(0)).unwrap();
+    w.step();
+    lock(&w.shared).purge = Some(Purge::Asked);
+    w.stop.store(true, Ordering::Relaxed);
+    w.step();
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Begun));
 }
 
 #[test]

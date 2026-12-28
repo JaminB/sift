@@ -720,6 +720,31 @@ fn a_missing_cut_or_changed_file_is_noticed_and_the_index_made_anew() {
     }
 }
 
+/// Tantivy removes what this list names and the last commit does not need.
+#[test]
+fn a_list_that_names_files_elsewhere_is_damage() {
+    let store = store_of(0..5);
+    let folder = Folder::default();
+    drop(begin(&folder, &store.shelf()));
+    let list = Path::new(".managed.json");
+    let sealed = Sealed::new(folder.dir());
+    let whole = sealed.atomic_read(list).unwrap();
+    for name in ["../store.redb", "/store.redb", "a/b", ".."] {
+        let mut names: BTreeSet<PathBuf> = check(folder.dir()).unwrap();
+        names.insert(name.into());
+        let names: Vec<_> = names
+            .iter()
+            .map(|n| format!("{:?}", n.to_str().unwrap()))
+            .collect();
+        sealed
+            .atomic_write(list, format!("[{}]", names.join(",")).as_bytes())
+            .unwrap();
+        assert_eq!(check(folder.dir()), Err(Fault::Damaged), "{name}");
+        sealed.atomic_write(list, &whole).unwrap();
+        assert!(check(folder.dir()).is_ok());
+    }
+}
+
 #[test]
 fn a_panic_of_tantivy_is_damage() {
     let store = store_of(0..5);

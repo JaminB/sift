@@ -2434,6 +2434,42 @@ fn a_sighting_goes_to_the_copy_the_rows_lead_to() {
     assert_eq!((times(first), times(Id(60))), (2, 1));
 }
 
+/// A commit that failed is done again, mending with it, or had reached the disk all the same. It is told once either way.
+#[test]
+fn mending_is_told_once_whatever_the_disk_says() {
+    let bytes = sample().0;
+    let r = a_hybrid();
+    let (mut failed, mut at) = (0, 0);
+    loop {
+        let before = failed;
+        for lies in [false, true] {
+            let ram = Ram::of(bytes.clone());
+            lose(&ram, &[r.hashes.key()]);
+            let mut store = open_at(&ram);
+            store.delete(r.hashes.key());
+            ram.with(|s| s.lies = lies);
+            let step = ram.steps() + at;
+            ram.breaks(step..step + 1);
+            let mut done = store.commit();
+            if done.is_err() {
+                failed += 1;
+                done = store.commit();
+            }
+            let once = Done {
+                deleted: 1,
+                mended: 1,
+                ..Done::default()
+            };
+            assert_eq!(done, Ok(once), "{at} {lies}");
+        }
+        if failed == before {
+            break;
+        }
+        at += 1;
+    }
+    assert!(failed > 10, "{failed}");
+}
+
 /// Each of two torrents that share a hash stays within reach of one.
 #[test]
 fn a_hybrid_takes_no_row_from_a_torrent_that_has_the_hash() {

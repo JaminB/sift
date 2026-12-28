@@ -1135,8 +1135,8 @@ impl Writer {
     ///
     /// `true` when the words of such a torrent are in no file that this index knows of. Files that a process left behind when
     /// it was cut off it may not know: whoever has the folder removes what [`Index::files`] does not name. `false` when an
-    /// old file is still there, since another program holds it: ask [`swept`](Self::swept) a little later. The old blocks on
-    /// the disk are not written over.
+    /// old file is still there, since another program holds it, or for a moment a thread of Tantivy's that has just merged:
+    /// ask [`swept`](Self::swept) a little later. The old blocks on the disk are not written over.
     ///
     /// How Tantivy counts what is deleted is not promised by it, so the result is held against the store. If the index still
     /// has a torrent that it should not, or one twice, that is [`Fault::Damaged`], and it is to be made anew.

@@ -1815,6 +1815,16 @@ fn unwinds(manifest: &str) -> bool {
     has(manifest, "[profile.release]", "panic = \"unwind\"") && !manifest.contains("\"abort\"")
 }
 
+/// The tests are built with some optimisation (issue 139), and would say less if that took the checks away.
+#[test]
+fn the_tests_keep_the_checks_of_a_debug_build() {
+    let checked = std::thread::spawn(|| debug_assert!(std::hint::black_box(false)));
+    assert!(checked.join().is_err());
+    let most = std::hint::black_box(u8::MAX);
+    let more = std::thread::spawn(move || std::hint::black_box(most + 1));
+    assert!(more.join().is_err());
+}
+
 /// Whether some profile sets its assertions itself. In a release that has them, the key of a test could count.
 fn sets_assertions(manifest: &str) -> bool {
     manifest.replace('_', "-").contains("debug-assertions")

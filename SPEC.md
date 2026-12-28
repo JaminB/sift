@@ -2950,7 +2950,8 @@ Mote does: what was run, where, and what never was.
 `cargo fmt --check`; `cargo clippy --all-targets --locked -- -D warnings`; `cargo test --locked` inside the
 loopback-only namespace; coverage with its thresholds; a check that a release build compiles, and does not with the
 feature that lets the key of a test count (4.9); a dependency check for licences (permissive only)
-and advisories. Every crate of Sift's own has `#![forbid(unsafe_code)]`
+and advisories. Tests are built with `opt-level = 1`, and keep overflow checks and debug assertions.
+Every crate of Sift's own has `#![forbid(unsafe_code)]`
 but one small crate for system calls (socket options, file permissions, the sandbox), which is reviewed line by
 line. Dependencies hold `unsafe` too, and one of them is here as a copy, `third-party/getrandom` (17): its one call was
 written for Sift and is reviewed in the same way, and tests pin every file of the copy.

@@ -29,6 +29,11 @@ opt-level = 3
 [profile.dev.package.redb]
 opt-level = 3
 
+# Most of the time of CI goes into running the tests, not into building them (issue 139). `dev` still gives them the checks for
+# overflow and the debug assertions.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = true

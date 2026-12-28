@@ -1083,7 +1083,7 @@ fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
     );
     assert!(in_bytes(&folder, PATH));
 
-    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    purge(&mut writer, &store);
     let words = words_in(&folder);
     assert!(![NAME, PATH].iter().any(|word| words.contains(*word)));
     assert!(!in_bytes(&folder, PATH));
@@ -1099,7 +1099,7 @@ fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
     store.delete(InfoHash([202; 20]));
     store.commit().unwrap();
     writer.follow(&store.shelf(), on).unwrap();
-    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    purge(&mut writer, &store);
     assert!(words_in(&folder).is_empty());
 }
 
@@ -1331,6 +1331,18 @@ fn turn(store: &mut Store, writer: &mut Writer) -> Followed {
         store.indexed(mark);
     }
     done
+}
+
+/// A purge, until no old file is left. A thread of Tantivy's that merged says that it is done a moment before it lets go of
+/// its list of files. If the purge comes in between, they stay for the next look, and it says `false` (issue 139).
+fn purge(writer: &mut Writer, store: &Store) {
+    let mut gone = writer.purge(&store.shelf()).unwrap();
+    let begun = std::time::Instant::now();
+    while !gone {
+        assert!(begun.elapsed().as_secs() < 30, "an old file stays");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        gone = writer.swept().unwrap();
+    }
 }
 
 /// Until the store has no more to tell. How many turns that took, and how many torrents were indexed anew.
@@ -1595,7 +1607,7 @@ fn what_a_new_writer_deletes_first_is_not_lost_in_a_merge() {
         torrents.for_each(|n| store.add(&torrent(n), ONCE, NOW).unwrap());
         turn(store, writer);
     };
-    for run in 0..30 {
+    for _ in 0..30 {
         let mut store = store_of(0..20);
         let folder = Folder::default();
         let (index, mut writer) = begin(&folder, &store.shelf());
@@ -1615,7 +1627,7 @@ fn what_a_new_writer_deletes_first_is_not_lost_in_a_merge() {
         let index = Index::open(folder.dir()).unwrap();
         let mut writer = Writer::new(&index).unwrap();
         turn(&mut store, &mut writer, 42..43);
-        assert_eq!(writer.purge(&store.shelf()), Ok(true), "{run}");
+        purge(&mut writer, &store);
         agree(&index, &store.shelf());
         assert!(!has(&index).iter().any(|(id, _)| *id == 24));
     }
@@ -1663,7 +1675,7 @@ fn a_purge_does_not_say_that_it_is_done_when_the_index_has_what_it_should_not() 
     assert!(turn(&mut store, &mut writer).later);
     store.delete(hash(8));
     store.commit().unwrap();
-    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+    purge(&mut writer, &store);
     plant(&mut writer, &store, 5, Id(5));
     assert_eq!(writer.purge(&store.shelf()), Err(Fault::Damaged));
     // And an index that has nothing yet
@@ -1850,7 +1862,7 @@ fn after_any_work_the_index_says_what_the_store_does() {
                 }
                 7 => {
                     folder.with(|s| s.halted = None);
-                    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+                    purge(&mut writer, &store);
                 }
                 // Many small files, and a stop with a merge under way. The next writer begins with one that is deleted
                 60.. => {
@@ -1877,7 +1889,7 @@ fn after_any_work_the_index_says_what_the_store_does() {
                     (index, writer, was) = bring_up(&mut folder, &store.shelf());
                     assert!(was);
                     let there = index.count().unwrap();
-                    assert_eq!(writer.purge(&store.shelf()), Ok(true));
+                    purge(&mut writer, &store);
                     assert_eq!(index.count(), Ok(there));
                 }
                 8 => {

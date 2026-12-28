@@ -37,8 +37,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The tests run once, instrumented, where only loopback exists. Never lower the threshold to pass.
       - run: bash scripts/offline.sh cargo llvm-cov --workspace --locked --offline --fail-under-lines 90
-      # The coverage run leaves documentation tests out
-      - run: bash scripts/offline.sh cargo test --workspace --locked --offline --doc
+      # The coverage run leaves documentation tests out. They run for no time, so optimising all for them would only cost it
+      - run: bash scripts/offline.sh cargo test --workspace --locked --offline --doc --profile dev
       # What is only decided in a release build: it compiles, and not with what lets the key of a test count (SPEC 4.9)
       - run: cargo check --release --locked --offline -p sift
       - name: A release build takes no test key

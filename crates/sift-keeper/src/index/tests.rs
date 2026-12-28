@@ -298,11 +298,41 @@ fn a_purge_waits_for_a_file_that_another_program_holds() {
     lock(&w.shared).purge = Some(Purge::Asked);
     for _ in 0..2 {
         assert_eq!(w.step(), SOON);
-        assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+        assert_eq!(lock(&w.shared).purge, Some(Purge::Begun));
     }
     drop(held.unwrap());
     assert_eq!(w.step(), PACE);
     assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+}
+
+#[test]
+fn a_purge_asked_for_during_another_is_not_done_with_it() {
+    let dir = Dir::new("index-purge-twice");
+    let records = store(&dir, 0..5);
+    let w = worker(&dir, &records);
+    let mut shared = lock(&w.shared);
+    assert!(!shared.begin_purge());
+    shared.purge = Some(Purge::Asked);
+    assert!(shared.begin_purge());
+    shared.purge = Some(Purge::Asked);
+    shared.end_purge();
+    assert_eq!(shared.purge, Some(Purge::Asked));
+    // The next one is for it, also when it has to be tried twice
+    assert!(shared.begin_purge() && shared.begin_purge());
+    shared.end_purge();
+    assert_eq!(shared.purge, Some(Purge::Done));
+    assert!(!shared.begin_purge());
+}
+
+#[test]
+fn one_folder_has_one_indexer() {
+    let dir = Dir::new("index-one");
+    let records = store(&dir, 0..5);
+    let one = records.index().unwrap();
+    let second = records.index().map(|_| ()).map_err(|e| e.kind());
+    assert_eq!(second, Err(io::ErrorKind::AlreadyExists));
+    one.stop();
+    records.index().unwrap().stop();
 }
 
 #[test]
@@ -316,7 +346,7 @@ fn a_purge_does_not_begin_once_sift_stops() {
     lock(&w.shared).purge = Some(Purge::Asked);
     w.stop.store(true, Ordering::Relaxed);
     w.step();
-    assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Begun));
     w.stop.store(false, Ordering::Relaxed);
     w.step();
     assert_eq!(lock(&w.shared).purge, Some(Purge::Done));

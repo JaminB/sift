@@ -96,6 +96,8 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purge {
     Asked,
+    /// Under way. Who asks now is not served by it, and it is [`Asked`](Self::Asked) again.
+    Begun,
     /// The words of what was deleted are in no file of the index.
     Done,
 }
@@ -112,8 +114,35 @@ struct Shared {
     bytes: u64,
 }
 
+impl Shared {
+    /// Whether a purge is to be done, which what the store has from here on is not part of.
+    fn begin_purge(&mut self) -> bool {
+        let wanted = matches!(self.purge, Some(Purge::Asked | Purge::Begun));
+        if wanted {
+            self.purge = Some(Purge::Begun);
+        }
+        wanted
+    }
+
+    /// Only the one that was begun is done.
+    fn end_purge(&mut self) {
+        if self.purge == Some(Purge::Begun) {
+            self.purge = Some(Purge::Done);
+        }
+    }
+}
+
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The folder, for one indexer at a time.
+struct Held(Arc<Data>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.end_index();
+    }
 }
 
 /// The index with its thread. Everything here answers at once: it never waits for the thread.
@@ -134,9 +163,14 @@ impl fmt::Debug for Indexer {
 }
 
 impl Indexer {
-    /// `place` is the folder of the store, which stays held for as long as the thread runs.
+    /// `place` is the folder of the store, which stays held for as long as the thread runs. An error when there is one for
+    /// it already: two would write the same files.
     pub fn start(place: Arc<Data>, shelf: Shelf) -> io::Result<Self> {
-        let mut worker = Worker::new(place.dir(), shelf);
+        if !place.begin_index() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let place = Held(place);
+        let mut worker = Worker::new(place.0.dir(), shelf);
         let (shared, stop) = (worker.shared.clone(), worker.stop.clone());
         let (wake, woken) = mpsc::channel();
         *lock(&AT) = Some(worker.fell.clone());
@@ -365,8 +399,8 @@ impl Worker {
             Some(writer) => writer,
             none => none.insert(Writer::new(index)?),
         };
-        // Asked before the look at the store, so it has all that was deleted when the purge was asked for
-        let purge = lock(&self.shared).purge == Some(Purge::Asked);
+        // Before the look at the store, so it has all that was deleted when the purge was asked for
+        let purge = lock(&self.shared).begin_purge();
         let done = writer.follow(&self.shelf, |way| {
             let (next, end) = (way.next.0, way.end.0);
             lock(&self.shared).state = State::Behind { next, end };
@@ -395,7 +429,7 @@ impl Worker {
         if disk::keep_only(&self.dir, |name| needed.contains(name)).is_err() {
             return Ok(SOON);
         }
-        lock(&self.shared).purge = Some(Purge::Done);
+        lock(&self.shared).end_purge();
         Ok(PACE)
     }
 

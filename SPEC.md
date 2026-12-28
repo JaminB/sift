@@ -1945,25 +1945,25 @@ and fast fields for size, counts, dates, type and risk. The index is derived and
   is then not done, and it is tried every second.
 
 Measured for #36 with the invented torrents of #34, 33 files each on average, on Windows 11 with a Ryzen 7 7800X3D, at the lowest priority. The whole machine was
-26% busy before and 79% after the run with 100,000, and 75% during the one with 1 M, so the times are rather too long:
+about 45% busy before and after the run with 100,000, and 75% during the one with 1 M, so the times are rather too long:
 
 | | 100,000 torrents | 1 M |
 | --- | --- | --- |
-| Bytes a torrent, when nothing is merged any more | 305 | 249 |
-| The same after a tenth was seen again and a purge | 334 | 266 |
-| At most in the folder, while it is made / in a purge | 568 / 640 | 425 / 467 |
-| Made out of the store | 17 s | 364 s |
-| Commit of 30 s of a crawl (150 torrents, 600 sightings) | 0.2 s, at worst 0.4 | 0.2 s, at worst 0.4 |
-| Purge of one torrent, when a tenth had been seen again before | 3 s, and 24 s in another run | 70 s |
-| Rare word, a page of 25 by date and the count: middle / 95% within | 0.04 / 0.04 ms | 0.08 / 0.11 ms (28 hits) |
-| Common word | 0.18 / 0.36 ms (9,900 hits) | 0.89 / 1.77 ms (99,000 hits) |
-| Two words | 0.19 / 0.32 ms | 0.84 / 2.02 ms (17,000 hits) |
-| All words that begin with three letters | 5 / 11 ms (17,000 hits) | 14 / 36 ms (166,000 hits) |
-| Memory of the whole process while it is made, the store in it | 81 MiB | 111 MiB |
+| Bytes a torrent, when nothing is merged any more | 306 | 249 |
+| The same after a tenth was seen again and a purge | 325 | 266 |
+| At most in the folder, while it is made / in a purge | 546 / 614 | 425 / 467 |
+| Made out of the store | 12 s | 364 s |
+| Commit of 30 s of a crawl (150 torrents, 600 sightings) | 0.15 s, at worst 0.2 | 0.2 s, at worst 0.4 |
+| Purge of one torrent, when a tenth had been seen again before | 2 s, and 24 s in another run | 70 s |
+| Rare word, a page of 25 by date and the count: middle / 95% within | 0.03 / 0.03 ms | 0.08 / 0.11 ms (28 hits) |
+| Common word | 0.11 / 0.22 ms (9,900 hits) | 0.89 / 1.77 ms (99,000 hits) |
+| Two words | 0.15 / 0.21 ms | 0.84 / 2.02 ms (17,000 hits) |
+| All words that begin with three letters | 4 / 11 ms (17,000 hits) | 14 / 36 ms (166,000 hits) |
+| Memory of the whole process while it is made, the store in it | 89 MiB | 111 MiB |
 | Memory of a process that only searches, mapped files left out | 2 MiB | 3 MiB |
 
-While the index was written and merged, a search took as long as before, within the noise. All of this is with the files in the system's cache; nothing was measured
-cold. With 64 MiB for Tantivy's writer and not 32 the same process took 131 MiB and not 81, and was not quicker (36 s against 17, one run each on a shared machine), so it is 32.
+While the index was written and merged, a common word took 0.21 / 0.80 ms with 100,000 torrents, about twice as long as alone, and with 1 M as long as alone. All of this is with the files in the system's cache; nothing was measured
+cold. With 64 MiB for Tantivy's writer and not 32 the same process took 131 MiB and not 81 to 89, and was not quicker (36 s against 12 to 17, on a shared machine), so it is 32.
 Reading all files at a start took 0.1 s for 266 MB from the cache. With 10 M that is 3 GB, 20 s from a disk that reads 150 MB a second [EST], in which there is no search.
 A new index with 10 M takes an hour or more [EST].
 

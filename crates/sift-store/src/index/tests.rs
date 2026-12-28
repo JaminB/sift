@@ -486,6 +486,12 @@ fn it_follows_what_is_added_seen_and_deleted() {
     assert!(there.contains(&(3, day)) && there.contains(&(4, NOW)));
     assert!(!there.iter().any(|(id, _)| *id == 5));
 
+    // A clock that went back a little moves when it was first seen, which nothing would put right later
+    store.sight(hash(6), ONCE, NOW - 1).unwrap();
+    store.commit().unwrap();
+    let done = writer.follow(&store.shelf(), on).unwrap();
+    assert_eq!(done.changed, 1);
+
     // The store forgets what the index has
     store.indexed(done.mark.unwrap());
     store.commit().unwrap();

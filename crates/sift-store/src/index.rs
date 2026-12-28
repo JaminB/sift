@@ -532,8 +532,8 @@ impl Index {
         })
     }
 
-    /// When the index says that this torrent was last seen, if it has it.
-    fn seen(&self, searcher: &Searcher, id: Id) -> tantivy::Result<Option<u64>> {
+    /// When the index says that this torrent was first and last seen, if it has it.
+    fn seen(&self, searcher: &Searcher, id: Id) -> tantivy::Result<Option<(u64, u64)>> {
         let term = Term::from_field_u64(self.fields.id, id.0);
         for segment in searcher.segment_readers() {
             let postings = segment
@@ -545,8 +545,11 @@ impl Index {
             use tantivy::DocSet;
             while postings.doc() != tantivy::TERMINATED {
                 if !segment.is_deleted(postings.doc()) {
-                    let seen = segment.fast_fields().u64("seen")?;
-                    return Ok(seen.first(postings.doc()));
+                    let at = |name| {
+                        let times = segment.fast_fields().u64(name)?;
+                        Ok::<_, TantivyError>(times.first(postings.doc()))
+                    };
+                    return Ok(at("first")?.zip(at("seen")?));
                 }
                 postings.advance();
             }
@@ -832,9 +835,10 @@ impl Writer {
         // A record never changes. So if it is there, only the numbers of when it was seen can have
         let there = from.has(id)?;
         if there
-            && let Some(before) = self.index.seen(searcher, id)?
+            && let Some((first, last)) = self.index.seen(searcher, id)?
             && let Some(seen) = readable(from.seen(id))?.flatten()
-            && seen.last.abs_diff(before) < SEEN_AGAIN
+            && seen.first == first
+            && seen.last.abs_diff(last) < SEEN_AGAIN
         {
             return Ok(false);
         }

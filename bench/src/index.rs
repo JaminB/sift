@@ -10,7 +10,7 @@ use crate::{
 };
 use sift_store::{
     index::{Index, Writer, asks, check, words},
-    records::{FileBackend, Not, Shelf, Store, make},
+    records::{FileBackend, Id, Not, Shelf, Store, make},
 };
 use std::{
     path::Path,
@@ -35,7 +35,15 @@ fn own_memory() -> f64 {
 /// The most of it, and of the bytes in the folder, while this works.
 fn watched<T>(dir: &Path, work: impl FnOnce() -> T) -> (T, f64, u64) {
     let (done, memory, bytes) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
+    /// Also when the work panics, or the process would never end.
+    struct End<'a>(&'a AtomicBool);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
     std::thread::scope(|s| {
+        let end = End(&done);
         s.spawn(|| {
             while !done.load(Relaxed) {
                 memory.fetch_max(own_memory() as u64, Relaxed);
@@ -44,7 +52,7 @@ fn watched<T>(dir: &Path, work: impl FnOnce() -> T) -> (T, f64, u64) {
             }
         });
         let out = work();
-        done.store(true, Relaxed);
+        drop(end);
         (out, memory.load(Relaxed) as f64, bytes.load(Relaxed))
     })
 }
@@ -152,7 +160,12 @@ pub fn measure(o: &Options) -> R<()> {
     println!("store filled in {:.0} s", start.elapsed().as_secs_f64());
     drop(store);
     store = open_store(&at)?;
-    let each = |n: u64| n as f64 / count as f64;
+    // Some of those asked for could not be torrents
+    let there =
+        |s: &Store| -> R<f64> { Ok(s.shelf().snapshot()?.ids(Id(0), usize::MAX)?.len() as f64) };
+    let stored = there(&store)?;
+    println!("torrents: {stored}");
+    let each = |n: u64| n as f64 / stored;
     println!(
         "store: {:.0} bytes a torrent",
         each(std::fs::metadata(&at)?.len())
@@ -247,6 +260,9 @@ pub fn measure(o: &Options) -> R<()> {
     store.delete(sound(&shape, 3).hashes.key());
     store.commit()?;
     follow(&mut writer, &store.shelf())?;
+    // The crawl above brought more
+    let stored = there(&store)?;
+    let each = |n: u64| n as f64 / stored;
     let start = Instant::now();
     let (done, most, room) = watched(&dir, || writer.purge());
     println!(

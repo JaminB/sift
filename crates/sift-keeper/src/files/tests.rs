@@ -606,6 +606,7 @@ impl Data {
             dir: dir.to_owned(),
             lock: file,
             known: AtomicU8::new(0),
+            indexer: AtomicBool::new(false),
         }
     }
 }

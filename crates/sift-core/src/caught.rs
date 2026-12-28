@@ -1,5 +1,6 @@
-//! What a panic does (SPEC 4.9). In the filter it refuses the one torrent that was being read. Anywhere else it ends the
-//! process, as it did when the release was built to abort: there a state may be left that nobody thought of.
+//! What a panic does (SPEC 4.9). In the filter it refuses the one torrent that was being read. In redb, the crate under the
+//! record store, it means that the file is damaged, and the file is closed. Anywhere else it ends the process, as it did
+//! when the release was built to abort: there a state may be left that nobody thought of.
 //!
 //! Each process of Sift sets a panic hook that asks [`excused`] and, on a no, ends the process. Only what runs in
 //! [`caught`] is excused, only in its own thread, and only for one panic: a second one, out of a `Drop` while the first is

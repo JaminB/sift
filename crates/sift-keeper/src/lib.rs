@@ -9,8 +9,10 @@ pub mod files;
 pub mod log;
 mod look;
 pub mod places;
+pub mod records;
 pub mod rules;
 pub mod run;
+pub mod saving;
 pub mod setup;
 pub mod sign;
 #[cfg(any(test, feature = "testkit"))]

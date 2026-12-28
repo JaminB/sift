@@ -2,3 +2,5 @@
 # Made by scripts/normaliser_table.py
 crates/sift-filter/src/normalise/table.rs linguist-generated=true
 crates/sift-filter/src/normalise/looks.txt linguist-generated=true
+# The old stores of sift-store, whose bytes are pinned
+*.deflate binary

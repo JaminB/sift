@@ -23,7 +23,7 @@ use crate::{
     code::worst,
     info::{BLOCK, Cleared, Span},
     pipe::frame::{Reader, TooLong, Writer},
-    record::{File, Hashes},
+    record::{File, Hashes, Record},
 };
 use sha2::{Digest, Sha256};
 use std::{cmp::Reverse, fmt, hint::black_box};
@@ -34,7 +34,7 @@ pub const MAX_FILES_KNOWN: usize = 64;
 pub const LARGE: u64 = 1 << 20;
 
 /// v1, v2 and SHA-256 for each file, and SHA-1 for the one that is alone in its torrent.
-const MAX_IDENTITIES: usize = 3 * MAX_FILES_KNOWN + 1;
+pub(crate) const MAX_IDENTITIES: usize = 3 * MAX_FILES_KNOWN + 1;
 /// All of them on the pipe, at most.
 pub(crate) const MAX_BYTES: usize = 1 + MAX_FILES_KNOWN * (3 * HEAD + 16 + 16 + 32) + HEAD + 20;
 /// The kind and the file.
@@ -79,13 +79,31 @@ impl Print {
         Print::V1(first(of))
     }
 
-    /// As it stands on the pipe.
-    fn kind(&self) -> u8 {
+    /// As it stands on the pipe and in the store.
+    pub fn kind(&self) -> u8 {
         match self {
             Print::V1(_) => 1,
             Print::V2(_) => 2,
             Print::Sha1(_) => 3,
             Print::Sha256(_) => 4,
+        }
+    }
+
+    pub(crate) fn read(kind: u8, r: &mut Reader) -> Option<Self> {
+        Some(match kind {
+            1 => Print::V1(r.array()?),
+            2 => Print::V2(r.array()?),
+            3 => Print::Sha1(r.array()?),
+            4 => Print::Sha256(r.array()?),
+            _ => return None,
+        })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Print::V1(b) | Print::V2(b) => b,
+            Print::Sha1(b) => b,
+            Print::Sha256(b) => b,
         }
     }
 
@@ -252,27 +270,15 @@ pub(crate) fn write(identities: &[Identity], w: &mut Writer) -> Result<(), TooLo
     }
     w.u8(identities.len() as u8);
     for Identity { file, id } in identities {
-        let bytes = match id {
-            Print::V1(b) | Print::V2(b) => &b[..],
-            Print::Sha1(b) => &b[..],
-            Print::Sha256(b) => &b[..],
-        };
         w.u8(id.kind());
         w.u32(*file);
-        w.raw(bytes);
+        w.raw(id.bytes());
     }
     Ok(())
 }
 
-/// What a crawler says that may have been taken over. The keeper never sees the hashes these were made of, so it cannot
-/// know whether they are true, nor whether some were kept back. It holds them to what the files of the record can have.
-pub(crate) fn read(
-    r: &mut Reader,
-    hashes: Hashes,
-    files: &[File],
-    padding: u32,
-    piece: u64,
-) -> Option<Vec<Identity>> {
+/// Takes in no more than a torrent can have. Whether these can be of its files, [`fit`] says.
+pub(crate) fn read(r: &mut Reader) -> Option<Vec<Identity>> {
     let count = usize::from(r.u8()?);
     if count > MAX_IDENTITIES {
         return None;
@@ -280,28 +286,36 @@ pub(crate) fn read(
     let mut out: Vec<Identity> = Vec::with_capacity(count);
     for _ in 0..count {
         let (kind, file) = (r.u8()?, r.u32()?);
-        let id = match kind {
-            1 => Print::V1(r.array()?),
-            2 => Print::V2(r.array()?),
-            3 => Print::Sha1(r.array()?),
-            4 => Print::Sha256(r.array()?),
-            _ => return None,
-        };
+        let id = Print::read(kind, r)?;
         out.push(Identity { file, id });
     }
+    Some(out)
+}
+
+/// What a crawler says that may have been taken over. The keeper never sees the hashes these were made of, so it cannot
+/// know whether they are true, nor whether some were kept back. It holds them to what the files of the record can have.
+pub(crate) fn fit(
+    out: &[Identity],
+    hashes: Hashes,
+    files: &[File],
+    padding: u32,
+    piece: u64,
+) -> bool {
     let (v1, v2) = match hashes {
         Hashes::V1(_) => (true, false),
         Hashes::V2(_) => (false, true),
         Hashes::Hybrid(..) => (true, true),
     };
     let rising = |i: &Identity| (i.file, i.id.kind());
-    if !out.is_sorted_by(|a, b| rising(a) < rising(b)) {
-        return None;
+    if out.len() > MAX_IDENTITIES || !out.is_sorted_by(|a, b| rising(a) < rising(b)) {
+        return false;
     }
     let (mut known, mut own) = (0, Vec::new());
     for of_one in out.chunk_by(|a, b| a.file == b.file) {
         let file = of_one[0].file;
-        let f = files.get(file as usize)?;
+        let Some(f) = files.get(file as usize) else {
+            return false;
+        };
         let has = |kind| of_one.iter().any(|i| i.id.kind() == kind);
         let alone = files.len() == 1 && padding == 0;
         let good = keeps_one(f)
@@ -312,13 +326,51 @@ pub(crate) fn read(
             && has(4) == (v2 && f.length <= BLOCK);
         known += 1;
         if !good || known > MAX_FILES_KNOWN {
-            return None;
+            return false;
         }
         if has(1) {
             own.push(file);
         }
     }
-    (gaps(files, &own, piece) <= padding).then_some(out)
+    gaps(files, &own, piece) <= padding
+}
+
+/// Whether two hybrids that share this v2 identity contradict each other, so that not both can be honest (SPEC 5.1): the
+/// file has the same piece length in both and the same padding behind it, and still another v1 identity. Then they are not
+/// one family, and by that identity no mark goes from one to the other. Which of them lies cannot be told.
+///
+/// False proves nothing. Between a hybrid and a torrent of one kind a contradiction never shows.
+pub fn contradict(a: &Record, b: &Record, shared: &Print) -> bool {
+    let hybrid = |r: &Record| matches!(r.hashes, Hashes::Hybrid(..));
+    if !matches!(shared, Print::V2(_))
+        || !hybrid(a)
+        || !hybrid(b)
+        || a.piece_length != b.piece_length
+    {
+        return false;
+    }
+    let theirs = v1_beside(b, shared);
+    v1_beside(a, shared).any(|one| theirs.clone().any(|other| one != other))
+}
+
+/// The v1 identities of the files that have this v2 identity and a last piece that is full, with padding or without. A
+/// last file may have padding behind it or not, which the record does not say, and the hash of its last piece goes by that.
+fn v1_beside<'r>(r: &'r Record, shared: &'r Print) -> impl Iterator<Item = Print> + Clone + 'r {
+    let behind = r
+        .files
+        .iter()
+        .rposition(|f| f.length > 0 && !f.attributes.padding);
+    r.identities
+        .iter()
+        .filter(move |i| i.id == *shared)
+        .filter(move |i| {
+            let file = i.file as usize;
+            let ends = |f: &File| f.length.is_multiple_of(r.piece_length);
+            behind.is_some_and(|last| file < last) || r.files.get(file).is_some_and(ends)
+        })
+        .flat_map(|i| r.identities.iter().filter(move |o| o.file == i.file))
+        .map(|i| i.id)
+        .filter(|id| matches!(id, Print::V1(_)))
 }
 
 /// How many padding files there must at least have been for these files to share no piece with another. Those that were

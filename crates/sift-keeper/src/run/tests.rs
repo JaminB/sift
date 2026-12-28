@@ -219,7 +219,7 @@ fn a_file_held_for_two_seconds_at_the_end_costs_nothing() {
     let failing = desk.clone();
     let other = thread::spawn(move || {
         // On a busy disk the first try may come late
-        while failing.with(|inside| inside.failing.is_none()) == Some(true) {
+        while failing.with(|inside| inside.failing.is_over()) == Some(true) {
             thread::sleep(Duration::from_millis(5));
         }
         thread::sleep(Duration::from_secs(2));

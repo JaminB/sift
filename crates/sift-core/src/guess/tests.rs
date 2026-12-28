@@ -266,3 +266,26 @@ fn the_key_of_a_title() {
     assert_eq!(key("..."), None);
     assert_eq!(Guesses::default().title_key(), None);
 }
+
+/// Each mark of a picture is enough for a season to be one, and nothing else is.
+#[test]
+fn a_name_says_whether_it_is_of_a_picture() {
+    let harbor = key_of("Night Harbor");
+    for mark in [
+        "720p", "x264", "HDTV", "WEB-DL", "web rip", "Blu-Ray", "h.264", "H 265",
+    ] {
+        assert!(
+            key_in(&format!("Night Harbor S01 {mark}")) == harbor,
+            "{mark}"
+        );
+    }
+    assert!(key_in("Night Harbor S02E05") == harbor);
+    for other in ["", "2011", "[FLAC]", "web", "Blu", "h", "2x05"] {
+        assert!(
+            key_in(&format!("Night Harbor S01 {other}")) != harbor,
+            "{other}"
+        );
+    }
+    assert!(key_in("Night Harbor - 1999 - Quill [FLAC]") != harbor);
+    assert_eq!(key_in("S01E01 720p"), None);
+}

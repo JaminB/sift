@@ -4,6 +4,7 @@
 
 mod corpus;
 mod crash;
+mod crowd;
 mod engine;
 mod generate;
 mod measure;

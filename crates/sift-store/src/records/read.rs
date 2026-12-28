@@ -2,15 +2,19 @@
 
 use super::{
     CHANGED, Fault, HASHES, Id, LISTS, META, META_USED, Mark, Numbers, PRINTS, RECORDS, SEEN, Seen,
-    TITLES, guarded, has, number, pack, readable,
+    TITLES,
+    crowd::{CROWD, Rows},
+    guarded, has, number, pack, readable,
     renew::{Left, left},
     short, survived, with_id,
 };
 use crate::known::Known;
 use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use sift_core::{
+    crowd,
     identity::{Print, contradict},
     record::{Hashes, Record},
+    risk::Risk,
 };
 use sift_wire::id::InfoHash;
 use std::{
@@ -192,6 +196,18 @@ impl Snapshot {
         self.read(|tx| record(&tx.open_table(RECORDS)?, &tx.open_table(LISTS)?, id.0))
     }
 
+    /// The signals of a torrent, with those that the others in the store bring (SPEC 5.3): what is shown of it, and what an
+    /// index keeps a copy of. Worked out anew each time.
+    pub fn risk(&self, id: Id) -> Result<Option<Risk>, Fault> {
+        let record = self.record(id)?;
+        record.map(|r| self.risk_of(&r)).transpose()
+    }
+
+    /// The same for a record that was read already.
+    pub fn risk_of(&self, record: &Record) -> Result<Risk, Fault> {
+        self.read(|tx| crowd::risk(record, &Rows(&tx.open_table(CROWD)?)))
+    }
+
     /// `None` also for a torrent whose numbers were damaged and left out of a new file, until it is seen again.
     pub fn seen(&self, id: Id) -> Result<Option<Seen>, Fault> {
         self.read(|tx| seen(&tx.open_table(SEEN)?, id.0))
@@ -312,8 +328,8 @@ impl Snapshot {
         })
     }
 
-    /// The torrents behind `after` that an index with this mark has and that were seen again or deleted since, at most so
-    /// many. New ones it finds with [`ids`](Self::ids) from [`Mark::next`] on.
+    /// The torrents behind `after` that an index with this mark has and that were seen again, were deleted or may have other
+    /// marks since, at most so many. Of a change that concerns many torrents it hears over several commits. New ones it finds with [`ids`](Self::ids) from [`Mark::next`] on.
     ///
     /// `None` when the index is not one of this store or is ahead of it, since an older copy was put back: then it has to
     /// be built anew.

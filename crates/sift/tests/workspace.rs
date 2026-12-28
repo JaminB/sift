@@ -1145,10 +1145,11 @@ fn one_file_knows_boringtun() {
 /// The record store has one writer, the keeper, and one way in, which takes a `Record` and small numbers (SPEC 8.6). The
 /// crawler has the crate too, for its copy of the do-not-fetch set, and must not get at the rest. A second way to redb
 /// would have no types that keep an address or a refused name out.
-const STORE: [(&str, &str); 5] = [
+const STORE: [(&str, &str); 6] = [
     ("sift-keeper/src/records.rs", "sift_store::records"),
     ("sift-keeper/src/records/disk.rs", "sift_store::records"),
     ("sift-store/src/records.rs", "redb"),
+    ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
 ];
@@ -1168,6 +1169,42 @@ fn only_the_keeper_has_the_record_store() {
     }
     found.sort();
     assert_eq!(found, STORE.map(|(f, w)| (f.to_owned(), w)));
+}
+
+/// The signals of one torrent alone leave out what others in the store show of it (SPEC 5.3). Whoever shows a torrent or
+/// indexes it asks the store (`Snapshot::risk`), or the warning would be missing without a trace.
+#[test]
+fn nobody_asks_for_the_signals_of_a_torrent_alone() {
+    for (name, dir) in crates() {
+        for f in shipped_sources(&dir) {
+            let own = name == "sift-core" || f.ends_with("tests/workspace.rs");
+            assert!(own || !asks_for_one_alone(&read(&f)), "{}", f.display());
+        }
+    }
+    for bad in [
+        "let r = risk::risk(&record);",
+        "use sift_core::risk::risk;",
+        "use sift_core::risk::{Band, risk};",
+        "sift_core::risk::risk(&r).score()",
+    ] {
+        assert!(asks_for_one_alone(bad), "{bad}");
+    }
+    for good in [
+        "snapshot.risk(id)?",
+        "use sift_core::risk::{Band, Risk};",
+        "crowd::risk(r, rows)",
+    ] {
+        assert!(!asks_for_one_alone(good), "{good}");
+    }
+}
+
+fn asks_for_one_alone(source: &str) -> bool {
+    let code = split(source).0;
+    let listed = code.split("risk::{").skip(1).any(|rest| {
+        let list = rest.split('}').next().unwrap_or_default();
+        list.split(',').any(|word| word.trim() == "risk")
+    });
+    listed || uses(&code, "risk::risk")
 }
 
 fn names_the_store(source: &str) -> Option<&'static str> {

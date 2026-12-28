@@ -353,6 +353,11 @@ pub fn contradict(a: &Record, b: &Record, shared: &Print) -> bool {
     v1_beside(a, shared).any(|one| theirs.clone().any(|other| one != other))
 }
 
+/// Whether [`contradict`] can ever say so of this torrent: it is a hybrid, and shows the whole v1 half of such a file.
+pub(crate) fn can_contradict(r: &Record, shared: &Print) -> bool {
+    matches!(r.hashes, Hashes::Hybrid(..)) && v1_beside(r, shared).next().is_some()
+}
+
 /// The v1 identities of the files that have this v2 identity and a last piece that is full, with padding or without. A
 /// last file may have padding behind it or not, which the record does not say, and the hash of its last piece goes by that.
 fn v1_beside<'r>(r: &'r Record, shared: &'r Print) -> impl Iterator<Item = Print> + Clone + 'r {

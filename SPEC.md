@@ -679,7 +679,7 @@ store. Running out of stack, which redb also can at such a file, still ends the 
 **A panic in Tantivy** counts as damage too, and the index is made anew. It has threads of its own, where nobody can catch one:
 
 * The thread that takes torrents in, and the one that merges, hand it back as an error. The hook knows them by their names, says
-  nothing, and the index is made anew. These two and the keeper's own thread for the index are where a panic does not end the keeper.
+  nothing, and the index is made anew. A panic of Sift's own code in the thread that keeps the index still ends the keeper.
 * In the third, which writes the lists of files, a panic ends the process, whatever a hook does. The hook then writes one byte into
   `index.fell` and says that it was in the search index, that the next start makes a new one and that no torrent is lost. The next
   start does so. After three such ends without a good one in between there is no index in the run that follows, so that Sift does not end again
@@ -1936,7 +1936,7 @@ and fast fields for size, counts, dates, type and risk. The index is derived and
   before it is used. The two lists of files have none of Tantivy's, so Sift puts one behind them. A file that is missing, cut off, changed or open to other accounts
   means that the index is made anew; files that belong to nothing are removed. While Sift runs, the index is made anew twice at most.
   In the tests each kind of file is taken away, emptied, cut, blanked and changed in single bits, and an index in memory is cut off after every step that reaches
-  the disk, as by a kill and by a power cut: it always went on from its last commit. A real process was killed with real files 8 times.
+  the disk, as by a kill and by a power cut: it always went on from its last commit. Errors of the disk at each step never have it made anew. A real process was killed with real files 8 times.
 * **Files:** Tantivy's own way to the disk makes files that all accounts can read, keeps lock files, and puts temporary ones there. Sift gives
   it one of its own (`disk.rs`): owner-only, each file synced, the lists written beside and renamed. Only the mapping is Tantivy's.
 * **Mapped, not read.** Tantivy without a mapping reads the lists of words whole, about 140 bytes a torrent, 1.4 GB with 10 M [EST]. Mapped they are the
@@ -2730,7 +2730,7 @@ a minute.
   them, and nothing is published there yet.
 * Whether any VPN provider's SOCKS5 proxy relays UDP.
 * Whether MalwareBazaar offers a hash-only export and under what terms.
-* redb's and Tantivy's performance with more than 1 M torrents and with real ones; the bytes per torrent of real ones; the
+* redb's and Tantivy's performance with more than 1 M torrents, with real ones and from a cold disk; how long a new index and a purge take with 10 M; the bytes per torrent of real ones; the
   memory estimates.
 * Every [SELF] number; none was reproduced.
 * That nodes commonly include the `ip` key in responses.

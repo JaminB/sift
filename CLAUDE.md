@@ -129,6 +129,8 @@ What was run, where, and what never was. Do not paper over them.
 * On Windows a commit some time after `store.redb` grew took up to 42 s on a busy disk, while the system wrote zeros (SPEC 8.6).
   They are written ahead now, which was timed with a file of 300 MB only and not with the store, nor with steps of 4 GiB.
 * That names refused by new rules stay in the bytes of `store.redb` until it is written anew is not settled (#38).
+* The search index has no user yet: `sift run` does not start it (#37). Its files were damaged and its process killed in tests, never by a disk
+  that fails under a mapped file, which ends Sift without a word.
 * An older copy of `deny.bin` put back while Sift is not running is not noticed, and a deleted one is only logged.
 * The limit of the retry filter (4 million dead torrents) comes from a model with evenly spread sightings, not from the DHT.
 * `deny.bin` was cut off and damaged byte by byte in tests, never by a real power cut or a disk that lies about syncing.

@@ -758,6 +758,43 @@ fn a_full_disk_is_said_and_harms_nothing() {
     agree(&index, &store.shelf());
 }
 
+/// Its files have the names that the next one takes.
+#[test]
+fn a_writer_goes_on_after_one_that_was_cut_off_at_any_step() {
+    let mut cut = 0;
+    for step in 0..1_000 {
+        let mut store = store_of(0..60);
+        let folder = Folder::default();
+        let (index, writer) = begin(&folder, &store.shelf());
+        (1..9).for_each(|n| store.delete(hash(n)));
+        store.add(&torrent(60), ONCE, NOW).unwrap();
+        store.commit().unwrap();
+        // Twice, since only a new one begins to count again where the last commit was
+        let fail = |mut writer: Writer| {
+            folder.with(|s| {
+                let from = s.steps + step;
+                (s.broken, s.kind) = (from..usize::MAX, Some(io::ErrorKind::Other));
+            });
+            let done = writer.follow(&store.shelf(), on);
+            drop(writer);
+            folder.with(|s| s.broken = 0..0);
+            // The disk, which is no reason to make the index anew
+            assert!(matches!(done, Ok(_) | Err(Fault::Io(_))), "{step} {done:?}");
+            done.is_err()
+        };
+        if !fail(writer) {
+            break;
+        }
+        cut += 1;
+        fail(Writer::new(&index).unwrap());
+        let mut writer = Writer::new(&index).unwrap();
+        let again = writer.follow(&store.shelf(), on);
+        assert!(again.is_ok_and(|done| done.all), "{step}");
+        agree(&index, &store.shelf());
+    }
+    assert!(cut > 10, "{cut}");
+}
+
 #[test]
 fn an_index_of_another_time_or_store_is_made_anew() {
     let ram = empty();
@@ -1039,6 +1076,21 @@ fn a_store_that_is_closed_is_not_the_fault_of_the_index() {
 #[test]
 fn text_waits_for_room() {
     let room: Arc<Room> = Arc::default();
+    drop([room.take(WAITING / 2), room.take(WAITING / 2)]);
+    // One byte more has to wait
+    let half = room.take(WAITING / 2);
+    std::thread::scope(|s| {
+        let (tell, told) = std::sync::mpsc::channel();
+        let other = room.clone();
+        s.spawn(move || {
+            drop(other.take(WAITING / 2 + 1));
+            tell.send(()).unwrap();
+        });
+        let soon = std::time::Duration::from_millis(50);
+        assert!(told.recv_timeout(soon).is_err());
+        drop(half);
+        told.recv().unwrap();
+    });
     let large = room.take(WAITING * 3);
     let (tell, told) = std::sync::mpsc::channel();
     std::thread::scope(|s| {

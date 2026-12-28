@@ -147,6 +147,8 @@ impl From<TantivyError> for Fault {
             }
             // Out of threads, or its own were ended by an error that was told before
             E::SystemError(_) | E::LockFailure(..) | E::OpenDirectoryError(_) => OTHER,
+            // Of an error of the disk it sometimes keeps only the words. If a file is damaged, the next start sees it
+            E::InternalError(_) => OTHER,
             _ => Fault::Damaged,
         }
     }
@@ -685,6 +687,8 @@ impl Writer {
             let writer = writer(index, true)?;
             // A writer that was cut off can have left files under the names that this one takes next
             writer.garbage_collect_files().wait()?;
+            // One that failed after its commit was on the disk did not tell those who search
+            index.reader.reload()?;
             Ok(Self {
                 writer: Some(writer),
                 mark: index.mark()?,

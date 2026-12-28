@@ -404,8 +404,6 @@ impl Worker {
         let io = |e: io::Error| Fault::Io(e.kind());
         disk::make(&self.dir).map_err(io)?;
         if let Some(why) = self.wipe {
-            // The list first: without it the rest is nothing
-            files::remove(&self.dir.join("meta.json")).map_err(io)?;
             disk::keep_only(&self.dir, |_| false).map_err(io)?;
             if why == Why::Fell {
                 note(&self.fell, b'w').map_err(io)?;

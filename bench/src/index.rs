@@ -100,8 +100,8 @@ fn ask(index: &Index, texts: &[String]) -> R<(f64, f64, f64)> {
                 None => words::asked(text),
             };
             let all = asked.iter().map(anywhere).collect();
-            let page = TopDocs::with_limit(25)
-                .order_by_fast_field::<u64>("first", tantivy::Order::Desc);
+            let page =
+                TopDocs::with_limit(25).order_by_fast_field::<u64>("first", tantivy::Order::Desc);
             let both = (page, Count);
             let (page, count): (Vec<(Option<u64>, DocAddress)>, usize) =
                 searcher.search(&BooleanQuery::intersection(all), &both)?;
@@ -127,7 +127,13 @@ fn questions(index: &Index, when: &str) -> R<()> {
         ("rare words", one(100_000)),
         ("two words", two.collect()),
         ("Han", (0..40).map(|n| word(Script::Han, n)).collect()),
-        ("start of a word", one(0).iter().map(|w: &String| w[..3].to_owned() + "*").collect()),
+        (
+            "start of a word",
+            one(0)
+                .iter()
+                .map(|w: &String| w[..3].to_owned() + "*")
+                .collect(),
+        ),
     ];
     for (what, texts) in asked {
         let (middle, slow, hits) = ask(index, &texts)?;
@@ -147,7 +153,10 @@ pub fn measure(o: &Options) -> R<()> {
     drop(store);
     store = open_store(&at)?;
     let each = |n: u64| n as f64 / count as f64;
-    println!("store: {:.0} bytes a torrent", each(std::fs::metadata(&at)?.len()));
+    println!(
+        "store: {:.0} bytes a torrent",
+        each(std::fs::metadata(&at)?.len())
+    );
 
     let before = own_memory();
     let start = Instant::now();
@@ -180,7 +189,10 @@ pub fn measure(o: &Options) -> R<()> {
     questions(&index, "alone")?;
 
     // 30 s of a crawl: 5 torrents and 20 sightings a second
-    let more = Shape { seed: shape.seed + 1, ..shape };
+    let more = Shape {
+        seed: shape.seed + 1,
+        ..shape
+    };
     let mut rng = Rng::new(1, 1);
     let mut times = Vec::new();
     for n in 0..20 {
@@ -199,7 +211,10 @@ pub fn measure(o: &Options) -> R<()> {
         store.indexed(mark);
     }
     times.sort_by(f64::total_cmp);
-    println!("a commit of 150 torrents and 600 sightings: {:.0} ms, at worst {:.0}", times[10], times[19]);
+    println!(
+        "a commit of 150 torrents and 600 sightings: {:.0} ms, at worst {:.0}",
+        times[10], times[19]
+    );
 
     // A tenth is seen again after more than a day: half of all segments are written anew
     for n in (0..count).step_by(10) {
@@ -223,7 +238,11 @@ pub fn measure(o: &Options) -> R<()> {
         println!("  still at it when asked: {}", busy.load(Relaxed));
         Ok(work.join().expect("no panic")?)
     })?;
-    println!("took over {} seen again in {:.0} s", count / 10, start.elapsed().as_secs_f64());
+    println!(
+        "took over {} seen again in {:.0} s",
+        count / 10,
+        start.elapsed().as_secs_f64()
+    );
 
     store.delete(sound(&shape, 3).hashes.key());
     store.commit()?;
@@ -242,7 +261,11 @@ pub fn measure(o: &Options) -> R<()> {
     // What only reads, in a process of its own
     let me = std::env::current_exe()?;
     let data = o.data.as_os_str();
-    let out = std::process::Command::new(me).arg("index-read").arg("--data").arg(data).status()?;
+    let out = std::process::Command::new(me)
+        .arg("index-read")
+        .arg("--data")
+        .arg(data)
+        .status()?;
     assert!(out.success());
     std::fs::remove_dir_all(&dir)?;
     std::fs::remove_file(&at)?;
@@ -258,7 +281,10 @@ pub fn read(o: &Options) -> R<()> {
     let start = Instant::now();
     let index = Index::open(mapped(&dir)?)?;
     let opened = ms(start);
-    println!("opened in {opened:.0} ms; own memory {:.0} MiB, before {before:.0}", own_memory());
+    println!(
+        "opened in {opened:.0} ms; own memory {:.0} MiB, before {before:.0}",
+        own_memory()
+    );
     questions(&index, "reader")?;
     println!("own memory after that {:.0} MiB", own_memory());
     Ok(())

@@ -306,6 +306,24 @@ fn a_purge_waits_for_a_file_that_another_program_holds() {
 }
 
 #[test]
+fn a_purge_does_not_begin_once_sift_stops() {
+    let dir = Dir::new("index-purge-stop");
+    let mut records = store(&dir, 0..30);
+    let mut w = worker(&dir, &records);
+    w.step();
+    records.delete(hash(7));
+    add(&mut records, 30..40);
+    lock(&w.shared).purge = Some(Purge::Asked);
+    w.stop.store(true, Ordering::Relaxed);
+    w.step();
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Asked));
+    w.stop.store(false, Ordering::Relaxed);
+    w.step();
+    assert_eq!(lock(&w.shared).purge, Some(Purge::Done));
+    assert_eq!(finds(&w, "zither"), 39);
+}
+
+#[test]
 fn trouble_with_the_store_is_not_told_as_that_of_the_index() {
     let dir = Dir::new("index-store");
     let mut records = store(&dir, 0..5);
@@ -434,6 +452,12 @@ fn the_folder_says_what_it_cannot_do() {
         folder.open_write(name).unwrap();
         assert!(folder.open_write(name).is_err());
         folder.delete(name).unwrap();
+        // One that was cut off does not stop the next
+        let list = dir.0.join("meta.json");
+        fs::write(files::temporary(&list), "half").unwrap();
+        folder.atomic_write(Path::new("meta.json"), b"all").unwrap();
+        assert_eq!(fs::read(&list).unwrap(), b"all");
+        assert!(!files::temporary(&list).exists());
         assert_eq!(format!("{folder:?}"), "index/");
     }
     assert!(Folder::mapped(&dir.0.join("none")).is_err());
@@ -484,7 +508,7 @@ fn as_another_process() {
         // Adds, deletes and indexes as fast as it can until it is killed
         let mut worker = Worker::new(data.dir(), records.shelf());
         worker.look_back();
-        for n in 0.. {
+        for n in 0..100_000 {
             add(&mut records, n * 20..(n + 1) * 20);
             records.delete(hash(n * 20 + 1));
             records.commit(at(0)).unwrap();

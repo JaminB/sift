@@ -589,12 +589,12 @@ fn a_chain_of_strangers_ends() {
         steps
     };
     // The one that named the first is known too
-    assert_eq!(steps(GROWN as u32 - 1, 0), FAR.into());
+    assert_eq!(steps(GROWN as u32 - 1, 0), u32::from(FAR));
     // In the first minute there may be nobody else
     assert_eq!(steps(GROWN as u32 - 2, 0), 10);
     // It ends all the same. Four steps had begun when that was so
     assert_eq!(steps(0, EARLY - 4), 4);
-    assert_eq!(steps(0, EARLY), FAR.into());
+    assert_eq!(steps(0, EARLY), u32::from(FAR));
 }
 
 /// 1,000 addresses of a /24 that name only each other could be asked for 500 s, one after the other.
@@ -1245,8 +1245,8 @@ fn the_bootstrap_list_is_asked_for_when_few_networks_are_known() {
         lost
     };
     let few = FEW as u32 - 1;
-    assert_eq!(lost(few, NARROW), []);
-    assert_eq!(lost(FEW as u32, 3 * NARROW), []);
+    assert!(lost(few, NARROW).is_empty());
+    assert!(lost(FEW as u32, 3 * NARROW).is_empty());
     let all = lost(few, 7200 * SEC);
     let pauses: Vec<_> = all.windows(2).map(|w| w[1] - w[0]).collect();
     assert_eq!(all[0], NARROW.as_secs());

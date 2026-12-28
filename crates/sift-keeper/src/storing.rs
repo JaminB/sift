@@ -56,6 +56,15 @@ enum Job {
     Nodes(Vec<u8>),
 }
 
+impl Job {
+    /// For one that nobody will take. The filter has not read it, so its words must not linger (SPEC 4.1).
+    fn wipe(self) {
+        if let Job::Record(record, ..) = self {
+            record.wipe();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Waiting {
     jobs: VecDeque<(Job, usize)>,
@@ -104,22 +113,26 @@ impl Queue {
     /// Waits for room, but not when Sift is `ending`.
     fn push(&self, job: Job, bytes: usize, ending: impl Fn() -> bool) {
         let bytes = bytes + EACH;
-        self.with(|waiting, changed| {
+        let left_out = self.with(|waiting, changed| {
             let mut waiting = waiting;
             while !waiting.over && waiting.bytes > 0 && waiting.bytes + bytes > BYTES {
                 if ending() {
-                    return;
+                    return Some(job);
                 }
                 let waited = changed.wait_timeout(waiting, MOMENT);
                 waiting = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
             if waiting.over || waiting.end.is_some() {
-                return;
+                return Some(job);
             }
             waiting.bytes += bytes;
             waiting.jobs.push_back((job, bytes));
             changed.notify_all();
+            None
         });
+        if let Some(job) = left_out {
+            job.wipe();
+        }
     }
 
     fn with<T>(&self, then: impl FnOnce(std::sync::MutexGuard<'_, Waiting>, &Condvar) -> T) -> T {
@@ -173,14 +186,15 @@ impl Queue {
         })
     }
 
+    /// The end stays as it was told: the marks that are saved behind the writer have as long.
     fn over(&self) {
-        self.with(|mut waiting, changed| {
-            *waiting = Waiting {
-                over: true,
-                ..Waiting::default()
-            };
+        let left_out = self.with(|mut waiting, changed| {
+            waiting.over = true;
+            waiting.bytes = 0;
             changed.notify_all();
+            std::mem::take(&mut waiting.jobs)
         });
+        left_out.into_iter().for_each(|(job, _)| job.wipe());
     }
 
     /// Whether more may come.
@@ -286,8 +300,21 @@ impl Drop for Over<'_> {
 
 impl<A: Around> Work<A> {
     fn run(&mut self) {
+        let mut ending = false;
         loop {
-            let done = match self.queue.next(LOOK) {
+            let next = self.queue.next(LOOK);
+            // What was found so far is safe before it begins with what waits, which can take seconds: when Windows shuts down
+            // there may be no later commit
+            if !ending && self.queue.end().is_some() {
+                ending = true;
+                if self.writer.records.waits() && !self.commit_once() {
+                    if let Ok(Some(job)) = next {
+                        job.wipe();
+                    }
+                    return;
+                }
+            }
+            let done = match next {
                 Ok(Some(job)) => self.take(job),
                 Ok(None) => true,
                 Err(end) => {
@@ -397,6 +424,15 @@ impl<A: Around> Work<A> {
             self.save_nodes(now);
         }
         go_on
+    }
+
+    /// Whether to go on.
+    fn commit_once(&mut self) -> bool {
+        let now = self.writer.around.now();
+        match self.writer.records.commit(now) {
+            Ok(done) => self.committed(done, now),
+            Err(e) => self.after(Err(e), now),
+        }
     }
 
     /// After each commit that went well, wherever it was done.

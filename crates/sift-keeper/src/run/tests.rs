@@ -939,36 +939,35 @@ fn refusals_are_saved_before_the_store() {
 }
 
 /// The writer refuses something after the marks were saved, and another program holds the file: the save is tried again for
-/// as long as the end has, and not once. After a failure it is.
+/// as long as the end has, and not once. After a failure it is. The writer has ended by then, and the queue was closed a second
+/// time, as in `with_keys`.
 #[test]
 fn what_the_writer_refused_last_is_saved_too() {
     let dir = Dir::new("run-rest");
     let (data, mut desk, _crawler) = set_on_desk(&dir);
     desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+    let writer = writing(&desk, &data);
     desk.finish(Duration::from_secs(120));
+    drop(Closed(&desk.queue));
+    writer.join().unwrap();
     let refused = InfoHash([7; 20]);
     Around::bar(&desk, &Hashes::V1(refused));
     let held = Held::new(&dir);
     let looking = desk.clone();
-    let ending = thread::spawn(move || desk.save_the_rest());
-    while looking.with(|inside| inside.failing.is_over()) != Some(false) {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(!ending.is_finished());
+    let (done, ended) = mpsc::channel();
+    let ending = thread::spawn(move || {
+        desk.save_the_rest();
+        done.send(()).unwrap();
+    });
+    // Many tries long
+    let early = ended.recv_timeout(4 * PAUSE);
     drop(held);
     ending.join().unwrap();
+    assert!(early.is_err(), "it gave up");
     assert_eq!(looking.with(|inside| inside.failed.is_none()), Some(true));
-    let set = || {
-        let (deny, _) = Deny::open(
-            data.clone(),
-            install_key(&data, now().wall, KEY).unwrap(),
-            9,
-            now(),
-        )
-        .unwrap();
-        deny.holds(&Mark::of(&InstallKey::new(KEY), &refused))
-    };
-    assert!(set());
+    let key = install_key(&data, now().wall, KEY).unwrap();
+    let (deny, _) = Deny::open(data.clone(), key, 9, now()).unwrap();
+    assert!(deny.holds(&Mark::of(&InstallKey::new(KEY), &refused)));
 
     Around::bar(&looking, &Hashes::V1(InfoHash([8; 20])));
     let why = files::Error::Io("store.redb", io::ErrorKind::StorageFull);

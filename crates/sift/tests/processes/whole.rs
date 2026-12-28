@@ -235,7 +235,9 @@ pub fn finds_and_keeps() {
         }
         drop(keeper.0.stdin.take());
         assert!(keeper.0.wait().unwrap().success());
-        out.join().unwrap() + &errors.join().unwrap()
+        // A line at a refusal would tell of it, also one without a name
+        assert_eq!(errors.join().unwrap(), "");
+        out.join().unwrap()
     };
     let world = world::World::new();
     let said = run(&world, &|told| told.gave.len() == 1 + world::BAD.len());
@@ -295,10 +297,18 @@ pub fn finds_and_keeps() {
     let (found, _) = kept.in_folder(&home.0.join("data"));
     assert!(found.len() >= 2, "{found:?}");
 
+    // What was said and logged is what a run without a refusal says
+    let logged = || {
+        let log = fs::read_to_string(home.0.join("data/sift.log")).unwrap();
+        let text = |line: &str| line.split_once(' ').unwrap().1.to_owned();
+        log.lines().map(text).collect::<Vec<_>>()
+    };
+    let first = logged();
+
     // The next run knows whom to ask without the list, and fetches neither again
     let world = world::World::new();
     let sampled = std::cell::Cell::new(None);
-    run(&world, &|told| {
+    let without = run(&world, &|told| {
         if told.samples > 0 && sampled.get().is_none() {
             sampled.set(Some(std::time::Instant::now()));
         }
@@ -307,6 +317,18 @@ pub fn finds_and_keeps() {
     });
     let told = world.told(world::Told::clone);
     assert_eq!((told.named, told.looked, told.gave), (0, 0, vec![]));
+    assert_eq!(said, without);
+    let log = logged();
+    let (before, second) = log.split_at(first.len());
+    assert_eq!(before, first);
+    let once = [
+        "a new store.redb was begun",
+        "the way out is lost: nothing is sent but to bring it back",
+        "the way out is ready",
+    ];
+    for line in first {
+        assert!(second.contains(&line) || once.contains(&&*line), "{line}");
+    }
 }
 
 /// How many lies there are, and which of them the keeper has to find out by itself.
@@ -366,10 +388,12 @@ pub fn finds_out_a_liar() {
     let mut out = BufReader::new(keeper.0.stdout.take().unwrap());
     let lines = out.by_ref().lines().map(Result::unwrap);
     let before = lines.take_while(|l| l != sift_sys::sandbox::WORDS);
-    let before = before.collect::<Vec<_>>().concat();
+    let before = before.collect::<Vec<_>>();
     drop(keeper.0.stdin.take());
     let rest = std::io::read_to_string(out).unwrap();
-    let said = [before, rest, errors.join().unwrap()].concat();
+    // Nor a word that something was refused
+    assert_eq!((before, &*rest), (vec!["Sift".to_owned()], ""));
+    assert_eq!(errors.join().unwrap(), "");
     assert!(keeper.0.wait().unwrap().success());
 
     let data = Arc::new(Data::open(&home.0.join("data")).unwrap());
@@ -394,7 +418,6 @@ pub fn finds_out_a_liar() {
     drop((shelf, records, marked, data));
     let (found, _) = all.in_folder(&home.0.join("data"));
     assert_eq!(found, Vec::<String>::new());
-    assert_eq!(all.within(said.as_bytes()), Vec::<String>::new());
 }
 
 /// Asked to end in each way a system has for it. On Windows this is done by hand: a test cannot send Ctrl+C there without

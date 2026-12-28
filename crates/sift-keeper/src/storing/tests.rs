@@ -574,3 +574,73 @@ fn when_the_time_is_over_no_record_is_begun_with() {
     queue.close(Duration::from_secs(9), Instant::now());
     assert_eq!(queue.with(|waiting, _| left(&waiting)), Duration::ZERO);
 }
+
+/// SPEC 8.2: what was found before the end is safe before the writer begins with what waits, which can take seconds. When
+/// Windows shuts down there may be no later commit.
+#[test]
+fn at_the_end_it_commits_before_it_filters_what_waits() {
+    let dir = Dir::new("storing-first");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    assert!(work.take(Job::Record(Box::new(torrent(1, 0)), MET, at(1))));
+    let shelf = work.writer.records.shelf();
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let seen = counts.clone();
+    *bench.asked.lock().unwrap() = Some(Box::new(move || {
+        let count = shelf.snapshot().unwrap().count().unwrap();
+        seen.lock().unwrap().push(count);
+    }));
+    let queue = work.queue.clone();
+    for n in [2, 3] {
+        queue.record(torrent(n, 0), MET, at(1), never);
+    }
+    queue.close(Duration::from_secs(60), Instant::now());
+    work.run();
+    drop(work);
+    // It holds the file open
+    *bench.asked.lock().unwrap() = None;
+    // Once, and not before each
+    assert_eq!(*counts.lock().unwrap(), [1, 1]);
+    assert_eq!(held(&dir).len(), 3);
+}
+
+/// SPEC 4.1, 8.2: of a record that is not stored no text stays in memory, for whatever reason it is not.
+#[test]
+fn a_record_that_is_not_stored_is_wiped() {
+    let dir = Dir::new("storing-wipes");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let queue = work.queue.clone();
+    let wiped = |then: &mut dyn FnMut()| {
+        let before = testkit::wiped();
+        then();
+        testkit::wiped() - before
+    };
+    let job = |record| Job::Record(Box::new(record), MET, at(1));
+    let bad = Record {
+        source: Some("quokkel".into()),
+        ..torrent(1, 0)
+    };
+    bench.known.lock().unwrap().push(hash(2));
+    assert_eq!(wiped(&mut || assert!(work.take(job(bad.clone())))), 1);
+    assert_eq!(wiped(&mut || assert!(work.take(job(torrent(2, 0))))), 1);
+    assert_eq!(wiped(&mut || assert!(work.take(job(torrent(3, 0))))), 0);
+    // No room, and Sift ends
+    let give = |n| queue.record(torrent(n, 0), MET, at(1), || true);
+    assert_eq!(wiped(&mut || (4..7).for_each(give)), 0);
+    queue.with(|mut waiting, _| waiting.bytes += BYTES);
+    assert_eq!(wiped(&mut || give(7)), 1);
+    queue.with(|mut waiting, _| waiting.bytes -= BYTES);
+    // Too late: for one that waits, and for one that comes
+    queue.close(Duration::ZERO, Instant::now());
+    queue.with(|mut waiting, _| waiting.late = Some(Instant::now()));
+    assert_eq!(wiped(&mut || give(8)), 1);
+    let Ok(Some(late)) = queue.next(LOOK) else {
+        panic!("nothing waits");
+    };
+    let mut late = Some(late);
+    assert_eq!(wiped(&mut || assert!(work.take(late.take().unwrap()))), 1);
+    // The writer has ended, with two that wait
+    assert_eq!(wiped(&mut || queue.over()), 2);
+    assert_eq!(wiped(&mut || give(9)), 1);
+}

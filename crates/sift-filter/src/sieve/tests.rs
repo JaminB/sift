@@ -177,3 +177,14 @@ fn a_panic_at_a_record_refuses_it_too() {
         assert!(s.once_more(r.clone()).is_ok(), "{place}");
     }
 }
+
+/// SPEC 3: the two do not always agree, since the record has the text as it is kept. Here the `/` became U+FFFD, so what stood behind
+/// it stands alone once the `\\` is taken out.
+#[test]
+fn what_is_kept_can_be_refused_where_the_torrent_was_not() {
+    let mut s = Sieve::new(rules(|d| d.whole("okka", Then::Refuse, true)));
+    let extra: &[(&str, &[u8])] = &[("publisher", b"x/ok\\ka")];
+    let r = record(&mut s, extra, "veldro", &["a"]);
+    assert_eq!(r.publisher.as_deref(), Some("x\u{fffd}ok\\ka"));
+    assert_eq!(s.once_more(r), Err(Refused));
+}

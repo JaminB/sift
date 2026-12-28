@@ -257,8 +257,7 @@ impl Records {
     }
 
     /// Whether something waits for a commit.
-    #[cfg(test)]
-    pub(crate) fn waits(&self) -> bool {
+    pub fn waits(&self) -> bool {
         self.store.waits()
     }
 

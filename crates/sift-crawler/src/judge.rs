@@ -15,7 +15,7 @@ use crate::{
 use sift_core::{
     info::Unfiltered,
     mark::{InstallKey, Mark},
-    pipe::{Counter, Met},
+    pipe::Met,
     record::Record,
 };
 use sift_filter::sieve::Sieve;
@@ -36,9 +36,6 @@ const BEGIN: Duration = Duration::from_secs(1);
 /// And the one that is being read is not waited for any longer than this. The keeper gives the crawler 10 s in all, and 3 s
 /// when Windows shuts down.
 const READ: Duration = Duration::from_secs(2);
-
-/// Over so many refused torrents goes each sum of [`Sums`].
-const MANY: u32 = 1000;
 
 /// Where a dict is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,34 +77,6 @@ impl Judge {
             kept: End::kept(dict),
             marks: Mark::both(&self.key, dict),
         }
-    }
-}
-
-/// How often the filter panicked, and how often a name was no UTF-8. The keeper hears it as a sum over many refused torrents: a
-/// number that came right behind a mark would say why that one was refused (SPEC 4.4). What the last few came to is never told.
-#[derive(Default)]
-struct Sums {
-    refused: u32,
-    told: [u64; 2],
-}
-
-impl Sums {
-    const OF: [Counter; 2] = [Counter::Unreadable, Counter::Panicked];
-
-    /// After each refused torrent, with what the filter has counted in all. Gives what to tell, if it is time.
-    fn refused(&mut self, sieve: &Sieve) -> Option<[u32; 2]> {
-        self.after([sieve.unreadable(), sieve.panics()])
-    }
-
-    fn after(&mut self, all: [u64; 2]) -> Option<[u32; 2]> {
-        self.refused += 1;
-        if self.refused < MANY {
-            return None;
-        }
-        self.refused = 0;
-        let told = std::mem::replace(&mut self.told, all);
-        // Never more than were refused meanwhile
-        Some([0, 1].map(|n| (all[n] - told[n]) as u32))
     }
 }
 
@@ -170,7 +139,6 @@ async fn read_until(
     stopping: Stopping,
 ) {
     let mut since = Since { stopping, at: None };
-    let mut sums = Sums::default();
     loop {
         let First::Two(Some(fetched)) = first(since.after(BEGIN), dicts.recv()).await else {
             return;
@@ -211,13 +179,7 @@ async fn read_until(
             nodes: sampled.into(),
             peers: seen,
         };
-        let end = since.during(hand_over(judged, met, out)).await;
-        claim.end(end);
-        if let End::Refused(_) = end
-            && let Some(sums) = sums.refused(&judge.sieve)
-        {
-            since.during(tell(sums, out)).await;
-        }
+        claim.end(since.during(hand_over(judged, met, out)).await);
     }
 }
 
@@ -238,15 +200,6 @@ async fn hand_over(judged: Judged, met: Met, out: &Outbox) -> End {
     match out.refused(marks).await {
         Ok(()) => End::Refused(marks),
         Err(_) => End::GivenUp,
-    }
-}
-
-async fn tell(sums: [u32; 2], out: &Outbox) {
-    for (counter, sum) in Sums::OF.into_iter().zip(sums) {
-        if sum > 0 {
-            // Without a keeper there is nobody to tell
-            let _ = out.count(counter, sum).await;
-        }
     }
 }
 

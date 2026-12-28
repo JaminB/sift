@@ -283,6 +283,8 @@ impl Record {
     /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
     /// about, out of reach.
     pub fn wipe(mut self) {
+        #[cfg(any(test, feature = "testkit"))]
+        crate::testkit::count_a_wipe();
         identity::wipe(std::mem::take(&mut self.identities));
         for text in self.texts() {
             drop(Wiped::from(text.into_bytes()));

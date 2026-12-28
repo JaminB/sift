@@ -73,6 +73,8 @@ struct Through {
     found: Mutex<Vec<SocketAddrV4>>,
     /// The way out is lost for a moment just as a packet comes in, or while a name is looked up, which then fails.
     flaps: bool,
+    /// No packet comes in before this.
+    not_before: Duration,
 }
 
 impl Through {
@@ -85,6 +87,7 @@ impl Through {
             asked: Mutex::default(),
             found: Mutex::default(),
             flaps: false,
+            not_before: Duration::ZERO,
         }
     }
 
@@ -103,6 +106,7 @@ impl Transport for Through {
     }
 
     async fn recv(&self) -> (SocketAddrV4, Vec<u8>) {
+        sleep(self.not_before.saturating_sub(self.sim.now())).await;
         let packet = self.sim.recv().await;
         if self.flaps {
             self.sim.set(State::Lost);
@@ -1008,6 +1012,27 @@ fn an_answer_that_comes_with_a_loss_is_not_heard() {
     assert!(answers(false) > 100);
 }
 
+/// A question has 2 s. An answer that comes at that very moment is too late, though its packet is seen before the time is.
+#[test]
+fn an_answer_that_comes_too_late_is_not_heard() {
+    let answers = |not_before: Duration| {
+        let dht = Dht::new(easy(6));
+        simulate(async {
+            let sim = sim(&dht, 6);
+            let mut way = Through::new(&sim);
+            way.not_before = not_before;
+            // The one node there is gets one question in this time
+            let run = Run::new(&sim, way, start(&dht.bootstrap(1)), 6, QUEUE);
+            sleep(2 * SEC + SEC / 100).await;
+            let counts = Sorted::of(run.end().await.1).counts;
+            let heard = counts.get(&(Counter::AnswersHeard as u8));
+            heard.copied().unwrap_or(0)
+        })
+    };
+    assert_eq!(answers(2 * SEC), 0);
+    assert_eq!(answers(2 * SEC - SEC / 100), 1);
+}
+
 /// SPEC 6.5: a first start on a line that comes and goes. A loss while the names are looked up costs no attempt, and the owner's
 /// resolver is asked every 30 s at most.
 #[test]
@@ -1065,7 +1090,7 @@ fn a_look_up_that_fails_with_the_loss_is_no_attempt() {
         way.flaps = true;
         let run = Run::new(&sim, way, start, 6, QUEUE);
         run.until(100).await;
-        // At 0, 30, 60 and 90 s, and not at 0 and 60
+        // Each takes 1 s, and 30 s later there is another. Otherwise it would be at 0 and 60 s
         assert_eq!(run.way.asked.lock().unwrap().len(), 4);
         run.end().await;
     });

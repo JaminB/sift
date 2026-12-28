@@ -319,7 +319,7 @@ fn play(role: &str) {
         }),
         "fetches" => real(
             held,
-            async |start: Start, out: Outbox, mut stopping: Stopping, wishes| {
+            async |start: Start, out: Outbox, mut stopping: Stopping, mut wishes| {
                 let way = way_out::open(&start.settings, stopping.leave(), sealed)
                     .await
                     .unwrap();
@@ -327,7 +327,12 @@ fn play(role: &str) {
                     let mut state = way.state();
                     state.wait_for(|s| *s == State::Ready).await.unwrap();
                 }
-                let mut files = pin!(fetch::serve(way.as_ref(), SystemTime::now, wishes, &out));
+                let mut files = pin!(fetch::serve(
+                    way.as_ref(),
+                    SystemTime::now,
+                    &mut wishes,
+                    &out
+                ));
                 let mut stop = pin!(stopping.wait());
                 poll_fn(|cx| {
                     assert!(files.as_mut().poll(cx).is_pending());

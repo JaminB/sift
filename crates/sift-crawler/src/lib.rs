@@ -49,17 +49,22 @@ const AGAIN: Duration = Duration::from_secs(10);
 /// The crawl, until it is asked to stop. Without a rule set there is none (SPEC 4.9): the keeper starts no crawler then, and
 /// one that was started all the same ends at once. The same without the key, the do-not-fetch set or the filter over the
 /// stored hashes, when there is a way out. When none was chosen it opens no socket, and says so to whoever wishes for a file.
-pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, wishes: Wishes) {
+pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, mut wishes: Wishes) {
     let Some(sieve) = sieve(&start) else {
         return;
     };
     let settings = std::mem::take(&mut start.settings);
     let mut stop = stopping.clone();
-    let opened = until(stop.wait(), open(settings, &stopping, &out)).await;
+    // Whoever wishes for a file meanwhile hears that there is no way out
+    let opened = until(
+        fetch::serve(None, SystemTime::now, &mut wishes, &out),
+        open(settings, &stopping, &out),
+    );
+    let opened = until(stop.wait(), opened).await.flatten();
     let Some(opened) = opened else { return };
     let Some((way, settings)) = opened else {
         let mut stop = stopping.clone();
-        let none = fetch::serve(None, SystemTime::now, wishes, &out);
+        let none = fetch::serve(None, SystemTime::now, &mut wishes, &out);
         until(stop.wait(), none).await;
         return;
     };
@@ -75,7 +80,7 @@ pub async fn work(mut start: Start, out: Outbox, stopping: Stopping, wishes: Wis
     // What is asked for is given up at once when Sift stops, and the crawl ends in its own order
     let mut stop = stopping.clone();
     let beside = async {
-        let files = fetch::serve(Some(&way), SystemTime::now, wishes, &out);
+        let files = fetch::serve(Some(&way), SystemTime::now, &mut wishes, &out);
         let told = async {
             let _ = way.report(&out).await;
             pending::<()>().await

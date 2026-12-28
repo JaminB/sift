@@ -109,13 +109,21 @@ fn a_stop_is_heard_while_the_way_out_does_not_open() {
         start.settings.tunnel = Some(b"invented".to_vec().into());
         let (out, mut frames) = Outbox::new(100, 10_000);
         let (stop, stopping) = Stopping::when_told();
-        let (_ask, wishes) = Wishes::to_ask();
+        let (ask, wishes) = Wishes::to_ask();
         let mut work = pin!(work(start, out, stopping, wishes));
         let long = tokio::time::timeout(Duration::from_secs(95), &mut work).await;
         assert!(long.is_err(), "it gave up");
         let lost = ToKeeper::Event(Event::WayOutLost).frame().unwrap();
         assert_eq!(frames.try_recv().unwrap().0.bytes(), lost.bytes());
         assert!(frames.try_recv().is_err(), "said twice");
+        // Whoever wishes for a file is not left waiting
+        let none = ToKeeper::Fetched(Fetched::NoWayOut).frame().unwrap();
+        for _ in 0..2 {
+            ask.try_send((Wanted::Rules, None)).unwrap();
+            let long = tokio::time::timeout(Duration::from_millis(1), &mut work).await;
+            assert!(long.is_err());
+            assert_eq!(frames.try_recv().unwrap().0.bytes(), none.bytes());
+        }
         stop.send_replace(true);
         let soon = tokio::time::timeout(Duration::from_millis(1), work);
         soon.await.expect("it goes on trying");

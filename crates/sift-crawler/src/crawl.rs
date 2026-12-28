@@ -294,12 +294,7 @@ impl<T: Road> Crawl<T> {
         loop {
             let ready = self.look();
             let now = self.now();
-            while let Some(asked) = self.open.late(now) {
-                match asked.tag {
-                    Tag::Walk(step) => self.walk.silent(&asked.tagged(|_| step), now),
-                    Tag::Peers(who) => self.peers.silent(&asked.tagged(|_| who), now),
-                }
-            }
+            self.time_out(now);
             if now >= self.minute {
                 self.each_minute(now);
             }
@@ -332,6 +327,16 @@ impl<T: Road> Crawl<T> {
         }
     }
 
+    /// Questions whose time is over. Who was asked has not answered.
+    fn time_out(&mut self, now: Duration) {
+        while let Some(asked) = self.open.late(now) {
+            match asked.tag {
+                Tag::Walk(step) => self.walk.silent(&asked.tagged(|_| step), now),
+                Tag::Peers(who) => self.peers.silent(&asked.tagged(|_| who), now),
+            }
+        }
+    }
+
     /// Whether packets may leave. Any change since the last look was a loss, however short, and what is asked or known of the
     /// way out from before it counts no longer.
     fn look(&mut self) -> bool {
@@ -344,7 +349,7 @@ impl<T: Road> Crawl<T> {
             self.queries.pace.lost(now);
             self.walk.way_back();
             if self.names.take().is_some() {
-                self.walk.names_lost();
+                self.walk.names_lost(now);
             }
         }
         let own = self.way.own();
@@ -493,6 +498,7 @@ impl<T: Road> Crawl<T> {
         // Again: it may have waited here through a loss, or longer than its question is open
         self.look();
         let now = self.now();
+        self.time_out(now);
         let heard = self
             .open
             .hear(from, data, &self.filter, &mut self.queries.pace);

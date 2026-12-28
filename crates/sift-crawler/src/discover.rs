@@ -87,7 +87,7 @@ const GONE: Duration = Duration::from_secs(60);
 const LOST: Duration = Duration::from_secs(60);
 const LOST_MOST: Duration = Duration::from_secs(3600);
 /// When the way out was lost before the names of the list were looked up, they are looked up again when it is back, but not
-/// sooner than this after the last time: a line that comes and goes would flood the owner's resolver.
+/// sooner than this after the loss. So no name is asked for twice in that time: a line that comes and goes would flood the owner's resolver.
 const APART_NAMES: Duration = Duration::from_secs(30);
 /// Known nodes of fewer /16 networks than this can all be of one gang. A walk among honest ones knows more by then.
 const FEW: usize = 256;
@@ -216,8 +216,8 @@ pub struct Discover<O = Arrival> {
     /// When it may be said again that nobody is there, and the pause after that.
     lost: Duration,
     lost_pause: Duration,
-    /// When it was said the last time, and the pause before that doubled it.
-    before: (Duration, Duration),
+    /// The pause when the list was asked for, until it comes.
+    before: Option<Duration>,
     /// It is to be said again, because nothing could come of the last time.
     owed: bool,
     /// The /16 networks that answered since it was said.
@@ -278,7 +278,7 @@ impl<O: Order> Discover<O> {
             first: VecDeque::new(),
             lost: Duration::ZERO,
             lost_pause: LOST,
-            before: (Duration::ZERO, LOST),
+            before: None,
             owed: false,
             back: BTreeSet::new(),
         }
@@ -296,6 +296,7 @@ impl<O: Order> Discover<O> {
     /// The bootstrap list, after [`Next::Lost`]. It goes before all others, also while nobody answers.
     pub fn bootstrap(&mut self, nodes: impl IntoIterator<Item = Contact>) {
         self.first.clear();
+        self.before = None;
         for at in nodes.into_iter().take(FIRST) {
             if self.first.contains(&at) {
                 continue;
@@ -328,11 +329,12 @@ impl<O: Order> Discover<O> {
     }
 
     /// The bootstrap list was asked for, and lost with the way out before its names were looked up. That was no attempt: it is
-    /// asked for again unless somebody answers first, and the pause is as long as it was.
-    pub fn names_lost(&mut self) {
-        let (at, pause) = self.before;
-        self.lost = self.lost.min(at.saturating_add(APART_NAMES));
-        self.lost_pause = self.lost_pause.min(pause);
+    /// asked for again unless somebody answers first, and the pause is as long as it was when the look-up began.
+    pub fn names_lost(&mut self, now: Duration) {
+        self.lost = now.saturating_add(APART_NAMES);
+        if let Some(pause) = self.before.take() {
+            self.lost_pause = self.lost_pause.min(pause);
+        }
         self.owed = true;
     }
 
@@ -455,7 +457,8 @@ impl<O: Order> Discover<O> {
         if now < from {
             return Err(from);
         }
-        self.before = (now, self.lost_pause);
+        // A look-up can take longer than the pause, and then this is said again while it goes on
+        self.before.get_or_insert(self.lost_pause);
         self.owed = false;
         self.lost = now.saturating_add(self.lost_pause);
         self.lost_pause = (self.lost_pause * 2).min(LOST_MOST);

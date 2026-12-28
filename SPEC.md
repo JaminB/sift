@@ -1016,7 +1016,7 @@ to hide that would be deception toward other nodes, which Sift does not do.
 
 | # | Packet | To | Why unavoidable | What the receiver learns |
 | --- | --- | --- | --- | --- |
-| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour, or after 30 s at least if the way out was lost before the answer (6.5); or for 8 and 9 | egress address; the name |
+| 1 | DNS A query for a bootstrap or update host name | the resolver named in config, through the egress | only when a name (not an address) is configured and no node is known, or none has answered for a minute, or what is known after 10 minutes is of fewer than 256 /16 networks (6.5): then once, and again after a pause that grows from 1 minute to 1 hour, or 30 s after the loss at the earliest if the way out was lost before the answer (6.5); or for 8 and 9 | egress address; the name |
 | 2 | KRPC `find_node`, `ro=1`, random target | DHT nodes | bootstrap, walking past nodes without BEP 51, at most one question in 16 while there are others to ask (8.2), and a known node now and then while nobody answers (6.5) | egress address and port; this run's node id |
 | 3 | KRPC `sample_infohashes`, `ro=1`, random target | DHT nodes | discovery (BEP 51) | as 2 |
 | 4 | KRPC `get_peers`, `ro=1` | first the node that sampled the hash, then at most a budgeted lookup | finding peers. Never with `scrape=1` (BEP 33): libtorrent then answers with the bloom filters and no peers (`dht_storage.cpp`, read 2026-12-26), and a second question for them is not worth it (8.3) | as 2, plus interest in that info-hash |
@@ -1327,8 +1327,8 @@ Facts and unknowns:
   minute before the next, then of 2, 4 and so on up to 1 hour, so 9 times in an outage of 4 hours. The pause is short again only
   when nodes of 8 /16 networks have answered since, so that one stranger cannot shorten it, and not before 2 hours after the last pause was over: a way
   out that was up for 10 s and down for 70 s in turn had it asked for every 2 minutes before, and 10 times in 6 hours with this.
-* **A loss while the names are being looked up** is no attempt: nobody could answer. So the list is asked for again as soon as the way out is back, unless a node answers first, and the pause does not grow. Otherwise a first start on an
-  unsteady line sat idle for up to an hour. Between two such times there are at least 30 s, so a line that comes and goes has each name asked for twice a minute at most, and only while it is lost during every look-up.
+* **A loss while the names are being looked up** is no attempt: nobody could answer. So the list is asked for again when the way out is back, unless a node answers first, and the pause does not grow. Otherwise a first start on an
+  unsteady line sat idle for up to an hour. From the loss on there are at least 30 s, so a line that comes and goes has each name asked for twice a minute at most, and only while it is lost during every look-up.
 * The nodes in the cache answered themselves and are one per /24. One that a single other node named (8.2) is among them only
   if that was a known node that was asked for others, and as the first of its /16. Once there are 2,000, a new one that answered takes the place of the oldest of
   the /16 that has most of them, or of its own /16 if that has as many: one every 5 s at most, but at once if its /16 has fewer. So a crowded /16 can fill
@@ -2581,7 +2581,7 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Nodes that one /16 names | 256 new ones a minute (8.2) | left out |
 | Nodes listened to although they want to be asked again within 6 hours | once in 6 hours each, 65,536 of them | what they name is left out; their hashes are taken |
 | DHT nodes kept to start from | 2,000, one of each /24 | the oldest of the most crowded /16 makes room, every 5 s at most, or at once for one of a rarer /16 (6.5) |
-| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours; 30 s when the way out was lost during the last time (6.5) | waits |
+| Asking for the bootstrap list | once, then after a pause of 1 minute that doubles up to 1 hour and is not short again within 2 hours; 30 s after the loss when the way out was lost during the last time (6.5) | waits |
 | Time F reads on after a stop (8.2) | no dict is begun after 1 s, and none is waited for after 2 s | given up, neither stored nor marked |
 | `nodes.bin` | 25,702,154 bytes: as much as both of its lists need | set aside |
 | Hashes that wait for the node that sampled them | 50,000, and 128 of one /24 (8.2) | the /16 with the most loses its worst; of a /24 the new one is left out |

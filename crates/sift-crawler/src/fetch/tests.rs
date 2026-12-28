@@ -132,8 +132,8 @@ fn heard(frames: &mut Frames) -> Vec<ToKeeper> {
 /// What the keeper hears of three wishes through this way out.
 async fn asked(way: Option<&Way>) -> Vec<ToKeeper> {
     let (out, mut frames) = Outbox::new(9, 1 << 10);
-    let (ask, wishes) = Wishes::to_ask();
-    let mut serving = pin!(serve(way, SystemTime::now, wishes, &out));
+    let (ask, mut wishes) = Wishes::to_ask();
+    let mut serving = pin!(serve(way, SystemTime::now, &mut wishes, &out));
     let mut all = Vec::new();
     for day in [None, Day::new(9), None] {
         ask.send((Wanted::Rules, day)).await.unwrap();

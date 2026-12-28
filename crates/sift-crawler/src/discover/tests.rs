@@ -939,7 +939,7 @@ fn a_list_lost_with_the_way_out_is_asked_for_again_at_once() {
     while now < 601 * SEC {
         if matches!(b.next(now), Next::Lost) {
             times.push(now.as_secs());
-            b.d.names_lost();
+            b.d.names_lost(now);
         }
         b.d.way_back();
         now += 2 * SEC;
@@ -948,17 +948,19 @@ fn a_list_lost_with_the_way_out_is_asked_for_again_at_once() {
     assert_eq!(times, every);
     // Away for longer than that
     assert!(matches!(b.next(700 * SEC), Next::Lost));
-    b.d.names_lost();
+    b.d.names_lost(701 * SEC);
     assert!(matches!(b.next(800 * SEC), Next::Lost));
     // This time they were looked up, and led nowhere. The pauses are those of a line that was never lost
+    b.d.bootstrap([]);
     assert_eq!(until(&mut b, 801 * SEC), 860 * SEC);
     assert!(matches!(b.next(860 * SEC), Next::Lost));
-    assert_eq!(until(&mut b, 861 * SEC), 980 * SEC);
+    // A look-up that takes longer than the pause of 2 minutes. The time counts from its last question, and the pause from its start
     assert!(matches!(b.next(980 * SEC), Next::Lost));
-    b.d.names_lost();
-    assert_eq!(until(&mut b, 981 * SEC), 1010 * SEC);
-    assert!(matches!(b.next(1010 * SEC), Next::Lost));
-    assert_eq!(until(&mut b, 1011 * SEC), 1250 * SEC);
+    b.d.names_lost(990 * SEC);
+    assert_eq!(until(&mut b, 991 * SEC), 1020 * SEC);
+    assert!(matches!(b.next(1020 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert_eq!(until(&mut b, 1021 * SEC), 1140 * SEC);
 }
 
 /// The same with nodes that are known and may all be gone: nobody waits a second time for them to be silent. If one of them
@@ -978,7 +980,7 @@ fn whoever_answers_before_the_list_makes_it_needless() {
             }
         }
         b.d.way_back();
-        b.d.names_lost();
+        b.d.names_lost(now);
         now += SEC;
         let asked = b.ask(&mut now);
         if answers {

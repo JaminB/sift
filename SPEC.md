@@ -1378,7 +1378,7 @@ attempts a second. At the first author's 2% success that is 1.4 torrents a secon
 anything else in this section.
 
 The model holds in the simulator within a tenth, which a test checks: with 83 dead peers of 100 and a fixed wait of 2 s it had 74.6 attempts a second,
-where the model gives 70.8 for the 81% that did not connect. With H12 (8.3) the wait is shorter, and the same 128 connections made 163 to 167 a second there
+where the model gives 70.8 for the 81% that did not connect. With H12 (8.3) the wait is shorter, and the same 128 connections made 164 to 168 a second there
 [simulated]; that number follows from the simulator's round trips and dead peers, which are made up.
 
 **The UDP budget binds first at defaults.** A budget of 200 queries a second gives about 190 in the mean, since the send rate
@@ -1623,7 +1623,7 @@ a torrent only when it has nothing to do, and tries its peers one after the othe
   in the round after a failed one every peer gets 2 s, and only that one can bar it.
 * **Given up** is only what Sift ended itself: it stopped, the way out was lost, or a peer was silent while nobody else answered. No other node is asked then, and it counts against nobody.
 * **A torrent has 30 s.** After that no further peer is tried; the one under way has its own 15 s, so a worker is held for 45 s at most. Without a limit 32 peers that send a piece every 2.9 s held one for 480 s.
-  In the simulator limits of 10, 20, 30 and 60 s and none gave 9.4 to 10.1, 10.1 to 10.4, 9.9 to 10.1, 9.9 to 10.3 and 9.9 to 10.3 dicts a second when busy, and 2.6 to 2.7 each when not. So from 20 s on it costs nothing there, and 30 s leaves time for two slow peers.
+  In the simulator limits of 10, 20, 30 and 60 s and none gave 9.5 to 9.7, 9.9 to 10.1, 9.8 to 10.3, 9.9 to 10.1 and 9.9 to 10.1 dicts a second when busy, and 2.3 each when not. So from 20 s on it costs nothing there, and 30 s leaves time for two slow peers.
 * **A lost way out, or the end of the run,** closes every connection at once. Their torrents are given up, and it counts against neither them nor the peers.
 * **Memory first.** The room for a dict is taken once its size is known and before a piece is asked for. Without room for 3 s the torrent is let go as not to be had, and its other peers are not tried: they would find no room either.
   Dicts over 512 KiB have half of the budget (8.4), so 8 connections that promise 4 MiB each fill it, for 15 s at most each. A gang that always has 8 such peers under way, about 40 addresses, can keep large dicts out. Small ones it
@@ -1641,16 +1641,16 @@ test of each is the simulator, whose node and peer mix is set from M3's counts.
 | --- | --- | --- |
 | H1 | Asking the node that sampled hash H for its peers first finds peers in 1 RPC instead of a lookup, and tells fewer nodes | UDP packets per torrent with peers found, H1 on and off. **Simulated: 1.7 questions with it and 3.9 without among 60,000 nodes** (below) |
 | H2 | Ranking by peer count, times sampled and peer reputation raises connect success | connect success rate, ranked against arrival order. The part of BEP 33 is decided: no second question with `scrape=1` (below) |
-| H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without. **Simulated: with H12, 7% to 11% more dicts a second when more torrents wait than there are workers, and 14% to 17% fewer connections for the same dicts when not. Without H12 the gain when busy is weak** (below) |
+| H3 | An in-memory reputation by IP:port helps, since live hosts appear under many hashes | as H2, with and without. **Simulated: with H12, 7% to 11% more dicts a second when more torrents wait than there are workers, and 14% to 15% fewer connections for the same dicts when not. Without H12 the gain when busy is weak** (below) |
 | H4 | Additive-increase, multiplicative-decrease on the answered ratio finds the path's limit without a hand-set rate | answered ratio over a 1 h run; no collapse like the conntrack exhaustion one author reports at 500 q/s [SELF] |
 | H5 | A second peer is worth starting only if the first has not connected within the usual connect time, and the loser is closed at once (one author measured 4 at once as 6.2% worse than 2 [SELF]) | torrents per connect: one, two at once, two staggered. **Simulated: 0% to 3% more dicts when busy, none when not. Not built** (below) |
-| H6 | Refusing on the advertised `metadata_size` before fetching saves most oversize cost | bytes fetched and discarded. **Simulated: 3 to 6.8 times as many without it** (below) |
+| H6 | Refusing on the advertised `metadata_size` before fetching saves most oversize cost | bytes fetched and discarded. **Simulated: 2.5 to 5.1 times as many without it** (below) |
 | H7 | Supporting encrypted peer connections raises handshake success | handshake failures by cause; decided before any work on it |
 | H8 | A different allocator bounds RSS growth of the kind one author saw (166% from glibc arenas [SELF]) | RSS over 24 h per allocator |
 | H9 | A peer whose address and port are also a DHT node that answered Sift accepts TCP far more often than others: it was reachable unasked over UDP, and many clients use one port for both. Costs no packet; held in memory only | connect success for such peers against the rest. **Not built**: the simulator cannot say whether it is true (below) |
 | H10 | When more nodes may be asked than the budget allows, asking first where the last answers held the most hashes not seen before (per node, and per 12-bit prefix for nodes not yet asked) finds more new hashes per query than arrival order | new hashes per query, both orders, at 25 and 200 queries a second. **Simulated: 0.4 to 1% more at 25 and 0.9 to 1.5% at 200 when each node is asked once, 0.7% and 2.8% when nodes are asked again.** Not worth remembering every hash for, so arrival order stays. The simulator's hashes are spread evenly; a real DHT may differ |
 | H11 | An honest node's samples lie near its own id (about 20 shared leading bits in a network of millions). A node whose samples do not is inventing or relaying them; hashes heard only from such nodes go to the back of the queue | share of such nodes; resolved share of their hashes against the rest |
-| H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s. **Simulated: 2.4 to 2.6 times the dicts a second when busy, 1% to 2% fewer torrents when not** (below) |
+| H12 | A connect timeout of four times the median successful connect, between 400 ms and 2 s, frees slots without losing peers: at 0.8 s the model of 8.1 gives 153 attempts a second from the same 128 slots | torrents lost and slots freed against the fixed 2 s. **Simulated: 2.4 to 2.6 times the dicts a second when busy, 2% fewer torrents when not** (below) |
 
 **H1, measured** in the simulator, 10 minutes at up to 200 queries a second, the mean of three seeds: `get_peers` that arrived and were about hashes that exist, for each
 torrent of which a peer was found that has it. One torrent in eight has no peers at all, so 1.14 would be the best.
@@ -1684,28 +1684,28 @@ So there are no seeder and leecher fields, and nothing sorts, filters or prunes 
 
 | | Attempts a second | Dicts a second | Attempts per dict | Connected |
 | --- | --- | --- | --- | --- |
-| neither | 71 to 72 | 3.66 to 3.88 | 18.5 to 19.5 | 8.6 to 9.0% |
-| H3 | 71 | 3.74 to 4.12 | 17.3 to 18.9 | 8.1 to 8.9% |
-| H12 | 163 to 170 | 9.02 to 9.50 | 17.8 to 18.8 | 8.6 to 9.3% |
-| both | 163 to 167 | 9.62 to 10.57 | 15.8 to 17.3 | 8.2 to 8.8% |
+| neither | 71 to 72 | 3.62 to 3.87 | 18.5 to 19.7 | 8.5 to 9.0% |
+| H3 | 71 | 3.74 to 4.11 | 17.4 to 18.9 | 8.1 to 8.9% |
+| H12 | 165 to 168 | 8.61 to 9.45 | 17.7 to 19.4 | 8.4 to 9.3% |
+| both | 164 to 168 | 9.53 to 10.52 | 16.0 to 17.5 | 8.2 to 8.9% |
 
 *Not busy:* 2,000 nodes that all tell the truth or are silent, 4,000 torrents, 10,000 peers; everything found is fetched at once; 15 minutes.
 
 | | Attempts a second | Dicts a second | Attempts per dict | Seconds a torrent takes, 9 of 10 |
 | --- | --- | --- | --- | --- |
-| neither | 10.3 to 10.5 | 2.64 to 2.81 | 3.7 to 4.0 | 8.7 to 8.9 |
-| H3 | 8.5 to 9.0 | 2.64 to 2.81 | 3.0 to 3.4 | 4.6 to 4.8 |
-| H12 | 10.3 to 10.6 | 2.60 to 2.76 | 3.7 to 4.1 | 4.4 to 4.9 |
-| both | 8.7 to 9.2 | 2.60 to 2.77 | 3.1 to 3.5 | 2.3 to 2.6 |
+| neither | 9.8 to 10.0 | 2.32 to 2.46 | 4.0 to 4.3 | 9.1 to 10.1 |
+| H3 | 8.0 to 8.6 | 2.32 to 2.45 | 3.3 to 3.7 | 4.9 to 5.4 |
+| H12 | 9.8 to 10.1 | 2.28 to 2.41 | 4.1 to 4.5 | 4.8 to 5.4 |
+| both | 8.3 to 8.7 | 2.28 to 2.41 | 3.4 to 3.8 | 2.7 to 3.0 |
 
 * **H12 pays most.** The price is peers that take longer than the wait.
-* **When the way out becomes slower** without a loss, from 80 to 800 ms a round trip, Sift gave 3.5 to 3.7 dicts a second when busy, against 3.4 to 3.7 where it was slow from the start, and 2.4 to 2.5 against 2.6 to 2.7 when not (seeds 1 to 3).
-* **H3 alone is weak when busy:** 2% to 8% more dicts seed by seed, less than the seeds differ among themselves. With H12 it is 7% to 11%. It pays more the more often the same peers come up: with 5,000 peers, 4,000 torrents and no H12
-  it was 34% to 45%. With H12 nearly all that was found there was fetched in time, and H3 gave the same number of dicts or up to 3% fewer.
+* **When the way out becomes slower** without a loss, from 80 to 800 ms a round trip, Sift gave 3.5 to 3.7 dicts a second when busy, against 3.4 to 3.7 where it was slow from the start, and 2.2 against 2.3 when not (seeds 1 to 3).
+* **H3 alone is weak when busy:** 3% to 7% more dicts seed by seed, less than the seeds differ among themselves. With H12 it is 7% to 11%. It pays more the more often the same peers come up: with 5,000 peers, 4,000 torrents and no H12
+  it was 31% to 43%. With H12 nearly all that was found there was fetched in time, and H3 changed the number of dicts by 2% less to 1% more.
 * **H5 was dropped.** A second peer needs a connection of its own. When busy that is one less for another torrent: 64 torrents with a second peer after half the wait
-  had 9.5 to 9.7 dicts a second and with two at once 9.5 to 9.8, against 10.3 to 10.5 for 128 torrents with one each. Only with connections that nobody else needed at that moment was it 0% to 3% better. These figures and those of H9 are from before the wait had its fair voices (8.2). When not busy, a second peer took 9 of 10 torrents from 2.6 s to 1.7 s, but brought
+  had 9.5 to 9.7 dicts a second and with two at once 9.5 to 9.8, against 10.3 to 10.5 for 128 torrents with one each. Only with connections that nobody else needed at that moment was it 0% to 3% better. These figures and those of H9 are from before the wait had its fair voices (8.2) and a kept hybrid was stored under both of its hashes, so they compare only with each other. When not busy, a second peer took 9 of 10 torrents from 2.6 s to 1.7 s, but brought
   no more dicts, and two at once brought 12% to 13% fewer with a fifth more attempts. A second sooner is worth nothing to a crawler, and it tells one more peer. (Seeds 1 to 3, as for H9; both were built for this and taken out again.)
-* **H6** cut what was fetched for nothing from 39 to 87 MB down to 9 to 25 MB in 15 minutes. "Without" means a limit of 16 MiB, with which dicts over 4 MiB count as fetched for nothing.
+* **H6** cut what was fetched for nothing from 40 to 89 MB down to 12 to 25 MB in 15 minutes. "Without" means a limit of 16 MiB, with which dicts over 4 MiB count as fetched for nothing.
 * **H9 was dropped until there is a real number.** With a 50th of the peers being nodes too it brought 0% to 3% more dicts, and with a quarter of them, up more often than others or not, 2% fewer to 3% more.
   Whether a real node's peer accepts connections more often only the first live run can tell (#43).
 

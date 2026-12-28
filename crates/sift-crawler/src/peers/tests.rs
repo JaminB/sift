@@ -1038,7 +1038,7 @@ fn a_torrent_that_is_fetched_is_left_alone_until_it_is_decided() {
     assert_eq!(b.p.lengths()[0], 1);
 }
 
-/// The wiring (#24) has nothing to call for it but `found` and the claims.
+/// The loop of the crawl has nothing to call for it but `found` and the claims.
 #[test]
 fn the_panel_hears_of_every_sample_and_every_end() {
     for (end, decided) in [
@@ -1681,6 +1681,49 @@ fn a_torrent_that_was_cut_short_is_barred_only_after_a_patient_round() {
         }
         let look = b.p.past.look(&hash(1), b.now);
         assert_eq!(look == Look::Never, barred, "{second:?}");
+    }
+}
+
+/// SPEC 8.4: however its rounds end, others than those that sampled a hash are asked about it in two of them a day. A late round
+/// after a failed one counts for nothing in the retry filter, and let one more through.
+#[test]
+fn others_are_asked_in_two_rounds_a_day_however_these_end() {
+    let ends = [End::Failed, End::Late, End::Unreached, End::GivenUp];
+    let all = ends.iter().flat_map(|a| ends.iter().map(move |b| (a, b)));
+    // Also when there is no room to remember that others were asked
+    for ((first, second), full) in all.flat_map(|e| [(e, false), (e, true)]) {
+        let mut b = Bench::new(8);
+        let more = if full { LOOKED as u32 } else { 0 };
+        for n in 0..more {
+            b.p.looked.keep(hash(5000 + n), DAY, ());
+        }
+        let (mut others, mut named) = (0, 0);
+        for n in 0..4 {
+            b.found(node(100 * n), [1]);
+            let mut asked = 0;
+            while let Some(a) = b.ask() {
+                asked += u32::from(a.tag == Who::Other);
+                // Each names a few more to ask, and the last of the eight a peer
+                named += 48;
+                let near = [16, 32, 48].map(|m| node(1600 + named + m));
+                let peers = [node(900)];
+                let peers = if asked == 8 { &peers[..] } else { &[] };
+                let heard = answer(peers, &near);
+                b.p.answered(&a, Some(heard), b.now);
+                if let Some(t) = b.p.best(b.now) {
+                    let end = if n == 0 { first } else { second };
+                    t.claim.end(*end);
+                    b.p.settle(b.now);
+                }
+            }
+            others += asked;
+            // Two rounds in which nobody was reached bar it for an hour
+            b.now += 2 * HOUR;
+        }
+        assert!(
+            (8..=16).contains(&others),
+            "{first:?} {second:?} {full}: {others}"
+        );
     }
 }
 

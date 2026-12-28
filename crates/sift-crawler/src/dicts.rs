@@ -240,7 +240,7 @@ pub struct Worker<T> {
 
 impl<T: Transport> Crew<T> {
     /// `alive` is that of [`Open::alive`](crate::open::Open::alive), and `random` the system's generator: 20 bytes, new for
-    /// every connection (SPEC 6.6).
+    /// every connection (SPEC 6.6). Two keys of tables come from it too.
     pub fn new(
         way: Arc<T>,
         budgets: &Budgets,
@@ -260,6 +260,8 @@ impl<T: Transport> Crew<T> {
         let (out, fetched) = mpsc::channel(VERIFIED);
         let count = budgets.connections();
         let state = way.state();
+        let mut random = random;
+        let [dials, repute] = [random(), random()];
         let crew = Self(Arc::new(Shared {
             way,
             start: Instant::now(),
@@ -271,8 +273,8 @@ impl<T: Transport> Crew<T> {
             out,
             stop: watch::Sender::new(false),
             inner: Mutex::new(Inner {
-                dials: Dials::new(budgets),
-                repute: Repute::default(),
+                dials: Dials::new(budgets, dials),
+                repute: Repute::new(repute),
                 usual: Usual::default(),
                 tally: Tally::default(),
                 state,
@@ -281,6 +283,13 @@ impl<T: Transport> Crew<T> {
             tries,
         }));
         (crew, fetched)
+    }
+
+    /// With a table of peers that is full after minutes and not hours.
+    #[cfg(test)]
+    pub fn remember_few(&self, rows: usize) {
+        let inner = &mut *lock(&self.0.inner);
+        inner.repute = Repute::with((inner.random)(), rows);
     }
 
     /// Waits for a worker that has nothing to do and for the way out to be there. None once the crew was stopped. May be
@@ -785,13 +794,16 @@ async fn in_time<R>(
     }
 }
 
-enum First<A, B> {
+pub(crate) enum First<A, B> {
     One(A),
     Two(B),
 }
 
 /// Whichever is done first, and the first of the two when both are. The other is dropped.
-async fn first<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> First<A, B> {
+pub(crate) async fn first<A, B>(
+    a: impl Future<Output = A>,
+    b: impl Future<Output = B>,
+) -> First<A, B> {
     let (mut a, mut b) = (pin!(a), pin!(b));
     poll_fn(|cx| {
         if let Poll::Ready(a) = a.as_mut().poll(cx) {

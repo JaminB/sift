@@ -14,9 +14,10 @@ use crate::{
 };
 use disk::{Ahead, Disk, PATIENT, SOON};
 use sift_core::record::Record;
-use sift_store::records::{
-    Backend, Done, Fault, FileBackend, Id, Left, Mark, Not, Opener, Shelf, Sighting, Store, make,
-    renew,
+pub use sift_store::records::{Done, Not, Sighting};
+use sift_store::{
+    known::Known,
+    records::{Backend, Fault, FileBackend, Id, Left, Mark, Opener, Shelf, Store, make, renew},
 };
 use sift_sys::owner_only;
 use sift_wire::id::InfoHash;
@@ -249,6 +250,12 @@ impl Records {
         self.store.shelf()
     }
 
+    /// Which torrents are stored, for the crawler. Reads the hash of each.
+    pub fn known(&self, salt: [u64; 2]) -> Result<Known, Error> {
+        let known = self.shelf().snapshot().and_then(|s| s.known(salt));
+        known.map_err(error)
+    }
+
     /// To be called every second or so: a [`commit`](Records::commit) when the last one is 10 s old, or 5 s if it went
     /// wrong. `None` if it is not time yet or nothing waits.
     ///
@@ -353,4 +360,4 @@ fn nanos(now: SystemTime) -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

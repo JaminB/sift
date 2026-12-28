@@ -89,7 +89,7 @@ impl<O: Order> Walk<O> {
         self
     }
 
-    /// What the wiring of the stages (#24) will do. False when nobody was left.
+    /// What the loop of the crawl does. False when nobody was left.
     async fn go(&mut self, sim: &Sim, end: Duration) -> bool {
         let filter = filter();
         while sim.now() < end {
@@ -135,7 +135,7 @@ impl<O: Order> Walk<O> {
                     self.log.hashes.extend(hashes);
                 }
                 Heard::Question(_) => self.log.harvest += 1,
-                Heard::Nothing => {}
+                Heard::Named(_) | Heard::Nothing => {}
             }
         }
         true
@@ -875,6 +875,7 @@ fn the_pause_between_two_bootstraps_grows_and_no_single_network_shortens_it() {
     let mut pauses = vec![];
     let mut lost = |b: &mut Bench| {
         assert!(matches!(b.next(now), Next::Lost));
+        b.d.bootstrap([]);
         let Next::Wait(until) = b.next(now) else {
             panic!("twice at once");
         };
@@ -922,6 +923,80 @@ fn the_pause_between_two_bootstraps_grows_and_no_single_network_shortens_it() {
     b.d.heard(at("91.1.1.1:1"), SEC);
     b.d.heard(at("91.1.1.1:1"), SEC);
     assert_eq!(lost(&mut b), 120);
+}
+
+/// Names that were being looked up when the way out was lost were not asked for in vain. So the list is asked for at once when
+/// it is back, and the pause does not grow, but between two times there are at least 30 s.
+#[test]
+fn a_list_lost_with_the_way_out_is_asked_for_again_at_once() {
+    assert_eq!(APART_NAMES, 30 * SEC);
+    let mut b = Bench::new();
+    let until = |b: &mut Bench, now| match b.next(now) {
+        Next::Wait(until) => until,
+        _ => panic!("a question, or the list at {now:?}"),
+    };
+    // The way out comes and goes every other second
+    let (mut now, mut times) = (SEC, vec![]);
+    while now < 601 * SEC {
+        if matches!(b.next(now), Next::Lost) {
+            times.push(now.as_secs());
+            b.d.names_lost(now);
+        }
+        b.d.way_back();
+        now += 2 * SEC;
+    }
+    let every: Vec<_> = (0..20).map(|n| 1 + 30 * n).collect();
+    assert_eq!(times, every);
+    // Away for longer than that
+    assert!(matches!(b.next(700 * SEC), Next::Lost));
+    b.d.names_lost(701 * SEC);
+    assert!(matches!(b.next(800 * SEC), Next::Lost));
+    // This time they were looked up, and led nowhere. The pauses are those of a line that was never lost
+    b.d.bootstrap([]);
+    assert_eq!(until(&mut b, 801 * SEC), 860 * SEC);
+    assert!(matches!(b.next(860 * SEC), Next::Lost));
+    // A look-up that takes longer than the pause of 2 minutes. The time counts from its last question, and the pause from its start
+    assert!(matches!(b.next(980 * SEC), Next::Lost));
+    b.d.names_lost(990 * SEC);
+    assert_eq!(until(&mut b, 991 * SEC), 1020 * SEC);
+    assert!(matches!(b.next(1020 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert_eq!(until(&mut b, 1021 * SEC), 1140 * SEC);
+    // One that takes as long and ends by itself is one attempt too: the next pause is the double of its own, not more
+    assert!(matches!(b.next(1140 * SEC), Next::Lost));
+    assert!(matches!(b.next(1380 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert!(matches!(b.next(1620 * SEC), Next::Lost));
+    b.d.bootstrap([]);
+    assert_eq!(until(&mut b, 1621 * SEC), (1620 + 480) * SEC);
+}
+
+/// The same with nodes that are known and may all be gone: nobody waits a second time for them to be silent. If one of them
+/// answers first, the list is not needed.
+#[test]
+fn whoever_answers_before_the_list_makes_it_needless() {
+    for answers in [false, true] {
+        let mut b = Bench::new();
+        b.d.start((0..100).map(other));
+        let mut now = SEC;
+        let mut lost = 0;
+        while lost == 0 {
+            match b.next(now) {
+                Next::Lost => lost += 1,
+                Next::Wait(until) => now = until,
+                Next::Ask(..) => {}
+            }
+        }
+        b.d.way_back();
+        b.d.names_lost(now);
+        now += SEC;
+        let asked = b.ask(&mut now);
+        if answers {
+            b.d.heard(asked.to, now);
+        }
+        now += APART_NAMES;
+        assert_eq!(matches!(b.next(now), Next::Lost), !answers);
+    }
 }
 
 /// The questions of before say nothing about a way out that is new.
@@ -1273,7 +1348,11 @@ fn the_bootstrap_list_is_asked_for_when_few_networks_are_known() {
             match b.next(now) {
                 Next::Ask(..) => {}
                 Next::Wait(until) => now = until.min(now + SEC),
-                Next::Lost => lost.push((now - SEC).as_secs()),
+                Next::Lost => {
+                    lost.push((now - SEC).as_secs());
+                    // As its caller does, also with nobody in it
+                    b.d.bootstrap([]);
+                }
             }
         }
         lost

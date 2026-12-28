@@ -12,14 +12,14 @@ fn peer(net: u32, host: u8, port: u16) -> Contact {
 /// If one of these has to change, SPEC 8.3 and 13 change with it.
 #[test]
 fn the_table_has_the_size_of_the_spec() {
-    let r = Repute::default();
+    let r = Repute::new([1; 20]);
     assert_eq!(r.rows.len() * ROW, 500_000);
     assert_eq!(size_of_val(&r.rows[..]), 4_000_000);
 }
 
 #[test]
 fn only_the_last_connections_count() {
-    let mut r = Repute::default();
+    let mut r = Repute::new([1; 20]);
     let c = peer(1, 1, 6881);
     assert_eq!(r.last(c), None);
     use Last::{Dead, Dict, Late, Nothing, Once};
@@ -54,7 +54,7 @@ fn only_the_last_connections_count() {
 
 #[test]
 fn a_network_has_eight_places_whatever_it_does() {
-    let mut r = Repute::default();
+    let mut r = Repute::new([1; 20]);
     for host in 0..=255 {
         for port in 1..50 {
             r.note(peer(1, host, port), Last::Dict);
@@ -70,7 +70,7 @@ fn a_network_has_eight_places_whatever_it_does() {
 
 #[test]
 fn in_a_full_row_the_oldest_of_the_least_use_goes() {
-    let mut r = Repute::new(1);
+    let mut r = Repute::with([1; 20], 1);
     let at = |n: u32| peer(n, 1, 1);
     use Last::{Dead, Dict, Nothing};
     let first = [Dict, Dead, Nothing, Dead, Nothing, Dict, Dict, Dict];
@@ -100,7 +100,7 @@ fn in_a_full_row_the_oldest_of_the_least_use_goes() {
 /// A million invented peers that never connect push out none that gave something.
 #[test]
 fn invented_peers_push_out_nobody_who_gave_a_dict() {
-    let mut r = Repute::new(100);
+    let mut r = Repute::with([1; 20], 100);
     let good: Vec<_> = (0..100).map(|n| peer(n, 1, 6881)).collect();
     good.iter().for_each(|c| r.note(*c, Last::Dict));
     let before: Vec<_> = good.iter().map(|c| r.last(*c)).collect();
@@ -125,7 +125,7 @@ fn who_gave_a_dict_goes_first_and_who_never_connected_last() {
 /// Whoever knew the row of a network could push out others with networks chosen for it.
 #[test]
 fn the_rows_are_others_in_every_run() {
-    let [a, b] = [Repute::default(), Repute::default()];
+    let [a, b] = [1, 2].map(|key| Repute::new([key; 20]));
     let differ = (0..100).filter(|n| a.row(peer(*n, 1, 1)) != b.row(peer(*n, 1, 1)));
     assert!(differ.count() > 90);
 }

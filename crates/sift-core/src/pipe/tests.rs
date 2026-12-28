@@ -12,19 +12,32 @@ fn record() -> Record {
     testkit::record("Glass Harbour", 7)
 }
 
+const MET: Met = Met {
+    nodes: 3,
+    peers: 0x1234,
+};
+
+fn again(count: usize) -> Vec<(InfoHash, u16)> {
+    let hash = |n: usize| InfoHash([n as u8; 20]);
+    (0..count).map(|n| (hash(n), n as u16 + 1)).collect()
+}
+
 /// What a stranger could put into a message. **A new case stops this from compiling: say here what it can carry, and
 /// give it to the filter first if that is anything from the network.** (SPEC 4.1)
 fn holds(m: &ToKeeper) -> &'static str {
     match m {
         ToKeeper::Ready | ToKeeper::Done | ToKeeper::NoSandbox => "nothing",
         // `Record::write` names its fields one by one and stops compiling there
-        ToKeeper::Record(_) => "a torrent the filter let through",
+        ToKeeper::Record(_, Met { nodes, peers }) => {
+            let _: [&u16; 2] = [nodes, peers];
+            "a torrent the filter let through, and two numbers"
+        }
         ToKeeper::Refused(mark) => {
             let _: &[u8; 32] = mark.bytes();
             "32 keyed bytes"
         }
         ToKeeper::Count(Counter::QueriesSent | Counter::AnswersHeard, _) => "a number",
-        ToKeeper::Count(Counter::PeersTried | Counter::InfoDictsFetched, _) => "a number",
+        ToKeeper::Count(Counter::PeersTried, _) => "a number",
         ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
         ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
         ToKeeper::Event(Event::ProxyUnreachable | Event::ProxySilent) => "one of a list",
@@ -37,14 +50,28 @@ fn holds(m: &ToKeeper) -> &'static str {
         // without a good signature goes nowhere
         ToKeeper::Piece(_) => "a file that is still to be checked",
         ToKeeper::Fetched(_) => "one of a list",
+        // Of torrents that are stored, so the filter let them through, but for the few that the crawler takes for one of
+        // these. The keeper keeps nothing of a hash it does not know
+        ToKeeper::Again(Again(met)) => {
+            let _: &[(InfoHash, u16)] = met;
+            "hashes of stored torrents, each with a number"
+        }
+        // Addresses of nodes and keyed places. No torrent has a place in the format, and the keeper takes only what is
+        // sealed with the key
+        ToKeeper::Nodes(_) => "a file of nodes that is still to be checked",
+        ToKeeper::NodesWhole => "nothing",
     }
 }
 
 fn every_kind() -> Vec<ToKeeper> {
     let mut all = vec![
         ToKeeper::Ready,
-        ToKeeper::Record(record()),
+        ToKeeper::Record(record(), MET),
         ToKeeper::Refused(mark()),
+        ToKeeper::Again(Again::new(again(1)).unwrap()),
+        ToKeeper::Again(Again::new(again(Again::MOST)).unwrap()),
+        ToKeeper::Nodes(NodesPart(vec![7; PIECE])),
+        ToKeeper::NodesWhole,
         ToKeeper::Done,
         ToKeeper::NoSandbox,
         ToKeeper::Piece(Unchecked::new(vec![7; PIECE])),
@@ -116,16 +143,18 @@ fn what_no_crawler_of_ours_would_send_is_refused() {
         (vec![1, 0, 0, 0, 9, 0], Bad::Body),
         (vec![2, 0, 0, 0, 9], Bad::Long),
         (vec![1, 0, 16, 0, 8], Bad::Long),
-        (vec![0, 0, 0, 0, 10], Bad::Kind),
+        (vec![0, 0, 0, 0, 13], Bad::Kind),
         // The other direction, and text that was printed into the pipe
         (stop().bytes().to_vec(), Bad::Kind),
         (b"thread 'main' panicked".to_vec(), Bad::Kind),
     ] {
         assert_eq!(first(&bytes), Err(want), "{bytes:?}");
     }
-    let over = (MAX_RECORD as u32 + 1).to_le_bytes();
+    // With the two numbers of what was seen of it
+    let most = MAX_RECORD as u32 + 4;
+    let over = (most + 1).to_le_bytes();
     assert_eq!(first(&[&over[..], &[2]].concat()), Err(Bad::Long));
-    let at = (MAX_RECORD as u32).to_le_bytes();
+    let at = most.to_le_bytes();
     assert_eq!(first(&[&at[..], &[2]].concat()), Ok(None));
 }
 
@@ -173,6 +202,10 @@ fn start() -> Start {
             lookups: 4,
             info_dict_bytes: 5,
         },
+        bootstrap: vec![
+            Bootstrap::Named(Name::new("a.example").unwrap(), 6881),
+            Bootstrap::At("192.0.2.9:7000".parse().unwrap()),
+        ],
     });
     start.set_rules(vec![1; 10].into());
     start.set(Part::Nodes, Wiped::default());
@@ -398,8 +431,96 @@ fn the_longest_settings_fit() {
         forbid: vec![Prefix4::parse("192.0.2.7").unwrap(); MAX_FORBID],
         ..Settings::default()
     };
-    let bytes = Start::new(settings).frames().unwrap().next().unwrap();
-    assert!(bytes.bytes().len() < 1000);
+    let bytes = |settings| {
+        let frame = Start::new(settings).frames().unwrap().next().unwrap();
+        frame.bytes().len()
+    };
+    assert!(bytes(settings) < 1000);
+    // And the longest list of names
+    let label = "z".repeat(63);
+    let name = Name::new(&format!("{label}.{label}.{label}.{}", "z".repeat(61))).unwrap();
+    let list = Settings {
+        tunnel: Some(vec![0; MAX_TUNNEL].into()),
+        bootstrap: vec![Bootstrap::Named(name, 1); MAX_BOOTSTRAP],
+        ..Settings::default()
+    };
+    assert!(bytes(list) > MAX_TUNNEL + MAX_BOOTSTRAP * 253);
+}
+
+#[test]
+fn the_bootstrap_list_has_a_limit_and_real_names() {
+    let list = |n| Settings {
+        bootstrap: vec![Bootstrap::Named(Name::new("a.example").unwrap(), 1); n],
+        ..Settings::default()
+    };
+    let whole = over_the_pipe(list(MAX_BOOTSTRAP), |_| {});
+    assert_eq!(whole, Some(list(MAX_BOOTSTRAP)));
+    assert!(Start::new(list(MAX_BOOTSTRAP + 1)).frames().is_err());
+    let one = b"\x09\0\0\0a.example\0\x01";
+    let more = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(one.len()).position(|w| w == one).unwrap();
+        bytes[at - 1] += 1;
+        bytes.splice(at..at, *one);
+        let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) + one.len() as u32;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+    };
+    assert_eq!(over_the_pipe(list(1), more), Some(list(2)));
+    assert_eq!(over_the_pipe(list(MAX_BOOTSTRAP), more), None);
+    let no_name = |bytes: &mut Vec<u8>| {
+        let at = bytes.windows(one.len()).position(|w| w == one).unwrap();
+        bytes[at + 5] = b' ';
+    };
+    assert_eq!(over_the_pipe(list(1), no_name), None);
+}
+
+#[test]
+fn stored_torrents_that_were_met_again_come_in_small_lots() {
+    assert_eq!(Again::new(vec![]), None);
+    assert!(Again::new(again(Again::MOST)).is_some());
+    assert_eq!(Again::new(again(Again::MOST + 1)), None);
+    assert_eq!(Again::new(vec![(InfoHash([1; 20]), 0)]), None);
+    let lot = Again::new(again(2)).unwrap();
+    assert_eq!(lot.iter().collect::<Vec<_>>(), again(2));
+    assert_eq!(format!("{lot:?}"), "2 met again");
+    let read = |change: &dyn Fn(&mut Vec<u8>)| {
+        let frame = ToKeeper::Again(Again::new(again(2)).unwrap()).frame();
+        let mut bytes = frame.unwrap().bytes().to_vec();
+        change(&mut bytes);
+        let mut d = Decoder::<ToKeeper>::default();
+        d.feed(&bytes);
+        d.next()
+    };
+    assert!(read(&|_| {}).is_ok());
+    // Met no time, half a hash, and nothing at all
+    let shorter = |by: u8| {
+        move |b: &mut Vec<u8>| {
+            b[0] -= by;
+            b.truncate(b.len() - usize::from(by));
+        }
+    };
+    assert_eq!(read(&|b| b[25] = 0), Err(Bad::Body));
+    assert_eq!(read(&shorter(1)), Err(Bad::Body));
+    assert_eq!(read(&shorter(44)), Err(Bad::Body));
+}
+
+#[test]
+fn a_node_cache_goes_over_in_pieces() {
+    let cache: Vec<_> = (0..2 * PIECE + 5).map(|n| n as u8).collect();
+    let (mut d, mut got, mut whole) = (Decoder::<ToKeeper>::default(), Vec::new(), 0);
+    for frame in nodes_frames(&cache) {
+        d.feed(frame.bytes());
+        match d.next() {
+            Ok(Some(ToKeeper::Nodes(part))) => {
+                assert_eq!(format!("{part:?}"), format!("{} bytes", part.bytes().len()));
+                got.extend_from_slice(part.bytes());
+            }
+            Ok(Some(ToKeeper::NodesWhole)) => whole += 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(got == cache && whole == 1);
+    let long = ToKeeper::Nodes(NodesPart(vec![0; PIECE + 1])).frame();
+    assert_eq!(long, Err(TooLong));
 }
 
 #[test]

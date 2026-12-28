@@ -14,3 +14,5 @@ pub mod socks;
 mod system;
 pub mod transport;
 pub mod wireguard;
+
+pub use names::random;

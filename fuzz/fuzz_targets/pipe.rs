@@ -18,7 +18,7 @@ fuzz_target!(|data: &[u8]| {
     keeper.feed(&frame);
     while let Ok(Some(message)) = keeper.next() {
         assert!(message.frame().unwrap().bytes() == frame);
-        if let ToKeeper::Record(r) = message {
+        if let ToKeeper::Record(r, _) = message {
             let total: u64 = r.files.iter().map(|f| f.length).sum();
             assert_eq!(total, r.derived.total);
             assert!(i64::try_from(total).is_ok());

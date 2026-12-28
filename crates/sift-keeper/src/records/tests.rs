@@ -511,6 +511,11 @@ fn a_new_file_and_its_name_are_synced() {
     assert_eq!(source.matches("files::rename(").count(), 1);
 }
 
+/// Takes the row away that leads from this hash to its torrent.
+pub(crate) fn lose(file: fs::File, hash: InfoHash) {
+    sift_store::records::testkit::lose(Box::new(FileBackend::new(file)), hash);
+}
+
 /// Spoils the list of the first torrent, in the bytes of a file that is closed. Its seal finds that, and redb does not.
 fn spoil(dir: &Dir) {
     let mut how = fs::OpenOptions::new();

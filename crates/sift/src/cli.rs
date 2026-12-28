@@ -8,8 +8,9 @@ Usage: sift run
        sift go-on
        sift <option>
 
-  run            start Sift; Ctrl+C ends it. It does not crawl yet and sends nothing. Without a
-                 signed rule set it does not start, and there is none yet
+  run            start Sift; Ctrl+C ends it. It crawls the DHT through the way out that sift.toml
+                 names and stores what passes the filter; without a way out it sends nothing.
+                 Without a signed rule set it does not start, and there is none yet
   setup <file>   import the WireGuard config in this file. Nothing is sent
   go-on          send again after a VPN that was seen is gone (mode \"direct\"). Holds until
                  a VPN is seen again

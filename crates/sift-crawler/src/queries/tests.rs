@@ -120,7 +120,7 @@ async fn crawl(
     let budgets = Budgets::default();
     let filter = Filter::new(vec![]);
     let mut q = queries();
-    let mut dials = Dials::new(&budgets);
+    let mut dials = Dials::new(&budgets, [1; 20]);
     let mut rng = Rng::new(5);
     // Apart, for what is sent and must be random (SPEC 6.2)
     let mut ids = Rng::new(6);

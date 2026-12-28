@@ -320,6 +320,11 @@ impl Socks {
         Ok(Self { shared, driver })
     }
 
+    /// Whose it is, for the filter of addresses: nobody who names nodes or peers may have Sift send to it.
+    pub fn proxy(&self) -> Proxy {
+        self.shared.proxy
+    }
+
     /// What is wrong, as long as the way out is lost for it; it is there before the state says so. None before the first try
     /// has ended.
     pub fn trouble(&self) -> watch::Receiver<Option<Trouble>> {

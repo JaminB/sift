@@ -15,8 +15,17 @@ impl Sink for Calls {
     fn ready(&mut self) {
         self.note("ready");
     }
-    fn record(&mut self, _: Record) {
-        self.note("record");
+    fn record(&mut self, _: Record, met: Met) {
+        self.note(format!("record {} {}", met.nodes, met.peers));
+    }
+    fn again(&mut self, again: Again) {
+        self.note(format!("again {}", again.iter().count()));
+    }
+    fn nodes(&mut self, part: NodesPart) {
+        self.note(format!("nodes {}", part.bytes().len()));
+    }
+    fn nodes_whole(&mut self) {
+        self.note("nodes whole");
     }
     fn refused(&mut self, _: Mark) {
         self.note("refused");

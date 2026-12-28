@@ -51,7 +51,7 @@ fn file(what: Wanted) -> File {
 pub async fn serve(
     way: Option<&Way>,
     now: impl Fn() -> SystemTime,
-    mut wishes: Wishes,
+    wishes: &mut Wishes,
     out: &Outbox,
 ) {
     while let Some((what, newer_than)) = wishes.next().await {

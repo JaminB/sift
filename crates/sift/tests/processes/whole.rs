@@ -2,11 +2,18 @@
 //! only the owner's key, and there is no rule set of his in this repository. Everything but the key is the same.
 
 use super::{ROLE, myself, signals};
+#[path = "world.rs"]
+mod world;
+use sift_core::mark::{InstallKey, Mark};
 use sift_keeper::{
     crawler::Crawler,
+    deny::{Deny, Now, install_key},
+    files::Data,
     places::Places,
+    records::Records,
     testkit::{Signer, rule_set},
 };
+use sift_wire::id::InfoHash;
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -34,8 +41,12 @@ impl Home {
     }
 
     fn keeper(&self) -> Command {
+        self.keeper_as("whole")
+    }
+
+    fn keeper_as(&self, role: &str) -> Command {
         let mut keeper = Command::new(myself());
-        keeper.arg(format!("{ROLE}whole@{}", self.0.display()));
+        keeper.arg(format!("{ROLE}{role}@{}", self.0.display()));
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut keeper, 0);
         keeper.stdout(Stdio::piped());
@@ -49,8 +60,9 @@ impl Drop for Home {
     }
 }
 
-/// What `main` does for `sift run`.
-pub fn play(home: &str) -> ! {
+/// What `main` does for `sift run`. With `until` it is also asked to stop when its input ends: a test cannot send Ctrl+C on
+/// Windows.
+pub fn play(home: &str, until: bool) -> ! {
     sift_keeper::run::end_on_panic();
     let home = Path::new(home);
     let places = Places {
@@ -60,6 +72,13 @@ pub fn play(home: &str) -> ! {
     let keys = fs::read_to_string(home.join("public")).unwrap();
     let crawler = Crawler::default();
     signals::stop(crawler.stopper()).unwrap();
+    if until {
+        let stopper = crawler.stopper();
+        std::thread::spawn(move || {
+            let _ = std::io::stdin().read(&mut [0]);
+            stopper.stop();
+        });
+    }
     println!("Sift");
     let sift = Path::new(env!("CARGO_BIN_EXE_sift"));
     let ended = sift_keeper::testkit::run(&places, crawler, sift, "crawler", &keys);
@@ -111,10 +130,10 @@ pub fn says_what_holds_the_crawler() {
 }
 
 /// In the mode `direct`, with a VPN that was seen before. Whether this machine has one on is not known here, and nothing
-/// that a look found is in a failure. No way out is opened yet, so nothing is sent either.
+/// that a look found is in a failure. It knows no node, so it has nobody to send to, and a build for tests could not.
 pub fn says_what_it_sees() {
     let home = Home::new("sees");
-    let config = "[egress]\nmode = \"direct\"\ni_understand = \"my address is visible\"\ndns = \"192.0.2.53\"\n";
+    let config = "[egress]\nmode = \"direct\"\ni_understand = \"my address is visible\"\ndns = \"192.0.2.53\"\n[bootstrap]\nnodes = []\n";
     fs::write(home.0.join("sift.toml"), config).unwrap();
     fs::write(home.0.join("data/vpn.seen"), "").unwrap();
     let mut keeper = Ended(home.keeper().spawn().unwrap());
@@ -140,6 +159,126 @@ pub fn says_what_it_sees() {
     let log = fs::read_to_string(home.0.join("data/sift.log")).unwrap();
     assert!(log.contains(signs[sign.unwrap()]));
     assert_eq!(log.contains("sift go-on"), sign != Some(0));
+}
+
+/// `sift run` as a whole, from the questions to the disk: keeper, sandbox, crawler, filter and store. The way out is a proxy on
+/// this machine that this test plays, with a node and a few peers inside it. It hands nothing on. The one name in the config
+/// ends in `.invalid`, which leads nowhere, and only that proxy is told of it.
+pub fn finds_and_keeps() {
+    let home = Home::new("finds");
+    let run = |world: &world::World, enough: &dyn Fn(&world::Told) -> bool| {
+        let config = format!(
+            "[egress]\nmode = \"socks5\"\nproxy = \"{}\"\n[bootstrap]\nnodes = [\"{}:6881\"]\n",
+            world.address,
+            world::NAME,
+        );
+        fs::write(home.0.join("sift.toml"), config).unwrap();
+        let mut keeper = home.keeper_as("until");
+        let mut keeper = Ended(keeper.stdin(Stdio::piped()).spawn().unwrap());
+        let out = keeper.0.stdout.take().unwrap();
+        let reading = std::thread::spawn(move || std::io::read_to_string(out).unwrap());
+        let begun = std::time::Instant::now();
+        while !world.told(enough) {
+            assert!(
+                begun.elapsed().as_secs() < 90,
+                "{:?}",
+                world.told(world::Told::clone)
+            );
+            assert!(keeper.0.try_wait().unwrap().is_none());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(keeper.0.stdin.take());
+        assert!(keeper.0.wait().unwrap().success());
+        reading.join().unwrap()
+    };
+    let world = world::World::new();
+    let said = run(&world, &|told| told.gave.len() == 2);
+    let told = world.told(world::Told::clone);
+    assert!(told.looked > 0);
+    assert!(
+        told.named > 0 && told.gave.iter().all(|(_, times)| *times == 1),
+        "{told:?}"
+    );
+
+    // One is kept, and it is read back as it came
+    let data = std::sync::Arc::new(Data::open(&home.0.join("data")).unwrap());
+    let now = Now {
+        wall: std::time::SystemTime::now(),
+        running: std::time::Duration::ZERO,
+    };
+    let (records, events) = Records::open(&data, None, now).unwrap();
+    assert_eq!(events, []);
+    let shelf = records.shelf().snapshot().unwrap();
+    assert_eq!(shelf.count().unwrap(), 1);
+    let id = shelf.id(&world::KEPT).unwrap().unwrap();
+    assert_eq!(shelf.record(id).unwrap().unwrap().name, "plum marble");
+    drop((shelf, records));
+
+    // Of the other one there is a mark
+    let key = fs::read(home.0.join("data/install.key")).unwrap();
+    let key = InstallKey::new(key.try_into().unwrap());
+    let made = install_key(&data, now.wall, [0; 32]).unwrap();
+    let (deny, events) = Deny::open(data.clone(), made, 1000, now).unwrap();
+    assert_eq!(events, []);
+    assert!(deny.holds(&Mark::of(&key, &world::REFUSED)));
+    assert!(!deny.holds(&Mark::of(&key, &world::KEPT)));
+    drop((deny, data));
+
+    // And nothing else, in no file and in nothing that was said. Nor is a peer's address anywhere
+    let hex = |hash: &InfoHash| {
+        hash.0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let mut secrets = vec![
+        b"quokkel".to_vec(),
+        world::REFUSED.0.to_vec(),
+        hex(&world::REFUSED).into(),
+    ];
+    secrets.extend(world::peers().map(|peer| peer.to_vec()));
+    let has = |bytes: &[u8], what: &[u8]| {
+        bytes
+            .windows(what.len())
+            .any(|w| w.eq_ignore_ascii_case(what))
+    };
+    let mut files = Vec::new();
+    let list = |folder: &str| fs::read_dir(home.0.join(folder)).unwrap();
+    for entry in list("data").chain(list("data/index")) {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(!secrets.iter().any(|s| has(&bytes, s)), "{path:?}");
+            files.push(path.file_name().unwrap().to_owned().into_string().unwrap());
+        }
+    }
+    files.sort();
+    let want = [
+        "deny.bin",
+        "install.key",
+        "meta.json",
+        "nodes.bin",
+        "sift.log",
+        "store.redb",
+    ];
+    assert!(
+        want.iter().all(|name| files.iter().any(|f| f == name)),
+        "{files:?}"
+    );
+    assert!(!secrets.iter().any(|s| has(said.as_bytes(), s)));
+
+    // The next run knows whom to ask without the list, and fetches neither again
+    let world = world::World::new();
+    let sampled = std::cell::Cell::new(None);
+    run(&world, &|told| {
+        if told.samples > 0 && sampled.get().is_none() {
+            sampled.set(Some(std::time::Instant::now()));
+        }
+        // Time enough to ask for peers, which the first run did within a second
+        sampled.get().is_some_and(|at| at.elapsed().as_secs() >= 3)
+    });
+    let told = world.told(world::Told::clone);
+    assert_eq!((told.named, told.looked, told.gave), (0, 0, vec![]));
 }
 
 /// Asked to end in each way a system has for it. On Windows this is done by hand: a test cannot send Ctrl+C there without

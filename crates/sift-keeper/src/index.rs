@@ -153,7 +153,7 @@ impl Drop for Held {
 
 /// The index with its thread. Everything here answers at once: it never waits for the thread.
 ///
-/// For whoever wires it (#37): begin it once the store is open, and each time the store is looked after, hand
+/// The thread that writes the store begins it (`storing.rs`), and each time it looks after the store it hands
 /// [`told`](Self::told) to [`Records::indexed`](crate::records::Records::indexed) and [`news`](Self::news) to the log.
 pub struct Indexer {
     shared: Arc<Mutex<Shared>>,
@@ -558,10 +558,11 @@ pub(crate) enum Fall {
 }
 
 /// The names of Sift's own threads in this process. A scan of the sources looks that each has one of these.
-const OWN: [&str; 9] = [
+const OWN: [&str; 10] = [
     "main",
     "signals",
     "index",
+    "storing",
     "saving",
     "watching",
     "telling",

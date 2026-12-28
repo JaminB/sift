@@ -86,6 +86,9 @@ const GONE: Duration = Duration::from_secs(60);
 /// From one time to the next: the pause doubles each time, up to the longest.
 const LOST: Duration = Duration::from_secs(60);
 const LOST_MOST: Duration = Duration::from_secs(3600);
+/// When the way out was lost before the names of the list were looked up, they are looked up again when it is back, but not
+/// sooner than this after the loss. So no name is asked for twice in that time: a line that comes and goes would flood the owner's resolver.
+const APART_NAMES: Duration = Duration::from_secs(30);
 /// Known nodes of fewer /16 networks than this can all be of one gang. A walk among honest ones knows more by then.
 const FEW: usize = 256;
 const NARROW: Duration = Duration::from_secs(600);
@@ -213,6 +216,10 @@ pub struct Discover<O = Arrival> {
     /// When it may be said again that nobody is there, and the pause after that.
     lost: Duration,
     lost_pause: Duration,
+    /// The pause when the list was asked for, until it comes.
+    before: Option<Duration>,
+    /// It is to be said again, because nothing could come of the last time.
+    owed: bool,
     /// The /16 networks that answered since it was said.
     back: BTreeSet<u32>,
 }
@@ -271,6 +278,8 @@ impl<O: Order> Discover<O> {
             first: VecDeque::new(),
             lost: Duration::ZERO,
             lost_pause: LOST,
+            before: None,
+            owed: false,
             back: BTreeSet::new(),
         }
     }
@@ -287,6 +296,7 @@ impl<O: Order> Discover<O> {
     /// The bootstrap list, after [`Next::Lost`]. It goes before all others, also while nobody answers.
     pub fn bootstrap(&mut self, nodes: impl IntoIterator<Item = Contact>) {
         self.first.clear();
+        self.before = None;
         for at in nodes.into_iter().take(FIRST) {
             if self.first.contains(&at) {
                 continue;
@@ -316,6 +326,16 @@ impl<O: Order> Discover<O> {
     /// The way out was lost and is back. What was not answered before says nothing about it.
     pub fn way_back(&mut self) {
         self.unanswered = 0;
+    }
+
+    /// The bootstrap list was asked for, and lost with the way out before its names were looked up. That was no attempt: it is
+    /// asked for again unless somebody answers first, and the pause is as long as it was when the look-up began.
+    pub fn names_lost(&mut self, now: Duration) {
+        self.lost = now.saturating_add(APART_NAMES);
+        if let Some(pause) = self.before.take() {
+            self.lost_pause = self.lost_pause.min(pause);
+        }
+        self.owed = true;
     }
 
     /// The next `nodes.bin`. `wall` is what the day's clock says now, since 1970.
@@ -349,6 +369,24 @@ impl<O: Order> Discover<O> {
     }
 
     fn pick(&mut self, q: &mut Queries, now: Duration, random: &mut dyn FnMut() -> u64) -> Next {
+        if !self.owed {
+            return self.pick_one(q, now, random);
+        }
+        let Err(until) = self.lose(now, Duration::ZERO) else {
+            return Next::Lost;
+        };
+        match self.pick_one(q, now, random) {
+            Next::Wait(next) => Next::Wait(next.min(until)),
+            ask => ask,
+        }
+    }
+
+    fn pick_one(
+        &mut self,
+        q: &mut Queries,
+        now: Duration,
+        random: &mut dyn FnMut() -> u64,
+    ) -> Next {
         self.wake(now);
         self.began.get_or_insert(now);
         if self.quiet(now) {
@@ -419,8 +457,15 @@ impl<O: Order> Discover<O> {
         if now < from {
             return Err(from);
         }
-        self.lost = now.saturating_add(self.lost_pause);
-        self.lost_pause = (self.lost_pause * 2).min(LOST_MOST);
+        // A look-up can take longer than the pause. What is said again while it goes on is no new attempt
+        let pause = self.before.unwrap_or_else(|| {
+            let pause = self.lost_pause;
+            self.lost_pause = (pause * 2).min(LOST_MOST);
+            pause
+        });
+        self.before = Some(pause);
+        self.owed = false;
+        self.lost = now.saturating_add(pause);
         self.back.clear();
         Ok(())
     }
@@ -716,6 +761,7 @@ impl<O: Order> Discover<O> {
     /// whoever named it this time.
     pub fn heard(&mut self, at: Contact, now: Duration) {
         self.unanswered = 0;
+        self.owed = false;
         let net16 = net16(at);
         if self.heard[0].0 != Some(net16) {
             self.heard[1] = self.heard[0];

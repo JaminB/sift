@@ -7,7 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use sift_core::{
-    pipe::{ToKeeper, frame::Decoder},
+    pipe::{Met, ToKeeper, frame::Decoder},
     record::{Record, Stored},
 };
 
@@ -24,7 +24,7 @@ fuzz_target!(|data: &[u8]| {
     let same = |s: Stored| s.head == head && s.list == list;
     // Without printing any of it
     assert!(record.to_store().is_some_and(same), "another form");
-    let sent = ToKeeper::Record(record);
+    let sent = ToKeeper::Record(record, Met { nodes: 1, peers: 9 });
     let mut pipe = Decoder::<ToKeeper>::default();
     pipe.feed(sent.frame().unwrap().bytes());
     assert!(pipe.next().unwrap() == Some(sent), "not fit for the pipe");

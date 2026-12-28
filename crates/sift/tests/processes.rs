@@ -14,7 +14,8 @@ use sift_core::{
     caught::caught,
     mark::{InstallKey, Mark},
     pipe::{
-        Counter, Event, Fetched, Part, ProxyWay, Settings, Start, ToKeeper, Unchecked, Wanted,
+        Again, Counter, Event, Fetched, Met, NodesPart, Part, ProxyWay, Settings, Start, ToKeeper,
+        Unchecked, Wanted,
         frame::{Bad, Frame},
     },
     record::Record,
@@ -173,6 +174,10 @@ const TESTS: &[(&str, fn())] = &[
         whole::says_what_holds_the_crawler,
     ),
     ("run_says_what_it_sees_of_a_vpn", whole::says_what_it_sees),
+    (
+        "run_finds_and_keeps_what_passes_the_filter",
+        whole::finds_and_keeps,
+    ),
     #[cfg(unix)]
     (
         "run_ends_in_order_when_asked",
@@ -258,7 +263,8 @@ fn play(role: &str) {
     let program = myself();
     match name {
         "ends" => return,
-        "whole" => whole::play(address),
+        "whole" => whole::play(address, false),
+        "until" => whole::play(address, true),
         "panicking-keeper" => {
             sift_keeper::run::end_on_panic();
             assert_eq!(caught(|| -> u32 { panic!("{INVENTED}") }), None);
@@ -313,15 +319,20 @@ fn play(role: &str) {
         }),
         "fetches" => real(
             held,
-            async |mut start: Start, out: Outbox, mut stopping: Stopping, wishes| {
-                let way = way_out::open(&mut start.settings, stopping.leave())
+            async |start: Start, out: Outbox, mut stopping: Stopping, mut wishes| {
+                let way = way_out::open(&start.settings, stopping.leave(), sealed)
                     .await
                     .unwrap();
                 if let Some(Way::Socks(way)) = &way {
                     let mut state = way.state();
                     state.wait_for(|s| *s == State::Ready).await.unwrap();
                 }
-                let mut files = pin!(fetch::serve(way.as_ref(), SystemTime::now, wishes, &out));
+                let mut files = pin!(fetch::serve(
+                    way.as_ref(),
+                    SystemTime::now,
+                    &mut wishes,
+                    &out
+                ));
                 let mut stop = pin!(stopping.wait());
                 poll_fn(|cx| {
                     assert!(files.as_mut().poll(cx).is_pending());
@@ -338,8 +349,8 @@ fn play(role: &str) {
         ),
         "held" => real(
             held,
-            async |mut start: Start, out: Outbox, mut stopping: Stopping, _| {
-                let way = way_out::open(&mut start.settings, stopping.leave());
+            async |start: Start, out: Outbox, mut stopping: Stopping, _| {
+                let way = way_out::open(&start.settings, stopping.leave(), sealed);
                 let Some(Way::Direct(way)) = way.await.unwrap() else {
                     panic!("another way out");
                 };
@@ -364,9 +375,9 @@ fn play(role: &str) {
         }),
         "unset" => real(
             held,
-            async |mut start: Start, out: Outbox, stopping: Stopping, _| {
+            async |start: Start, out: Outbox, stopping: Stopping, _| {
                 let leave = stopping.leave();
-                let way = way_out::open(&mut start.settings, leave).await.unwrap();
+                let way = way_out::open(&start.settings, leave, sealed).await.unwrap();
                 let opened = u32::from(way.is_some());
                 out.count(Counter::QueriesSent, opened + 1).await.unwrap();
             },
@@ -378,7 +389,7 @@ fn play(role: &str) {
         }
         "good" => real(held, async |_, out, mut stopping, _| {
             for n in 0..5 {
-                out.record(record(n)).await.unwrap();
+                out.record(record(n), MET).await.unwrap();
             }
             let mark = |n| Mark::of(&InstallKey::new([1; 32]), &InfoHash([n; 20]));
             out.refused([mark(2), mark(3)]).await.unwrap();
@@ -386,13 +397,13 @@ fn play(role: &str) {
             out.event(Event::WayOutLost).await.unwrap();
             stopping.wait().await;
             for n in 5..5000 {
-                out.record(record(n)).await.unwrap();
+                out.record(record(n), MET).await.unwrap();
             }
         }),
         "leaves" => real(held, async |_, _, _, _| {}),
         "crash" => {
             raw(frame(ToKeeper::Ready).bytes());
-            raw(frame(ToKeeper::Record(record(1))).bytes());
+            raw(frame(ToKeeper::Record(record(1), MET)).bytes());
             process::abort();
         }
         #[cfg(windows)]
@@ -413,7 +424,7 @@ fn play(role: &str) {
             sleep();
         }
         "early" => {
-            raw(frame(ToKeeper::Record(record(1))).bytes());
+            raw(frame(ToKeeper::Record(record(1), MET)).bytes());
             sleep();
         }
         "flood" => {
@@ -470,7 +481,7 @@ fn play(role: &str) {
             out.count(Counter::PeersTried, 1).await.unwrap();
             stopping.wait().await;
             for n in 0..1000 {
-                out.record(record(n)).await.unwrap();
+                out.record(record(n), MET).await.unwrap();
             }
         }),
         "stays" => {
@@ -528,7 +539,7 @@ fn hostile_crawl(held: io::Result<Held>, given: &str, program: PathBuf) {
         got.push(("open a console", testkit::console()));
         for (name, through) in got {
             let told = sift_core::testkit::record(name, through.into());
-            out.record(told).await.unwrap();
+            out.record(told, MET).await.unwrap();
         }
     });
 }
@@ -601,10 +612,11 @@ const FIRST: &[u8] = b"d1:t4:aaaa1:y1:qe";
 const SECOND: &[u8] = b"d1:t4:bbbb1:y1:qe";
 
 /// The way out that the settings name which came over the pipe. `there` are a node and a peer, on 127.0.0.1.
-async fn use_way(there: &str, mut start: Start, out: &Outbox, leave: Leave) {
-    let way = way_out::open(&mut start.settings, leave);
+async fn use_way(there: &str, start: Start, out: &Outbox, leave: Leave) {
+    let way = way_out::open(&start.settings, leave, sealed);
     let way = way.await.unwrap().unwrap();
     match &way {
+        Way::Wireguard(_) => panic!("another way out"),
         Way::Direct(guarded) => {
             let mut state = guarded.state();
             state.wait_for(|s| *s == State::Ready).await.unwrap();
@@ -643,6 +655,11 @@ async fn use_it<T: Transport>(way: &Guarded<T>, there: &str) {
     assert!(stream.write_all(b"question").await.is_err());
     assert!(way.send(node, SECOND).is_err());
     assert!(way.connect(peer).await.is_err());
+}
+
+/// No tunnel is opened here by [`way_out::open`], and only that one is sealed.
+fn sealed() -> io::Result<()> {
+    panic!("nothing to seal")
 }
 
 /// Its keys are invented: 32 times the same byte.
@@ -730,6 +747,8 @@ fn stay_offline() {
     assert!(std::fs::read_dir("/").is_ok());
 }
 
+const MET: Met = Met { nodes: 2, peers: 9 };
+
 // The keeper's side
 
 #[derive(Default)]
@@ -764,12 +783,16 @@ impl<F: FnMut(&Seen, &Stopper) + Send + 'static> Sink for Notes<F> {
         assert!(!seen.ready && seen.finished == 0);
         seen.ready = true;
     }
-    fn record(&mut self, record: Record) {
+    fn record(&mut self, record: Record, met: Met) {
+        assert_eq!(met, MET);
         self.note(|s| {
             s.sizes.push(record.derived.total);
             s.names.push(record.name);
         });
     }
+    fn again(&mut self, _: Again) {}
+    fn nodes(&mut self, _: NodesPart) {}
+    fn nodes_whole(&mut self) {}
     fn refused(&mut self, _: Mark) {
         self.note(|s| s.refused += 1);
     }

@@ -23,7 +23,7 @@
 use sift_core::{
     mark::Mark,
     pipe::{
-        self, Counter, Event, Fetched, Start, ToKeeper, Unchecked, Wanted,
+        self, Again, Counter, Event, Fetched, Met, NodesPart, Start, ToKeeper, Unchecked, Wanted,
         frame::{Bad, Decoder, Frame},
     },
     record::Record,
@@ -36,6 +36,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread,
@@ -47,7 +48,13 @@ use std::{
 pub trait Sink: Send + 'static {
     /// The crawler has started, in its sandbox. Comes first, if at all.
     fn ready(&mut self);
-    fn record(&mut self, record: Record);
+    /// It passed the filter. `met` is what the crawler saw of it until then.
+    fn record(&mut self, record: Record, met: Met);
+    /// So often torrents were met again that the crawler takes for stored ones.
+    fn again(&mut self, again: Again);
+    /// A piece of the node cache, and [`nodes_whole`](Self::nodes_whole) when that was the last one.
+    fn nodes(&mut self, part: NodesPart);
+    fn nodes_whole(&mut self);
     fn refused(&mut self, mark: Mark);
     /// `more` is the crawler's word: add it so that it cannot overflow.
     fn count(&mut self, counter: Counter, more: u32);
@@ -213,17 +220,24 @@ impl Waiting {
 
 /// Asks the crawler to stop, from any thread. Asking twice changes nothing.
 #[derive(Clone)]
-pub struct Stopper(Sender<Notice>);
+pub struct Stopper(Sender<Notice>, Arc<AtomicBool>);
 
 impl Stopper {
     pub fn stop(&self) {
+        self.1.store(true, Ordering::Relaxed);
         // The other end is gone when the crawler is: nothing left to stop
         let _ = self.0.send(Notice::Stop);
     }
 
     /// For when the system gives the keeper itself only seconds. Also after `stop`.
     pub fn stop_now(&self) {
+        self.1.store(true, Ordering::Relaxed);
         let _ = self.0.send(Notice::StopNow);
+    }
+
+    /// Whether anybody asked, also before the crawler hears of it.
+    pub fn asked(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
     }
 
     /// Tells the crawler until when packets may leave in `direct` mode (SPEC 6.4); none if they may not.
@@ -311,6 +325,7 @@ impl Open {
 pub struct Crawler {
     notices: Receiver<Notice>,
     notify: Sender<Notice>,
+    asked: Arc<AtomicBool>,
     open: Open,
 }
 
@@ -321,6 +336,7 @@ impl Default for Crawler {
         Self {
             notices,
             notify,
+            asked: Arc::default(),
             open,
         }
     }
@@ -328,7 +344,7 @@ impl Default for Crawler {
 
 impl Crawler {
     pub fn stopper(&self) -> Stopper {
-        Stopper(self.notify.clone())
+        Stopper(self.notify.clone(), self.asked.clone())
     }
 
     pub fn fetcher(&self) -> Fetcher {
@@ -827,7 +843,10 @@ impl<S: Sink> Desk<S> {
 
 fn tell(sink: &mut impl Sink, meter: &mut Meter, message: ToKeeper, now: Duration) {
     match message {
-        ToKeeper::Record(r) => sink.record(r),
+        ToKeeper::Record(r, met) => sink.record(r, met),
+        ToKeeper::Again(again) => sink.again(again),
+        ToKeeper::Nodes(part) => sink.nodes(part),
+        ToKeeper::NodesWhole => sink.nodes_whole(),
         ToKeeper::Refused(m) => sink.refused(m),
         ToKeeper::Count(c, more) => sink.count(c, more),
         ToKeeper::Event(e) => {

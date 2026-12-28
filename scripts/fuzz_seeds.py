@@ -138,15 +138,20 @@ def pipe():
     alone = head + struct.pack("<I", 1) + file
     two = b"\1" + HASH + b"\0\0" + numbers + text(b"zorb") + b"\1" + text(b"moss") + struct.pack("<I", 2) + file * 2
     known, sha1 = struct.pack("<BI", 1, 0), struct.pack("<BI", 3, 0)
+    # Two nodes that sampled it and nine peers
+    met = b"\2\0\x09\0"
     return {
         "ready": b"\1",
-        "record": b"\2" + alone + b"\0",
+        "record": b"\2" + alone + b"\0" + met,
         # Only of a program is it kept what it is
-        "record-known": b"\2" + alone.replace(b"blick.txt", b"blick.exe") + b"\2" + known + b"\x44" * 16 + sha1 + HASH,
-        "record-two": b"\2" + two + b"\0",
+        "record-known": b"\2" + alone.replace(b"blick.txt", b"blick.exe") + b"\2" + known + b"\x44" * 16 + sha1 + HASH + met,
+        "record-two": b"\2" + two + b"\0" + met,
         "refused": b"\3" + b"\x55" * 32,
         "count": b"\4\1\7\0\0\0",
         "event": b"\5\2",
+        "again": b"\x0a" + HASH + b"\3\0" + b"\x55" * 20 + b"\1\0",
+        "nodes": b"\x0b" + b"pear" * 9,
+        "nodes-whole": b"\x0c",
     }
 
 
@@ -160,18 +165,20 @@ def start():
         return bytes([kind]) + struct.pack(">H", len(body)) + body
 
     budget = struct.pack("<IIQIQ", 200, 128, 64 << 20, 8, 4 << 20)
+    # An address and a name of the bootstrap list
+    known = b"\2" + text(b"") + bytes([192, 0, 2, 7, 26, 225]) + text(b"plum.invalid") + b"\x1a\xe1"
     # No words of the owner's, no proxy, no name server, no forbidden address
     nothing = text(b"") + b"\0" * 3
-    bare = message(0x81, b"\0\0" + nothing + budget)
-    keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + nothing + budget)
+    bare = message(0x81, b"\0\0" + nothing + b"\0" + budget)
+    keyed = message(0x81, b"\1" + b"\7" * 32 + b"\1" + text(b"marble") + nothing + known + budget)
     forbid = b"\2" + bytes([192, 0, 2, 0, 24, 198, 51, 100, 7, 32])
 
     def direct(server):
-        return message(0x81, b"\0\0" + text(b"my address is visible") + b"\0\1" + bytes(server) + forbid + budget)
+        return message(0x81, b"\0\0" + text(b"my address is visible") + b"\0\1" + bytes(server) + forbid + known + budget)
 
     login = text(b"\1\4plum\5pe ar")
     at = b"\1" + bytes([192, 0, 2, 7, 4, 56])
-    proxy = message(0x81, b"\0\0" + text(b"") + at + login + b"\0" + forbid + budget)
+    proxy = message(0x81, b"\0\0" + text(b"") + at + login + b"\0" + forbid + known + budget)
     rules = message(0x82, struct.pack("<BI", 0, 10)) + message(0x85, b"zorb ") + message(0x85, b"blick")
     empty = message(0x82, struct.pack("<BI", 3, 0))
     go = message(0x83)

@@ -24,6 +24,8 @@ pub struct Open<T> {
     waiting: HashMap<Tx, Waiting<T>>,
     /// The first sent is over first. Some of these were answered since.
     order: VecDeque<(Duration, Tx)>,
+    /// Questions to nodes that only a proxy knows the address of, and until when.
+    named: Vec<(Duration, Tx, Ticket)>,
     alive: Alive,
 }
 
@@ -92,6 +94,8 @@ pub enum Heard<T> {
     Answer(Asked<T>, Option<Response>, Option<Seen>),
     /// Somebody asked Sift about this torrent. There is no way to answer (SPEC 6.8).
     Question(InfoHash),
+    /// The answer of a node that was asked by its name: the nodes it knows. From where it came nobody can check.
+    Named(Vec<Contact>),
     /// Nothing that may be used.
     Nothing,
 }
@@ -103,6 +107,7 @@ impl<T> Open<T> {
             own,
             waiting: HashMap::new(),
             order: VecDeque::new(),
+            named: Vec::new(),
             alive: Alive(Arc::default()),
         }
     }
@@ -123,6 +128,9 @@ impl<T> Open<T> {
     ) -> Vec<u8> {
         loop {
             let tx = Tx((random() as u32).to_le_bytes());
+            if self.named.iter().any(|(_, n, _)| *n == tx) {
+                continue;
+            }
             if let Entry::Vacant(free) = self.waiting.entry(tx) {
                 let packet = asked.what.encode(&self.own, tx);
                 let until = now.saturating_add(TIMEOUT);
@@ -135,6 +143,33 @@ impl<T> Open<T> {
                 return packet;
             }
         }
+    }
+
+    /// The same for a node of the bootstrap list whose name a proxy looks up (SPEC 6.5). It is asked for nodes, and whoever
+    /// has the transaction id is believed.
+    pub fn ask_named(
+        &mut self,
+        ticket: Ticket,
+        now: Duration,
+        mut random: impl FnMut() -> u64,
+    ) -> Vec<u8> {
+        let mut target = [0; 20];
+        for part in target.chunks_mut(8) {
+            part.copy_from_slice(&random().to_le_bytes()[..part.len()]);
+        }
+        loop {
+            let tx = Tx((random() as u32).to_le_bytes());
+            if !self.waiting.contains_key(&tx) && self.named.iter().all(|(_, n, _)| *n != tx) {
+                let target = NodeId(target);
+                self.named.push((now.saturating_add(TIMEOUT), tx, ticket));
+                return Query::FindNode { target }.encode(&self.own, tx);
+            }
+        }
+    }
+
+    /// Whether a node asked by its name can still answer.
+    pub fn named(&self) -> bool {
+        !self.named.is_empty()
     }
 
     /// Reads a packet. `from` is where it says it comes from. Call [`late`](Self::late) first, so that no answer comes too
@@ -154,7 +189,15 @@ impl<T> Open<T> {
             Ok(Message::Query(None)) | Err(_) => return Heard::Nothing,
         };
         let Entry::Occupied(w) = self.waiting.entry(tx) else {
-            return Heard::Nothing;
+            return match (self.named.iter().position(|(_, n, _)| *n == tx), answer) {
+                (Some(at), Some(answer)) => {
+                    let (.., ticket) = self.named.remove(at);
+                    pace.answered(ticket);
+                    self.alive.note();
+                    Heard::Named(answer.nodes.iter().map(|n| n.contact).collect())
+                }
+                _ => Heard::Nothing,
+            };
         };
         // From anywhere else it leaves the question open, or a stranger could end it
         if w.get().asked.to.addr() != from {
@@ -168,6 +211,7 @@ impl<T> Open<T> {
 
     /// A question whose time is over, one with each call.
     pub fn late(&mut self, now: Duration) -> Option<Asked<T>> {
+        self.named.retain(|(until, ..)| *until > now);
         while self.order.front().is_some_and(|(until, _)| *until <= now) {
             let (_, tx) = self.order.pop_front()?;
             // The id can have been given to a later question since this one was answered
@@ -182,13 +226,16 @@ impl<T> Open<T> {
 
     /// When the next one is over.
     pub fn next(&self) -> Option<Duration> {
-        self.order.front().map(|(until, _)| *until)
+        let first = self.order.front().map(|(until, _)| *until);
+        let named = self.named.iter().map(|(until, ..)| *until);
+        named.chain(first).min()
     }
 
     /// The way out was lost: no answer comes any more, and that says nothing about the nodes.
     pub fn clear(&mut self) {
         self.waiting.clear();
         self.order.clear();
+        self.named.clear();
     }
 }
 

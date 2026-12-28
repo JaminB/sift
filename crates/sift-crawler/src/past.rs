@@ -69,6 +69,11 @@ impl<S: Stored> Past<S> {
         }
     }
 
+    /// Whether it was kept or refused before, for the panel (SPEC 8.5). Which of the two is not to be had here either.
+    pub fn decided(&self, hash: &InfoHash) -> bool {
+        self.stored.holds(hash) || self.denied.holds(&Mark::of(&self.key, hash))
+    }
+
     /// `asked` says that nodes were asked that did not sample it. Then a round that was given up counts as well, or
     /// more than two rounds a day could tell strangers of the hash (SPEC 8.4).
     pub fn ended(&mut self, hash: &InfoHash, end: End, asked: bool, now: Duration) {

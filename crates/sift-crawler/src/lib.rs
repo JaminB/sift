@@ -11,6 +11,7 @@ pub mod discover;
 pub mod fetch;
 pub mod open;
 pub mod pace;
+pub mod panel;
 pub mod past;
 pub mod peers;
 pub mod pipe;

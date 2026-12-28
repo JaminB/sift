@@ -1711,26 +1711,72 @@ Published: about 1.3 to 1.5 torrents/s at 150 queries/s, so roughly 100 queries 
 EST]; about 7/s at about 250 lookups/s with about 2 GB of memory [SELF]; 100 to 1,000 a minute with about
 1.3 GB (bitmagnet's docs). None was measured under the same conditions as another.
 
-**The panel.** To know what it has not seen, the crawler follows every hash whose keyed hash (key made per
-run) falls in one sixty-fourth of the space: first sampled when, how often, and whether resolved. Memory
-only, about 5 MB for 20 million live hashes [EST]. From it:
+**The panel.** To know what it has not seen, the crawler follows every hash whose keyed hash falls in one sixty-fourth of the space: first sampled
+when, its latest three sightings by the hour, and whether it was decided. The key is made for each run and nobody is told, or somebody could invent hashes
+that are all followed. Memory only: a table of 5 MB, 12 bytes for a hash, and 128 KiB for the limit per /16. It took 388,081 hashes, which is 24.8 million, before one found no room [measured].
+Then half as many are followed from there on, the old ones as the new, and every number counts double. That is not taken back in the run. The numbers are made at the end of each hour,
+over the last 24, in 3 ms, and stay the same until the next. The first figure comes after one hour.
 
-* **Live hashes, at least** = 64 x (S + f1^2 / (2 x f2)): S panel hashes seen in 24 hours, f1 seen once, f2
-  twice (Chao's estimator). Biases, shown beside the number: a lower bound when some hashes are easier to
-  sample; pushed up by hashes that come and go within the window, and by invented ones (H11); it counts what
-  BEP 51 nodes can show, not the whole DHT.
-* **Coverage** = hashes seen / that estimate. **Resolved share** = of panel hashes first seen a day ago, the
-  share whose info dict was fetched and decided. **Time to searchable** = first sample to index commit.
+**What counts as a sighting.** Chao's estimate takes each for a draw of its own. So one answer counts once for a hash, and with its first 20 hashes; a node counts once in
+6 hours, since until then it gives the same samples again (the walk's own rule, 8.2); and a /16 has 32 answers an hour that count. A hash that comes only in answers that do not count is
+not in the panel, so in a DHT with very crowded /16 networks the numbers are too low. A node that is asked again after 6 hours counts again. To tell it from others would take an address kept with the hash (10.1).
 
-"Resolved" counts kept and declined torrents as one number, so the filter never makes Sift look slow and no
-count names a reason.
+* **Live hashes, at least** = 64 x (S + 3/4 x f1^2 / (2 x f2')): S panel hashes seen in 24 hours, f1 seen once, f2 twice, and f2' = (sqrt(f2) + sqrt(3))^2, the most f2 may have been but
+  for chance, which also makes `f2 = 0` no special case. The 3/4 is for draws that are not independent: a hash is announced to 8 nodes and not to very many, and then the plain formula gives
+  up to 8/7 of the unseen ones. With 3/4 it stays under them as long as 4 or more hold each.
+* **Two numbers are given.** The higher is this one. The lower is the least that the same formula gives for the last 6, 12 and 24 hours, but never under S. Both are lower bounds. Far apart
+  they say that hashes were seen once that nobody else knows, which is what invented ones look like, or that many come and go.
+* **Coverage** = S / each of the two. **Decided share** = of panel hashes first seen 24 to 48 hours ago, those whose info dict was fetched and decided within a day (25 hours at most), or before this run.
+* **Time until decided**: within how many seconds half and 95% of these were, in steps. The crawler does not see the commit of the index, so this ends when the filter has spoken. **Time to
+  searchable** goes on to the commit, and only the keeper can measure it, for the torrents it stores: the crawler has to send with each record how many seconds ago the hash was first sampled (#24, #42).
+
+It counts what BEP 51 nodes can show, not the whole DHT, and every hash that was there at some time in the 24 hours, not only those that still are.
+
+**How near it is** [simulated: a model without packets, 20 million live hashes, 2 million nodes of which 60% give samples, 85 questions a second, 8 nodes for a hash and nothing invented, but for what a row
+says]. As parts of all hashes that were there at some time in the 24 hours, or in the 2:
+
+| World | Seen, 24 h | Estimate, 24 h | Plain formula, 24 h | Estimate, 2 h | Plain formula, 2 h |
+| --- | --- | --- | --- | --- | --- |
+| as above, three seeds for 24 h | 0.99 | 0.99 to 1.00 | 1.00 | 0.91 | 1.10 |
+| all nodes give samples, 200 questions a second | 1.00 | 1.00 | 1.00 | 0.92 | 1.06 |
+| 200,000 nodes | 0.41 | 0.80 to 0.82 | 0.97 | 0.73 | 1.16 |
+| 200,000 nodes, all give samples, 4 for a hash | 0.59 | 0.89 to 0.90 | 1.01 | 0.88 | 1.30 |
+| 1 to 8 nodes for a hash | 0.83 | 0.84 to 0.88 | 0.90 | 0.75 | 0.96 |
+| a node gives the same samples each time | 0.78 | 0.78 | 0.78 | 0.89 | 1.08 |
+| a fifth of the hashes replaced in a day | 0.93 | 0.93 to 0.96 | 0.97 | 0.88 | 1.07 |
+| all replaced in a day | 0.78 | 0.78 to 0.87 | 0.90 | 0.84 | 1.03 |
+
+So both numbers stayed under the truth, and after a day the truth was at most 1.3 times the lower one. The draws that are not independent bend the plain formula by up to 30% upwards in the first hours, and by 22% downwards
+when nodes repeat themselves. With all hashes replaced in a day half of them are gone at its end, and the lower number is 1.6 times those that still are. In the packet simulator, with 1,400 honest nodes and 46,008 hashes, all of them followed and without the limit per /16, whose
+nodes there are of a few /16, it was 0.85 after an hour and 0.85 to 0.95 after 13.
+
+**Invented hashes.** They cost nothing and each is sampled once, so they raise f1, and the plain formula goes by its square. That is worst when Sift does best: after a day in which most hashes were seen often, few
+were seen twice. In 6 hours many were, so the lower number is raised only by about as many as were given. The same model for 24 hours, the gang giving 20 hashes with each answer; first as above, then with all honest nodes giving samples:
+
+| Hostile nodes | Lower | Higher | Plain formula |
+| --- | --- | --- | --- |
+| none | 0.99; 1.00 | 1.00; 1.00 | 1.00; 1.00 |
+| 3,600 in 240 /16 | 1.00; 1.01 | 1.01; 1.02 | 1.02; 1.03 |
+| 14,400 in 240 /16 | 1.04; 1.06 | 1.09; 1.34 | 1.10; 1.48 |
+| 240 whole /16 | 1.17; 1.18 | 1.40; 4.07 | 1.48; 5.41 |
+| 240 whole /16, each hash given twice | 1.08; 1.09 | 1.08; 1.09 | 1.08; 1.09 |
+| 216,000 in 3,600 /16 | 1.85; 1.87 | 5.41; 61.9 | 6.74; 93.2 |
+
+So "at least" holds against nobody who invents: the lower number is then at least the live hashes that were seen and the invented ones together. A /16 brings 15,360 a day at most, and 3,600 of them nearly double the
+number. The higher one is worth nothing as soon as it is far from the lower. Whoever gives real hashes twice makes both lower.
+
+**Kept and refused are one number.** The panel is not told which it was, and a source scan keeps it so. But the number of stored torrents is no secret, and with the exact share of the decided ones the
+rest would be the refused. So the share is told only as 1, 2 or 5 with zeros behind it, in a thousand, after it was multiplied by a factor between 0.8 and 1.25 that is drawn for each run and told
+nobody: the true one is between half of it and twice as much. Without the factor it would be known exactly in the hour in which it goes from one step to the next. Nothing is told of fewer than 50 decided
+ones, and the numbers of hashes have two digits. What is left: over very many runs the factors even out, and within one run two changes of step say how the sum of both grew. Nothing is told for a
+part of the hashes, such as those with one prefix.
 
 Targets for milestone M3, to be measured, not promised. Draft 3's "at most 4 connects per torrent" is
 withdrawn: it needed 25% success where the best published figure is 9.6%.
 
 | Measure | Target |
 | --- | --- |
-| Coverage after 24 h, and resolved share after 24 h | none yet: M3 sets the baseline, and a target follows |
+| Coverage after 24 h, and decided share after 24 h | none yet: M3 sets the baseline, and a target follows |
 | Time to searchable | half within 2 minutes, 95% within 30 |
 | UDP packets sent per torrent resolved | at most 40 |
 | TCP connects per torrent resolved | at most 10; at most 4 if H2, H3 and H9 hold |
@@ -2007,7 +2053,7 @@ holds what must be true of it.
 | `num` in `sample_infohashes` answers | histogram in powers of two | dune |
 | `v` tag in answers | count per known client, the rest as "other" | species |
 | shared leading bits between a sampling node's id and each panel hash it returned | histogram, 0 to 32 bits | reach (replaces echo) |
-| panel counts (8.5) | seen once, seen again, estimated unseen with its range; per 8-bit hash prefix | the unseen |
+| panel counts (8.5) | seen once, seen again, estimated unseen with its range; never per prefix, since nothing of the panel is told for a part of the hashes | the unseen |
 | hour of each answer and its /12 block | share of each block's answers per hour of the day, 4,096 x 24 | the turning |
 | whether a node heard before still answers | counts by age, from the interval table | half-life |
 | steps of fallback lookups | distance at each step, of the latest 100, target not kept | well |
@@ -2190,6 +2236,9 @@ Every byte from the network is hostile. Beyond the caps in section 13:
 | Questions about peers to one /16 | 256 a minute | waits |
 | Named nodes that did not answer a lookup | 131,072, for an hour each | only samplers are asked |
 | Hashes known only from strangers' questions (6.8) | 256 at once, 4,096 a day, each looked up once a day | left out |
+| Hashes the panel follows (8.5) | places for 416,640 of 12 bytes, in rows of 32, one hash in 64 at first | half as many are followed, and each counts double |
+| Answers of one /16 that count for the panel / hashes of one answer | 32 an hour / 20 | not in the panel |
+| Decided hashes in the panel before anything is told of them | 50 | "too few to say" |
 | Torrents that wait to be fetched, with the questions under way | 5,000 | nobody is asked about peers until one is fetched |
 | A hash given again in one answer | counts once | the rest ignored |
 | Peers kept of a torrent / of one address / addresses of one /24 | 32 / 4 / 4 | rest ignored |
@@ -2349,8 +2398,9 @@ loopback, so an accidental public send fails the build.
   sending stops within the stated time in the simulator. Each way in which a proxy fails (6.4) stops all sending and is told,
   shown with real sockets and shorter times. In `wireguard` mode the outer socket's bytes are
   recorded too: only WireGuard messages to the endpoint, and with the handshake withheld, only attempts at one. A capture on the real interface is taken by hand at M1 and recorded as run or never run.
-* **The panel:** on a simulated network of known size the estimate stays under the truth and within a stated
-  factor of it; with invented hashes injected it rises, and the test records by how much.
+* **The panel:** in the simulator, and in models of days without packets, also when hashes come and go, the estimate stays under the truth and within a stated
+  factor of it; with invented hashes injected it rises, and the test records by how much. The same crawl with everything kept and with everything refused gives the same figures, hour by hour, and none
+  changes within an hour.
 * **Fuzz** (libFuzzer, targets in the form of cargo-fuzz): bencode, KRPC message, BitTorrent and extended handshakes,
   `ut_metadata` message, info dict to record, messages of the pipe in both directions, normaliser, rule-set file, rule
   sources, query parser, config, manifest, the answers of a name server, of a proxy and of a web server, the WireGuard config, datagrams from outside to the tunnel's
@@ -2513,7 +2563,9 @@ a minute.
 * Any sandbox on macOS; the one on Windows with a socket to another machine, and the one on Linux with a whole crawl (3).
 * How many torrents have a file identity (5.1). That it and the two cases of a whole file's hash hold is tested with torrents the tests build
   from bytes, by the BEPs; none was compared with a torrent that another program made.
-* `Ns`, `D`, `y` and every figure derived from them in 8.1; that Chao's estimator behaves on this population.
+* `Ns`, `D`, `y` and every figure derived from them in 8.1.
+* That the panel's estimate (8.5) stays under the truth on the real DHT, and how near it is there. It does in models with 4 to 8 nodes for each hash and with 1 to 8. If most hashes were held by fewer than 4
+  nodes it could go over. How crowded real /16 networks are, and so how many answers its limit leaves out, is [UNK].
 * That bitmagnet's glob entries all compile. The compiler takes its whole syntax but `+`, and refuses what it cannot say
   exactly (4.3); whether an entry of the real list needs that shows only in the private repository.
 * That Sift's HTTPS works with the hosts it names. Their redirects, headers and answers to "if newer" were looked at with curl on 2026-12-27; no Sift has asked

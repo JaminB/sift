@@ -48,6 +48,17 @@ fn what_is_known_is_not_asked_about() {
     assert_eq!(p.look(&hash(4), HOUR), Look::New);
 }
 
+#[test]
+fn kept_and_refused_are_decided_and_a_failed_round_is_not() {
+    let mut p = past_with(&Set::new(0));
+    p.ended(&hash(1), End::Kept, false, HOUR);
+    p.ended(&hash(2), End::Refused(marks(2, 3)), true, HOUR);
+    p.ended(&hash(4), End::Failed, true, HOUR);
+    p.ended(&hash(5), End::GivenUp, true, HOUR);
+    let decided = [1, 2, 3, 4, 5, 6].map(|n| p.decided(&hash(n)));
+    assert_eq!(decided, [true, true, true, false, false, false]);
+}
+
 /// A report can be about a torrent that is stored, whose name the filter of the store still has.
 #[test]
 fn of_one_that_is_barred_nothing_is_said_even_if_it_is_stored() {

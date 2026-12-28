@@ -70,7 +70,7 @@ const PEERS_NET: usize = 4;
 const MANY: usize = 3;
 
 /// Hashes of one answer that count in full: what libtorrent gives at most.
-const FIRST: usize = 20;
+pub(crate) const FIRST: usize = 20;
 /// Nodes that sampled a hash and are asked about it in one round, each of another /16.
 const SAMPLERS: usize = 4;
 /// Of all who sampled it, so many are told apart.

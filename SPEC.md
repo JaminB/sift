@@ -1763,7 +1763,7 @@ says]. As parts of all hashes that were there at some time in the 24 hours, or i
 | a fifth of the hashes replaced in a day | 0.93 | 0.93 to 0.96 | 0.97 | 0.88 | 1.07 |
 | all replaced in a day | 0.78 | 0.78 to 0.87 | 0.90 | 0.84 | 1.03 |
 
-So both numbers stayed under the truth, and after a day the truth was at most 1.3 times the lower one. The draws that are not independent bend the plain formula by up to 30% upwards in the first hours, and by 22% downwards
+So both numbers stayed under the truth, but for less than one part in a thousand when practically all hashes were seen, which the rounding down takes away again. After a day the truth was at most 1.3 times the lower one. The draws that are not independent bend the plain formula by up to 30% upwards in the first hours, and by 22% downwards
 when nodes repeat themselves. With all hashes replaced in a day half of them are gone at its end, and the lower number is 1.6 times those that still are. In the packet simulator, with 1,400 honest nodes and 46,008 hashes, all of them followed and without the limit per /16, whose
 nodes there are of a few /16, it was 0.85 after an hour and 0.85 to 0.95 after 13.
 

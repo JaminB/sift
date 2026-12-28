@@ -10,6 +10,7 @@ mod measure;
 mod parts;
 mod report;
 mod sqlite;
+mod store;
 mod tantive;
 mod variants;
 mod words;
@@ -48,7 +49,7 @@ struct Options {
     compact: bool,
 }
 
-const USAGE: &str = "sift-bench all|make|report|variants [--torrents N] [--rounds N] [--kills N] [--data DIR] \
+const USAGE: &str = "sift-bench all|make|report|variants|store [--torrents N] [--rounds N] [--kills N] [--data DIR] \
     [--floor GB] [--seed N] [--unique SHARE] [--mean FILES] \
     [--seconds N] [--quiet PERCENT] [--compact yes|no]";
 
@@ -429,6 +430,11 @@ fn main() -> R<()> {
         "part" => {
             let (what, rest) = rest.split_first().ok_or(USAGE)?;
             part(what, &options(rest)?)
+        }
+        "store" => {
+            let o = options(rest)?;
+            let _alone = alone(&o.data, "run.lock")?;
+            store::measure(&o)
         }
         _ => Err(USAGE.into()),
     }

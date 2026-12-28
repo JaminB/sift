@@ -16,6 +16,10 @@ use crate::{
 use sift_wire::{id::InfoHash, wiped::Wiped};
 use std::{cmp::Reverse, collections::HashMap, fmt};
 
+mod stored;
+
+pub use stored::{MAX_LIST, Stored};
+
 /// Kinds of file kept in [`Derived::extensions`], the most frequent first.
 pub const MAX_EXTENSIONS: usize = 32;
 /// A longer ending is no kind of file but part of a name.
@@ -136,25 +140,17 @@ impl Record {
             w.bytes(key.as_bytes(), GROWTH * MAX_EXTRA)?;
         }
         w.u32(files.len() as u32);
-        for File {
-            path,
-            length,
-            attributes,
-            oddities,
-            beside,
-        } in files
-        {
-            let Attributes {
-                executable,
-                hidden,
-                symlink,
-                padding,
-            } = *attributes;
+        for f in files {
+            // `marks` has its attributes and oddities
+            let File {
+                path,
+                length,
+                attributes: _,
+                oddities: _,
+                beside,
+            } = f;
             w.u64(*length);
-            let [direction, backwards, control] = marks(*oddities);
-            w.u8(bits([
-                executable, hidden, symlink, padding, direction, backwards, control,
-            ]));
+            w.u8(f.marks());
             w.u8(beside.byte());
             w.bytes(path.as_bytes(), MAX_PATH)?;
         }
@@ -172,12 +168,7 @@ impl Record {
             _ => return None,
         };
         let [single, private, a, b, c, halves_differ] = flags(r.u8()?)?;
-        let [direction, backwards, control] = flags(r.u8()?)?;
-        let oddities = Oddities {
-            direction,
-            backwards,
-            control,
-        };
+        let oddities = oddities(r.u8()?)?;
         let padding = r.u32()?;
         let piece_length = r.u64()?;
         let piece_count = r.u64()?;
@@ -198,28 +189,11 @@ impl Record {
         let count = how_many_files(r)?;
         let mut files = Vec::with_capacity(count);
         for _ in 0..count {
-            files.push(File::read(r)?);
+            let (length, marks, beside) = (r.u64()?, r.u8()?, r.u8()?);
+            files.push(File::checked(r.text(MAX_PATH)?, length, marks, beside)?);
         }
-        let numbers = Numbers {
-            hashes,
-            padding,
-            piece_length,
-            piece_count,
-            dict_size,
-        };
-        let related = similar.max(collections) <= dict_size;
-        // The one file of such a torrent has its name
-        let alone = files.len() == 1 && files[0].path == name && files[0].oddities == oddities;
-        // It takes two halves and two files
-        let differ = !halves_differ || matches!(hashes, Hashes::Hybrid(..)) && files.len() > 1;
-        let odd = oddities.fit(&name);
-        if !numbers.fit(&files) || !related || !differ || !odd || single && !alone {
-            return None;
-        }
-        // After the sums, which it relies on
-        let identities = identity::read(r, hashes, &files, padding, piece_length)?;
-        let derived = describe(&name, &files);
-        Some(Record {
+        let identities = identity::read(r)?;
+        Loose {
             hashes,
             name,
             single,
@@ -236,10 +210,10 @@ impl Record {
             collections,
             dict_size,
             oddities,
-            derived,
             identities,
             halves_differ,
-        })
+        }
+        .checked()
     }
 
     /// For one that is refused after all: its words must not linger (SPEC 4.1). The hashes are values that are copied
@@ -301,9 +275,112 @@ impl Record {
     }
 }
 
+/// The parts of a record as they were read, from the pipe or from the store, each good by itself. That they go together is
+/// still to be seen, and [`Loose::checked`] is the only way on.
+struct Loose {
+    hashes: Hashes,
+    name: String,
+    single: bool,
+    files: Vec<File>,
+    padding: u32,
+    piece_length: u64,
+    piece_count: u64,
+    private: bool,
+    source: Option<String>,
+    publisher: Option<String>,
+    publisher_url: Option<String>,
+    other_keys: Vec<String>,
+    similar: u32,
+    collections: u32,
+    dict_size: u32,
+    oddities: Oddities,
+    identities: Vec<Identity>,
+    halves_differ: bool,
+}
+
+impl Loose {
+    fn checked(self) -> Option<Record> {
+        let Self {
+            hashes,
+            name,
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities,
+            identities,
+            halves_differ,
+        } = self;
+        let numbers = Numbers {
+            hashes,
+            padding,
+            piece_length,
+            piece_count,
+            dict_size,
+        };
+        let related = similar.max(collections) <= dict_size;
+        // The one file of such a torrent has its name
+        let alone = files.len() == 1 && files[0].path == name && files[0].oddities == oddities;
+        // It takes two halves and two files
+        let differ = !halves_differ || matches!(hashes, Hashes::Hybrid(..)) && files.len() > 1;
+        let odd = oddities.fit(&name);
+        if !numbers.fit(&files) || !related || !differ || !odd || single && !alone {
+            return None;
+        }
+        // After the sums, which it relies on
+        if !identity::fit(&identities, hashes, &files, padding, piece_length) {
+            return None;
+        }
+        let derived = describe(&name, &files);
+        Some(Record {
+            hashes,
+            name,
+            single,
+            files,
+            padding,
+            piece_length,
+            piece_count,
+            private,
+            source,
+            publisher,
+            publisher_url,
+            other_keys,
+            similar,
+            collections,
+            dict_size,
+            oddities,
+            derived,
+            identities,
+            halves_differ,
+        })
+    }
+}
+
 impl File {
-    fn read(r: &mut Reader) -> Option<Self> {
-        let length = r.u64()?;
+    /// Its attributes and what was taken out of its path.
+    fn marks(&self) -> u8 {
+        let Attributes {
+            executable,
+            hidden,
+            symlink,
+            padding,
+        } = self.attributes;
+        let [direction, backwards, control] = marks(self.oddities);
+        bits([
+            executable, hidden, symlink, padding, direction, backwards, control,
+        ])
+    }
+
+    fn checked(path: &str, length: u64, marks: u8, beside: u8) -> Option<Self> {
         let [
             executable,
             hidden,
@@ -312,14 +389,14 @@ impl File {
             direction,
             backwards,
             control,
-        ] = flags(r.u8()?)?;
+        ] = flags(marks)?;
         let oddities = Oddities {
             direction,
             backwards,
             control,
         };
-        let beside = Beside::from_byte(r.u8()?)?;
-        let path = r.text(MAX_PATH)?;
+        let beside = Beside::from_byte(beside)?;
+        // Which also holds the whole of it to `MAX_PATH`
         let good = oddities.fit(path)
             && beside.fits(code::by_name(path, executable))
             && path.split('/').count() <= MAX_DEPTH
@@ -403,6 +480,15 @@ fn marks(of: Oddities) -> [bool; 3] {
         control,
     } = of;
     [direction, backwards, control]
+}
+
+fn oddities(byte: u8) -> Option<Oddities> {
+    let [direction, backwards, control] = flags(byte)?;
+    Some(Oddities {
+        direction,
+        backwards,
+        control,
+    })
 }
 
 /// The first is the lowest bit.

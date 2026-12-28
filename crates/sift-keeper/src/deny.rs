@@ -5,6 +5,7 @@
 use crate::{
     files::{Data, Error, Kept, Loaded},
     log::Event,
+    saving,
 };
 use sift_core::mark::{InstallKey, Mark};
 use sift_store::deny::{Bad, Clock, Entry, Pieces, Quota, SLOTS, Set, Slots, many_a_day};
@@ -19,8 +20,6 @@ use std::{
 /// How long marks wait to be written together. Each write costs the disk a few pages and a sync, however few marks there
 /// are. A crash loses the marks of this time, and those torrents are fetched, and refused, once more.
 const TOGETHER: Duration = Duration::from_secs(10);
-/// How long after a failed try the next one comes. Each may write the whole file.
-const AGAIN: Duration = Duration::from_secs(5);
 
 /// The time of day, which may be wrong, and the time since the keeper started, which only goes on.
 #[derive(Debug, Clone, Copy)]
@@ -187,12 +186,12 @@ impl Deny {
     /// To be called every second or so: a [`commit`](Deny::commit) when the last one is 10 s old, or 5 s if it went wrong.
     /// `false` if it is not time yet.
     pub fn tick(&mut self, now: Now) -> Result<bool, Error> {
-        let wait = match (self.failed, &self.slots) {
-            (true, _) => AGAIN,
-            (false, Some(_)) => TOGETHER,
-            (false, None) => Duration::ZERO,
+        let together = match &self.slots {
+            Some(_) => TOGETHER,
+            None => Duration::ZERO,
         };
-        if now.running.saturating_sub(self.tried) < wait {
+        let since = now.running.saturating_sub(self.tried);
+        if !saving::due(self.failed, since, together) {
             return Ok(false);
         }
         self.commit(now).map(|()| true)

@@ -112,6 +112,8 @@ pub enum Error {
     Loose(&'static str),
     /// Not what Sift writes there, and left as it is.
     Unreadable(&'static str),
+    /// Written by a newer Sift, and left as it is.
+    Newer(&'static str),
     /// It is there already and is never replaced.
     Exists(&'static str),
     /// This file was made with an `install.key` that is not there. A new key would make every mark in it meaningless.
@@ -122,6 +124,8 @@ pub enum Error {
     NotRead(&'static str),
     /// The file of `egress.proxy_login` holds something else.
     NoLogin(NoLogin),
+    /// Another program has it locked.
+    Held(&'static str),
     Io(&'static str, io::ErrorKind),
 }
 
@@ -145,7 +149,15 @@ impl fmt::Display for Error {
                     _ => "Make it yours alone",
                 })
             }
+            Error::Unreadable(name @ "store.redb") => write!(
+                f,
+                "{name} is damaged; it was left as it is. Put a copy of it back if there is one, or move it away: Sift then begins a new store and learns the torrents again"
+            ),
             Error::Unreadable(name) => write!(f, "{name} is damaged; it was left as it is"),
+            Error::Newer(name) => write!(
+                f,
+                "{name} was written by a newer Sift, which this one cannot read; it was left as it is"
+            ),
             Error::Exists(name) => write!(f, "{name} is there already and is never replaced"),
             Error::KeyGone(name) => write!(
                 f,
@@ -157,6 +169,10 @@ impl fmt::Display for Error {
             ),
             Error::NotRead(name) => write!(f, "{name} was not read, so it is not replaced"),
             Error::NoLogin(why) => write!(f, "{LOGIN} cannot be used: {why}"),
+            Error::Held(name) => write!(
+                f,
+                "another program holds {name}, perhaps a backup or a virus scanner. Close it or wait until it is done, and start Sift again if it has ended"
+            ),
             Error::Io(name, kind) => write!(f, "{name}: {kind}"),
         }
     }
@@ -164,7 +180,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn io(name: &'static str) -> impl Fn(io::Error) -> Error {
+pub(crate) fn io(name: &'static str) -> impl Fn(io::Error) -> Error {
     move |e| Error::Io(name, e.kind())
 }
 
@@ -370,7 +386,7 @@ pub(crate) fn drop_tunnel_left(path: &Path) -> Result<(), Error> {
 
 /// Tries again for a third of a second: a virus scanner or a backup holds a file for a moment, which on Windows stops
 /// others from opening or renaming it. What is still wrong then is an error, and never a reason to call a file damaged.
-fn patient<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn patient<T>(mut attempt: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
     for wait in [50, 100, 200] {
         match attempt() {
             Err(Error::Io(_, kind)) if kind != io::ErrorKind::NotFound => {
@@ -456,6 +472,17 @@ pub(crate) fn temporary(path: &Path) -> PathBuf {
     name.into()
 }
 
+/// Makes a file that only the owner can open.
+pub(crate) fn create_owned(path: &Path, name: &'static str) -> Result<File, Error> {
+    let file = owner_only::create(path).map_err(io(name))?;
+    // Some volumes have no permissions to set. A secret does not go there.
+    owners_alone(owner_only::is(&file), name).map_err(|e| match e {
+        Error::Loose(_) => Error::Io(name, io::ErrorKind::Unsupported),
+        other => other,
+    })?;
+    Ok(file)
+}
+
 /// Writes beside the file, makes that durable, then renames it into place. Cut off at any point, the old file or the new
 /// one is whole; what is left of a new one is removed by the next write.
 fn replace(
@@ -468,13 +495,7 @@ fn replace(
     remove(&temporary).map_err(io(name))?;
     let written = (|| {
         let mut file = if owner_only {
-            let file = owner_only::create(&temporary).map_err(io(name))?;
-            // Some volumes have no permissions to set. A secret does not go there.
-            owners_alone(owner_only::is(&file), name).map_err(|e| match e {
-                Error::Loose(_) => Error::Io(name, io::ErrorKind::Unsupported),
-                other => other,
-            })?;
-            file
+            create_owned(&temporary, name)?
         } else {
             File::create_new(&temporary).map_err(io(name))?
         };
@@ -492,14 +513,14 @@ fn replace(
 
 /// Makes a new name in this folder durable. On Windows std has no way to (a rename there would need
 /// `MOVEFILE_WRITE_THROUGH`), so a power cut just after a write can bring the old file back, whole.
-fn sync_folder(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_folder(dir: &Path) -> io::Result<()> {
     if cfg!(unix) {
         File::open(dir)?.sync_all()?;
     }
     Ok(())
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),

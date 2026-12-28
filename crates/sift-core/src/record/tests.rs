@@ -74,7 +74,7 @@ fn hashes_a_torrent_is_known_by() {
 }
 
 /// Every field set to something of its own.
-fn full() -> Record {
+pub(super) fn full() -> Record {
     let mut odd = file("a \u{fffd}/Glass.Harbour.2019.1080p-Quill.mkv", 40_000);
     odd.attributes.symlink = true;
     let mut all = file("read me.bat", 3);
@@ -145,11 +145,18 @@ pub(crate) fn passes(r: &Record) -> bool {
                 }
         );
     }
+    // The store holds a record to the same as the pipe, whichever way it came
+    let stored = r.to_store().and_then(|s| {
+        let again = Record::from_store(&s.head, &s.list)?;
+        assert!(again.to_store() == Some(s));
+        Some(again)
+    });
+    assert!(stored == back);
     back.is_some()
 }
 
 /// What the rest relies on, asked in another way than `read` does.
-fn assert_sound(r: &Record) {
+pub(super) fn assert_sound(r: &Record) {
     let clean = |text: &str, max: usize| {
         let mut again = String::new();
         crate::text::clean(text.as_bytes(), |c| again.push(c));

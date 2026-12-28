@@ -378,6 +378,86 @@ fn a_hybrid_can_claim_the_root_of_another_file() {
     assert!(!mixed.halves_differ);
 }
 
+/// The same attack seen from outside, with every case of SPEC 5.1 in which nothing shows.
+#[test]
+fn two_hybrids_that_contradict_each_other() {
+    let (long, even) = (2 * PIECE + 100, 2 * PIECE);
+    let build = |seed, len, piece, behind: bool, last| {
+        let mut files = vec![file("setup.exe", bytes(seed, len))];
+        files.extend(behind.then(|| file("z.txt", bytes(3, 9))));
+        padded(&files, piece, last)
+    };
+    let honest =
+        |len, piece, behind, last| record(&build(1, len, piece, behind, last), piece, HYBRID);
+    let mixed = |len, behind, last| {
+        let [v1, v2] = [2, 1].map(|seed| build(seed, len, PIECE, behind, last));
+        made(halves(&v1, &v2))
+    };
+    let shared = |a: &Record, b: &Record| {
+        let [a, b] = [a, b].map(|r| {
+            *prints(r, "setup.exe")
+                .iter()
+                .find(|p| p.kind() == 2)
+                .unwrap()
+        });
+        assert!(a == b);
+        a
+    };
+    let says = |a: &Record, b: &Record| {
+        let id = shared(a, b);
+        assert_eq!(contradict(a, b, &id), contradict(b, a, &id));
+        // One of the other kind never says so
+        let v1 = prints(a, "setup.exe")[0];
+        assert!(v1.kind() != 1 || !contradict(a, b, &v1));
+        contradict(a, b, &id)
+    };
+    // Something behind it in both, or an end on a boundary
+    assert!(says(
+        &honest(long, PIECE, true, true),
+        &mixed(long, true, true)
+    ));
+    assert!(says(
+        &honest(long, PIECE, true, false),
+        &mixed(long, true, true)
+    ));
+    assert!(says(
+        &honest(even, PIECE, false, false),
+        &mixed(even, false, false)
+    ));
+    assert!(says(
+        &honest(even, PIECE, true, true),
+        &mixed(even, false, false)
+    ));
+    // The last of a torrent: with padding or without, honest ones differ too
+    let (with, without) = (
+        honest(long, PIECE, false, true),
+        honest(long, PIECE, false, false),
+    );
+    assert!(prints(&with, "setup.exe")[0] != prints(&without, "setup.exe")[0]);
+    assert!(!says(&with, &without));
+    assert!(!says(&with, &honest(long, PIECE, true, true)));
+    assert!(!says(&with, &mixed(long, false, true)));
+    // The same torrent twice, and another piece length
+    assert!(!says(
+        &honest(long, PIECE, true, true),
+        &honest(long, PIECE, true, true)
+    ));
+    assert!(!says(
+        &honest(long, 2 * PIECE, true, true),
+        &mixed(long, true, true)
+    ));
+    // A torrent of one kind has nothing to compare
+    let v2 = record(&build(1, long, PIECE, true, false), PIECE, V2);
+    assert!(!says(&v2, &mixed(long, true, true)));
+    // Another file
+    let other = Print::V2([9; 16]);
+    assert!(!contradict(
+        &honest(long, PIECE, true, true),
+        &mixed(long, true, true),
+        &other
+    ));
+}
+
 /// A hybrid with the piece hashes of the first files and the tree of the second.
 fn halves(v1: &[Source], v2: &[Source]) -> Dict {
     let pieces = info(v1, PIECE, V1)[&b"pieces"[..]].clone();
@@ -738,11 +818,9 @@ fn heard(hashes: Hashes, files: &[File], padding: u32, said: &[(u32, Print)]) ->
     let mut w = Writer::default();
     write(&identities, &mut w).unwrap();
     let mut r = Reader::new(&w.0);
-    let back = read(&mut r, hashes, files, padding, PIECE as u64);
-    if let Some(back) = &back {
-        assert!(*back == identities && r.left() == 0);
-    }
-    back.is_some()
+    let back = read(&mut r).expect("written so");
+    assert!(back == identities && r.left() == 0);
+    fit(&back, hashes, files, padding, PIECE as u64)
 }
 
 #[test]
@@ -833,9 +911,9 @@ fn the_keeper_refuses_what_these_files_cannot_have() {
         1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let mut r = Reader::new(&unknown);
-    assert!(read(&mut r, v1, &pair, 0, PIECE as u64).is_none());
+    assert!(read(&mut r).is_none());
     let mut r = Reader::new(&[MAX_IDENTITIES as u8 + 1]);
-    assert!(read(&mut r, v1, &pair, 0, PIECE as u64).is_none());
+    assert!(read(&mut r).is_none());
 }
 
 #[test]

@@ -234,10 +234,10 @@ fn a_file_that_the_disk_does_not_give_is_damaged_in_the_end() {
             .unwrap()
     };
     #[cfg(unix)]
-    let held = {
+    {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
-    };
+    }
     assert_eq!((w.step(), w.step()), (PACE, PACE));
     assert_eq!(w.step(), Duration::ZERO);
     assert_eq!(w.wipe, Some(Why::Damaged));
@@ -246,7 +246,7 @@ fn a_file_that_the_disk_does_not_give_is_damaged_in_the_end() {
         // Nor can it be removed while it is held, and that is asked soon again
         assert_eq!(w.step(), SOON);
     }
-    #[allow(clippy::drop_non_drop, clippy::let_unit_value)]
+    #[cfg(windows)]
     drop(held);
     w.step();
     assert_eq!((state(&w), finds(&w, "zither")), (State::Ready, 5));

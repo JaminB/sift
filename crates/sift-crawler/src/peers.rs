@@ -766,7 +766,9 @@ impl<S: Stored> Peers<S> {
         // about it again today
         let counts = match end {
             End::GivenUp | End::Unreached => !r.others,
-            End::Failed | End::Late => !r.heard,
+            End::Failed => !r.heard,
+            // After a failed round it leaves nothing in the retry filter
+            End::Late => !r.heard && !self.past.tried(hash, now),
             End::Kept(_) | End::Refused(_) => true,
         };
         // Not when a stranger asked for it, or two of his packets could bar it
@@ -782,7 +784,7 @@ impl<S: Stored> Peers<S> {
         } else if r.others && !self.looked.holds(hash, now) {
             match self.looked.wait(hash, now) {
                 None => self.looked.keep(*hash, now.saturating_add(DAY), ()),
-                Some(_) => self.past.ended(hash, end, r.others, now),
+                Some(_) => self.past.ended(hash, End::Failed, true, now),
             }
         }
     }
@@ -906,6 +908,12 @@ impl<S: Stored> Peers<S> {
     pub fn lengths(&self) -> [usize; 3] {
         let looking = self.looking.len() + self.strangers.len();
         [self.waiting.len(), looking, self.ranked.len()]
+    }
+
+    /// Questions of lookups that are not answered yet.
+    #[cfg(test)]
+    pub fn asked(&self) -> usize {
+        self.open
     }
 
     /// Hears what came of the torrents that were taken. When nobody gave one, whoever named the peers may have lied, so

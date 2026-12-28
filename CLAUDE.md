@@ -101,7 +101,7 @@ What was run, where, and what never was. Do not paper over them.
   it crawls: every packet of row 1 to 7 and 10 can then leave through the way out that `sift.toml` names. The first such run is the owner's (#43).
 * The whole of `sift run` (keeper, sandbox, crawl, filter, store) ran in one test only, in `socks5` mode, for seconds, with a proxy on
   `127.0.0.1` that plays 60 nodes and 4 peers (`processes/world.rs`). In `wireguard` and `direct` mode the crawl never ran as a process, only its way
-  out did. An hour of it ran in the simulator alone, without a pipe, a sandbox, a keeper or threads.
+  out did. Up to three hours of it ran in the simulator alone, without a pipe, a sandbox, a keeper or threads.
 * A crawler that crashes ends Sift: nothing starts it again. A VPN whose crawler has to be replaced after a change of address, and `pause` and `resume` by hand, are not built either (#128, #129).
 * Nothing looks at `store.max_gb` or at how full the disk is (#39): the store grows until the disk takes nothing for a minute, and then Sift ends.
 * A panic in the filter was tried with planted ones. No input is known that makes the engine panic.
@@ -183,4 +183,6 @@ What was run, where, and what never was. Do not paper over them.
 * What a gang can take of the questions about peers and of the torrents to fetch (8.2) was measured in a model without packets, where every
   node, hash and peer is a number. There a gang whose hosts are in thousands
   of /16 networks gets most of both, and a first start among a gang is worse than later. The memory of the queues was measured once, on Windows.
+* How much memory the running crawler takes was never measured apart from the simulator around it (8.5). A simulated run of ten minutes
+  and more does not repeat exactly from its seed (#130).
 * Branch coverage is not measured: it needs a nightly compiler, and CI uses the pinned stable one.

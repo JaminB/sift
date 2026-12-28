@@ -89,7 +89,7 @@ impl<O: Order> Walk<O> {
         self
     }
 
-    /// What the wiring of the stages (#24) will do. False when nobody was left.
+    /// What the loop of the crawl does. False when nobody was left.
     async fn go(&mut self, sim: &Sim, end: Duration) -> bool {
         let filter = filter();
         while sim.now() < end {

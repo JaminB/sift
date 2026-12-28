@@ -514,7 +514,7 @@ impl<T: Road> Crawl<T> {
         let wall = (self.wall)();
         self.queries.clock(now, wall);
         #[cfg(test)]
-        (self.look)(&tests::Look::of(&self.peers, &self.crew, now));
+        self.show(now);
         if self.minutes.is_multiple_of(NODES) {
             let cache = self.walk.cache(&self.queries, now, wall, &self.key);
             self.batch.nodes(cache);
@@ -525,6 +525,12 @@ impl<T: Road> Crawl<T> {
         {
             self.batch = batch;
         }
+    }
+
+    #[cfg(test)]
+    fn show(&mut self, now: Duration) {
+        let look = tests::Look::of(self, now);
+        (self.look)(&look);
     }
 
     fn count_dials(&mut self) {
@@ -540,7 +546,7 @@ impl<T: Road> Crawl<T> {
         self.count_dials();
         let (now, wall) = (self.now(), (self.wall)());
         #[cfg(test)]
-        (self.look)(&tests::Look::of(&self.peers, &self.crew, now));
+        self.show(now);
         let cache = self.walk.cache(&self.queries, now, wall, &self.key);
         self.batch.nodes(cache);
         (self.batch, self.batches)

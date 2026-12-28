@@ -1765,7 +1765,7 @@ environment variable exists for a courtesy limit, and a source scan keeps it so.
 **Who learns of a hash in a day.** The attempts above and the budget for lookups together bound it: the nodes that sampled the
 hash, and at most two rounds of `lookups` others in 24 hours. That is 16 by default and 32 at the highest setting. The emission
 check counts them (15). At most four nodes that sampled it are asked in a round, each of another /16. A round that Sift ended itself, as for want of room, is no failed one unless a fetch had failed in it, but once others than samplers were
-asked the hash has no other lookup that day; the same goes for one that a stranger asked for (6.8). 4,096 such hashes are remembered, and beyond that such a round counts as failed.
+asked the hash has no other lookup that day; the same goes for one that a stranger asked for (6.8), and for a late round (H12) after a failed one. 4,096 such hashes are remembered, and beyond that such a round counts as failed.
 
 **Per address, not per port.** A port costs nothing, so a host could name 65,535 of them, or somebody could name them for
 a host he wants to bother. But an address can be several people behind one router. So the long limits (the interval, the
@@ -1907,6 +1907,22 @@ withdrawn: it needed 25% success where the best published figure is 9.6%.
 | Search, a term with 1 M hits, first page | under 100 ms (one author reports about 280 ms with FTS5 [SELF]) |
 
 If a target is missed the number is published as it is; the budgets are not raised to reach it.
+
+**The whole crawl for an hour in the simulator** (#24) [simulated: 4,000 nodes and 100,000 peers of every kind there is, two gangs of 250 nodes in one /24 each, 40,000 torrents, 2% of the
+packets lost, default budgets; the keeper takes everything at once]. Datagrams sent for each torrent stored:
+
+| World | Seeds | For each torrent, over the hour | In five minutes, lowest and highest |
+| --- | --- | --- | --- |
+| nodes give other samples every 10 minutes | 3 | 17.6 to 18.1 | 6 and 257 |
+| the same, and the walk has its first hour (8.2) | 1 | 18.3 | 12 and 369 |
+| nodes give the same samples for 6 hours | 1 | 36.3 | no torrent in the last ten minutes |
+
+So it is under 40 over the hour and not in every part of it. Between minute 30 and 40 few torrents came in every run with other samples. By then the share of hashes that exist among those that were asked about had fallen from
+about 37% to 18%, and five minutes later it was over 50%; the queue to E, 5,000 long, holds what was found some three minutes before, so the torrents follow later. Why the share falls and rises again was not found out; the
+walk's and stage C's memory of ten minutes to an hour (8.2) is one suspect. Whether the real DHT does the same is not known (#43).
+
+Memory in that run: the test process had 648 MB after the hour and 1,164 MB after three. By the sizes of their tables 408 and 815 MB of that belong to the emission check, which keeps every hash and every connection of a run. What is left, about 240 and 350 MB, holds
+the simulated DHT as well as the crawler, so it is no measurement of Sift, and nothing here shows that Sift alone stays under 256 MiB. Every queue stayed within its limit (13).
 
 ### 8.6 Storage and index
 

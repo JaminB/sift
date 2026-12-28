@@ -40,14 +40,23 @@ pub struct Look {
     /// Waiting for a question, for one of a lookup, and for a worker.
     waiting: [usize; 3],
     crew: Tally,
+    /// Questions a second, rounded down.
+    rate: u32,
+    /// Whether anything is asked, and a question of a lookup.
+    asked: [bool; 2],
+    /// Whether the walk takes it that nobody is there.
+    quiet: bool,
 }
 
 impl Look {
-    pub fn of<T: Road>(peers: &Peers<Known>, crew: &Crew<T>, now: Duration) -> Self {
+    pub(super) fn of<T: Road>(crawl: &Crawl<T>, now: Duration) -> Self {
         Self {
             now,
-            waiting: peers.lengths(),
-            crew: crew.tally(),
+            waiting: crawl.peers.lengths(),
+            crew: crawl.crew.tally(),
+            rate: crawl.queries.pace.rate() as u32,
+            asked: [crawl.open.next().is_some(), crawl.peers.asked() > 0],
+            quiet: crawl.walk.quiet(now),
         }
     }
 }
@@ -153,6 +162,13 @@ fn start(bootstrap: &[SocketAddrV4]) -> Start {
     start.set(Part::Denied, bytes.into());
     stored(&mut start, []);
     start
+}
+
+/// Leaves out every part but this one.
+fn only(start: &mut Start, part: Part) {
+    let bytes = start.part(part).unwrap().to_vec();
+    *start = Start::new(std::mem::take(&mut start.settings));
+    start.set(part, bytes.into());
 }
 
 fn stored(start: &mut Start, hashes: impl IntoIterator<Item = InfoHash>) {
@@ -428,11 +444,13 @@ fn a_refused_torrent_leaves_two_marks_and_nothing_else() {
 #[test]
 fn without_the_key_or_a_filter_over_the_past_nothing_is_sent() {
     let dht = Dht::new(easy(1));
-    let without: [fn(&mut Start); 6] = [
+    let without: [fn(&mut Start); 8] = [
         |_| {},
         |s| s.settings.install_key = None,
         |s| s.settings.budget.queries = 401,
         |s| *s = Start::new(std::mem::take(&mut s.settings)),
+        |s| only(s, Part::Denied),
+        |s| only(s, Part::Stored),
         |s| s.set(Part::Denied, b"plum".to_vec().into()),
         |s| s.set(Part::Stored, b"plum".to_vec().into()),
     ];
@@ -541,6 +559,8 @@ fn it_ends_in_order_whenever_it_is_asked() {
         let dicts = looks.last().unwrap().crew.dicts;
         assert_eq!(all.records.len() as u64, dicts, "{what}");
         assert_eq!(at >= 9, dicts > 20, "{what}: {dicts}");
+        // The worker that has nothing to do yet is not waited for
+        assert!(at > 1 || took < SEC, "{what}: {took:?}");
     }
 }
 
@@ -578,7 +598,12 @@ fn a_slow_keeper_stops_the_fetching_and_not_the_walk() {
         run.until(330).await;
         let more = Sorted::of(run.heard()).records.len();
         assert!(more > records + 100, "{more} {records}");
-        run.end().await;
+        // Nor any count of the minutes in which there was no room for them
+        let counts = Sorted::of(run.end().await.1).counts;
+        let sent = sim.sent();
+        let datagram = |s: &&Sent| matches!(s.what, What::Datagram(_));
+        let asked = sent.iter().filter(datagram).count() as u64;
+        assert_eq!(counts[&(Counter::QueriesSent as u8)], asked);
     });
 }
 
@@ -632,6 +657,67 @@ fn a_loss_stops_all_sending_and_it_goes_on_by_itself() {
     });
 }
 
+/// What was asked before a loss, or is believed of the way out, does not count after it, however short it was. While it lasts
+/// nothing is taken for asked.
+#[test]
+fn a_loss_makes_it_forget_what_was_open() {
+    let dht = Dht::new(endless(8));
+    // What it is after this time and then these states of the way out
+    let look = |from: Start, at: Duration, states: &[State]| {
+        simulate(async {
+            let sim = sim(&dht, 8);
+            let run = Run::new(&sim, Through::new(&sim), from, 8, QUEUE);
+            sleep(at).await;
+            for state in states {
+                sim.set(*state);
+            }
+            sleep(SEC / 10).await;
+            let looks = run.looks.clone();
+            run.end().await;
+            let looks = looks.lock().unwrap();
+            looks.last().unwrap().clone()
+        })
+    };
+    let (none, lost, short) = (
+        &[][..],
+        &[State::Lost][..],
+        &[State::Lost, State::Ready][..],
+    );
+    let before = look(first(&dht), 50 * SEC, none);
+    assert!(before.asked == [true; 2] && before.rate > 30, "{before:?}");
+    let after = look(first(&dht), 50 * SEC, lost);
+    assert_eq!((after.asked, after.rate), ([false; 2], 25), "{after:?}");
+    let after = look(first(&dht), 50 * SEC, short);
+    assert_eq!(after.rate, 25, "{after:?}");
+    // Nobody is there, and the walk knows it
+    let nobody: Vec<_> = (1..=30)
+        .map(|n| SocketAddrV4::new(Ipv4Addr::new(185, n, 0, 1), 9))
+        .collect();
+    let quiet = [none, lost, short].map(|states| look(start(&nobody), 40 * SEC, states).quiet);
+    assert_eq!(quiet, [true, false, false]);
+    // Of two names the second is not looked up once the way out is lost
+    let names = [none, lost].map(|states| {
+        simulate(async {
+            let sim = sim(&dht, 8);
+            let mut start = start(&[]);
+            let named = |name| Bootstrap::Named(Name::new(name).unwrap(), 1);
+            start.settings.bootstrap = ["a.example", "b.example"].map(named).into();
+            let run = Run::new(&sim, Through::new(&sim), start, 8, QUEUE);
+            while run.way.asked.lock().unwrap().is_empty() {
+                sleep(SEC / 100).await;
+            }
+            for state in states {
+                sim.set(*state);
+            }
+            sleep(10 * SEC).await;
+            let asked = run.way.asked.lock().unwrap().len();
+            run.end().await;
+            asked
+        })
+    });
+    assert_eq!(names, [2, 1]);
+}
+
 /// SPEC 12: neither where Sift is nor where the owner's proxy is, though nodes name it as a node and as a peer. It moves in
 /// a loss, when both are known and wait to be asked.
 #[test]
@@ -682,6 +768,35 @@ fn nothing_is_sent_to_an_address_of_sifts_own() {
     assert_eq!(count(&run(Some((0, both))), both, Duration::ZERO), (0, 0));
     let moved = run(Some((10, both)));
     assert_eq!(count(&moved, both, 10 * SEC), (0, 0));
+}
+
+/// The same for a peer of a torrent that waited for a worker while Sift moved to that peer's address.
+#[test]
+fn a_peer_that_waits_is_looked_at_again() {
+    let run = |own: Option<Ipv4Addr>| {
+        simulate(async {
+            // A new one each time: it remembers what it was asked
+            let dht = Dht::new(endless(5));
+            let sim = sim(&dht, 5);
+            let mut start = first(&dht);
+            start.settings.budget.connections = 8;
+            let run = Run::new(&sim, Through::new(&sim), start, 5, QUEUE);
+            run.until(60).await;
+            sim.set(State::Lost);
+            *run.way.own.lock().unwrap() = own;
+            sim.set(State::Ready);
+            run.until(75).await;
+            run.end().await;
+            let sent = sim.take_sent().into_iter();
+            let dial = |s: &Sent| s.at >= 60 * SEC && matches!(s.what, What::Connect(_));
+            sent.filter(dial).map(|s| *s.to.ip()).collect::<Vec<_>>()
+        })
+    };
+    // Whoever is dialled right after the loss was named before it
+    let free = run(None);
+    for ip in &free[..3] {
+        assert!(!run(Some(*ip)).contains(ip));
+    }
 }
 
 /// SPEC 6.5: no name is looked up while anybody answers, and never beside the way out. A list without an answer waits for the
@@ -812,8 +927,8 @@ fn the_keeper_hears_how_much_was_asked() {
     assert!(answers > 100 && answers < all.counts[&(Counter::QueriesSent as u8)]);
 }
 
-/// An hour among every kind of node and peer there is, a gang of 250 nodes in one network included. Gives for each five
-/// minutes the looks, the questions sent, the connections begun and the records that came.
+/// An hour among every kind of node and peer there is, a gang of 250 nodes in one network included. Gives for each of so many
+/// five minutes the looks, the questions sent, the connections begun and the records that came.
 struct Part5 {
     look: Look,
     asked: usize,
@@ -823,7 +938,7 @@ struct Part5 {
     looked: [usize; 2],
 }
 
-fn hour(c: Config, seed: u64, budget: Budget, plain: bool) -> Vec<Part5> {
+fn hour(c: Config, seed: u64, budget: Budget, plain: bool, fives: u64) -> Vec<Part5> {
     let dht = Dht::new(c);
     simulate(async {
         let sim = Sim::new(
@@ -838,7 +953,7 @@ fn hour(c: Config, seed: u64, budget: Budget, plain: bool) -> Vec<Part5> {
         start.settings.budget = budget;
         let mut run = Run::with(&sim, Through::new(&sim), start, seed, QUEUE, plain);
         let mut parts = Vec::new();
-        for n in 1..=12 {
+        for n in 1..=fives {
             let (mut asked, mut records, mut refused, mut real) = (0, 0, 0, 0);
             let mut looked = BTreeSet::new();
             for minute in 1..=5 {
@@ -904,7 +1019,7 @@ fn an_hour_among_every_bad_kind_neither_stops_nor_grows() {
         connections: 8,
         ..Default::default()
     };
-    let parts = hour(c, 21, budget, false);
+    let parts = hour(c, 21, budget, false, 12);
     within_the_limits(&parts);
     assert_eq!(parts.len(), 12);
     for part in &parts {
@@ -916,8 +1031,9 @@ fn an_hour_among_every_bad_kind_neither_stops_nor_grows() {
 
 /// The simulator checks each of up to 200 questions a second, so this takes minutes in a release build. Memory is read from outside.
 #[test]
-#[ignore = "takes minutes; its numbers are in SPEC 8.2 and in #24"]
+#[ignore = "takes minutes; its numbers are in SPEC 8.5 and in #24"]
 fn hour_measured() {
+    let fives = std::env::var("FIVES").map_or(12, |n| n.parse().unwrap());
     let seeds = std::env::var("SEEDS").unwrap_or("1".to_owned());
     for seed in seeds.split(' ').map(|s| s.parse().unwrap()) {
         let worlds = [(600, true), (600, false), (21_600, true)];
@@ -934,7 +1050,7 @@ fn hour_measured() {
                 interval: interval * SEC,
                 ..Config::default()
             };
-            let parts = hour(c, seed, Default::default(), plain);
+            let parts = hour(c, seed, Default::default(), plain, fives);
             within_the_limits(&parts);
             println!("seed {seed}, samples change every {interval} s, plain {plain}");
             println!(

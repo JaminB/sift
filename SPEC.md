@@ -887,7 +887,13 @@ finds less, never more: a title with more than 1,000 torrents that hold programs
 be indexed again. The group is noted (table `moved`), and each commit puts at most 2,000 of these torrents on the list for the
 index, 250 of a group before the next has its turn. So nobody can flood the index or hold others up by changing one
 verdict again and again. Until a group is through, results are ranked by the old copy; what a
-torrent's page shows is right at once. A million copies take 500 commits, about 85 minutes.
+torrent's page shows is right at once. A million copies take 500 commits, about an hour and a half.
+
+**Measured** with 1 M invented torrents (`bench/src/crowd.rs`, one run with and one without the marks, one after the other on the same
+machine, which was about 10% busy): the rows take 32 bytes a torrent. A commit of 50 torrents and 200 sightings took 63 ms instead of 57. The
+worst torrents found, with 64 programs that are each a campaign, took 98 ms for 50 instead of 29. For a title that 3,000 torrents have it was
+18 ms instead of 8. A commit that turns 100,000 stored copies into a campaign took 9 ms, and 50 more of 5 ms each put them on the list for
+the index, which this did not index. The signals of a torrent take 0.07 ms, reading it included, and 0.5 ms for the worst.
 
 **What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
 
@@ -1378,7 +1384,7 @@ them must treat them as text.
 | content type guess (video, audio, book, software, archive, image, other) | derived | yes | by extensions and size shares |
 | title, year, season/episode, resolution, codec, release group, language hints | derived from names | yes | guesses; marked as such in the API. Seasons only for video. Years from 1900 to 2035, since a later number is mostly part of a title ("Orbit 2077 1080p") |
 | family keys: main file identity; (title key, size) | derived | yes | exact and likely families (8.7) |
-| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) |
+| risk score, signals, labels of 5.4 | derived (5) by the keeper | only a copy in the index, with the number of the rules | worked out from the record (5.2) and, for 5.3, from the rows of the others in the store |
 | metadata size, format (v1, v2, hybrid) | derived | yes | |
 | first seen, last seen, times sampled, distinct sampling nodes | observed | yes | Distinct nodes are told apart by address, in memory, until the torrent is fetched, and up to 16. After that a sighting only counts as sampled once more: to tell its node from earlier ones would take an address kept with the torrent (10.1) |
 | peers returned by `get_peers` | observed | a count only, with time | how many addresses one node named, 50 at most in practice. A claim of that node and no count of the swarm. There are no estimates of seeders and leechers (8.3, H2) |

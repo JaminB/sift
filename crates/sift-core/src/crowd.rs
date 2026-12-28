@@ -263,9 +263,8 @@ pub fn verdict<C: Crowd>(crowd: &C, group: &Group) -> Result<Verdict, C::Error> 
     }
     // Different titles are different torrents, so there are as many of these
     let campaign = crowd.titles(group, Part::Posing as u8, TITLES)? >= TITLES;
-    // Without a campaign this matters only to hybrids, and they see each other by v1
-    let common = (campaign || group[0] == V1)
-        && crowd.count(group, Part::Beside as u8, COMMON + 1)? > COMMON;
+    // Without a campaign too: a hybrid can have that by its other half
+    let common = crowd.count(group, Part::Beside as u8, COMMON + 1)? > COMMON;
     Ok(match (campaign, common) {
         (true, true) => Verdict::CommonCampaign,
         (true, false) => Verdict::Campaign,

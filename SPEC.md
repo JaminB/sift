@@ -897,10 +897,11 @@ instead of 29. For a title that 3,000 torrents have it was 18 ms instead of 8. A
 campaign took 9 ms, and 50 more of 5 ms each put them on the list for the index; no index was there to read it. The signals of a
 torrent took 0.07 ms, reading it included, and 0.5 ms for the worst.
 
-What a hybrid finds common by its other half was added after that run. With 100,000 torrents, two runs of each in turn on a busier machine, a verdict
-without a campaign then took up to 21 rows more: 50 torrents of 64 programs took 69 and 75 ms, and 61 before; the signals of
-the worst torrent 0.7 and 0.9 ms, and 0.7 before; a usual commit stayed at 43 to 56 ms. In these runs single commits took up to 20 s
-when redb had just doubled its file, as 8.6 has it. The rows of 5.3 bring that moment nearer.
+What a hybrid finds common by its other half was added after that run. A verdict without a campaign then takes up to 21 rows
+more. With 100,000 torrents, two runs each on a busier machine, 50 torrents of 64 programs took 78 and 83 ms, and 61 before; the
+signals of the worst torrent 0.8 ms, and 0.7 before; a usual commit 49 and 59 ms, and 43 and 56 before. In these runs single
+commits took up to 25 s, on a busy disk. In the run where the length of the file was printed, two such commits came
+when redb doubled its file, as 8.6 has it. The rows of 5.3 bring that moment nearer.
 
 **What a gang can do all the same.** All of this counts claims, and claims cost nothing (5.1).
 

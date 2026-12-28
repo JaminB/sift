@@ -419,6 +419,17 @@ fn what_many_hybrids_have_beside_something_is_common_for_them() {
             assert_eq!(marks(&posing[0], &rows), [Sign::Campaign]);
         }
     }
+    // Torrents of one half that have it beside something, also where only the other half has the campaign
+    for (posing, one) in [((7, 0), (0, 7)), ((0, 7), (7, 0))] {
+        for (beside, want) in [(COMMON, Sign::Campaign), (COMMON + 1, Sign::Elsewhere)] {
+            let same: Vec<_> = (0..beside).map(|_| of("Quill 2.1", one.0, one.1)).collect();
+            let posing = campaign(posing.0, posing.1);
+            assert_eq!(
+                marks(&hybrid, &Rows::of(posing.iter().chain(&same))),
+                [want]
+            );
+        }
+    }
     // Hybrids that contradict it have no say, however many
     let others: Vec<_> = (0..90).map(|_| of("Quill 2.1", 8, 7)).collect();
     let posing = campaign(0, 7);

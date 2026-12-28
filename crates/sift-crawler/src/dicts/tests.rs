@@ -226,8 +226,8 @@ fn the_slot_model_fits_the_simulator() {
 fn few(seed: u64, tries: Tries) -> Plan {
     Plan {
         tries,
-        times: [60 * SEC, 70 * SEC, 130 * SEC],
-        ..Plan::new(small(seed), 130 * SEC)
+        times: [60 * SEC, 60 * SEC, 120 * SEC],
+        ..Plan::new(small(seed), 120 * SEC)
     }
 }
 

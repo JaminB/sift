@@ -10,7 +10,10 @@ use sha1::{Digest, Sha1};
 use sift_core::{info::Unfiltered, mark::Mark};
 use sift_net::{gate::Gate, gate::Lost, transport::Inspect};
 use sift_wire::{addr::Filter, encode::Out};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::{
+    future::pending,
+    net::{Ipv4Addr, SocketAddrV4},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
 const MS: Duration = Duration::from_millis(1);

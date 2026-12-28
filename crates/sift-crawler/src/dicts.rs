@@ -40,7 +40,7 @@ use sift_wire::{
 };
 use std::{
     fmt,
-    future::{Future, pending, poll_fn},
+    future::{Future, poll_fn},
     io,
     pin::{Pin, pin},
     sync::{Arc, Mutex},

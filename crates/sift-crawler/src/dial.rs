@@ -76,7 +76,7 @@ pub enum End {
     Dict,
     /// Without: a failed handshake, or anything after it.
     NoDict,
-    /// Sift ended it before it was decided: another peer was faster (H5), the way out was lost, a shutdown.
+    /// Sift ended it before it was decided: the way out was lost, there was no room for the dict, a shutdown.
     GivenUp,
 }
 
@@ -170,8 +170,7 @@ impl Dials {
 }
 
 /// The permission for one connection, while it is not there yet. When it is dropped, no connection came about: it was
-/// refused, took too long, or Sift gave it up because another peer was faster (H5). That one is often dead, so all of them
-/// rest alike.
+/// refused, took too long, or was given up because the way out was lost. All of them rest alike.
 #[must_use = "the connection counts as failed when this is dropped"]
 pub struct Slot(Guard);
 

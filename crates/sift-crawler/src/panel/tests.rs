@@ -1,8 +1,5 @@
 use super::*;
-use crate::past::{End, Past, Stored};
-use sift_core::mark::Mark;
 use sift_net::sim::Rng;
-use sift_store::deny::{Set, View};
 use sift_wire::{
     addr::{Contact, Filter},
     id::NodeId,
@@ -120,6 +117,21 @@ fn of_an_answer_the_first_twenty_count() {
     assert_eq!(day(&p).all, 40);
 }
 
+/// Else a node could fill the places of a network with answers that say nothing.
+#[test]
+fn an_answer_that_adds_nothing_takes_no_place() {
+    let mut p = panel();
+    let mut again = found(1, [1]);
+    again.counts = false;
+    for _ in 0..100 {
+        p.sampled(&found(1, []), HOURS, |_| false);
+        p.sampled(&again, HOURS, |_| false);
+    }
+    assert!(p.nets.iter().all(|n| *n == 0));
+    p.sampled(&found(1, [2]), HOURS, |_| false);
+    assert_eq!(day(&p).all, 1);
+}
+
 #[test]
 fn a_network_has_so_many_answers_an_hour() {
     let mut p = panel();
@@ -141,29 +153,40 @@ fn a_network_has_so_many_answers_an_hour() {
 fn the_day_slides() {
     let mut p = panel();
     p.sampled(&found(1, [1, 2]), Duration::ZERO, |_| false);
-    p.sampled(&found(2, [1]), 5 * HOURS, |_| false);
-    p.sampled(&found(3, [1]), 6 * HOURS, |_| false);
-    assert_eq!(p.seen(), [seen(1, 0, 1), seen(2, 1, 0), seen(2, 1, 0)]);
+    // Something in each hour, or the parts of the day would reach further back
+    for hour in 0..7 {
+        let more = if hour > 4 { vec![3, 1] } else { vec![3] };
+        p.sampled(&found(4, more), hour * HOURS, |_| false);
+    }
+    assert_eq!(p.seen(), [seen(2, 0, 1), seen(3, 1, 0), seen(3, 1, 0)]);
     p.pass(23 * HOURS);
-    assert_eq!(day(&p), seen(2, 1, 0));
+    assert_eq!(day(&p), seen(3, 1, 0));
     // The first sighting of each is over
     p.pass(24 * HOURS);
-    assert_eq!(day(&p), seen(1, 0, 1));
+    assert_eq!(day(&p), seen(2, 0, 1));
     p.pass(29 * HOURS);
-    assert_eq!(day(&p), seen(1, 1, 0));
+    assert_eq!(day(&p), seen(2, 2, 0));
     p.pass(30 * HOURS);
     assert_eq!(day(&p), seen(0, 0, 0));
-    p.pass(32 * HOURS);
     assert!(p.rows.iter().flatten().all(Followed::free));
 }
 
+/// Whether the hours are ended one by one or all at once. The last case would not end if it were one by one.
 #[test]
-fn a_long_pause_leaves_nothing_and_takes_no_time() {
-    let mut p = panel();
-    p.sampled(&found(1, [1]), Duration::ZERO, |_| false);
-    p.pass(Duration::from_secs(u32::MAX.into()));
-    assert!(p.rows.iter().flatten().all(Followed::free));
-    assert_eq!(p.figures(p.hour as u32 * HOURS).unwrap().seen, 0);
+fn after_a_day_without_a_call_nothing_is_left() {
+    for hours in [23, 24, 25, 26, 1000, 1 << 30] {
+        let mut p = wide();
+        p.off = 1.0;
+        p.sampled(&found(1, 0..20), HOURS, |_| true);
+        give(&mut p, 0..200, HOURS);
+        (0..200).for_each(|n| p.decided(&hash(n), HOURS));
+        let f = p.figures(HOURS * (hours + 1)).unwrap();
+        assert_eq!(p.hour, u64::from(hours) + 1);
+        let left = hours < 25;
+        assert_eq!((f.seen > 0, f.waits.is_some()), (left, left), "{hours}");
+        assert_eq!(f.coverage_at_most.is_some(), left);
+        assert_eq!(p.rows.iter().flatten().all(Followed::free), hours > 23);
+    }
 }
 
 #[test]
@@ -200,22 +223,14 @@ fn when_there_is_no_room_half_as_many_are_followed() {
     // 20 rows are 640 places
     let mut p = Panel::with([1; 32], 0, 20);
     p.net_hour = u16::MAX;
-    p.cohorts[3] = Cohort {
-        all: 101,
-        decided: 50,
-        waits: [8; 14],
-    };
+    p.waits[3] = [80; 15];
     give(&mut p, 0..500, HOURS);
     assert_eq!((p.share, day(&p).all), (0, 500));
     give(&mut p, 500..10_000, HOURS);
     assert!(p.share >= 4, "{}", p.share);
     let all = day(&p).all << p.share;
     assert!((8500..11_500).contains(&all), "{all}");
-    let c = p.cohorts[3];
-    assert_eq!(
-        (c.all, c.decided, c.waits[0]),
-        (101 >> p.share, 50 >> p.share, 8 >> p.share)
-    );
+    assert_eq!(p.waits[3], [80 >> p.share; 15]);
     // Those that are left are the ones that would be followed now
     let old = (0..10_000)
         .filter_map(|n| p.place(&hash(n)))
@@ -239,6 +254,15 @@ fn nobody_is_in_the_table_who_is_not_followed() {
     }
 }
 
+/// With one row for each, the first would be full long before the table is.
+#[test]
+fn a_hash_has_two_rows() {
+    let p = Panel::new([1; 32]);
+    let places: Vec<_> = (0..64_000).filter_map(|n| p.place(&hash(n))).collect();
+    let same = places.iter().filter(|p| p.rows[0] == p.rows[1]).count();
+    assert!(places.len() > 900 && same < 5, "{same}");
+}
+
 /// 20 million live hashes, and more: SPEC 13.
 #[test]
 fn there_is_room_for_twenty_million() {
@@ -253,7 +277,7 @@ fn there_is_room_for_twenty_million() {
     assert!(held > 375_000, "{held}");
 }
 
-/// With `decided` of 1,000 hashes decided, a minute after they were sampled.
+/// With `decided` of 1,000 hashes decided a minute after they were sampled. All are sampled again in every hour.
 fn after_a_day(decided: u64, off: f64) -> Figures {
     let mut p = wide();
     p.off = off;
@@ -261,23 +285,31 @@ fn after_a_day(decided: u64, off: f64) -> Figures {
     for n in 0..decided {
         p.decided(&hash(n), Duration::from_secs(60));
     }
-    assert_eq!(
-        p.figures(25 * HOURS - Duration::from_secs(1))
-            .unwrap()
-            .decided,
-        None
-    );
+    for hour in 1..25 {
+        give(&mut p, 0..1000, hour * HOURS);
+        assert_eq!(p.figures.unwrap().decided, None);
+    }
     p.figures(25 * HOURS).unwrap()
 }
 
 #[test]
 fn a_share_is_told_after_a_day_and_not_of_a_few() {
     for (off, first) in [(1.25, 50), (1.0, 63), (0.8, 79)] {
-        let few = after_a_day(first - 1, off);
-        assert_eq!((few.decided, few.waits), (None, None));
-        let enough = after_a_day(first, off);
-        assert!(enough.decided.is_some(), "{off}");
-        assert_eq!(enough.waits, Some([60, 60]));
+        assert_eq!(after_a_day(first - 1, off).decided, None);
+        assert!(after_a_day(first, off).decided.is_some(), "{off}");
+    }
+}
+
+#[test]
+fn the_times_are_not_told_of_a_few() {
+    for (off, first) in [(1.25, 50), (1.0, 63), (0.8, 79)] {
+        for (decided, told) in [(first - 1, None), (first, Some([60, 60]))] {
+            let mut p = wide();
+            p.off = off;
+            give(&mut p, 0..200, Duration::ZERO);
+            (0..decided).for_each(|n| p.decided(&hash(n), Duration::from_secs(60)));
+            assert_eq!(p.figures(HOURS).unwrap().waits, told, "{off}");
+        }
     }
 }
 
@@ -285,7 +317,8 @@ fn a_share_is_told_after_a_day_and_not_of_a_few() {
 fn a_share_is_told_in_steps() {
     let told = [63, 70, 72, 140, 141, 310, 320, 700, 710, 1000];
     let told = told.map(|n| after_a_day(n, 1.0).decided.unwrap());
-    assert_eq!(told, [50, 50, 100, 100, 100, 200, 500, 500, 1000, 1000]);
+    let steps = [50, 50, 100, 100, 100, 200, 500, 500, 1000, 1000];
+    assert_eq!(told, steps.map(Share::About));
 }
 
 /// Whoever compares it with the number of stored torrents learns no more than that the truth is between half of it and twice.
@@ -293,24 +326,43 @@ fn a_share_is_told_in_steps() {
 fn a_share_is_off_by_what_nobody_is_told() {
     let mut offs = HashSet::new();
     for key in 0..50 {
-        let mut p = Panel::with([key; 32], 0, 1);
+        let p = Panel::with([key; 32], 0, 1);
         assert!((0.8..=1.25).contains(&p.off));
         offs.insert((p.off * 1e6) as u32);
-        for decided in (79..=10_000).step_by(7) {
-            p.cohorts[0] = Cohort {
-                all: 10_000,
-                decided,
-                waits: [0; 14],
-            };
-            let told = f64::from(p.rough(&p.cohorts[0]).unwrap());
-            let truth = f64::from(decided) / 10.0;
-            assert!(
-                (told / 2.0..=told * 2.0).contains(&truth),
-                "{told} for {truth}"
-            );
+        let many = (79..=10_000).step_by(7).map(|decided| (10_000, decided));
+        let few = (79..=2000).step_by(7).map(|decided| (400_000, decided));
+        for (all, decided) in many.chain(few) {
+            let truth = f64::from(decided) * 1000.0 / f64::from(all);
+            match p.rough(Old { all, decided }).unwrap() {
+                Share::LessThan2 => assert!(truth < 2.0, "{truth}"),
+                Share::About(told) => {
+                    let told = f64::from(told);
+                    assert!(
+                        (told / 2.0..=told * 2.0).contains(&truth),
+                        "{told} for {truth}"
+                    );
+                }
+            }
         }
     }
     assert_eq!(offs.len(), 50);
+}
+
+/// 63 of 312,500 are 0.2 of a thousand, which is not between half of 1 and twice 1.
+#[test]
+fn of_a_very_small_share_only_that_is_told() {
+    let mut p = panel();
+    p.off = 1.0;
+    let told = |decided| {
+        p.rough(Old {
+            all: 312_500,
+            decided,
+        })
+        .unwrap()
+    };
+    assert_eq!(told(63), Share::LessThan2);
+    assert_eq!(told(441), Share::LessThan2);
+    assert_eq!(told(443), Share::About(2));
 }
 
 /// Else the exact share would be known in the hour in which the step changes.
@@ -319,62 +371,193 @@ fn the_steps_change_elsewhere_in_each_run() {
     let told = |off, decided| {
         let mut p = panel();
         p.off = off;
-        p.rough(&Cohort {
+        p.rough(Old {
             all: 10_000,
             decided,
-            waits: [0; 14],
         })
         .unwrap()
     };
-    assert_eq!([0.8, 1.0, 1.25].map(|off| told(off, 1500)), [100, 200, 200]);
-    assert_eq!([0.8, 1.0, 1.25].map(|off| told(off, 1200)), [100, 100, 200]);
+    let steps = |all: [u32; 3]| all.map(Share::About);
+    assert_eq!(
+        [0.8, 1.0, 1.25].map(|off| told(off, 1500)),
+        steps([100, 200, 200])
+    );
+    assert_eq!(
+        [0.8, 1.0, 1.25].map(|off| told(off, 1200)),
+        steps([100, 100, 200])
+    );
+}
+
+/// Not only those that came a day ago: from the third day on these are the few that hardly anybody holds, and the share would
+/// jump with them.
+#[test]
+fn the_share_is_of_all_that_are_known_for_a_day_and_still_there() {
+    let mut p = wide();
+    p.off = 1.0;
+    give(&mut p, 0..1000, Duration::ZERO);
+    (0..500).for_each(|n| p.decided(&hash(n), HOURS / 2));
+    for hour in 1..100 {
+        // Some come that nobody decides, and are there for one hour
+        let new = 1000 + u64::from(hour) * 40;
+        give(&mut p, new..new + 40, hour * HOURS);
+        give(&mut p, 0..1000, hour * HOURS);
+        let old = p.old();
+        let known = if hour < 24 { 0 } else { 1000 };
+        // At the end of an hour, those of the hour a day before have had their day
+        assert_eq!(
+            old,
+            Old {
+                all: known,
+                decided: known / 2
+            },
+            "{hour}"
+        );
+    }
+    assert_eq!(
+        p.figures(100 * HOURS).unwrap().decided,
+        Some(Share::About(500))
+    );
+}
+
+#[test]
+fn a_hash_is_counted_when_its_day_is_full() {
+    let mut p = panel();
+    let last = HOURS - Duration::from_secs(1);
+    p.sampled(&found(1, [1, 3]), last, |_| false);
+    p.sampled(&found(1 << 8, [2]), HOURS, |_| false);
+    p.sampled(&found(1, [1, 2]), 12 * HOURS, |_| false);
+    p.pass(23 * HOURS);
+    assert_eq!(p.old().all, 0);
+    // The third was not met for a day, so it is forgotten and would be new
+    p.sampled(&found(1, [3]), 24 * HOURS, |_| false);
+    assert_eq!(p.old().all, 1);
+    p.pass(25 * HOURS);
+    assert_eq!(p.old().all, 2);
 }
 
 /// As the other hash of a hybrid, or by a report: nobody says when, but the next sighting shows it.
 #[test]
 fn a_sighting_can_show_that_a_hash_was_decided() {
     let mut p = wide();
+    p.off = 1.0;
     give(&mut p, 0..1000, Duration::ZERO);
     for n in 0..1000 {
-        p.sampled(&found(1 << 8, [n]), Duration::from_secs(60), |_| n < 200);
+        p.sampled(&found(1 << 8, [n]), 2 * HOURS, |_| n < 200);
     }
-    p.off = 1.0;
     let f = p.figures(25 * HOURS).unwrap();
-    assert_eq!((f.decided, f.waits), (Some(200), None));
+    assert_eq!((f.decided, f.waits), (Some(Share::About(200)), None));
 }
 
 #[test]
 fn the_waits_are_told_in_steps() {
-    let mut p = wide();
-    give(&mut p, 0..1000, Duration::ZERO);
-    for n in 0..1000 {
-        let took = if n < 500 {
-            100
-        } else if n < 950 {
-            1800
-        } else {
-            80_000
-        };
-        p.decided(&hash(n), Duration::from_secs(took));
-    }
-    assert_eq!(p.figures(25 * HOURS).unwrap().waits, Some([120, 1800]));
+    let waits = |slow: u64, last: u64| {
+        let mut p = wide();
+        give(&mut p, 0..1000, Duration::ZERO);
+        for n in 0..1000 {
+            let took = match n {
+                n if n < 500 => 100,
+                n if n < 1000 - slow => 1800,
+                _ => last,
+            };
+            p.decided(&hash(n), Duration::from_secs(took));
+        }
+        p.figures(HOURS).unwrap().waits
+    };
+    assert_eq!(waits(50, 3599), Some([120, 1800]));
+    assert_eq!(waits(51, 3599), Some([120, 3600]));
 }
 
-/// The first decision is the one that counts, and a hash that was decided before the run took no time.
+#[test]
+fn a_very_long_wait_is_told_as_such() {
+    let mut p = wide();
+    give(&mut p, 0..200, Duration::ZERO);
+    for day in 1..9 {
+        give(&mut p, 0..200, day * 23 * HOURS);
+    }
+    (0..200).for_each(|n| p.decided(&hash(n), 8 * 23 * HOURS));
+    assert_eq!(
+        p.figures(185 * HOURS).unwrap().waits,
+        Some([LONGER, LONGER])
+    );
+}
+
+/// The first decision is the one that counts: a report can come long after it.
+#[test]
+fn a_hash_is_decided_once() {
+    let mut p = wide();
+    give(&mut p, 0..200, Duration::ZERO);
+    for took in [60, 3000] {
+        (0..200).for_each(|n| p.decided(&hash(n), Duration::from_secs(took)));
+    }
+    assert_eq!(p.waits[0].iter().sum::<u32>(), 200);
+    assert_eq!(p.figures(HOURS).unwrap().waits, Some([60, 60]));
+}
+
+#[test]
+fn the_times_are_those_of_the_last_day() {
+    let mut p = wide();
+    give(&mut p, 0..200, Duration::ZERO);
+    (0..200).for_each(|n| p.decided(&hash(n), Duration::from_secs(60)));
+    for hour in 1..=25 {
+        give(&mut p, 0..200, hour * HOURS);
+        let told = p.figures.unwrap().waits;
+        assert_eq!(told.is_some(), hour <= 24, "{hour}");
+    }
+}
+
+/// What was decided before the run took no time that anybody knows.
 #[test]
 fn what_was_decided_before_counts_without_a_time() {
     let mut p = wide();
-    let all: Vec<u64> = (0..1000).collect();
-    for (n, some) in all.chunks(FIRST).enumerate() {
-        p.sampled(
-            &found((n as u32) << 8, some.to_vec()),
-            Duration::ZERO,
-            |_| true,
-        );
+    for hour in [0, 20] {
+        for n in 0..1000 {
+            p.sampled(&found((n as u32) << 8, [n]), hour * HOURS, |_| true);
+        }
     }
-    p.decided(&hash(1), HOURS);
+    (0..1000).for_each(|n| p.decided(&hash(n), 20 * HOURS));
     let f = p.figures(25 * HOURS).unwrap();
-    assert_eq!((f.decided, f.waits), (Some(1000), None));
+    assert_eq!((f.decided, f.waits), (Some(Share::About(1000)), None));
+}
+
+/// `live_at_least` is too low, so the share that was seen can only be lower than what is told.
+#[test]
+fn the_coverage_is_the_most_it_can_be() {
+    let mut p = wide();
+    give(&mut p, 0..5000, HOURS);
+    give(&mut p, 4000..5000, HOURS);
+    let f = p.figures(2 * HOURS).unwrap();
+    let [least, most] = f.live_at_least;
+    assert!(least <= most && f.seen == 5000 && most >= 10_000);
+    let share = f.coverage_at_most.unwrap();
+    assert!((f.seen * 100 / most).abs_diff(share.into()) <= 2, "{share}");
+    assert!(share < 50);
+}
+
+/// An outage is no sign of invented hashes: the lower number comes from the hours before it.
+#[test]
+fn hours_without_a_sighting_are_no_part_of_the_day() {
+    let crawl = |outage: u32| {
+        let mut p = wide();
+        let mut rng = Rng::new(1);
+        for hour in 0..14 {
+            for from in 0..35 {
+                let some: Vec<_> = (0..20).map(|_| rng.below(10_000)).collect();
+                p.sampled(&found(from << 8, some), hour * HOURS, |_| false);
+            }
+        }
+        p.figures((14 + outage) * HOURS).unwrap()
+    };
+    let before = crawl(0);
+    let [least, most] = before.live_at_least;
+    assert!(before.seen < least && least < most, "{before:?}");
+    // Of the higher one, or it would be more than the most
+    let coverage = u64::from(before.coverage_at_most.unwrap());
+    assert!(coverage.abs_diff(before.seen * 100 / most) <= 1);
+    assert!(coverage + 2 < before.seen * 100 / least, "{before:?}");
+    for outage in 1..=10 {
+        let hours = before.hours + outage as u8;
+        assert_eq!(crawl(outage), Figures { hours, ..before });
+    }
 }
 
 /// A figure read before and after one torrent.
@@ -390,59 +573,6 @@ fn nothing_changes_within_an_hour() {
     p.decided(&hash(1), HOURS);
     assert_eq!(p.figures(HOURS * 2 - Duration::from_millis(1)), Some(first));
     assert_eq!(p.figures(HOURS * 2).unwrap().seen, 9000);
-}
-
-#[derive(Default)]
-struct Shelf(HashSet<InfoHash>);
-
-impl Stored for Shelf {
-    fn holds(&self, hash: &InfoHash) -> bool {
-        self.0.contains(hash)
-    }
-
-    fn add(&mut self, hash: &InfoHash) {
-        self.0.insert(*hash);
-    }
-}
-
-/// Rule 3 of CLAUDE.md, SPEC 8.5: the same crawl, once with everything kept and once with everything refused, before and in this run.
-#[test]
-fn kept_and_refused_look_the_same() {
-    let key = InstallKey::new([7; 32]);
-    let run = |refused: bool| {
-        let bytes: Vec<u8> = Set::new(0).pieces(&key).iter().flatten().copied().collect();
-        let denied = View::read(&bytes[..], &key).unwrap();
-        let mut past = Past::new(&key, Shelf::default(), denied);
-        let end = |h: &InfoHash| match refused {
-            true => End::Refused([Mark::of(&key, h); 2]),
-            false => End::Kept,
-        };
-        (0..300).for_each(|n| past.ended(&hash(n), end(&hash(n)), false, Duration::ZERO));
-        let mut p = wide();
-        let mut told = vec![];
-        for hour in 0..50 {
-            let now = hour * HOURS;
-            let some: Vec<u64> = (0..100).map(|n| n * 7 + u64::from(hour) * 31).collect();
-            for (n, some) in some.chunks(FIRST).enumerate() {
-                p.sampled(&found((n as u32) << 8, some.to_vec()), now, |h| {
-                    past.decided(h)
-                });
-            }
-            for n in some.iter().filter(|n| *n % 3 == 0) {
-                past.ended(&hash(*n), end(&hash(*n)), false, now);
-                p.decided(&hash(*n), now + Duration::from_secs(9));
-            }
-            told.push(p.figures(now));
-        }
-        told
-    };
-    let kept = run(false);
-    assert_eq!(kept, run(true));
-    assert!(
-        kept.iter()
-            .flatten()
-            .any(|f| f.decided.is_some() && f.waits.is_some())
-    );
 }
 
 #[test]

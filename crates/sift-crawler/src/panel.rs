@@ -2,7 +2,8 @@
 //! run, is followed: when it was first sampled, its latest three sightings, and whether it was decided. In memory only.
 //!
 //! **What comes out** is [`Figures`], numbers of all followed hashes together, made once an hour. A torrent that was kept
-//! and one that was refused are the same here from the start: [`Panel::decided`] is not told which it was. Whoever takes
+//! and one that was refused are the same here from the start: [`Panel::decided`] is not told which it was. [`Past`](crate::past::Past) calls it, by
+//! which every end of a torrent comes. Whoever takes
 //! the number of stored torrents from what is said here must not find the refused ones either, so the share of decided
 //! ones is only said roughly, and off by a factor that nobody is told ([`Panel::rough`]).
 //!
@@ -26,7 +27,8 @@ const ROWS: usize = 13_020;
 const NET_HOUR: u16 = 32;
 
 const HOUR: u64 = 3600;
-/// Hours of a day, and in what parts of it the lower estimate is made.
+/// Hours of a day, and in what parts of it the lower estimate is made. Of these only the hours count in which something was
+/// sampled: an outage is no sign of invented hashes.
 const DAY: u8 = 24;
 const WINDOWS: [u8; 3] = [6, 12, DAY];
 
@@ -40,12 +42,12 @@ const FEW: f64 = 50.0 * OFF[1];
 const FEW_HOLD_IT: f64 = 0.75;
 /// The first digits in which rough numbers are said.
 const ROUGH: [u32; 3] = [1, 2, 5];
-/// The steps for the time until a hash is decided, in seconds.
-const WAITS: [u32; 14] = [
-    1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 18_000, 43_200, 90_000,
+/// The steps for the time until a hash is decided, in seconds. The last one is all that is longer than a week.
+const WAITS: [u32; 15] = [
+    1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 7200, 18_000, 86_400, 604_800, LONGER,
 ];
-/// It was decided before it was first sampled in this run.
-const BEFORE: u8 = u8::MAX;
+/// Stands for more than a week in [`Figures::waits`].
+pub const LONGER: u32 = u32::MAX;
 
 /// A hash that is followed. 12 bytes, none of which is the hash, or of any use without the key.
 #[derive(Clone, Copy, Default)]
@@ -56,8 +58,7 @@ struct Followed {
     /// How many hours ago its latest three sightings were, the latest first. 1 is the running hour, 0 is none. Three are
     /// enough to know for every part of the day whether there was none, one, two or more.
     ago: [u8; 3],
-    /// 0 until it is decided. Then which of [`WAITS`] it took, from 1, or [`BEFORE`].
-    decided: u8,
+    decided: bool,
 }
 
 const _: () = assert!(size_of::<Followed>() * ROW * ROWS <= 5_000_000);
@@ -73,10 +74,14 @@ impl Followed {
         self.ago.iter().filter(within).count()
     }
 
-    /// An hour has passed. After 25 a sighting is forgotten: by then it is known whether a hash was decided in its first day.
+    /// An hour has passed. After a day a sighting is forgotten, and the hash with its last one.
     fn age(&mut self) {
         for ago in &mut self.ago {
-            *ago = if *ago == 0 || *ago > DAY { 0 } else { *ago + 1 };
+            *ago = if *ago == 0 || *ago >= DAY {
+                0
+            } else {
+                *ago + 1
+            };
         }
     }
 }
@@ -88,12 +93,11 @@ struct Place {
     tag: u32,
 }
 
-/// Those first sampled in one hour, looked at a day later.
-#[derive(Clone, Copy, Default)]
-struct Cohort {
+/// Hashes that were sampled in the last day, and were first sampled before that.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Old {
     all: u32,
     decided: u32,
-    waits: [u32; WAITS.len()],
 }
 
 /// How often hashes were seen: all of them, once, twice.
@@ -119,6 +123,15 @@ impl Seen {
     }
 }
 
+/// A share that is only roughly told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    /// Under 2 of a thousand, and nothing more is known.
+    LessThan2,
+    /// Of a thousand: 2, 5, 10, 20 and so on. The true one is between half of it and twice as much.
+    About(u32),
+}
+
 /// What may be told of the panel. Nothing in it is about a single hash or a part of the hashes, and nothing says how many torrents
 /// were refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,16 +141,18 @@ pub struct Figures {
     /// Hashes sampled in them, and of these the ones sampled once. In two digits.
     pub seen: u64,
     pub once: u64,
-    /// Hashes that nodes could have shown in these hours, at least. The first is harder to push up by inventing hashes, the
-    /// second is Chao's estimate for the whole time. In two digits, rounded down.
-    pub live: [u64; 2],
-    /// `seen` as a share of the second and of the first of these. In percent.
-    pub coverage: [u8; 2],
-    /// Of those first sampled a day or two ago, how many of a thousand were decided within a day. Only 1, 2, 5, 10, 20 and so on:
-    /// the true one is between half of it and twice as much. None while there are too few.
-    pub decided: Option<u32>,
-    /// In how many seconds half and 95% of the decided ones were, at most. It ends with the decision and not with the index, which the
-    /// crawler does not see.
+    /// Hashes that nodes could have shown in these hours, at least: there can be many times as many, and nothing here shows it (SPEC
+    /// 8.5). The first is harder to push up by inventing hashes, the second is Chao's estimate for the whole time. In two digits,
+    /// rounded down.
+    pub live_at_least: [u64; 2],
+    /// `seen` as a share of the second of these, in percent. As there are at least so many, this is what was seen at most. Invented
+    /// hashes push it down. None when nothing was seen.
+    pub coverage_at_most: Option<u8>,
+    /// Of the hashes that were sampled in the last day and first sampled before that, how many are decided by now. So those that come
+    /// and are gone within a day are not in it. None while there are too few, and in the first day.
+    pub decided: Option<Share>,
+    /// In how many seconds from the first sample half and 95% of the torrents were decided that were decided in the last day,
+    /// at most, or [`LONGER`]. It ends with the decision and not with the index, which the crawler does not see.
     pub waits: Option<[u32; 2]>,
 }
 
@@ -153,8 +168,10 @@ pub struct Panel {
     /// Answers of each /16 in it, and how many of them count.
     nets: Vec<u16>,
     net_hour: u16,
-    /// Of the last 24 hours, by the hour.
-    cohorts: [Cohort; DAY as usize],
+    /// In which of the latest hours something was sampled, the running one in the lowest bit.
+    busy: u32,
+    /// How long those took that were decided in the last 24 hours, by the hour in which they were.
+    waits: [[u32; WAITS.len()]; DAY as usize],
     figures: Option<Figures>,
 }
 
@@ -183,7 +200,8 @@ impl Panel {
             hour: 0,
             nets: vec![0; 1 << 16],
             net_hour: NET_HOUR,
-            cohorts: Default::default(),
+            busy: 0,
+            waits: Default::default(),
             figures: None,
         }
     }
@@ -196,7 +214,14 @@ impl Panel {
         panel
     }
 
-    /// What [`Figures::live`] is made of, of the hours up to now.
+    /// Hashes in it, and how many of these are decided.
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        let all = || self.rows.iter().flatten().filter(|f| !f.free());
+        (all().count(), all().filter(|f| f.decided).count())
+    }
+
+    /// What [`Figures::live_at_least`] is made of, of the hours up to now.
     #[cfg(test)]
     pub(crate) fn live(&self) -> [f64; 2] {
         live(&self.seen())
@@ -204,14 +229,20 @@ impl Panel {
 
     /// Takes the samples of a node, whatever is known of them: the refused and the stored ones too, or the numbers would tell
     /// of them. `decided` says whether a hash was kept or refused before, and not which.
-    pub fn sampled(&mut self, f: &Found, now: Duration, decided: impl Fn(&InfoHash) -> bool) {
+    pub(crate) fn sampled(
+        &mut self,
+        f: &Found,
+        now: Duration,
+        decided: impl Fn(&InfoHash) -> bool,
+    ) {
         self.pass(now);
+        let hashes = &f.samples.hashes[..f.samples.hashes.len().min(FIRST)];
         let count = &mut self.nets[(net(f.from) >> 8) as usize];
-        if !f.counts || *count >= self.net_hour {
+        // One without a hash says nothing, and must not take the place of one that does
+        if !f.counts || hashes.is_empty() || *count >= self.net_hour {
             return;
         }
         *count += 1;
-        let hashes = &f.samples.hashes[..f.samples.hashes.len().min(FIRST)];
         for (n, hash) in hashes.iter().enumerate() {
             if hashes[..n].contains(hash) {
                 continue;
@@ -223,19 +254,25 @@ impl Panel {
     }
 
     /// The filter has kept this torrent or refused it. Which of the two is not to be said here.
-    pub fn decided(&mut self, hash: &InfoHash, now: Duration) {
+    pub(crate) fn decided(&mut self, hash: &InfoHash, now: Duration) {
         self.pass(now);
         let Some(place) = self.place(hash) else {
             return;
         };
-        if let Some(f) = self.find(place) {
-            f.decide(now);
+        let Some(f) = self.find(place) else {
+            return;
+        };
+        if std::mem::replace(&mut f.decided, true) {
+            return;
         }
+        let took = seconds(now).saturating_sub(f.first);
+        let step = WAITS.iter().position(|w| took <= *w).unwrap_or(0);
+        self.waits[slot(self.hour)][step] += 1;
     }
 
     /// What there is to say, as of the last full hour. The same for a whole hour, so that nobody reads it before and after one
     /// torrent. None in the first hour.
-    pub fn figures(&mut self, now: Duration) -> Option<Figures> {
+    pub(crate) fn figures(&mut self, now: Duration) -> Option<Figures> {
         self.pass(now);
         self.figures
     }
@@ -261,19 +298,18 @@ impl Panel {
     }
 
     fn sighting(&mut self, p: Place, decided: bool, now: Duration) {
+        self.busy |= 1;
         if let Some(f) = self.find(p) {
             f.ago = [1, f.ago[0], f.ago[1]];
-            // Nobody said when
-            if decided && f.decided == 0 {
-                f.decided = BEFORE;
-            }
+            // Nobody said when, so it has no part in the times
+            f.decided |= decided;
             return;
         }
         let new = Followed {
             tag: p.tag,
             first: seconds(now),
             ago: [1, 0, 0],
-            decided: if decided { BEFORE } else { 0 },
+            decided,
         };
         let room = |row: &usize| self.rows[*row].iter().filter(|f| f.free()).count();
         let [a, b] = p.rows;
@@ -298,40 +334,38 @@ impl Panel {
                 *f = Followed::default();
             }
         }
-        for c in &mut self.cohorts {
-            c.all /= 2;
-            c.decided /= 2;
-            c.waits.iter_mut().for_each(|n| *n /= 2);
-        }
+        self.waits.iter_mut().flatten().for_each(|n| *n /= 2);
     }
 
     /// Ends the hours that are over.
     fn pass(&mut self, now: Duration) {
         let hour = now.as_secs() / HOUR;
-        // After so many without a call nothing is left
-        self.hour = self.hour.max(hour.saturating_sub(2 * u64::from(DAY) + 2));
+        if hour.saturating_sub(self.hour) > DAY.into() {
+            // Nothing is left of it, so no hour of it has to be ended by itself
+            self.rows.fill([Followed::default(); ROW]);
+            self.nets.fill(0);
+            self.waits = Default::default();
+            self.busy = 0;
+            self.hour = hour - 1;
+        }
         while self.hour < hour {
             self.end_hour();
-            self.hour += 1;
         }
     }
 
     fn end_hour(&mut self) {
-        let mut cohort = Cohort::default();
-        if let Some(day_ago) = self.hour.checked_sub(DAY.into()) {
-            let of = |f: &&Followed| !f.free() && u64::from(f.first) / HOUR == day_ago;
-            let its = self.rows.iter().flatten().filter(of);
-            its.for_each(|f| cohort.add(f.decided));
-        }
-        self.cohorts[(self.hour % u64::from(DAY)) as usize] = cohort;
         self.figures = Some(self.tell());
         self.rows.iter_mut().flatten().for_each(Followed::age);
         self.nets.fill(0);
+        self.busy <<= 1;
+        self.hour += 1;
+        self.waits[slot(self.hour)] = Default::default();
     }
 
     /// How often the followed hashes were seen in each part of the day.
     fn seen(&self) -> [Seen; WINDOWS.len()] {
-        WINDOWS.map(|hours| {
+        WINDOWS.map(|busy| {
+            let hours = self.reach(busy);
             let mut seen = Seen::default();
             let all = self.rows.iter().flatten();
             all.for_each(|f| seen.add(f.times(hours)));
@@ -339,31 +373,38 @@ impl Panel {
         })
     }
 
+    /// How many hours back the latest hours lie in which something was sampled, so many of them. A day at most.
+    fn reach(&self, busy: u8) -> u8 {
+        let enough = |hours: &u8| (self.busy << (32 - hours)).count_ones() >= busy.into();
+        (1..DAY).find(enough).unwrap_or(DAY)
+    }
+
+    /// Who had a whole day to be decided. All that are still sampled and not only those that came a day ago: from the third day on
+    /// these are few, and those among them that hardly anybody holds.
+    fn old(&self) -> Old {
+        let day_ago = (self.hour + 1).saturating_sub(DAY.into()) * HOUR;
+        let mut old = Old::default();
+        let all = self.rows.iter().flatten();
+        for f in all.filter(|f| !f.free() && u64::from(f.first) < day_ago) {
+            old.all += 1;
+            old.decided += u32::from(f.decided);
+        }
+        old
+    }
+
     fn tell(&self) -> Figures {
         let seen = self.seen();
         let [.., day] = seen;
         let live = live(&seen);
         let scale = |n: f64| two_digits((n * 2f64.powi(self.share as i32)) as u64);
-        let share = |of: f64| (day.all as f64 * 100.0 / of.max(1.0)) as u8;
-        let mut cohort = Cohort::default();
-        for c in &self.cohorts {
-            cohort.all += c.all;
-            cohort.decided += c.decided;
-            cohort
-                .waits
-                .iter_mut()
-                .zip(c.waits)
-                .for_each(|(n, c)| *n += c);
-        }
-        let decided = self.rough(&cohort);
         Figures {
             hours: (self.hour + 1).min(DAY.into()) as u8,
             seen: scale(day.all as f64),
             once: scale(day.once as f64),
-            live: live.map(scale),
-            coverage: [share(live[1]), share(live[0])],
-            decided,
-            waits: decided.and_then(|_| cohort.waits(self.off)),
+            live_at_least: live.map(scale),
+            coverage_at_most: (day.all > 0).then(|| (day.all as f64 * 100.0 / live[1]) as u8),
+            decided: self.rough(self.old()),
+            waits: self.waited(),
         }
     }
 
@@ -372,19 +413,39 @@ impl Panel {
     /// Everybody can see how many torrents are stored. With the exact share of the decided ones the rest would be the refused.
     /// Steps alone would not do: when the share goes from one to the next, it is known exactly for an hour. So before that the
     /// number is off by a factor of this run.
-    fn rough(&self, day: &Cohort) -> Option<u32> {
-        let decided = f64::from(day.decided) * self.off;
+    fn rough(&self, old: Old) -> Option<Share> {
+        let decided = f64::from(old.decided) * self.off;
         if decided < FEW {
             return None;
         }
-        let share = decided * 1000.0 / f64::from(day.all);
+        let share = decided * 1000.0 / f64::from(old.all);
         let steps = [1, 10, 100]
             .into_iter()
             .flat_map(|of| ROUGH.map(|d| d * of));
         let steps = steps.chain([1000]);
         // Next to each other they are at most 2.5 times apart, so with the factor it is never as far off as 2
         let far = |step: &u32| (share / f64::from(*step)).ln().abs();
-        steps.min_by(|a, b| far(a).total_cmp(&far(b)))
+        let step = steps.min_by(|a, b| far(a).total_cmp(&far(b)))?;
+        // Nothing lies under the first step, so all that is less is there too
+        Some(match step {
+            1 => Share::LessThan2,
+            step => Share::About(step),
+        })
+    }
+
+    fn waited(&self) -> Option<[u32; 2]> {
+        let sums: [u32; WAITS.len()] =
+            std::array::from_fn(|n| self.waits.iter().map(|w| w[n]).sum());
+        let all: u32 = sums.iter().sum();
+        let within = |percent: u32| {
+            let mut sum = 0;
+            let step = sums.iter().position(|n| {
+                sum += n;
+                u64::from(sum) * 100 >= u64::from(all) * u64::from(percent)
+            });
+            WAITS[step.unwrap_or(0)]
+        };
+        (f64::from(all) * self.off >= FEW).then(|| [within(50), within(95)])
     }
 }
 
@@ -399,38 +460,9 @@ fn live(seen: &[Seen; WINDOWS.len()]) -> [f64; 2] {
     [least.fold(f64::MAX, f64::min).max(all), all + day.unseen()]
 }
 
-impl Followed {
-    fn decide(&mut self, now: Duration) {
-        if self.decided == 0 {
-            let took = seconds(now).saturating_sub(self.first);
-            let step = WAITS.iter().position(|w| took <= *w);
-            self.decided = step.map_or(BEFORE, |n| n as u8 + 1);
-        }
-    }
-}
-
-impl Cohort {
-    fn add(&mut self, decided: u8) {
-        self.all += 1;
-        self.decided += u32::from(decided > 0);
-        if let Some(n) = self.waits.get_mut(usize::from(decided).wrapping_sub(1)) {
-            *n += 1;
-        }
-    }
-
-    /// Of the ones that were decided in this run.
-    fn waits(&self, off: f64) -> Option<[u32; 2]> {
-        let all: u32 = self.waits.iter().sum();
-        let within = |percent: u32| {
-            let mut sum = 0;
-            let step = self.waits.iter().position(|n| {
-                sum += n;
-                u64::from(sum) * 100 >= u64::from(all) * u64::from(percent)
-            });
-            WAITS[step.unwrap_or(0)]
-        };
-        (f64::from(all) * off >= FEW).then(|| [within(50), within(95)])
-    }
+/// Where the times of this hour are.
+fn slot(hour: u64) -> usize {
+    (hour % u64::from(DAY)) as usize
 }
 
 fn follows(tag: u32, share: u32) -> bool {

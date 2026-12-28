@@ -2030,9 +2030,9 @@ packets lost, default budgets; the keeper takes everything at once]. Datagrams s
 
 | World | Seeds | For each torrent, over the hour | In five minutes, lowest and highest |
 | --- | --- | --- | --- |
-| nodes give other samples every 10 minutes | 3 | 17.6 to 18.0 | 6 and 319 |
-| the same, and the walk has its first hour (8.2) | 3 | 17.5 to 18.6 | 10 and 564 |
-| nodes give the same samples for 6 hours | 3 | 34.5 to 36.5 | hardly a torrent in the last 20 minutes |
+| nodes give other samples every 10 minutes | 3 | 17.6 to 18.1 | 6 and 203 |
+| the same, and the walk has its first hour (8.2) | 3 | 18.0 to 18.9 | 10 and 416 |
+| nodes give the same samples for 6 hours | 3 | 34.5 to 37.3 | hardly a torrent in the last 20 minutes |
 
 So it is under 40 over the hour and not in every part of it. Between minute 30 and 40 few torrents came in every run with other samples. By then the share of hashes that exist among those that were asked about had fallen from
 about 37% to between 12% and 17%, and five minutes later it was 47% to 64%; the queue to E, 5,000 long, holds what was found some three minutes before, so the torrents follow later. Why the share falls and rises again was not found out; the

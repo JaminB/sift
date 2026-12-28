@@ -1939,6 +1939,8 @@ and fast fields for size, counts, dates, type and risk. The index is derived and
   the disk, as by a kill and by a power cut: it always went on from its last commit. Errors of the disk at each step never have it made anew. A real process was killed with real files 8 times.
 * **Files:** Tantivy's own way to the disk makes files that all accounts can read, keeps lock files, and puts temporary ones there. Sift gives
   it one of its own (`disk.rs`): owner-only, each file synced, the lists written beside and renamed. Only the mapping is Tantivy's.
+  Its locks are kept in memory, since one process has the index: while the files of a commit are opened, none is removed. Tantivy does not wait
+  for its threads when a writer ends, so each writer has a gate, and behind a closed one nothing is changed any more.
 * **Mapped, not read.** Tantivy without a mapping reads the lists of words whole, about 140 bytes a torrent, 1.4 GB with 10 M [EST]. Mapped they are the
   system's to keep or to drop. The price is in 4.9.
 * **Windows:** a file that a search still uses can be removed all the same (tried on Windows 11, NTFS). One that another program holds, such as a virus scanner, cannot. A purge

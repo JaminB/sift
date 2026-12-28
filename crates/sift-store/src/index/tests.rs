@@ -925,7 +925,12 @@ fn another_schema_is_no_index_of_this_sift() {
     let mut b = Schema::builder();
     b.add_u64_field("id", FAST);
     let folder = Folder::default();
-    tantivy::Index::create(Sealed(folder.dir()), b.build(), IndexSettings::default()).unwrap();
+    tantivy::Index::create(
+        Sealed::new(folder.dir()),
+        b.build(),
+        IndexSettings::default(),
+    )
+    .unwrap();
     assert_eq!(Index::open(folder.dir()).err(), Some(Fault::Behind));
     assert_eq!(
         Index::open(Folder::default().dir()).err(),
@@ -1032,6 +1037,38 @@ fn after_a_purge_the_words_of_a_deleted_torrent_are_in_no_file() {
 }
 
 /// On Windows another program can hold an old file. The purge says that it is not done, and later that it is.
+/// Tantivy asks for that lock before it looks which files can go, and before it opens those of a commit.
+#[test]
+fn no_file_goes_while_somebody_opens_the_last_commit() {
+    let store = store_of(0..20);
+    let (index, mut writer) = begin(&Folder::default(), &store.shelf());
+    let opens = index.dir.acquire_lock(&tantivy::directory::META_LOCK);
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| tell.send(writer.swept()).unwrap());
+        let soon = std::time::Duration::from_millis(50);
+        assert!(told.recv_timeout(soon).is_err());
+        drop(opens);
+        assert_eq!(told.recv().unwrap(), Ok(true));
+    });
+}
+
+#[test]
+fn there_is_one_writer_and_nothing_of_the_last_one_goes_on() {
+    let store = store_of(0..20);
+    let folder = Folder::default();
+    let (index, writer) = begin(&folder, &store.shelf());
+    let second = Writer::new(&index).map(|_| ());
+    assert_eq!(second, Err(Fault::Io(io::ErrorKind::Other)));
+    let own = writer.gate.clone();
+    own.sync_directory().unwrap();
+    assert!(own.atomic_write(Path::new("late"), b"").is_ok());
+    drop(writer);
+    assert!(own.atomic_write(Path::new("later"), b"").is_err());
+    assert!(!folder.files().contains_key(Path::new("later")));
+    Writer::new(&index).unwrap();
+}
+
 #[test]
 fn a_purge_says_when_an_old_file_is_still_there() {
     const NAME: &str = "vorpalgrindle";

@@ -382,7 +382,7 @@ fn read_label(text: &str) -> Option<Mark> {
 /// has it mapped.
 pub fn check(dir: Box<dyn Directory>) -> Result<BTreeSet<PathBuf>, Fault> {
     guarded(|| {
-        let index = tantivy::Index::open(Sealed(dir.clone()))?;
+        let index = tantivy::Index::open(Sealed::new(dir.clone()))?;
         let files = files(&index)?;
         for path in files.iter().filter(|p| !is_list(p)) {
             if !sound(&*dir, path)? {
@@ -435,7 +435,9 @@ fn sound(dir: &dyn Directory, path: &Path) -> Result<bool, Fault> {
 /// An open index, for all who search. Cheap to clone. What it sees is the last commit, and nobody waits for the writer.
 #[derive(Clone)]
 pub struct Index {
+    /// Only to read. Each writer has one of its own.
     index: tantivy::Index,
+    dir: Sealed,
     reader: IndexReader,
     fields: Fields,
 }
@@ -450,15 +452,20 @@ impl Index {
     /// Begins an empty one in an empty directory.
     pub fn make(dir: Box<dyn Directory>) -> Result<Self, Fault> {
         guarded(|| {
-            let index = tantivy::Index::create(Sealed(dir), schema().0, IndexSettings::default())?;
-            Self::of(index)
+            let dir = Sealed::new(dir);
+            let settings = IndexSettings::default();
+            Self::of(
+                tantivy::Index::create(dir.clone(), schema().0, settings)?,
+                dir,
+            )
         })
     }
 
     /// Opens one that [`check`] found whole.
     pub fn open(dir: Box<dyn Directory>) -> Result<Self, Fault> {
         guarded(|| {
-            let index = Self::of(tantivy::Index::open(Sealed(dir))?)?;
+            let dir = Sealed::new(dir);
+            let index = Self::of(tantivy::Index::open(dir.clone())?, dir)?;
             if index.index.schema() != schema().0 {
                 return Err(Fault::Behind);
             }
@@ -467,11 +474,12 @@ impl Index {
         })
     }
 
-    fn of(index: tantivy::Index) -> Result<Self, Fault> {
+    fn of(index: tantivy::Index, dir: Sealed) -> Result<Self, Fault> {
         let reader = index.reader_builder().reload_policy(ReloadPolicy::Manual);
         Ok(Self {
             reader: reader.try_into()?,
             index,
+            dir,
             fields: schema().1,
         })
     }
@@ -647,6 +655,9 @@ pub struct Followed {
 /// them. The first two end their work with an error when they panic. **The third ends the process**, whoever waits for it.
 pub struct Writer {
     index: Index,
+    /// The same index behind a gate, which is closed when this writer goes.
+    own: tantivy::Index,
+    gate: Sealed,
     /// Not there after an error: only a new `Writer` goes on.
     writer: Option<IndexWriter<Waiting>>,
     mark: Option<Mark>,
@@ -662,17 +673,17 @@ impl fmt::Debug for Writer {
 impl Drop for Writer {
     /// Waits for Tantivy's first thread. What was not committed is gone.
     fn drop(&mut self) {
-        let _ = survived(|| drop(self.writer.take()));
+        self.end();
     }
 }
 
-fn writer(index: &Index, merges: bool) -> Result<IndexWriter<Waiting>, Fault> {
+fn writer(index: &tantivy::Index, merges: bool) -> Result<IndexWriter<Waiting>, Fault> {
     let options = IndexWriterOptions::builder()
         .memory_budget_per_thread(MEMORY)
         .num_worker_threads(1)
         .num_merge_threads(1)
         .build();
-    let writer = index.index.writer_with_options(options)?;
+    let writer = index.writer_with_options(options)?;
     if merges {
         let mut policy = LogMergePolicy::default();
         policy.set_del_docs_ratio_before_merge(DELETED);
@@ -684,15 +695,19 @@ fn writer(index: &Index, merges: bool) -> Result<IndexWriter<Waiting>, Fault> {
 }
 
 impl Writer {
-    /// There may be only one at a time.
+    /// There may be only one at a time: a second is refused with [`Fault::Io`].
     pub fn new(index: &Index) -> Result<Self, Fault> {
         guarded(|| {
-            let writer = writer(index, true)?;
+            let gate = index.dir.another();
+            let own = tantivy::Index::open(gate.clone())?;
+            let writer = writer(&own, true)?;
             // A writer that was cut off can have left files under the names that this one takes next
             writer.garbage_collect_files().wait()?;
             // One that failed after its commit was on the disk did not tell those who search
             index.reader.reload()?;
             Ok(Self {
+                own,
+                gate,
                 writer: Some(writer),
                 mark: index.mark()?,
                 index: index.clone(),
@@ -716,9 +731,14 @@ impl Writer {
     fn with<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T, Fault>) -> Result<T, Fault> {
         let done = guarded(|| work(self));
         if done.is_err() {
-            let _ = survived(|| drop(self.writer.take()));
+            self.end();
         }
         done
+    }
+
+    fn end(&mut self) {
+        self.gate.close();
+        let _ = survived(|| drop(self.writer.take()));
     }
 
     fn writer(&mut self) -> Result<&mut IndexWriter<Waiting>, Fault> {
@@ -894,14 +914,14 @@ impl Writer {
             if let Some(old) = this.writer.take() {
                 old.wait_merging_threads()?;
             }
-            let mut alone = writer(&this.index, false)?;
-            for segment in this.index.index.searchable_segment_metas()? {
+            let mut alone = writer(&this.own, false)?;
+            for segment in this.own.searchable_segment_metas()? {
                 if segment.has_deletes() {
                     alone.merge(&[segment.id()]).wait()?;
                 }
             }
             alone.wait_merging_threads()?;
-            this.writer = Some(writer(&this.index, true)?);
+            this.writer = Some(writer(&this.own, true)?);
             this.index.reader.reload()?;
             this.sweep()
         })
@@ -914,9 +934,8 @@ impl Writer {
 
     fn sweep(&mut self) -> Result<bool, Fault> {
         self.writer()?.garbage_collect_files().wait()?;
-        let index = &self.index.index;
-        let needed = files(index)?;
-        let there = index.directory().list_managed_files();
+        let needed = files(&self.own)?;
+        let there = self.own.directory().list_managed_files();
         Ok(there.iter().all(|f| needed.contains(f)))
     }
 }

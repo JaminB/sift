@@ -118,6 +118,7 @@ fn measure(plan: Plan) -> Yield {
 }
 
 /// The workers alone.
+#[path = "tests/alone/tests.rs"]
 mod alone;
 
 /// A small world with one kind of peer.

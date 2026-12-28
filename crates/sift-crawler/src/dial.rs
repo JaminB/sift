@@ -105,7 +105,7 @@ impl Dials {
     /// Whether this peer may be connected to for this torrent. If so, it is counted, and the connection has to be opened
     /// at once: the slot is the permission for exactly one.
     pub fn dial(&mut self, to: Contact, hash: &InfoHash, now: Duration) -> Result<Slot, No> {
-        self.settle(now);
+        self.take_in(now);
         if self.tried.has(to, hash) {
             return Err(No::Never);
         }
@@ -142,7 +142,7 @@ impl Dials {
 
     /// Takes in what has ended. A rest begins now, so it can only be longer than it has to be. [`dial`](Self::dial) does it
     /// too, but may not be called for a while.
-    pub fn settle(&mut self, now: Duration) {
+    pub fn take_in(&mut self, now: Duration) {
         for Ended { to, hash, how } in std::mem::take(&mut *lock(&self.ended)) {
             self.open.remove(&ip(to));
             let pause = now.saturating_add(PAUSE);

@@ -214,11 +214,11 @@ impl Bench {
     }
 }
 
-/// A day has to do, or something never ends.
+/// An hour has to do, or something never ends.
 fn go(test: impl Future<Output = ()>) {
     run(async {
-        let day = timeout(86_400 * SEC, test).await;
-        day.expect("it never ends");
+        let hour = timeout(3600 * SEC, test).await;
+        hour.expect("it never ends");
     });
 }
 
@@ -468,7 +468,9 @@ fn every_end_has_its_verdict() {
             assert_eq!(b.end(&ended).await.0, end, "{cause:?}");
             assert_eq!(b.ended(cause), 1, "{cause:?}: {:?}", b.crew.tally());
             assert_eq!(b.last(c), last, "{cause:?}");
+            // The rest began when the attempt ended, and not when somebody asks
             let now = b.crew.0.now();
+            sleep(30 * SEC).await;
             let Err(No::Rest(until)) = b.may_dial(c) else {
                 panic!("{cause:?}: no rest");
             };
@@ -857,6 +859,10 @@ fn a_dict_waits_for_room_and_is_given_up_without_blame() {
             assert_eq!(b.last(peer(1)), None);
             let now = b.crew.0.now();
             assert!(matches!(b.may_dial(peer(1)), Err(No::Rest(t)) if t <= now + 61 * SEC));
+            // It may be asked for the same dict again
+            sleep(61 * SEC).await;
+            b.fetch(hash, &[peer(1)]).await;
+            assert!(b.queue.recv().await.is_some());
         });
     }
 }
@@ -949,4 +955,79 @@ fn what_the_filter_refuses_is_said_with_two_marks() {
             }
         });
     }
+}
+
+/// Whoever has a whole /16 has one voice in how long Sift waits, as `usual` says: here that it is told the /16.
+#[test]
+fn a_whole_network_has_one_voice_in_the_wait() {
+    for (apart, shorter) in [(false, false), (true, true)] {
+        go(async {
+            let mut b = Bench::new();
+            let [first, ..] = peer(1).addr().ip().octets();
+            for n in 0..40 {
+                let (hash, dict) = dict(1000 + usize::from(n));
+                let [net, host] = if apart { [n, 0] } else { [0, n] };
+                let at = SocketAddrV4::new(Ipv4Addr::new(first, net, host, 1), 6881);
+                let c = Filter::new(vec![]).allow(at).unwrap();
+                b.peer(c, good(&hash, &dict));
+                b.fetch(hash, &[c]).await;
+                assert!(b.queue.recv().await.is_some());
+            }
+            let wait = lock(&b.crew.0.inner).usual.wait();
+            assert_eq!(wait < MOST, shorter, "{wait:?}");
+        });
+    }
+}
+
+/// A refusal is an answer: the way out is there, so the silence of another peer is its own.
+#[test]
+fn a_refusal_shows_that_the_way_out_is_there() {
+    for (does, end) in [
+        (Peer::Fails(io::ErrorKind::ConnectionRefused), End::Failed),
+        (Peer::Dead, End::GivenUp),
+    ] {
+        go(async {
+            let b = Bench::new();
+            b.peer(peer(1), does);
+            let silent = b.fetch(InfoHash([2; 20]), &[peer(2)]).await;
+            b.fetch(InfoHash([1; 20]), &[peer(1)]).await;
+            assert_eq!(b.end(&silent).await.0, end);
+        });
+    }
+}
+
+/// A connection can notice the loss before the worker does. Then too it is not the peer's doing.
+#[test]
+fn a_loss_on_the_connection_itself_is_not_the_peers_doing() {
+    go(async {
+        use io::ErrorKind::{ConnectionReset, NetworkDown};
+        for (kind, cause) in [
+            (NetworkDown, Cause::NoWord),
+            (ConnectionReset, Cause::HungUp),
+        ] {
+            let broken = async { Err::<(), _>(kind.into()) };
+            let got = in_time(Instant::now() + SEC, Cause::Stalled, broken).await;
+            assert_eq!(got, Err(cause));
+        }
+    });
+}
+
+/// The 5 s for peers that rest begin anew after each connection, however long that took.
+#[test]
+fn time_spent_with_one_peer_is_not_taken_from_the_wait_for_the_next() {
+    go(async {
+        let mut b = Bench::new();
+        let (other, one) = dict(5000);
+        let (hash, two) = dict(6000);
+        b.peer(peer(1), Peer::Up(100 * MS, vec![]));
+        b.peer(peer(2), good(&other, &one));
+        b.fetch(hash, &[peer(1), peer(2)]).await;
+        // Just before the first one's 5 s are over, the second is busy with another torrent
+        sleep(4800 * MS).await;
+        b.fetch(other, &[peer(2)]).await;
+        assert_eq!(b.queue.recv().await.unwrap().dict.bytes(), one);
+        b.peer(peer(2), good(&hash, &two));
+        assert_eq!(b.queue.recv().await.unwrap().dict.bytes(), two);
+        assert_eq!(b.dials().len(), 3);
+    });
 }

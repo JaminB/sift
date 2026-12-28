@@ -498,7 +498,7 @@ impl<T: Transport> Shared<T> {
             Err(_) => dial::End::NoDict,
         });
         let mut inner = lock(&self.inner);
-        inner.dials.settle(self.now());
+        inner.dials.take_in(self.now());
         match got {
             Ok((dict, room)) => {
                 inner.repute.note(to, Last::Dict);
@@ -522,7 +522,7 @@ impl<T: Transport> Shared<T> {
     fn not_connected(&self, to: Contact, kind: Option<io::ErrorKind>, began: Duration) -> Came {
         use io::ErrorKind::{ConnectionRefused, HostUnreachable, Other, TimedOut};
         let mut inner = lock(&self.inner);
-        inner.dials.settle(self.now());
+        inner.dials.take_in(self.now());
         let heard = inner.alive.is_some_and(|at| at > began);
         let cause = match kind {
             Some(ConnectionRefused) => {

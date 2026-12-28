@@ -607,6 +607,12 @@ fn a_yes_is_as_old_as_the_look() {
     assert!(left.get().unwrap() <= YES_LASTS - slow);
 }
 
+/// It refuses one invented word.
+fn sieve() -> Sieve {
+    let rules = sift_filter::rules::RuleSet::load(&rule_set(1), sift_core::VERSION);
+    Sieve::new(Arc::new(rules.unwrap()))
+}
+
 /// The seal of the crawler, which has the key.
 fn cache(n: u8, key: [u8; 32]) -> Vec<u8> {
     let nodes = [[185, 0, 0, n, 0, 1]];
@@ -630,6 +636,7 @@ fn a_node_cache_is_kept_for_the_next_start_when_it_is_one() {
         let (records, _) = Records::open(&data, None, now()).unwrap();
         let writer = Writer {
             records,
+            sieve: sieve(),
             data,
             around: desk.clone(),
         };
@@ -695,6 +702,7 @@ fn writing(desk: &Desk, data: &Arc<Data>) -> thread::JoinHandle<()> {
     let (records, _) = Records::open(data, None, now()).unwrap();
     let writer = Writer {
         records,
+        sieve: sieve(),
         data: data.clone(),
         around: desk.clone(),
     };
@@ -745,6 +753,78 @@ fn a_torrent_known_as_refused_is_not_stored() {
         assert_eq!(stored, kept, "{n}");
         assert_eq!(fs::read(dir.0.join("sift.log")).unwrap(), before, "{n}");
     }
+}
+
+/// SPEC 3, 4.4: what the keeper's own filter refuses is marked under every hash the record has, counts against what the crawler
+/// may bar in an hour, and has no line of its own in the log.
+#[test]
+fn what_the_keeper_refuses_is_marked_like_any_other() {
+    let dir = Dir::new("run-refuses");
+    let (data, mut desk, _crawler) = set_on_desk(&dir);
+    desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+    let log = || fs::read_to_string(dir.0.join("sift.log")).unwrap();
+    let before = log();
+    let (v1, v2) = (|n| InfoHash([n; 20]), |n| V2Hash([n; 32]));
+    let all = [
+        Hashes::V1(v1(1)),
+        Hashes::V2(v2(2)),
+        Hashes::Hybrid(v1(3), v2(4)),
+    ];
+    let writing = writing(&desk, &data);
+    for hashes in all {
+        let mut record = sift_core::testkit::record("a quokkel", 1);
+        record.hashes = hashes;
+        desk.record(record, Met { nodes: 1, peers: 1 });
+    }
+    desk.finish(Duration::from_secs(60));
+    writing.join().unwrap();
+    let marked = |hash| desk.with(|inside| inside.deny.as_ref().unwrap().holds(&hash));
+    for hash in [v1(1), v2(2).short(), v1(3), v2(4).short()] {
+        assert_eq!(marked(Mark::of(&InstallKey::new(KEY), &hash)), Some(true));
+    }
+    assert!(all.iter().all(|h| seen(&data, &h.key()).is_none()));
+    assert_eq!(log(), before);
+    // Without a key there is nothing to mark with, and nothing to say
+    desk.with(|inside| inside.key = None);
+    Around::bar(&desk, &Hashes::V1(v1(9)));
+    assert_eq!(marked(Mark::of(&InstallKey::new(KEY), &v1(9))), Some(false));
+    // A crawler that was taken over bars no more torrents this way than with marks
+    desk.with(|inside| inside.key = Some(InstallKey::new(KEY)));
+    for n in 0..20_000_u32 {
+        let mut hash = [0; 20];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        Around::bar(&desk, &Hashes::V1(InfoHash(hash)));
+    }
+    let said = Event::DenyTooFast.to_string();
+    assert_eq!(log().lines().filter(|l| l.ends_with(&said)).count(), 1);
+}
+
+/// SPEC 4.6: a torrent that was stored under other rules is read once more with those of now before anybody sees it. The store
+/// gives back all that the filter needs for that.
+#[test]
+fn what_was_stored_is_filtered_with_the_rules_of_now() {
+    let dir = Dir::new("run-now");
+    let data = Arc::new(Data::open(&dir.0).unwrap());
+    let (mut records, _) = Records::open(&data, None, now()).unwrap();
+    let once = sift_store::records::Sighting {
+        times: 1,
+        nodes: 1,
+        peers: None,
+    };
+    let mut hidden = sift_core::testkit::record("plum", 1);
+    hidden.publisher = Some("a quokkel".into());
+    hidden.hashes = Hashes::V1(InfoHash([2; 20]));
+    for record in [&sift_core::testkit::record("plum", 1), &hidden] {
+        records.add(record, once, now().wall).unwrap();
+    }
+    records.commit(now()).unwrap();
+    let mut sieve = sieve();
+    let shelf = records.shelf().snapshot().unwrap();
+    let mut passes = |n| {
+        let id = shelf.id(&InfoHash([n; 20])).unwrap().unwrap();
+        sieve.once_more(shelf.record(id).unwrap().unwrap()).is_ok()
+    };
+    assert_eq!([passes(1), passes(2)], [true, false]);
 }
 
 /// Nobody can say then that it was not refused.

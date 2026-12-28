@@ -278,3 +278,131 @@ fn a_stop_is_noticed_while_the_keeper_is_slow() {
         assert_eq!(metadata.used(), 0);
     });
 }
+
+/// SPEC 4.1, 13: over any cap by one, a dict is refused whole and marked with both its hashes, and what is just within it is a
+/// record. The names are all good, so it is the cap and not the filter.
+#[test]
+fn a_dict_over_any_cap_is_refused_and_marked() {
+    use sift_core::info::{
+        MAX_COMPONENT, MAX_DEPTH, MAX_EXTRA, MAX_FILES, MAX_NAME, MAX_OTHER_KEYS, MAX_PARTS,
+    };
+    let text = |s: &str| format!("{}:{s}", s.len());
+    let torrent = |files: &[Vec<String>], name: &str, keys: &[String]| {
+        // Sorted, and all of them before "files" or after "pieces"
+        let list: String = files
+            .iter()
+            .map(|path| {
+                let path: String = path.iter().map(|part| text(part)).collect();
+                format!("d6:lengthi0e4:pathl{path}ee")
+            })
+            .collect();
+        let others: String = keys.iter().map(|key| text(key) + "i1e").collect();
+        let tail = format!("4:name{}12:piece lengthi16384e6:pieces0:", text(name));
+        format!("d5:filesl{list}e{tail}{others}e").into_bytes()
+    };
+    let one = |parts: Vec<String>| vec![parts];
+    let keys = |n: usize| (0..n).map(|n| format!("x{n:02}")).collect::<Vec<_>>();
+    let a = |n: usize| "a".repeat(n);
+    let plum = || vec![a(1)];
+    // Each path has 32 parts of its own
+    let parts = |n: usize| {
+        let all = (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
+        all.chunks(MAX_DEPTH).map(<[_]>::to_vec).collect::<Vec<_>>()
+    };
+    let files = |n: usize| (0..n).map(|n| vec![n.to_string()]).collect::<Vec<_>>();
+    type Make<'a> = &'a dyn Fn(usize) -> Vec<u8>;
+    let cases: [(&str, usize, Make); 7] = [
+        ("name", MAX_NAME, &|n| torrent(&one(plum()), &a(n), &[])),
+        ("part", MAX_COMPONENT, &|n| {
+            torrent(&one(vec![a(n)]), "plum", &[])
+        }),
+        ("depth", MAX_DEPTH, &|n| {
+            torrent(&one(vec![a(1); n]), "plum", &[])
+        }),
+        ("key", MAX_EXTRA, &|n| {
+            torrent(&one(plum()), "plum", &["x".repeat(n)])
+        }),
+        ("keys", MAX_OTHER_KEYS, &|n| {
+            torrent(&one(plum()), "plum", &keys(n))
+        }),
+        ("files", MAX_FILES, &|n| torrent(&files(n), "plum", &[])),
+        ("parts", MAX_PARTS, &|n| torrent(&parts(n), "plum", &[])),
+    ];
+    let mut judge = judge(16 << 20);
+    let metadata = Metadata::new(&Budgets::default());
+    let mut read = |dict: &[u8]| {
+        let hash = InfoHash(Sha1::digest(dict).into());
+        let verified = fetched(dict, hash);
+        let room = metadata.hold(1).unwrap();
+        let judged = judge.judge(&verified, &room);
+        assert!(judged.marks == Mark::both(&key(), &verified));
+        judged.record.is_some()
+    };
+    for (what, most, make) in cases {
+        assert!(read(&make(most)), "{what}");
+        assert!(!read(&make(most + 1)), "{what}");
+    }
+}
+
+/// SPEC 4.4: as a sum over a thousand refused torrents, with nothing said of the last few.
+#[test]
+fn why_torrents_were_refused_is_told_of_many_together() {
+    let mut sums = Sums::default();
+    let mut after = |torrents: u32, all| {
+        let told = (0..torrents).map(|_| sums.after(all));
+        let told: Vec<_> = told.collect();
+        assert!(told[..told.len() - 1].iter().all(Option::is_none));
+        told[told.len() - 1]
+    };
+    assert_eq!(MANY, 1000);
+    assert_eq!(after(999, [3, 1]), None);
+    assert_eq!(after(1, [4, 1]), Some([4, 1]));
+    assert_eq!(after(999, [9, 1]), None);
+    assert_eq!(after(1, [9, 1]), Some([5, 0]));
+    assert_eq!(after(1000, [9, 1]), Some([0, 0]));
+}
+
+/// The same through the whole stage: no number comes behind any mark but the last of each thousand torrents.
+#[test]
+fn no_count_stands_beside_a_single_refusal() {
+    let unreadable = |n: u32| {
+        let name = [&b"pl\xf6m "[..], format!("{n:04}").as_bytes()].concat();
+        let head = [b"d6:lengthi5e4:name9:", &name[..]].concat();
+        [
+            &head[..],
+            b"12:piece lengthi16384e6:pieces20:",
+            &[b'p'; 20],
+            b"e",
+        ]
+        .concat()
+    };
+    block_on(async {
+        let metadata = Metadata::new(&Budgets::default());
+        let (out, mut frames) = Outbox::new(10_000, 32 << 20);
+        let (give, take) = mpsc::channel(3000);
+        for n in 0..2500 {
+            // Every tenth has a name that is no UTF-8. In between is one that is kept
+            let dict = match n % 10 {
+                0 => unreadable(n),
+                1 => dict(&format!("plum {n:04}")),
+                _ => dict(&format!("quokkel {n:04}")),
+            };
+            give.try_send(torrent(&dict, &metadata).0).unwrap();
+        }
+        drop(give);
+        run(judge(1 << 20), take, out, Where::Here, go_on()).await;
+        let (mut marks, mut counts) = (0, Vec::new());
+        for message in heard(&mut frames) {
+            match message {
+                ToKeeper::Refused(_) => marks += 1,
+                ToKeeper::Count(counter, sum) => counts.push((marks, counter, sum)),
+                ToKeeper::Record(..) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(marks, 2 * 2250);
+        let unreadable = |at, sum| (at, Counter::Unreadable, sum);
+        // Of 10 torrents 9 are refused, so the thousandth is in the 112th ten
+        assert_eq!(counts, [unreadable(2000, 112), unreadable(4000, 111)]);
+    });
+}

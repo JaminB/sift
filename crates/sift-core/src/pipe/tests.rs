@@ -38,6 +38,7 @@ fn holds(m: &ToKeeper) -> &'static str {
         }
         ToKeeper::Count(Counter::QueriesSent | Counter::AnswersHeard, _) => "a number",
         ToKeeper::Count(Counter::PeersTried, _) => "a number",
+        ToKeeper::Count(Counter::Unreadable | Counter::Panicked, _) => "a number",
         ToKeeper::Event(Event::WayOutReady | Event::WayOutLost) => "one of a list",
         ToKeeper::Event(Event::NoLandlock | Event::AddressForbidden) => "one of a list",
         ToKeeper::Event(Event::ProxyUnreachable | Event::ProxySilent) => "one of a list",

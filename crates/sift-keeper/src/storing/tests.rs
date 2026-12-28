@@ -17,6 +17,11 @@ struct Bench {
     failed: Arc<Mutex<Option<files::Error>>>,
     /// Is called whenever the writer asks for the time, which it does before each commit and each file.
     looks: Arc<Mutex<Option<Look>>>,
+    /// What the keeper knows as refused, and what the writer refused itself.
+    known: Arc<Mutex<Vec<InfoHash>>>,
+    refused: Arc<Mutex<Vec<Hashes>>>,
+    /// Is called whenever the writer asks whether a torrent was refused before.
+    asked: Arc<Mutex<Option<Look>>>,
 }
 
 type Look = Box<dyn FnMut() + Send>;
@@ -28,6 +33,9 @@ impl Bench {
             said: Arc::default(),
             failed: Arc::default(),
             looks: Arc::default(),
+            known: Arc::default(),
+            refused: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -37,6 +45,7 @@ impl Bench {
         Work {
             writer: Writer {
                 records,
+                sieve: sieve(),
                 data,
                 around: self.clone(),
             },
@@ -68,6 +77,23 @@ impl Around for Bench {
     fn failed(&self, why: files::Error) {
         self.failed.lock().unwrap().get_or_insert(why);
     }
+
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool {
+        if let Some(asked) = &mut *self.asked.lock().unwrap() {
+            asked();
+        }
+        self.known.lock().unwrap().contains(&hashes.key())
+    }
+
+    fn bar(&self, hashes: &Hashes) {
+        self.refused.lock().unwrap().push(*hashes);
+    }
+}
+
+/// It refuses one invented word.
+fn sieve() -> Sieve {
+    let rules = sift_filter::rules::RuleSet::load(&crate::testkit::rule_set(1), sift_core::VERSION);
+    Sieve::new(Arc::new(rules.unwrap()))
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -358,4 +384,140 @@ fn the_node_cache_is_written_now_and_then_and_a_failure_ends_nothing() {
         "{said:?}"
     );
     assert_eq!(*bench.failed.lock().unwrap(), None);
+}
+
+/// Everything in the folder, by name.
+fn files(dir: &Dir) -> Vec<(String, Vec<u8>)> {
+    let read = |name: String| (name.clone(), fs::read(dir.0.join(name)).unwrap());
+    dir.names().into_iter().map(read).collect()
+}
+
+/// SPEC 4.1, 15: nothing is written before the filter ran. The writer asks for what was refused before right after the filter,
+/// and right before the store; at that moment the disk is as it was, and nothing waits. A torrent that the filter refuses does
+/// not come as far, and is told to whoever marks it.
+#[test]
+fn nothing_is_written_before_the_filter_ran() {
+    let dir = Dir::new("storing-filter");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    // Windows gives the bytes to nobody while the store is open, so there it is the length and the time only
+    let store = dir.0.join("store.redb");
+    let look = move || {
+        let about = fs::metadata(&store).unwrap();
+        (
+            fs::read(&store).ok(),
+            about.len(),
+            about.modified().unwrap(),
+        )
+    };
+    let before = look();
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let seen = asks.clone();
+    *bench.asked.lock().unwrap() = Some(Box::new(move || {
+        seen.lock().unwrap().push(look());
+    }));
+    let word = |n| Record {
+        publisher: Some("vel quokkel".into()),
+        ..torrent(n, 0)
+    };
+    let hand = |work: &mut Work<Bench>, record| {
+        assert!(work.take(Job::Record(Box::new(record), MET, at(1))));
+        let asked = std::mem::take(&mut *asks.lock().unwrap());
+        (asked, work.writer.records.waits())
+    };
+    assert_eq!(hand(&mut work, word(1)), (vec![], false));
+    assert_eq!(*bench.refused.lock().unwrap(), [word(1).hashes]);
+    assert_eq!(hand(&mut work, torrent(2, 0)), (vec![before], true));
+    assert_eq!(hand(&mut work, word(3)), (vec![], true));
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    assert_eq!(held(&dir), [(2, 3, 3, 1)]);
+    assert!(files(&dir).iter().all(|(_, bytes)| !has(bytes, b"quokkel")));
+    assert!(files(&dir).iter().any(|(_, bytes)| has(bytes, b"plum")));
+    // Not a word of it
+    assert!(bench.said.lock().unwrap().is_empty());
+}
+
+fn has(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|w| w == what)
+}
+
+/// The refusal of a hash can arrive while its record waits: for its turn, or for room in a store whose disk is full. What is in
+/// the store stays there, whatever a crawler says later.
+#[test]
+fn a_refusal_that_comes_while_the_record_waits_still_counts() {
+    let dir = Dir::new("storing-later");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let queue = work.queue.clone();
+    for n in [1, 2] {
+        queue.record(torrent(n, 0), MET, at(1), never);
+    }
+    bench.known.lock().unwrap().push(hash(1));
+    for _ in 0..2 {
+        let Ok(Some(job)) = queue.next(LOOK) else {
+            panic!("nothing waits");
+        };
+        assert!(work.take(job));
+    }
+    // Fills what may wait, and the refusal comes with the commit that makes room
+    let once = Sighting {
+        times: 1,
+        nodes: 0,
+        peers: None,
+    };
+    while work.writer.records.sight(hash(2), once, at(1)).is_ok() {}
+    let known = bench.known.clone();
+    *bench.looks.lock().unwrap() = Some(Box::new(move || {
+        known.lock().unwrap().extend([hash(2), hash(3)]);
+    }));
+    assert!(work.take(Job::Record(Box::new(torrent(3, 0)), MET, at(1))));
+    assert!(work.take(Job::Record(Box::new(torrent(4, 0)), MET, at(1))));
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    let there: Vec<u32> = held(&dir).iter().map(|t| t.0).collect();
+    assert_eq!(there, [2, 4]);
+    // It was not this filter that refused them
+    assert!(bench.refused.lock().unwrap().is_empty());
+}
+
+/// SPEC 8.2: 64 MiB of records that are slow to filter would keep Sift from ending, and a system that shuts down does not wait.
+/// What is left out is neither stored nor marked, since nobody read it.
+#[test]
+fn when_the_time_is_over_no_record_is_begun_with() {
+    let dir = Dir::new("storing-late");
+    let bench = Bench::new();
+    let mut work = bench.work(&dir);
+    let word = |n| Record {
+        source: Some("quokkel".into()),
+        ..torrent(n, 0)
+    };
+    for n in [1, 3, 5] {
+        work.queue.record(torrent(n, 0), MET, at(1), never);
+        work.queue.record(word(n + 1), MET, at(1), never);
+    }
+    let queue = work.queue.clone();
+    let mut next = || {
+        let Ok(Some(job)) = queue.next(LOOK) else {
+            panic!("nothing waits");
+        };
+        assert!(work.take(job));
+        bench.refused.lock().unwrap().len()
+    };
+    assert_eq!([next(), next()], [0, 1]);
+    // However little time is left, it goes on for a second
+    queue.close(Duration::ZERO);
+    let left = |waiting: &Waiting| waiting.late.unwrap() - waiting.end.unwrap();
+    assert_eq!(queue.with(|waiting, _| left(&waiting)), FILTER);
+    assert_eq!([next(), next()], [1, 2]);
+    queue.with(|mut waiting, _| waiting.late = Some(Instant::now()));
+    assert_eq!([next(), next()], [2, 2]);
+    work.last(Instant::now() + Duration::from_secs(60));
+    drop(work);
+    let there: Vec<u32> = held(&dir).iter().map(|t| t.0).collect();
+    assert_eq!(there, [1, 3]);
+    // With more time than that it goes on for as long
+    let queue = Queue::default();
+    queue.close(Duration::from_secs(9));
+    assert_eq!(queue.with(|waiting, _| left(&waiting)), Duration::ZERO);
 }

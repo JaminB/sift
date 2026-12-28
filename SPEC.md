@@ -138,11 +138,31 @@ already clean; paths, sums, piece numbers and the number of padding files that g
 follows from the names and lengths (7) is not sent: the keeper works it out itself, so a crawler that was taken over
 cannot lie about it. File identities are sent, since the keeper never sees the piece hashes; it checks that the files
 can have them, not that they are true (5.1). It can lie about the rest, and send a record that no filter has read: that
-only a filtered torrent becomes a record is certain in the crawler alone. The keeper filters what it reads from the
-store before it shows it (4.6); whether it also filters what comes out of the pipe is decided with the store (#37).
+only a filtered torrent becomes a record is certain in the crawler alone.
+
+**So the keeper filters each record once more before it stores it** (#37), with the rules the crawler has. Without that,
+rule 2 of 4.1 would hold only as long as nobody takes over the crawler, the process that reads what strangers send. It is
+done in the thread that writes the store, right before the store, and not in the one that reads the pipe: refusals, events
+and the last message do not wait for it.
+* **What it reads** is every string of the record, each in every way of rule 3 in 4.1. All text that is kept is in the
+  record, already cleaned (7), so what an honest crawler lets through passes here too, with no more steps than the first time.
+* **What it refuses** is wiped and marked, and the log has no word of it. The marks count against what the crawler may add in an
+  hour (4.4), since it chose the torrent. A record of a torrent that is not a hybrid has one of its two hashes only, so there is
+  one mark. Under the other hash the torrent would be fetched, and refused, once more.
+* **What it costs** is what F costs, a second time: over 203 pairs of torrents and rule sets the second took as long as the first
+  (median). With invented rule sets made to be slow, a torrent of 1 file took 0.02 ms, of 10 files 0.3 to 0.4 ms, of 100 files 2 to 4
+  ms and of 1,000 files 18 to 42 ms. A dict of 3.4 MiB took 0.9 to 2.1 s with 50,000 names as releases have them, and 3 to 4.5 s with
+  names full of signs; the slowest kind, timed once, took 5 to 9 s [measured, release build, one machine that had other work]. At 5
+  torrents a second of 100 files that is about 2% of a core. A slow record holds up the writer and what waits behind it for its few
+  seconds, and nothing is lost by it but time. Only when Windows shuts down, and ends the keeper after 5 s, can one that
+  was begun with cost the last commit; what was in it is met again.
+* **What it does not do:** a crawler that was taken over can still send a made-up record whose text passes. And both
+  processes use the same code, so an input that gets past the one filter by a mistake in it gets past the other.
 
 **What was refused before the keeper does not store.** It drops a record if either of its hashes has a mark in the do-not-fetch set. The log has no word of it: a line would tell that a refused torrent was among these. Without the set or the key
-it stores none.
+it stores none. The writer looks right before each try to store, so a mark counts that came while the record waited in the
+queue or for room on the disk. A mark that comes after the record is in the store takes nothing out: a crawler that was
+taken over could empty the store that way.
 
 With a record go two small numbers: how many different nodes sampled the hash (16 at most, and the keeper takes a larger number for 16) and how many peers were named for it. Of
 torrents that are stored and were met again there is a message of its own: up to 1,024 hashes, each with how often it was a sample, added up
@@ -270,7 +290,8 @@ the tests pins that.
    source for any conditional around the call.
 2. Order for every torrent: fetch, verify the hash (SHA-1, or SHA-256 truncated to 20 bytes for a v2 torrent), bounded parse, **filter**, then everything else. Unverified
    bytes are dropped and never filtered or kept. Nothing a filter did not read is stored: an info dict that
-   exceeds a parse cap (section 13) is refused whole, never truncated and kept.
+   exceeds a parse cap (section 13) is refused whole, never truncated and kept. This is done in the crawler, and the
+   keeper filters the record again before it writes it (3).
 3. The filter reads the name, `name.utf-8`, every component of every path in `files` and in a v2 `file tree`,
    and every other string kept from the info dict (`source`, `publisher`, and the like). It gets each in every way
    that Sift or a common client may show it: as received; as Sift keeps it (section 7); without `/` and `\`, which
@@ -509,8 +530,8 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
   acceptable torrents is skipped until the generation drops out. The whole set is at most 56 MiB, in each process.
 * **What the crawler may add.** The keeper takes at most as many new marks an hour as the budget brings torrents at the
   targets of 8.5, all of them refused (18,000 at the defaults), and none once the generation is full. The log says so,
-  once an hour. Marks of the keeper's own (report, refuse-list, new rules) are always taken; the log says when they go
-  past what the generation was made for.
+  once an hour. What the keeper's filter refuses of the crawler's records (3) counts as the crawler's. Marks of the keeper's
+  own (report, refuse-list, new rules) are always taken; the log says when they go past what the generation was made for.
 * **What this does not stop.** The keeper cannot check a refusal, since a mark says nothing about its torrent. So a
   crawler that was taken over can bar torrents it chooses, at 18,000 an hour up to 7.3 million in a generation, which takes
   17 days. The 0.5% above are the good torrents barred by accident, not a bound on this. The log says once a day when a
@@ -563,6 +584,9 @@ over a cap once fetched and verified, malformed, operator refuse-list, user repo
   is not tried without end.
 * Counters are kept as numbers only (shown in `/v1/stats`): they name nothing. The content filter has one, whichever of
   its rules it was, and beside it only how many torrents had a name that is not UTF-8 (4.2).
+* **No number comes beside a single mark.** How many torrents had a name that is not UTF-8, and at how many the filter
+  panicked (4.9), the crawler says as a sum once per 1,000 refused torrents: a number right behind a mark would be its reason.
+  What the last few came to is never said. The keeper shows and keeps neither yet.
 * Candidate hashes not yet fetched live in memory only. Sift keeps no on-disk backlog of unknown hashes.
 
 ### 4.5 Rule updates, re-scan and purge
@@ -587,6 +611,9 @@ search meanwhile.
 
 ### 4.6 At search and on report
 
+* A record can have been stored under older rules, so whatever takes one out of the store to show it, or anything made of it,
+  gives it to the filter first, with the rules of now (`Sieve::once_more`). Nothing in the keeper takes one out yet; a scan
+  holds that no such line comes unseen.
 * Each result page passes through the current filter before it is returned (cheap: at most 100 items). A hit
   is purged as in 4.5 and left out.
 * A query whose own text the filter refuses returns an empty result, exactly like a query with no
@@ -642,7 +669,7 @@ content in either direction.
 | `store.redb` damaged as a whole, of a newer Sift, open to other accounts, or held by another program for 5 s | does not start; what is in it is left as it is, and Sift says what can be done | nothing to search |
 | Single torrents in `store.redb` damaged (8.6) | goes on without them; counted | those are left out |
 | The do-not-fetch set or the store cannot be saved (a full disk) | tried again every 5 s; after 60 s it is stopped, and Sift ends | until then |
-| Filter panics on an input | that torrent is refused; counted | that item left out |
+| Filter panics on an input | that torrent is refused; counted. In the keeper too, where it is not counted | that item left out |
 
 **Which rule set is used.** There are two: the file `rules/rules.bin` and the one built in. One that is missing, too
 large, damaged, cut off, without a rule in it, not signed with a key of 4.3, made for another version of the normaliser or
@@ -1546,10 +1573,11 @@ up, for 131,072 hashes at most, and more are left out.
 
 **G has a queue of its own in the keeper**, of 64 MiB, between the pipe and the one thread that writes the store. A commit can take seconds and a full disk is tried for a minute (4.9);
 meanwhile refusals, events and the last message are read on. When it is full the pipe waits, and with it F and E, and nothing is thrown away. Only a Sift that is
-ending waits for no room there: what is left out was never told as stored, and is met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
+ending waits for no room there: what is left out was never told as stored, and is met again. The one thread filters each record again before it stores it (3). After the end was said it begins with no record later than the time that is left for the disk (4.4), and with
+none after 1 s if that is less; one that it did not read is wiped, neither stored nor marked, and met again. The node cache needs no room, and one waits at most: the newest. When the store could not be saved for a minute, Sift ends and says why, as with refusals.
 
 **Shutdown order:** stop A and C (no more UDP); close E's connections with a 2 s deadline; F reads for a moment longer (below); G commits
-what was refused, then the store, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
+what was refused, then the store and what the writer refused meanwhile, then the index, then writes the node cache; exit. There is no index yet; its place is behind the commit of the store (#36). On loss of egress, A, C and E stop at once and
 F and G drain. After it everything goes on by itself, but for a tunnel on Linux whose machine has another address (6.4, #128): open questions are forgotten and count against nobody, the rate starts anew, and names of the list that were being looked up are given up and asked for again (6.5). If a loss was over before
 the loop looked, it counts as one all the same. The way out itself is opened again every 10 s if the system refuses it at the start. The store commits every 10 s if there is anything to commit, or sooner when 16 MiB wait. A hard kill loses at most the last group commit and never leaves the index ahead of the store
 (the index is rebuilt from the store's commit mark at start).
@@ -2678,8 +2706,10 @@ loopback, so an accidental public send fails the build.
   rejecting case. Every limit in section 13 has its refusing case.
 * **Filter:** against synthetic rule sets built in the test. Normalisation tested with invented tokens under
   substitution, confusables, separators and mixed scripts. Tests for: no switch exists; order (nothing
-  written before the filter ran, checked with a store that records writes); refusal leaves nothing in the
-  store, index or log; re-scan and purge; fail closed for each row of 4.9. The real rule set is tested only
+  written before the filter ran, checked at the file of the store right before each write); refusal leaves nothing in the
+  store, index or log: after a run of both processes the whole data directory, the names of its files and all that was
+  printed are looked through for every refused word and hash, raw, in hex and in base32, in either case, in UTF-8 and UTF-16,
+  and a test plants each form to show that it is found. What is packed that look cannot see, so the store is asked as well; a crawler that sends what no filter read; re-scan and purge; fail closed for each row of 4.9. The real rule set is tested only
   in the private repository. The glob compiler is tested here on invented entries: each kind of wildcard, the
   same answers as a reference matcher, and a failed build for each entry it cannot express.
 * **Malware:** file identity from generated v1 and v2 torrents (same file, another name: equal; another piece

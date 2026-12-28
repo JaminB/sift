@@ -258,6 +258,12 @@ impl Records {
         known.map_err(error)
     }
 
+    /// Whether something waits for a commit.
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> bool {
+        self.store.waits()
+    }
+
     /// To be called every second or so: a [`commit`](Records::commit) when the last one is 10 s old, or 5 s if it went
     /// wrong. `None` if it is not time yet or nothing waits.
     ///

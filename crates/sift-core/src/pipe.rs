@@ -126,6 +126,10 @@ closed! {
         QueriesSent = 1,
         AnswersHeard = 2,
         PeersTried = 3,
+        /// Torrents that were refused for a name that is not UTF-8 (SPEC 4.2).
+        Unreadable = 4,
+        /// Torrents whose reading made the filter panic (SPEC 4.9).
+        Panicked = 5,
     }
 }
 

@@ -2,9 +2,14 @@
 //! only the owner's key, and there is no rule set of his in this repository. Everything but the key is the same.
 
 use super::{ROLE, myself, signals};
+#[path = "traces.rs"]
+pub mod traces;
 #[path = "world.rs"]
 mod world;
+use sha2::{Digest, Sha256};
 use sift_core::mark::{InstallKey, Mark};
+use sift_core::{pipe::Met, record::Record};
+use sift_crawler::pipe::{Outbox, Stopping};
 use sift_keeper::{
     crawler::Crawler,
     deny::{Deny, Now, install_key},
@@ -19,6 +24,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{self, Child, ChildStdout, Command, Stdio},
+    sync::Arc,
 };
 #[cfg(target_os = "linux")]
 use std::{
@@ -63,6 +69,20 @@ impl Drop for Home {
 /// What `main` does for `sift run`. With `until` it is also asked to stop when its input ends: a test cannot send Ctrl+C on
 /// Windows.
 pub fn play(home: &str, until: bool) -> ! {
+    play_with(
+        home,
+        until,
+        Path::new(env!("CARGO_BIN_EXE_sift")),
+        "crawler",
+    )
+}
+
+/// The same with a crawler that lies: [`lies`].
+pub fn play_with_a_liar(home: &str) -> ! {
+    play_with(home, true, &myself(), &format!("{ROLE}lies"))
+}
+
+fn play_with(home: &str, until: bool, program: &Path, argument: &str) -> ! {
     sift_keeper::run::end_on_panic();
     let home = Path::new(home);
     let places = Places {
@@ -80,8 +100,7 @@ pub fn play(home: &str, until: bool) -> ! {
         });
     }
     println!("Sift");
-    let sift = Path::new(env!("CARGO_BIN_EXE_sift"));
-    let ended = sift_keeper::testkit::run(&places, crawler, sift, "crawler", &keys);
+    let ended = sift_keeper::testkit::run(&places, crawler, program, argument, &keys);
     if let Err(why) = &ended {
         eprintln!("{why}");
     }
@@ -161,6 +180,22 @@ pub fn says_what_it_sees() {
     assert_eq!(log.contains("sift go-on"), sign != Some(0));
 }
 
+/// Both hashes of these bytes, whatever kind of torrent they are.
+fn both(hash: &InfoHash) -> [InfoHash; 2] {
+    let long = Sha256::digest(world::dict(hash));
+    [*hash, InfoHash(long[..20].try_into().unwrap())]
+}
+
+/// Whether a hash is marked in the set that is on the disk.
+fn marks(home: &Home, data: &Arc<Data>, now: Now) -> impl Fn(&InfoHash) -> bool + use<> {
+    let key = fs::read(home.0.join("data/install.key")).unwrap();
+    let key = InstallKey::new(key.try_into().unwrap());
+    let made = install_key(data, now.wall, [0; 32]).unwrap();
+    let (deny, events) = Deny::open(data.clone(), made, 1000, now).unwrap();
+    assert_eq!(events, []);
+    move |hash| deny.holds(&Mark::of(&key, hash))
+}
+
 /// `sift run` as a whole, from the questions to the disk: keeper, sandbox, crawler, filter and store. The way out is a proxy on
 /// this machine that this test plays, with a node and a few peers inside it. It hands nothing on. The one name in the config
 /// ends in `.invalid`, which leads nowhere, and only that proxy is told of it.
@@ -192,7 +227,7 @@ pub fn finds_and_keeps() {
         reading.join().unwrap()
     };
     let world = world::World::new();
-    let said = run(&world, &|told| told.gave.len() == 2);
+    let said = run(&world, &|told| told.gave.len() == 1 + world::BAD.len());
     let told = world.told(world::Told::clone);
     assert!(told.looked > 0);
     assert!(
@@ -201,7 +236,7 @@ pub fn finds_and_keeps() {
     );
 
     // One is kept, and it is read back as it came
-    let data = std::sync::Arc::new(Data::open(&home.0.join("data")).unwrap());
+    let data = Arc::new(Data::open(&home.0.join("data")).unwrap());
     let now = Now {
         wall: std::time::SystemTime::now(),
         running: std::time::Duration::ZERO,
@@ -214,44 +249,23 @@ pub fn finds_and_keeps() {
     assert_eq!(shelf.record(id).unwrap().unwrap().name, "plum marble");
     drop((shelf, records));
 
-    // Of the other one there is a mark
-    let key = fs::read(home.0.join("data/install.key")).unwrap();
-    let key = InstallKey::new(key.try_into().unwrap());
-    let made = install_key(&data, now.wall, [0; 32]).unwrap();
-    let (deny, events) = Deny::open(data.clone(), made, 1000, now).unwrap();
-    assert_eq!(events, []);
-    assert!(deny.holds(&Mark::of(&key, &world::REFUSED)));
-    assert!(!deny.holds(&Mark::of(&key, &world::KEPT)));
-    drop((deny, data));
+    // Of each of the others there are two marks
+    let marked = marks(&home, &data, now);
+    for bad in &world::BAD {
+        assert!(both(bad).iter().all(&marked), "{bad:?}");
+    }
+    assert!(!both(&world::KEPT).iter().any(&marked));
+    drop((marked, data));
 
     // And nothing else, in no file and in nothing that was said. Nor is a peer's address anywhere
-    let hex = |hash: &InfoHash| {
-        hash.0
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    let mut secrets = vec![
-        b"quokkel".to_vec(),
-        world::REFUSED.0.to_vec(),
-        hex(&world::REFUSED).into(),
-    ];
-    secrets.extend(world::peers().map(|peer| peer.to_vec()));
-    let has = |bytes: &[u8], what: &[u8]| {
-        bytes
-            .windows(what.len())
-            .any(|w| w.eq_ignore_ascii_case(what))
-    };
-    let mut files = Vec::new();
-    for entry in fs::read_dir(home.0.join("data")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            let bytes = fs::read(&path).unwrap();
-            assert!(!secrets.iter().any(|s| has(&bytes, s)), "{path:?}");
-            files.push(path.file_name().unwrap().to_owned().into_string().unwrap());
-        }
-    }
-    files.sort();
+    let mut all = traces::Traces::default();
+    world::WORDS.iter().for_each(|word| all.text(word));
+    let hashes = world::BAD.iter().flat_map(both);
+    hashes.for_each(|hash| all.hash(&hash));
+    world::peers().for_each(|peer| all.bytes("a peer", &peer));
+    let (found, files) = all.in_folder(&home.0.join("data"));
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(all.within(said.as_bytes()), Vec::<String>::new());
     let want = [
         "deny.bin",
         "install.key",
@@ -263,7 +277,12 @@ pub fn finds_and_keeps() {
         want.iter().all(|name| files.iter().any(|f| f == name)),
         "{files:?}"
     );
-    assert!(!secrets.iter().any(|s| has(said.as_bytes(), s)));
+    // It would have found them: what was kept is there
+    let mut kept = traces::Traces::default();
+    kept.text("plum marble");
+    kept.hash(&world::KEPT);
+    let (found, _) = kept.in_folder(&home.0.join("data"));
+    assert!(found.len() >= 2, "{found:?}");
 
     // The next run knows whom to ask without the list, and fetches neither again
     let world = world::World::new();
@@ -277,6 +296,85 @@ pub fn finds_and_keeps() {
     });
     let told = world.told(world::Told::clone);
     assert_eq!((told.named, told.looked, told.gave), (0, 0, vec![]));
+}
+
+/// How many lies there are, and which of them the keeper has to find out by itself.
+const LIES: u8 = 40;
+
+fn lied(n: u8) -> InfoHash {
+    InfoHash(std::array::from_fn(|at| n.wrapping_mul(7) ^ at as u8))
+}
+
+fn lie(n: u8) -> Record {
+    let mut record = sift_core::testkit::record(&format!("veldro {n}"), 7);
+    record.hashes = sift_core::record::Hashes::V1(lied(n));
+    // Each in another place
+    match n % 4 {
+        0 => record.source = Some("a quokkel".to_owned()),
+        1 => record.other_keys = vec!["quokkel".to_owned()],
+        2 => {
+            record.name = format!("Quokkel {n}");
+            record.files[0].path = record.name.clone();
+        }
+        _ => {}
+    }
+    record
+}
+
+/// A crawler that was taken over: it hands over as records what no filter let through (SPEC 3).
+pub async fn lies(out: Outbox, mut stopping: Stopping) {
+    let met = Met { nodes: 1, peers: 1 };
+    // The keeper is busy with this one for a while, so that the others wait
+    let file = lie(3).files.remove(0);
+    let files = (0..20_000).map(|n| sift_core::record::File {
+        path: format!("mimble {n}/veldro {n}"),
+        ..file.clone()
+    });
+    let mut slow = sift_core::testkit::torrent("veldro", files.collect());
+    slow.hashes = sift_core::record::Hashes::V1(InfoHash([200; 20]));
+    out.record(slow, met).await.unwrap();
+    for n in 0..LIES {
+        out.record(lie(n), met).await.unwrap();
+    }
+    stopping.wait().await;
+}
+
+/// The keeper filters what comes out of the pipe before it stores it. What it refuses leaves a mark and nothing else, also when
+/// that comes after the marks were saved for the last time.
+pub fn finds_out_a_liar() {
+    let home = Home::new("liar");
+    let mut keeper = home.keeper_as("liar");
+    let mut keeper = Ended(keeper.stdin(Stdio::piped()).spawn().unwrap());
+    let mut out = BufReader::new(keeper.0.stdout.take().unwrap());
+    let lines = out.by_ref().lines().map(Result::unwrap);
+    lines.take_while(|l| l != sift_sys::sandbox::WORDS).count();
+    drop(keeper.0.stdin.take());
+    let said = std::io::read_to_string(out).unwrap();
+    assert!(keeper.0.wait().unwrap().success());
+
+    let data = Arc::new(Data::open(&home.0.join("data")).unwrap());
+    let now = Now {
+        wall: std::time::SystemTime::now(),
+        running: std::time::Duration::ZERO,
+    };
+    let marked = marks(&home, &data, now);
+    let (records, _) = Records::open(&data, None, now).unwrap();
+    let shelf = records.shelf().snapshot().unwrap();
+    let mut all = traces::Traces::default();
+    all.text("quokkel");
+    for n in 0..LIES {
+        let (hash, bad) = (lied(n), n % 4 < 3);
+        assert_eq!(marked(&hash), bad, "{n}");
+        assert_eq!(shelf.id(&hash).unwrap().is_none(), bad, "{n}");
+        if bad {
+            all.hash(&hash);
+        }
+    }
+    assert!(shelf.id(&InfoHash([200; 20])).unwrap().is_some());
+    drop((shelf, records, marked, data));
+    let (found, _) = all.in_folder(&home.0.join("data"));
+    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(all.within(said.as_bytes()), Vec::<String>::new());
 }
 
 /// Asked to end in each way a system has for it. On Windows this is done by hand: a test cannot send Ctrl+C there without

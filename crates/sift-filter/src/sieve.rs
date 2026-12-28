@@ -1,12 +1,14 @@
-//! The filter as the crawler has it in its path: the [`Engine`], and what happens when it panics (SPEC 4.9).
+//! The filter as both processes have it in their path: the [`Engine`], and what happens when it panics (SPEC 4.9).
 //!
-//! There is one way through, [`Sieve::filter`], and nothing to set. A torrent whose reading panicked is refused like any
+//! There is one way through for a torrent, [`Sieve::filter`], one for a record that was made already,
+//! [`Sieve::once_more`], and nothing to set. A torrent whose reading panicked is refused like any
 //! other. The engine it happened in is thrown away, which wipes it, and the next torrent gets a new one.
 
 use crate::{engine::Engine, rules::RuleSet};
 use sift_core::{
     caught::caught,
     info::{Cleared, Refused, Unfiltered},
+    record::Record,
 };
 use std::{fmt, sync::Arc};
 
@@ -33,8 +35,27 @@ impl Sieve {
     ///
     /// A process that calls this needs a panic hook that asks [`sift_core::caught::excused`].
     pub fn filter<'a>(&mut self, torrent: Unfiltered<'a>) -> Result<Cleared<'a>, Refused> {
+        self.asked(|engine| torrent.filter(engine))
+    }
+
+    /// The same for a record at hand, which may never have been read, or with other rules: from the pipe, or from the store
+    /// before anybody is shown it (SPEC 3, 4.6). One that does not pass is wiped.
+    pub fn once_more(&mut self, record: Record) -> Result<Record, Refused> {
+        match self.asked(|engine| record.filter(engine)) {
+            Ok(()) => Ok(record),
+            Err(Refused) => {
+                record.wipe();
+                Err(Refused)
+            }
+        }
+    }
+
+    fn asked<T>(
+        &mut self,
+        ask: impl FnOnce(&mut Engine) -> Result<T, Refused>,
+    ) -> Result<T, Refused> {
         let engine = &mut self.engine;
-        caught(|| torrent.filter(engine)).unwrap_or_else(|| {
+        caught(|| ask(engine)).unwrap_or_else(|| {
             self.panics += 1;
             self.unreadable += self.engine.unreadable();
             self.engine = Engine::new(self.rules.clone());

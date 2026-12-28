@@ -25,6 +25,7 @@ use sift_core::{
     },
     record::{Hashes, Record},
 };
+use sift_filter::sieve::Sieve;
 use sift_store::deny::marks_an_hour;
 use sift_sys::sandbox;
 use sift_wire::{
@@ -102,6 +103,7 @@ pub(crate) fn with_keys(
     events.into_iter().for_each(|event| desk.write(event));
     let rules = rules?;
     let (mut start, deny, events) = start(&config, &data, desk.now(), fresh()?)?;
+    let sieve = Sieve::new(rules.rules().clone());
     rules.hand_to(&mut start);
     events.into_iter().for_each(|event| desk.write(event));
     let (records, events) = Records::open(&data, config.store.dir.as_deref(), desk.now())?;
@@ -113,6 +115,7 @@ pub(crate) fn with_keys(
     });
     let writer = Writer {
         records,
+        sieve,
         data: data.clone(),
         around: desk.clone(),
     };
@@ -146,6 +149,8 @@ pub(crate) fn with_keys(
         });
         ended
     });
+    // The writer has ended by now, and may have refused something after the last commit of the marks
+    desk.save_all(Duration::ZERO, Instant::now());
     desk.outcome(ended)
 }
 
@@ -278,9 +283,25 @@ impl Inside {
         let (Some(key), Some(deny)) = (&self.key, &self.deny) else {
             return true;
         };
-        let mut both = [Some(hashes.key()), hashes.other()].into_iter().flatten();
-        both.any(|hash| deny.holds(&Mark::of(key, &hash)))
+        marks(key, hashes).any(|mark| deny.holds(&mark))
     }
+
+    /// Whoever sent it, a mark that comes this way counts as the crawler's: it chose the torrent, and there is a limit to how
+    /// many it may bar (SPEC 4.4).
+    fn refused(&mut self, mark: &Mark, now: Now) {
+        let deny = self.deny.as_mut();
+        if let Some(event) = deny.and_then(|deny| deny.refused(mark, now.running)) {
+            self.log.write(event, now.wall);
+        }
+    }
+}
+
+/// Of a torrent of which there is no dict. A record of one kind only says one of its two hashes (SPEC 4.4).
+fn marks(key: &InstallKey, hashes: &Hashes) -> impl Iterator<Item = Mark> + use<> {
+    let both = [Some(hashes.key()), hashes.other()];
+    both.map(|hash| hash.map(|hash| Mark::of(key, &hash)))
+        .into_iter()
+        .flatten()
 }
 
 impl Desk {
@@ -476,12 +497,9 @@ impl Sink for Desk {
         }
         say(sandbox::WORDS);
     }
-    /// A crawler that behaves sends none that was refused before, and no such number. One that was taken over can. Not a word of it
-    /// in the log: that would say that a refused torrent is among these (SPEC 4.1).
+    /// The writer has the filter, and asks whether it was refused before (`storing.rs`). A crawler that behaves sends no larger
+    /// number than this. One that was taken over can.
     fn record(&mut self, record: Record, met: Met) {
-        if self.with(|inside| inside.knows_as_refused(&record.hashes)) != Some(false) {
-            return;
-        }
         let met = Met {
             nodes: met.nodes.min(Met::MOST_NODES),
             ..met
@@ -516,12 +534,7 @@ impl Sink for Desk {
     }
     fn refused(&mut self, mark: Mark) {
         let now = self.now();
-        self.with(|inside| {
-            let deny = inside.deny.as_mut();
-            if let Some(event) = deny.and_then(|deny| deny.refused(&mark, now.running)) {
-                inside.log.write(event, now.wall);
-            }
-        });
+        self.with(|inside| inside.refused(&mark, now));
     }
     fn count(&mut self, _: Counter, _: u32) {}
     fn event(&mut self, event: pipe::Event) {
@@ -561,6 +574,21 @@ impl Around for Desk {
             inside.failed.get_or_insert(why);
         });
         self.stopper.stop();
+    }
+
+    /// Not a word of it in the log: that would say that a refused torrent is among these (SPEC 4.1).
+    fn knows_as_refused(&self, hashes: &Hashes) -> bool {
+        self.with(|inside| inside.knows_as_refused(hashes)) != Some(false)
+    }
+
+    fn bar(&self, hashes: &Hashes) {
+        let now = Desk::now(self);
+        self.with(|inside| {
+            let Some(key) = inside.key.clone() else {
+                return;
+            };
+            marks(&key, hashes).for_each(|mark| inside.refused(&mark, now));
+        });
     }
 }
 

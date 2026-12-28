@@ -1289,6 +1289,7 @@ dependencies = [
  "sift-crawler",
  "sift-keeper",
  "sift-net",
+ "sift-store",
  "sift-sys",
  "sift-wire",
  "tokio",

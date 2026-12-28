@@ -8,9 +8,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# For tests of other crates only: a key for signing, a rule set, and the words in the index. A release build with it does not compile
+# For tests of other crates only: a key for signing and a rule set. A release build with it does not compile
 [features]
-testkit = ["sift-store/testkit"]
+testkit = []
 
 [lints]
 workspace = true

@@ -12,10 +12,11 @@ use sift_keeper::{
     index::State,
     places::Places,
     records::Records,
-    testkit::{Signer, rule_set, words},
+    testkit::{Signer, rule_set},
 };
 use sift_wire::id::InfoHash;
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -87,6 +88,17 @@ pub fn play(home: &str, until: bool) -> ! {
         eprintln!("{why}");
     }
     process::exit(i32::from(ended.is_err()));
+}
+
+/// Every word in the files of the index in this folder.
+fn words(dir: &Path) -> BTreeSet<String> {
+    let files = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let files = files.filter(|path| path.extension().is_some_and(|end| end == "term"));
+    files
+        .flat_map(|path| sift_store::index::testkit::words(fs::read(path).unwrap()))
+        .collect()
 }
 
 /// Ended however the test ends, and its crawler with it.
@@ -284,7 +296,7 @@ pub fn finds_and_keeps() {
     // The words of the index are looked at by themselves, since its bytes do not show them. The kept one comes into it 30 s
     // later or at the next start, so it may not be there before the index has followed once more
     let folder = home.0.join("data/index");
-    let mut said = words(&folder).unwrap();
+    let mut said = words(&folder);
     let data = std::sync::Arc::new(Data::open(&home.0.join("data")).unwrap());
     let (records, _) = Records::open(&data, None, now).unwrap();
     let index = records.index().unwrap();
@@ -294,7 +306,7 @@ pub fn finds_and_keeps() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(index.stop(std::time::Duration::from_secs(90)));
-    said.append(&mut words(&folder).unwrap());
+    said.append(&mut words(&folder));
     assert!(["plum", "marble"].iter().all(|word| said.contains(*word)));
     assert!(!said.iter().any(|word| word.contains("quokkel")));
 }

@@ -1174,16 +1174,17 @@ const STORE: [(&str, &str); 13] = [
     ("sift-keeper/src/index/disk.rs", "tantivy"),
     ("sift-keeper/src/records.rs", "sift_store::records"),
     ("sift-keeper/src/records/disk.rs", "sift_store::records"),
-    // Reads the words of an index, for tests
-    ("sift-keeper/src/testkit.rs", "sift_store::index"),
     ("sift-store/src/index.rs", "tantivy"),
     ("sift-store/src/index/sealed.rs", "tantivy"),
+    // Reads the words of an index, for tests
     ("sift-store/src/index/testkit.rs", "tantivy"),
     ("sift-store/src/records.rs", "redb"),
     ("sift-store/src/records/crowd.rs", "redb"),
     ("sift-store/src/records/read.rs", "redb"),
     ("sift-store/src/records/renew.rs", "redb"),
     ("sift-store/src/records/tally.rs", "redb"),
+    // Looks for refused words in what `sift run` left
+    ("sift/tests/processes/whole.rs", "sift_store::index"),
 ];
 
 #[test]
